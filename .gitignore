@@ -27,7 +27,7 @@ web/next-env.d.ts
 *.swo
 
 # docs
-/docs/
+/docs/research/
 
 # os
 .DS_Store
