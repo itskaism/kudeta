@@ -1,4 +1,4 @@
-# server/findings — clean-room behavior spec
+# server/findings: behavior spec
 
 Status: spec written 2026-11-01 from the area's behavior, its tests and its
 route/table consumers. Implementation is authored against this document.
@@ -36,7 +36,7 @@ signature: `registerFindingTraffic`, `evidenceError`, `readEvidencePreview`,
 `normFilter`, `atoiDefault`, `i64s`, `contains`, `findingProvenanceInTask`,
 `agent.RunInfoFrom`, `intercept.ConvIDFromContext`, `roTool`, `wrTool`,
 `objSchema`, `strParam`, `parseProfileID`, `jsonResult` are package-fixed.
-User-facing error texts are the Korean constants in `zz_i18n_consts.go`;
+User-facing error texts are the English constants in `message_consts.go`;
 unknown-write failures keep `err.Error()`.
 
 ## Traffic routes
@@ -45,8 +45,8 @@ unknown-write failures keep `err.Error()`.
 
 | method | suffix | handler |
 |---|---|---|
-| GET | — | list summary |
-| POST | — | bind refs |
+| GET |, | list summary |
+| POST |, | bind refs |
 | PATCH | `/{binding_id}` | edit note/role |
 | DELETE | `/{binding_id}` | remove binding |
 | PUT | `/order` | reorder all bindings |
@@ -165,7 +165,7 @@ result writer (`verdict` enum reproduced/fixed/inconclusive, `summary`,
 
 `seedFindingRetester` seeds both tool rows for the retester agent, then under
 advisory lock `7337741010` and flag `finding_retester_seed_v1` inserts the
-non-builtin agent `db.FindingRetestAgentKey` with its Korean display text, its
+non-builtin agent `db.FindingRetestAgentKey` with its English display text, its
 initial prompt from `agent.RetesterDefaultPrompt`, and the flag. Existing
 agents/prompts are kept. Seeding adds no automatic trigger.
 
@@ -214,4 +214,4 @@ inherited read-only writes and report versioning. `finding_retests_test.go`
 covers the status lifecycle, the full conversation flow, stop/failure/no-verdict
 outcomes, fixed propagation and validation/seeding. `findings_groups_test.go`
 covers pagination, grouping, deepen audit/broadcast/rollback and validation.
-The three `*_localized_test.go` files pin the Korean messages.
+The `*_message_test.go` files pin the English messages.

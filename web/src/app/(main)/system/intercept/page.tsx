@@ -274,7 +274,7 @@ function JudgeCard() {
               </Button>
             </div>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-              <JudgeStat label="Approval calls" value={usage.calls.toLocaleString()} />
+              <JudgeStat label="Approval calls" value={usage.calls.toLocaleString("en-US")} />
               <JudgeStat label="Input tokens" value={fmtTokens(usage.input_tokens)} />
               <JudgeStat label="Output tokens" value={fmtTokens(usage.output_tokens)} />
               <JudgeStat label="Cache read" value={fmtTokens(usage.cache_read_tokens)} />
@@ -617,7 +617,7 @@ export default function InterceptPage() {
           <span className="shrink-0 font-medium">Interception scope</span>
           {scopeTools.length === 0 ? (
             <span className="text-amber-700 dark:text-amber-500">
-              No tools enabled — neither interception rules nor the model fallback take effect
+              No tools enabled. Neither interception rules nor the model fallback take effect
             </span>
           ) : (
             <>
@@ -831,9 +831,9 @@ export default function InterceptPage() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="allow">Allow — pass through directly, skipping the remaining rules</SelectItem>
-                  <SelectItem value="deny">Block — cut it off and return a denial message to the model</SelectItem>
-                  <SelectItem value="ask">Ask the user — wait for approval</SelectItem>
+                  <SelectItem value="allow">Allow: pass through and skip the remaining rules</SelectItem>
+                  <SelectItem value="deny">Block: cut it off and return a denial message to the model</SelectItem>
+                  <SelectItem value="ask">Ask the user: wait for approval</SelectItem>
                 </SelectContent>
               </Select>
             </Field>

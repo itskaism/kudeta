@@ -1,27 +1,21 @@
 # KUDETA detection rules
 
-English · [한국어](README.ko.md)
-
-> 한국어: 이 디렉터리는 [방어·탐지 가이드(docs/defense-ko.md)](../docs/defense-ko.md)의 4절 "탐지 규칙"을
-> 실제로 배포 가능한 [Sigma](https://sigmahq.io) 규칙으로 옮긴 것입니다. 모든 규칙은 자신이 소유하거나 서면
-> 허가를 받은 시스템을 지키는 **방어·탐지 목적에만** 사용하십시오. 한국어 전체 문서는
-> **[detections/README.ko.md](README.ko.md)** 를 보십시오.
-
-Deployable [Sigma](https://sigmahq.io) rules that formalize the pseudo-rules in the defense guide
-([Korean](../docs/defense-ko.md) · [English](../docs/defense-en.md), section 4) into a vendor-neutral
-format you can convert to your own SIEM or EDR query language. Every indicator here is grounded in a
-string or behaviour verified in this repository's source, not inferred.
+Deployable [Sigma](https://sigmahq.io) rules that formalize the pseudo-rules in section 4 of the
+[defense guide](../docs/defense.md) into a vendor-neutral format you can convert to your own SIEM or
+EDR query language. Every indicator here is grounded in a string or behaviour verified in this
+repository's source, not inferred. All rules are meant for defending systems you own or have written
+permission to test.
 
 ## Atomic rules
 
 - **`sigma/kudeta_enrich_user_agent.yml`** — inbound `kudeta-enrich/1.0` User-Agent from KUDETA asset
   enrichment (`enrich/enrich.go`). Target-side, supporting indicator. `level: high`.
 - **`sigma/kudeta_selfupdate_egress.yml`** — outbound `kudeta-selfupdate` User-Agent from the self-update
-  routine (`selfupdate/github.go`). Host/forensic egress indicator. `level: medium`.
+  routine (`selfupdate/client.go`). Host/forensic egress indicator. `level: medium`.
 - **`sigma/kudeta_guard_audit_framing.yml`** — the platform-guard control marker written to the audit log
   on a blocked tool call (`guard/guard.go`). Host/forensic indicator. `level: high`.
 - **`sigma/destructive_command_hunting.yml`** — destructive shell/DB commands mirroring the KUDETA guard's
-  built-in deny list (`db/db.go` seed). Generic hunting lead, not an KUDETA signature. `level: medium`.
+  built-in deny list (`db/db.go` seed). Generic hunting lead, not a KUDETA signature. `level: medium`.
 - **`sigma/kudeta_recording_proxy_ca.yml`** — creation of the recording proxy's MITM CA file under the
   `_ca/mitmproxy-ca-cert.pem` layout (`traffic/traffic.go`). Host/forensic artifact; the bare filename is
   shared with standalone mitmproxy, so it is a hunting lead. `level: medium`.
@@ -43,14 +37,14 @@ Static strings can be changed; behaviour is harder to hide. These Sigma **correl
   host, i.e. an active KUDETA run tripping its guard rather than a document that merely quotes the marker.
   `event_count`, `level: high`.
 - **`sigma/correlation/kudeta_guard_marker_then_destructive.yml`** — the guard marker and a destructive
-  command co-occurring on one host within a window (defense guide §4.2, multi-stage). Combining an
+  command co-occurring on one host within a window (defense guide §4.2, multi-stage). Combining a
   KUDETA-specific marker with the otherwise-generic destructive-command signal raises specificity.
   `temporal`, `level: high`.
 
 Thresholds and windows are conservative defaults — tune them to your baseline. The pure web multi-stage
 case in §4.2 (enumerate → probe → authenticate) still needs base rules specific to your environment,
 because that pattern does not reduce to a single KUDETA-unique User-Agent. A generic behavioral Sigma base
-template to start from is provided in [defense guide §4.2](../docs/defense-en.md#42-siem-correlation-rules);
+template to start from is provided in [defense guide §4.2](../docs/defense.md#42-siem-correlation-rules);
 it is kept out of this tested rule tree because it cannot be grounded in KUDETA source.
 
 ## Network rules (Suricata)
@@ -58,7 +52,8 @@ it is kept out of this tested rule tree because it cannot be grounded in KUDETA 
 Sigma covers host and log telemetry. The two KUDETA User-Agents observable on the wire both ship as
 [Suricata](https://suricata.io) rules in [`suricata/`](suricata/): the enrichment prober's `kudeta-enrich/1.0`
 (`enrich/enrich.go`) with a presence signature plus a high-rate enumeration variant (sid 1000001–1000002),
-and the norma SDK WebFetch tool's attack-phase `norma/0.4` (`github.com/Autumn-27/norma/tool/webfetch.go`) with a presence signature
+and the norma SDK WebFetch tool's attack-phase `norma/0.4`
+(`github.com/Autumn-27/norma/tool/webfetch.go`) with a presence signature
 (sid 1000003). Other worker tools (Bash-run `curl`, `nmap`) use their own User-Agents and carry no
 KUDETA-unique fingerprint, so the network layer is intentionally narrow to these two UAs; see
 [`suricata/README.md`](suricata/README.md) for the scope, the TLS caveat, and how to validate with
@@ -67,40 +62,42 @@ KUDETA-unique fingerprint, so the network layer is intentionally narrow to these
 ## ATT&CK coverage
 
 The techniques these rules tag are collected into a [MITRE ATT&CK](https://attack.mitre.org/) Navigator
-layer in [`attack/kudeta_navigator_layer.json`](attack/) — eight techniques across six tactics
-(Reconnaissance, Command and Control, Execution, Impact, Credential Access, Collection), each grounded in a rule's `attack.*` tags and
-scored by detection strength (KUDETA-specific signature vs. generic hunting lead). Open it in the
+layer in [`attack/kudeta_navigator_layer.json`](attack/kudeta_navigator_layer.json) — eight techniques
+across six tactics (Reconnaissance, Command and Control, Execution, Impact, Credential Access,
+Collection), each grounded in a rule's `attack.*` tags and scored by detection strength (KUDETA-specific
+signature vs. generic hunting lead). Open it in the
 [ATT&CK Navigator](https://mitre-attack.github.io/attack-navigator/) to see which KUDETA behaviour each
 rule covers; see [`attack/README.md`](attack/README.md) for the scoring, the technique-to-rule map, and
-the honest scope (coverage is not completeness). A [consistency test](tests/attack/run.sh) keeps the layer
-from drifting away from the rule set.
+the honest scope (coverage is not completeness). A [consistency test](tests/attack/run.sh) keeps the
+layer from drifting away from the rule set.
 
 ## Indicator list (machine-readable)
 
 For defenders who want the atomic indicators rather than the detection logic,
-[`indicators/kudeta_indicators.csv`](indicators/) collects the unique fingerprints KUDETA emits into one
-CSV to drop into a threat-intelligence platform, a SIEM lookup, or a host-triage checklist — the enrichment
-and self-update User-Agents, the guard audit marker, the server/proxy default endpoints, the recording-proxy
-CA certificate, and the PostgreSQL exploration-graph schema fingerprint — each row recording the source file
-it is grounded in and the rule (if any) built on it. The same indicators ship as a
-ready-to-import [MISP](https://www.misp-project.org/) event
-([`indicators/kudeta_indicators.misp.json`](indicators/)), so a defender running MISP (or exporting on to
-STIX from it) does not have to map the CSV columns by hand — the rule-backed fingerprints are flagged
-`to_ids`, the host-forensic ports and schema fingerprint are not. Generic hunting leads (the
-destructive commands) and the norma SDK's shared `norma/0.4` WebFetch User-Agent — a wire signature carried
-by Suricata sid 1000003, not an KUDETA-unique string — are deliberately kept out of the import-ready list to
-avoid false positives; see
+[`indicators/kudeta_indicators.csv`](indicators/kudeta_indicators.csv) collects the unique fingerprints
+KUDETA emits into one CSV to drop into a threat-intelligence platform, a SIEM lookup, or a host-triage
+checklist — the enrichment and self-update User-Agents, the guard audit marker, the server/proxy default
+endpoints, the recording-proxy CA certificate, and the PostgreSQL exploration-graph schema fingerprint.
+Each row records the source file it is grounded in and the rule (if any) built on it. The same indicators
+ship as a ready-to-import [MISP](https://www.misp-project.org/) event
+([`indicators/kudeta_indicators.misp.json`](indicators/kudeta_indicators.misp.json)), so a defender
+running MISP (or exporting on to STIX from it) does not have to map the CSV columns by hand: the
+rule-backed fingerprints are flagged `to_ids`, the host-forensic ports and schema fingerprint are not.
+Generic hunting leads (the destructive commands) and the norma SDK's shared `norma/0.4` WebFetch
+User-Agent, a wire signature carried by Suricata sid 1000003 rather than a KUDETA-unique string, are
+deliberately kept out of the import-ready list to avoid false positives; see
 [`indicators/README.md`](indicators/README.md) for the columns, the MISP type mapping, the honest caveats,
 and the consistency test that keeps both the CSV and the MISP event from drifting.
 
 ## Host triage
 
 The rules above serve defenders with a SIEM, a network sensor, or a threat-intel platform. For the other
-responder — the one at a single suspected host's shell, with no SIEM — [`triage/kudeta_host_triage.py`](triage/)
-is a read-only script that answers "did KUDETA run here?" from local state. It operationalizes the same
-fingerprints, **plus the three host/DB indicators the CSV deliberately carries without a Sigma rule**
-(the server listen port, the recording-proxy endpoint, and the PostgreSQL exploration schema),
-which are not log- or network-observable and can only be checked on the box. It also flags the recorder's
+responder — the one at a single suspected host's shell, with no SIEM —
+[`triage/kudeta_host_triage.py`](triage/kudeta_host_triage.py) is a read-only script that answers "did
+KUDETA run here?" from local state. It operationalizes the same fingerprints, **plus the three host/DB
+indicators the CSV deliberately carries without a Sigma rule** (the server listen port, the
+recording-proxy endpoint, and the PostgreSQL exploration schema), which are not log- or
+network-observable and can only be checked on the box. It also flags the recorder's
 subprocess env-injection — a running process carrying a proxy var together with a mitmproxy CA-trust var
 (`agent/worker.go`), read from `/proc` or a `--proc-from` dump. Every finding is a triage lead carrying the
 same caveat as its indicator row. See [`triage/README.md`](triage/README.md); a built-in `--self-test`
@@ -168,14 +165,15 @@ The rules ship with reproducible tests in [`tests/`](tests/), each needing only 
 
 Alongside the eight rule suites, three non-suite gates run in the same CI workflow and in
 [`tests/run-all.sh`](tests/run-all.sh): a harness-sync check (that `run-all.sh`, CI, and the suite
-directories name the same suites in the same order); the [host-triage tool](triage/)'s `--self-test`
+directories name the same suites in the same order); the
+[host-triage tool](triage/kudeta_host_triage.py)'s `--self-test`
 ([`tests/triage-selftest.sh`](tests/triage-selftest.sh)), which builds a synthetic host and asserts every
 triage check fires on it while a clean host produces zero findings; and a defense-template consistency
 check ([`tests/check-defense-template.sh`](tests/check-defense-template.sh)) that re-runs the facts the
 defense guide states about its inline Sigma correlation template — `sigma check` passes, it converts on
-splunk/eql/loki, lucene and kusto reject the correlation, and the Korean and English copies carry a
-byte-identical rule body — since that template lives as prose outside this rule tree and no suite would
-otherwise catch it going stale against an upstream sigma-cli.
+splunk/eql/loki, lucene and kusto reject the correlation, and the extracted rule body is non-empty. That
+template lives as prose outside this rule tree, so no suite would otherwise catch it going stale
+against an upstream sigma-cli.
 
 Each script exits non-zero on any failed assertion. See [`tests/README.md`](tests/README.md).
 
@@ -193,8 +191,9 @@ Each script exits non-zero on any failed assertion. See [`tests/README.md`](test
   do not attribute it to KUDETA on its own.
 - **Port indicators are host-forensic, not Sigma.** The KUDETA server default `:8787` and the recording
   proxy `127.0.0.1:8788` (`cmd/kudeta/main.go`) are best checked on a suspected host with `ss`/`netstat`,
-  so they are documented in the defense guide and listed in the [indicator CSV](indicators/) for triage,
-  rather than shipped as a noisy network rule. The [host-triage script](triage/) runs exactly those
+  so they are documented in the defense guide and listed in the
+  [indicator CSV](indicators/kudeta_indicators.csv) for triage,
+  rather than shipped as a noisy network rule. The [host-triage script](triage/kudeta_host_triage.py) runs exactly those
   host-local checks (ports, recording-proxy artifacts, log markers, and the PostgreSQL schema) for a
   responder who has shell access but no SIEM.
 
@@ -269,4 +268,4 @@ destination table to your environment before deploying.
 Detection and hardening contributions are welcome. New rules should keep every indicator grounded in an
 observable fact, state limitations in the `description`, pass the SigmaHQ validator baseline cleanly
 (`sigma check --validation-config tests/sigma_lint/validators.yml`), and avoid any content that reads as
-attack guidance. See [`../CONTRIBUTING.en.md`](../CONTRIBUTING.en.md).
+attack guidance. See [`../CONTRIBUTING.md`](../CONTRIBUTING.md).

@@ -31,7 +31,6 @@ services:
       KUDETA_ADMIN_PASSWORD: ${KUDETA_ADMIN_PASSWORD:?set a strong admin password in .env}
       KUDETA_SETUP_TOKEN: ${KUDETA_SETUP_TOKEN:-}
       KUDETA_CORS_ORIGINS: ${KUDETA_CORS_ORIGINS:-}
-      KUDETA_LANG: ${KUDETA_LANG:-en}
       KUDETA_SECRET_KEY: ${KUDETA_SECRET_KEY:-}
     deploy:
       resources:

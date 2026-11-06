@@ -8,6 +8,7 @@ import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { APP_CONFIG } from "@/config/app-config";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
@@ -29,7 +30,7 @@ export default function SetupPage() {
         if (initialized) router.replace("/login");
       })
       .catch((reason) => {
-        setError(reason instanceof Error ? reason.message : "Unable to connect to the backend service");
+        setError(reason instanceof Error ? reason.message : "Can't reach the backend service");
         setUnavailable(true);
       })
       .finally(() => setChecking(false));
@@ -38,11 +39,11 @@ export default function SetupPage() {
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (password !== confirm) {
-      setError("The two passwords do not match");
+      setError("Passwords don't match");
       return;
     }
     if (password.length < 8) {
-      setError("Password must be at least 8 characters");
+      setError("Use at least 8 characters");
       return;
     }
     setLoading(true);
@@ -58,35 +59,43 @@ export default function SetupPage() {
     }
   }
 
-  if (checking) return null;
+  if (checking) {
+    return (
+      <div role="status" className="flex min-h-dvh items-center justify-center text-muted-foreground">
+        Checking setup state…
+      </div>
+    );
+  }
 
   return (
-    <div className="flex h-dvh">
+    <main className="flex min-h-dvh">
       <div className="hidden flex-col items-center justify-center bg-primary p-12 text-center lg:flex lg:w-1/3">
         <div className="relative flex items-center justify-center">
-          <div className="absolute size-80 rounded-full border border-primary-foreground/10" />
-          <div className="absolute size-60 rounded-full border border-primary-foreground/15" />
-          <div className="absolute size-40 rounded-full border border-primary-foreground/20" />
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/logo.png" alt="KUDETA" width={160} height={160} className="relative brightness-0 invert" />
+          <span className="relative font-heading text-6xl font-semibold text-primary-foreground tracking-tight">
+            {APP_CONFIG.name}
+          </span>
         </div>
       </div>
 
       <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">
-        <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
+        <div className="w-full max-w-md space-y-10 py-8 lg:py-16">
           <div className="space-y-4 text-center">
             <h2 className="text-2xl font-medium tracking-tight">
-              {unavailable ? "Cannot confirm initialization state" : "Set initial password"}
+              {unavailable ? "Can't confirm setup state" : "Set the first password"}
             </h2>
             <p className="mx-auto max-w-xl text-muted-foreground">
               {unavailable
-                ? "The backend or database is temporarily unavailable. To avoid overwriting a password already set on this instance, setup is temporarily closed — restore the service and try again."
-                : "First time using KUDETA? Set a login password for the account (at least 8 characters)"}
+                ? "The backend or database is unavailable. Setup stays closed so an existing password is not overwritten. Restore the service and try again."
+                : `First time using ${APP_CONFIG.name}? Set a login password for the account. Use at least 8 characters.`}
             </p>
           </div>
           {unavailable ? (
             <div className="flex flex-col gap-4">
-              {error && <p className="text-center text-sm text-destructive">{error}</p>}
+              {error && (
+                <p role="alert" className="text-center text-sm text-destructive">
+                  {error}
+                </p>
+              )}
               <Button type="button" className="w-full" onClick={() => window.location.reload()}>
                 Retry
               </Button>
@@ -116,14 +125,18 @@ export default function SetupPage() {
                   autoComplete="new-password"
                 />
               </div>
-              {error && <p className="text-sm text-destructive">{error}</p>}
+              {error && (
+                <p role="alert" className="text-sm text-destructive">
+                  {error}
+                </p>
+              )}
               <Button type="submit" className="w-full" disabled={loading || !password || !confirm}>
-                {loading ? "Saving..." : "Set password and sign in"}
+                {loading ? "Saving…" : "Set password and sign in"}
               </Button>
             </form>
           )}
         </div>
       </div>
-    </div>
+    </main>
   );
 }

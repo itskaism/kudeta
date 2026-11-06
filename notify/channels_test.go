@@ -211,17 +211,17 @@ func TestValidateRequiredFields(t *testing.T) {
 		cfg    map[string]any
 		substr string
 	}{
-		{KindDingTalk, map[string]any{}, "Webhook 주소가 없습니다"},
-		{KindFeishu, map[string]any{}, "Webhook 주소가 없습니다"},
-		{KindWeCom, map[string]any{}, "Webhook 주소가 없습니다"},
-		{KindTelegram, map[string]any{}, "Bot Token이 없습니다"},
-		{KindTelegram, map[string]any{"bot_token": "t"}, "Chat ID가 없습니다"},
-		{KindWebhook, map[string]any{}, "대상 URL이 없습니다"},
-		{KindEmail, map[string]any{}, "SMTP 서버 주소가 없습니다"},
-		{KindEmail, map[string]any{"host": "h"}, "SMTP 포트가 올바르지 않습니다"},
-		{KindEmail, map[string]any{"host": "h", "port": float64(70000)}, "SMTP 포트가 올바르지 않습니다"},
-		{KindEmail, map[string]any{"host": "h", "port": float64(587)}, "발신자 주소가 없습니다"},
-		{KindEmail, map[string]any{"host": "h", "port": float64(587), "from": "a@b.c"}, "수신자 주소가 최소 하나 필요합니다"},
+		{KindDingTalk, map[string]any{}, "Webhook address is missing"},
+		{KindFeishu, map[string]any{}, "Webhook address is missing"},
+		{KindWeCom, map[string]any{}, "Webhook address is missing"},
+		{KindTelegram, map[string]any{}, "bot token is missing"},
+		{KindTelegram, map[string]any{"bot_token": "t"}, "chat ID is missing"},
+		{KindWebhook, map[string]any{}, "target URL is missing"},
+		{KindEmail, map[string]any{}, "SMTP server address is missing"},
+		{KindEmail, map[string]any{"host": "h"}, "SMTP port is invalid"},
+		{KindEmail, map[string]any{"host": "h", "port": float64(70000)}, "SMTP port is invalid"},
+		{KindEmail, map[string]any{"host": "h", "port": float64(587)}, "sender address is missing"},
+		{KindEmail, map[string]any{"host": "h", "port": float64(587), "from": "a@b.c"}, "at least one recipient address is required"},
 	}
 	for _, tc := range cases {
 		ch, _ := Get(tc.kind)
@@ -241,18 +241,18 @@ func TestValidateRejectsBadAddresses(t *testing.T) {
 		ch, _ := Get(kind)
 		if err := ch.Validate(map[string]any{"webhook": "ftp://example.com/hook"}); err == nil {
 			t.Errorf("%s accepted ftp", kind)
-		} else if !strings.Contains(err.Error(), "Webhook 주소가 올바르지 않습니다") {
+		} else if !strings.Contains(err.Error(), "Webhook address is invalid") {
 			t.Errorf("%s wrong message: %v", kind, err)
 		}
 	}
 	if err := (telegramChannel{}).Validate(map[string]any{"bot_token": "t", "chat_id": "1", "base_url": "ftp://x"}); err == nil {
 		t.Error("telegram accepted a bad base_url")
-	} else if !strings.Contains(err.Error(), "API 주소가 올바르지 않습니다") {
+	} else if !strings.Contains(err.Error(), "API address is invalid") {
 		t.Errorf("telegram wrong message: %v", err)
 	}
 	if err := (webhookChannel{}).Validate(map[string]any{"url": "ftp://x"}); err == nil {
 		t.Error("webhook accepted a bad url")
-	} else if !strings.Contains(err.Error(), "대상 URL이 올바르지 않습니다") {
+	} else if !strings.Contains(err.Error(), "target URL is invalid") {
 		t.Errorf("webhook wrong message: %v", err)
 	}
 }
@@ -319,7 +319,7 @@ func TestDingTalkSend(t *testing.T) {
 			t.Fatalf("msgtype = %v", body["msgtype"])
 		}
 		card, _ := body["actionCard"].(map[string]any)
-		if card["singleTitle"] != "상세 보기" {
+		if card["singleTitle"] != "View details" {
 			t.Errorf("singleTitle = %v", card["singleTitle"])
 		}
 		if card["singleURL"] != "https://panel.example/findings/42" {
@@ -350,7 +350,7 @@ func TestDingTalkSend(t *testing.T) {
 			if md["title"] == "" {
 				t.Errorf("%s: markdown title missing", name)
 			}
-			if name == "batch" && !strings.Contains(md["text"].(string), "최근 30분간") {
+			if name == "batch" && !strings.Contains(md["text"].(string), "Last 30 minutes") {
 				t.Errorf("batch body lacks the window: %v", md["text"])
 			}
 		}
@@ -368,7 +368,7 @@ func TestDingTalkSend(t *testing.T) {
 	t.Run("unparseable response", func(t *testing.T) {
 		srv := receiver(t, 0, `not-json`, nil)
 		_, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, alertMsg())
-		if err == nil || !strings.Contains(err.Error(), "DingTalk 응답을 해석하지 못했습니다") {
+		if err == nil || !strings.Contains(err.Error(), "could not parse the DingTalk response") {
 			t.Fatalf("want the parse error, got %v", err)
 		}
 	})
@@ -420,7 +420,7 @@ func TestWeComSend(t *testing.T) {
 	t.Run("unparseable response", func(t *testing.T) {
 		srv := receiver(t, 0, `nope`, nil)
 		_, err := (weComChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, alertMsg())
-		if err == nil || !strings.Contains(err.Error(), "WeCom 응답을 해석하지 못했습니다") {
+		if err == nil || !strings.Contains(err.Error(), "could not parse the WeCom response") {
 			t.Fatalf("want the parse error, got %v", err)
 		}
 	})
@@ -481,7 +481,7 @@ func TestFeishuSend(t *testing.T) {
 				if am["url"] == "https://panel.example/findings" {
 					found = true
 				}
-				if tm, _ := am["text"].(map[string]any); tm["content"] != "플랫폼에서 전체 보기" {
+				if tm, _ := am["text"].(map[string]any); tm["content"] != "View all on the platform" {
 					t.Errorf("button label = %v", tm["content"])
 				}
 			}
@@ -522,7 +522,7 @@ func TestFeishuSend(t *testing.T) {
 	t.Run("unparseable response", func(t *testing.T) {
 		srv := receiver(t, 0, `<>`, nil)
 		_, err := (feishuChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, alertMsg())
-		if err == nil || !strings.Contains(err.Error(), "Feishu 응답을 해석하지 못했습니다") {
+		if err == nil || !strings.Contains(err.Error(), "could not parse the Feishu response") {
 			t.Fatalf("want the parse error, got %v", err)
 		}
 	})
@@ -542,7 +542,7 @@ func TestFeishuCardEmptyMessage(t *testing.T) {
 	if _, ok := header["template"]; ok {
 		t.Error("no items means no template key")
 	}
-	if header["title"].(map[string]any)["content"] != "취약점 알림" {
+	if header["title"].(map[string]any)["content"] != "Vulnerability alert" {
 		t.Errorf("title = %v", header["title"])
 	}
 	if elements := card["elements"].([]any); len(elements) != 0 {
@@ -622,13 +622,13 @@ func TestTelegramSend(t *testing.T) {
 		srv := receiver(t, 0, `?`, nil)
 		cfg := map[string]any{"bot_token": "t", "chat_id": "1", "base_url": srv.URL}
 		_, err := (telegramChannel{}).Send(context.Background(), cfg, alertMsg())
-		if err == nil || !strings.Contains(err.Error(), "Telegram 응답을 해석하지 못했습니다") {
+		if err == nil || !strings.Contains(err.Error(), "could not parse the Telegram response") {
 			t.Fatalf("want the parse error, got %v", err)
 		}
 	})
 	t.Run("empty message yields no text", func(t *testing.T) {
 		text, kept := telegramHTML(Message{})
-		if kept != 0 || !strings.Contains(text, "<b>취약점 알림</b>") {
+		if kept != 0 || !strings.Contains(text, "<b>Vulnerability alert</b>") {
 			t.Fatalf("text = %q, kept = %d", text, kept)
 		}
 	})
@@ -649,7 +649,7 @@ func TestWebhookSend(t *testing.T) {
 			t.Errorf("method = %q, want POST", got.method)
 		}
 		body := decodeBody(t, got)
-		if body["title"] != `[🟠 높음] 로그인 "SQL삽입" 위험` {
+		if body["title"] != `[🟠 High] 로그인 "SQL삽입" 위험` {
 			t.Errorf("title = %v", body["title"])
 		}
 		if body["batch"] != false || body["count"] != float64(1) {
@@ -720,7 +720,7 @@ func TestWebhookSend(t *testing.T) {
 	t.Run("non-JSON render result is permanent", func(t *testing.T) {
 		cfg := map[string]any{"url": "https://example.com/hook", "body_template": `plain text`}
 		_, err := (webhookChannel{}).Send(context.Background(), cfg, alertMsg())
-		if err == nil || !IsPermanent(err) || !strings.Contains(err.Error(), "올바른 JSON") {
+		if err == nil || !IsPermanent(err) || !strings.Contains(err.Error(), "not valid JSON") {
 			t.Fatalf("want a permanent JSON error, got %v", err)
 		}
 	})
@@ -792,7 +792,7 @@ func TestHTMLRendering(t *testing.T) {
 	singleMsg.Items[0].FromStatus = "pending"
 	singleMsg.Items[0].ToStatus = "fixed"
 	single := htmlBody(singleMsg, 0)
-	for _, want := range []string{"<div", "border-left:4px solid #e8830c", "<b>상태 변경</b>", "<b>유형</b>", "<b>자산</b>", "<b>개요</b>", "상세 보기"} {
+	for _, want := range []string{"<div", "border-left:4px solid #e8830c", "<b>Status change</b>", "<b>Type</b>", "<b>Assets</b>", "<b>Summary</b>", "View details"} {
 		if !strings.Contains(single, want) {
 			t.Errorf("single body missing %q:\n%s", want, single)
 		}
@@ -803,21 +803,21 @@ func TestHTMLRendering(t *testing.T) {
 	strung.Items[0].ToStatus = "fixed"
 	strung.HomeURL = "https://panel.example"
 	withStatus := htmlBody(strung, 0)
-	if !strings.Contains(withStatus, "처리 대기 → 수정됨") {
+	if !strings.Contains(withStatus, "Pending → Fixed") {
 		t.Errorf("status labels missing:\n%s", withStatus)
 	}
-	if !strings.Contains(withStatus, "플랫폼에서 전체 보기") {
+	if !strings.Contains(withStatus, "View all on the platform") {
 		t.Errorf("panel link missing:\n%s", withStatus)
 	}
 
 	batch := htmlBody(digestMsg(3), 0)
-	if !strings.Contains(batch, "최근 30분간 신규 취약점 3건") {
+	if !strings.Contains(batch, "Last 30 minutes: 3 new findings") {
 		t.Errorf("batch head missing:\n%s", batch)
 	}
 	if !strings.Contains(batch, `border-left:3px solid`) {
 		t.Errorf("batch items should use compact borders:\n%s", batch)
 	}
-	if !strings.Contains(batch, "🟡 중간 3") {
+	if !strings.Contains(batch, "🟡 Medium 3") {
 		t.Errorf("severity distribution missing:\n%s", batch)
 	}
 
@@ -864,10 +864,10 @@ func TestTelegramHTMLRendering(t *testing.T) {
 	if !strings.HasPrefix(text, "<b>") {
 		t.Fatalf("body should open with a bold title: %q", text)
 	}
-	if !strings.Contains(text, "최근 15분간 · 취약점 요약 · 총 2건") {
+	if !strings.Contains(text, "Last 15 minutes · Vulnerability digest · 2 total") {
 		t.Errorf("batch title wrong: %q", text)
 	}
-	if !strings.Contains(text, "\n1. 🔵 낮음 · first — host.example") {
+	if !strings.Contains(text, "\n1. 🔵 Low · first · host.example") {
 		t.Errorf("batch line wrong: %q", text)
 	}
 	if !strings.Contains(text, `href="https://panel.example/?a=&quot;b"`) {
@@ -883,7 +883,7 @@ func TestTelegramEndpointComposition(t *testing.T) {
 	if err == nil || !IsPermanent(err) {
 		t.Fatalf("want a permanent error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "API 주소를 조합하지 못했습니다") {
+	if !strings.Contains(err.Error(), "could not build the API address") {
 		t.Errorf("message = %v", err)
 	}
 }

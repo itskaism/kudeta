@@ -1,8 +1,8 @@
-# agent loop — clean-room behavior spec
+# agent loop: behavior spec
 
 Status: spec written 2026-11-01 from behavior, call sites in `server/`, the
 existing tests and the harness API. Implementation is authored against this
-document. Every file carries `SPDX-License-Identifier: MIT`.
+document. Every file carries `SPDX-License-Identifier: AGPL-3.0-or-later`.
 
 This slice is the agent run loop: the four LLM roles (planner, worker, main
 agent, chat agent), round-0 goal decomposition, and the context plumbing that
@@ -86,7 +86,7 @@ empty reason with a cancelled context render as interrupted, name the cause via
 `AbortReason` (or say it is unavailable), and report the stage. Budget reasons
 (`max_turns`, `timeout`) report the cap and wrap-up. Other reasons report the
 terminal label and hint. Detail also carries the underlying error, partial
-output for aborts, turn count, duration, token totals and the last tool — a
+output for aborts, turn count, duration, token totals and the last tool, a
 pending tool is marked "no result returned"; a completed one is not blamed.
 `roundDur` rounds under a minute to 100 ms, under an hour to a second, else to
 a minute.

@@ -25,7 +25,7 @@ export function UpdateBadge() {
         if (alive && result.has_update && result.latest) setLatest(result.latest.replace(/^v(?=\d)/, ""));
       })
       .catch(() => {
-        /* network or rate limit — not worth a header error */
+        /* network or rate limit: not worth a header error */
       });
     return () => {
       alive = false;

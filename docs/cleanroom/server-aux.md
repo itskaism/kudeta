@@ -1,4 +1,4 @@
-# server aux — behavior specification
+# server aux: behavior spec
 
 Independent reimplementation target for the `server` package's auxiliary slices:
 notification HTTP API and delivery engine, MCP discovery, skill ledgers and zip
@@ -7,8 +7,8 @@ activity broadcast and log sink.
 
 Shared helpers stay owned elsewhere and keep their signatures: `(*Server).pg`,
 `writeJSON`, `writeErr`, `pathInt`, `queryInt`, `decode`, `atoiDefault`,
-`trMsg`, `s.m.pg`, `s.m.PG()`, `s.m.dir`, `s.m.GlobalProxy()`, `s.ctx`,
-`BuildVersion`. User-facing constants live in `zz_i18n_consts.go`; every error
+`s.m.pg`, `s.m.PG()`, `s.m.dir`, `s.m.GlobalProxy()`, `s.ctx`,
+`BuildVersion`. User-facing constants live in `message_consts.go`; every error
 response passes one through `writeErr` so the localization layer can translate
 it. Routes are mounted behind `requireAuth`.
 

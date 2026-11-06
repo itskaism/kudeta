@@ -1,25 +1,34 @@
-# 변경 이력
+# Changelog
 
-Kudeta 의 주요 변경을 기록합니다. 이력은 1.0.0 에서 새로 시작합니다.
+All notable changes to Kudeta are recorded here. The project starts its own
+history at 1.0.0.
+
+## Unreleased
+
+- Use Kudeta identity in the console, CLI banner, assets, and deployment configuration.
+- Ship one English interface; remove language selection, translation catalogs, and translated documentation.
+- Replace README images with captures from the running English console.
+- Keep mobile navigation usable: close the sidebar on navigation and omit the secondary version label on narrow screens.
+- Retain required third-party attribution and Unicode input coverage.
 
 ## [1.0.0] - 2026-11-06
 
-### 추가
+### Added
 
-- 영속 탐사 그래프 위에서 planner·명명된 worker·독립 retester·reporter 가 동작하는 자율 수행 엔진.
-- 모든 네트워크 호출에 대한 프로그램 검증 스코프 가드, IP 해석 검사, 실패 시 차단되는 executor.
-- 근거에 묶인 발견: 요청/응답 SHA-256 스냅샷, 버전 CAS, 재검증 수명주기, 오래된 증거를 거부하는 보고서.
-- 격리된 executor namespace, 확인 응답이 있는 영속 메일박스, 위임 깊이 제한, 운영자 소유권.
-- 탐지 내보내기(Sigma, Suricata, ATT&CK layer, MISP)와 64종 공격 도구.
+- Autonomous engagement engine: planner, named workers, independent retester and reporter over a persistent exploration graph.
+- Program-verified scope guard on every network-reaching call, with per-IP resolution checks and a fail-closed executor.
+- Evidence-bound findings: SHA-256 request/response snapshots, version CAS, retest lifecycle and a report that refuses stale proof.
+- Isolated executor namespaces, durable agent mailboxes with acknowledgements, delegation depth limits and operator ownership.
+- Detection export (Sigma, Suricata, ATT&CK layer, MISP) and a 64-binary offensive arsenal.
 
-### 보안
+### Security
 
-- 승인 스코프 수정이 고정 정책에 반영되도록 수정.
-- 루프백 전송 허용, 미확장 셸 변수를 호스트로 오인하지 않음, 명시적 `--proxy` 로 인한 거부 제거.
-- worker 의 기록 도구 유지, 요청된 `Grep`/`Glob` 통과.
-- relay 가 origin-form 을 수용하고, 프록시 도달 불가 시 승인된 직접 경로로 1회 대체.
-- 직접 모드에서 거짓 pool refresh 실패 로그 제거.
+- Authorized-scope edits now reach the pinned policy instead of being ignored.
+- Loopback transport is admitted, unexpanded shell variables no longer count as hosts, and an explicit `--proxy` no longer costs a denial.
+- Workers keep their own write-back tools; requested `Grep`/`Glob` survive tool filtering.
+- The relay accepts origin-form requests and falls back once to approved direct egress when the configured proxy is unreachable.
+- Direct deployments no longer log a false pool-refresh failure.
 
-### 변경
+### Changed
 
-- 프로젝트명 Kudeta, 자체 모듈 경로·바이너리·환경 변수 접두사·이미지·라이선스(AGPL-3.0-or-later).
+- Project renamed to Kudeta with its own module path, binaries, environment prefix, image and licence (AGPL-3.0-or-later).

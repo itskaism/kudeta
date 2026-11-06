@@ -50,7 +50,7 @@ func parseVersion(s string) ([3]int, bool) {
 // orUnknown labels a missing version for a log or state message.
 func orUnknown(s string) string {
 	if strings.TrimSpace(s) == "" {
-		return "알 수 없는 버전"
+		return "unknown version"
 	}
 	return s
 }

@@ -6,7 +6,6 @@ import type { Metadata } from "next";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { APP_CONFIG } from "@/config/app-config";
-import { resolveLocale } from "@/i18n/config";
 import { IntlRuntimeProvider } from "@/i18n/intl-runtime-provider";
 import { fontVars } from "@/lib/fonts/registry";
 import { PREFERENCE_DEFAULTS } from "@/lib/preferences/preferences-config";
@@ -26,7 +25,7 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
 
   return (
     <html
-      lang={resolveLocale()}
+      lang="en"
       data-theme-mode={theme_mode}
       data-theme-preset={theme_preset}
       data-content-layout={content_layout}

@@ -204,7 +204,7 @@ func TestTaskListAndDetailOwnership(t *testing.T) {
 	if code != http.StatusForbidden {
 		t.Fatalf("legacy detail = %d %v", code, body)
 	}
-	if msg, _ := body["error"].(string); msg != trMsg(authErrLegacyTaskAdminOnly) {
+	if msg, _ := body["error"].(string); msg != authErrLegacyTaskAdminOnly {
 		t.Fatalf("legacy error = %v", body["error"])
 	}
 	if code, _ := rig.do("GET", "/api/tasks/999999999", tokA, nil); code != http.StatusNotFound {

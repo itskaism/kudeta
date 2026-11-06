@@ -21,14 +21,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/itskaism/kudeta/agent"
-	"github.com/itskaism/kudeta/config"
 	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/guard"
 	"github.com/itskaism/kudeta/intercept"
@@ -75,10 +73,6 @@ type Server struct {
 	opsecMu          sync.Mutex
 	refreshMu        sync.Mutex
 	opsecRefreshExec func(ctx context.Context, dir, path string) error
-
-	// outputLang caches the resolved output language. Display strings read it
-	// through trMsg / config.ActiveLanguage.
-	outputLang atomic.Value
 
 	// concMu serialises admission and reconcile so both cannot read the same
 	// free-slot snapshot and over-promote tasks past the cap.
@@ -263,16 +257,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
-		// Output language: a stored setting outranks the bootstrap default
-		// (KUDETA_LANG > config file > English). LLM text and backend labels read
-		// the same resolver so they cannot diverge.
 		guard.DefaultScopeProvider = s.scopeForContext
 		agent.OpenExecutionBoundary = s.openExecutionBoundary
 		s.applyTargetRateLimit()
-		s.outputLang.Store(s.loadOutputLanguage())
-		resolveLang := s.outputLanguage
-		agent.OutputLanguage = resolveLang
-		config.CurrentLanguage = resolveLang
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // expose skills/MCP plus traffic and orchestration tools
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg)   // built-in tool table: per-agent filtering, overrides, defaults
@@ -603,7 +590,7 @@ func (s *Server) chatUnavailableReason() string {
 			return "No active LLM profile: activate one under System → LLM Profiles, or pick one for this conversation"
 		}
 	}
-	return "LLM이 준비되지 않아 대화할 수 없습니다: 시스템 → LLM 설정에 사용할 수 있고 활성화된 설정이 있는지 확인해 주세요"
+	return "Cannot start a conversation because the LLM is not ready: in System → LLM Settings, make sure there is an available and enabled configuration"
 }
 
 // providerForProfile returns the cached provider and config for a profile,
@@ -1246,7 +1233,7 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
-		writeErr(w, 409, "작업을 삭제하는 중이라 의도를 제어할 수 없습니다")
+		writeErr(w, 409, "The intent cannot be controlled because the task is being deleted")
 		return
 	}
 	defer s.engine.decInflight(t.ID)
@@ -1304,7 +1291,7 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
-		writeErr(w, 409, "작업을 삭제하는 중이라 의도를 재실행할 수 없습니다")
+		writeErr(w, 409, "The task is being deleted, so the intent cannot be re-run")
 		return
 	}
 	defer s.engine.decInflight(t.ID)
@@ -1344,7 +1331,7 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
-		writeErr(w, 409, "작업을 삭제하는 중이라 의도를 재실행할 수 없습니다")
+		writeErr(w, 409, "The task is being deleted, so the intent cannot be re-run")
 		return
 	}
 	defer s.engine.decInflight(t.ID)
@@ -1551,7 +1538,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			s.cfgMu.Unlock()
 		}
 		if cfg.APIKey == "" {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": "API Key가 제공되지 않았습니다"})
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "No API Key was provided"})
 			return
 		}
 	}
@@ -1719,7 +1706,7 @@ func (s *Server) validateTaskProfileIDs(ids []int64) error {
 	seen := map[int64]bool{}
 	for _, id := range ids {
 		if id <= 0 || seen[id] {
-			return fmt.Errorf("LLM 설정 id가 올바르지 않거나 중복되었습니다")
+			return fmt.Errorf("The LLM configuration id is invalid or duplicated")
 		}
 		seen[id] = true
 		if _, ok := s.loadProfileConfig(id); !ok {
@@ -1872,7 +1859,7 @@ func (s *Server) seed(t *Task, text string) {
 			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: taskID})
 		}
 		if rootID > 0 {
-			_ = as.SetTaskAssetSource(taskID, rootID, "task", "initialized from the task description or goal", nil)
+			_ = as.SetTaskAssetSource(taskID, rootID, "task", "initialised from the task description or goal", nil)
 		}
 	}
 	// Anchor seeded assets to the task's begin root for lineage/provenance; the
@@ -1932,7 +1919,7 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 	}
 	as := s.m.Assets()
 	if as == nil {
-		writeErr(w, 503, "자산 저장소가 활성화되어 있지 않습니다")
+		writeErr(w, 503, "The asset store is not enabled")
 		return
 	}
 	// With coverage off the reply is a bare {enabled:false} and the frontend hides
@@ -1962,7 +1949,7 @@ func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	as := s.m.Assets()
 	if as == nil {
-		writeErr(w, 503, "자산 저장소가 활성화되어 있지 않습니다")
+		writeErr(w, 503, "The asset store is not enabled")
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -1984,7 +1971,7 @@ func (s *Server) taskAssetRefs(w http.ResponseWriter, r *http.Request) {
 	}
 	assetID, _ := strconv.ParseInt(r.URL.Query().Get("asset_id"), 10, 64)
 	if assetID <= 0 {
-		writeErr(w, 400, "asset_id가 필요합니다")
+		writeErr(w, 400, "asset_id is required")
 		return
 	}
 	refs, err := t.Store.AssetRefsWithSources(assetID)
@@ -3802,7 +3789,6 @@ func (s *Server) settingsPayload() map[string]any {
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
 		"web_search_proxy":         proxy,                       // dedicated egress proxy; empty = direct
 		"global_proxy":             s.m.GlobalProxy(),           // fixed target-traffic route; empty fails closed without deployment opt-in
-		"output_language":          s.outputLanguage(),          // en/ko/zh/es/ja, agent and backend language
 		"python_interpreter":       strings.TrimSpace(pyStored), // empty = runtime detection
 		"workers":                  s.m.Workers(),               // worker concurrency for tasks started later
 		"task_concurrency_enabled": concOn,                      // task cap switch, off by default
@@ -3907,25 +3893,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
-		// Output language (en/ko/zh/es/ja); applies from the next turn and to
-		// backend messages without a rebuild.
-		OutputLanguage *string `json:"output_language"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
-	}
-	if req.OutputLanguage != nil {
-		lang := config.NormalizeLanguage(*req.OutputLanguage)
-		if lang == "" {
-			writeErr(w, 400, errOutputLanguageInvalid)
-			return
-		}
-		if err := s.m.pg.SetSetting(settingOutputLanguage, lang); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		s.outputLang.Store(lang)
 	}
 	if req.Opsec != nil {
 		if err := s.m.SetOpsec(*req.Opsec); err != nil {
@@ -4604,7 +4575,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
-	writeJSON(w, code, map[string]any{"error": trMsg(msg)})
+	writeJSON(w, code, map[string]any{"error": msg})
 }
 
 func atoiDefault(s string, d int) int {

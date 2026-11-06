@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Package config resolves bootstrap settings for the server: an optional JSON
-// file, the PostgreSQL connection, the skill root and the default display
-// language. Environment variables always outrank the file, and the file
-// outranks built-in defaults.
+// file, the PostgreSQL connection and the skill root. Environment variables
+// always outrank the file, and the file outranks built-in defaults.
 package config
 
 import (
@@ -29,9 +28,6 @@ type Database struct {
 type Config struct {
 	Database Database `json:"database"`
 	SkillDir string   `json:"skill_dir"`
-	// Language is the bootstrap language. Empty means DefaultLanguage; the
-	// runtime setting layered above it by the server wins once wired.
-	Language string `json:"language"`
 }
 
 // BaseDir anchors files that ship with the executable. It is the executable's

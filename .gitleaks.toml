@@ -1,0 +1,28 @@
+# Keep the default detectors active, including inside test files.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exact synthetic fixture values and the public token alphabet."
+regexTarget = "secret"
+regexes = [
+  '''^abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789$''',
+  '''^sk-abcdefgh1234$''',
+  '''^LEAKPROBE0123456789abcdef$''',
+  '''^abcdef123456$''',
+  '''^SECret123456$''',
+  '''^SECabcdef123456$''',
+  '''^abc123456$''',
+  '''^operator-pass-123$''',
+  '''^wrong-pass-123$''',
+  '''^second-pass-123$''',
+  '''^changed-pass-123$''',
+  # Public TLS algorithm name in the documented key-share list.
+  '''^X25519MLKEM768$''',
+  # Recorded side-question evidence: client_request_id UUIDs, not credentials.
+  '''^09343105-666d-4763-a89d-2c09530b753a$''',
+  '''^19fad20a-e79b-418f-a9ec-d6900440fbb5$''',
+  '''^9b86f14d-8c44-4e0d-b502-3dc2f8f6979d$''',
+  '''^66ad3fd6-9c2e-41bc-807c-5ccb6c4b8162$''',
+  '''^b327aeca-d87d-4365-93cb-9ece35ca5375$''',
+]

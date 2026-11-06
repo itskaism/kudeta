@@ -1,8 +1,8 @@
-# agent provider & run capture — clean-room behavior spec
+# agent provider & run capture: behavior spec
 
 Status: spec written 2026-11-01 from behavior and call sites in `server/`,
 `llmrec/`, `intercept/`, `guard/` and the existing suite. The implementation is
-authored against this document. Every file carries `SPDX-License-Identifier: MIT`.
+authored against this document. Every file carries `SPDX-License-Identifier: AGPL-3.0-or-later`.
 
 ## Scope
 

@@ -1,20 +1,12 @@
 # KUDETA detection rules (Sigma / host · log · SIEM)
 
-English · [한국어](README.ko.md)
-
-> 한국어: 이 디렉터리는 [방어·탐지 가이드(docs/defense-ko.md)](../../docs/defense-ko.md) 4절
-> "탐지 규칙"의 의사 규칙을 실제로 배포 가능한 [Sigma](https://sigmahq.io) 규칙으로 옮긴 것입니다.
-> 네트워크 계층은 [`../suricata/`](../suricata/)가 담당합니다. 모든 규칙은 자신이 소유하거나 서면
-> 허가를 받은 시스템을 지키는 **방어·탐지 목적에만** 사용하십시오. 한국어 전체 문서는
-> **[README.ko.md](README.ko.md)** 를, 전체 탐지 묶음 개요는 **[../README.ko.md](../README.ko.md)** 를 보십시오.
-
 The host, log, and SIEM layer of the KUDETA detection set. These [Sigma](https://sigmahq.io) rules
-formalize the pseudo-rules in the defense guide ([Korean](../../docs/defense-ko.md) ·
-[English](../../docs/defense-en.md), section 4) into a vendor-neutral format you convert to your own
-SIEM or EDR query language. Every indicator is grounded in a string or behaviour verified in this
-repository's source, not inferred. The network layer lives under [`../suricata/`](../suricata/); the
-full detection set — the ATT&CK coverage layer, the indicator CSV / MISP export, and the host-triage
-script — is indexed in [`../README.md`](../README.md).
+formalize the pseudo-rules in section 4 of the [defense guide](../../docs/defense.md) into a
+vendor-neutral format you convert to your own SIEM or EDR query language. Every indicator is grounded in
+a string or behaviour verified in this repository's source, not inferred. The network layer lives under
+[`../suricata/`](../suricata/); the full detection set, including the ATT&CK coverage layer, the
+indicator CSV and MISP export, and the host-triage script, is indexed in [`../README.md`](../README.md).
+Use the rules for defending systems you own or have written permission to test.
 
 ## Atomic rules
 
@@ -25,7 +17,7 @@ One rule, one observable fact. Convert them individually or as part of the whole
   Target-side, supporting indicator. `level: high`.
 - **[`kudeta_selfupdate_egress.yml`](kudeta_selfupdate_egress.yml)** — *KUDETA Self-Update Egress
   User-Agent*. Outbound `kudeta-selfupdate` User-Agent from the self-update routine
-  (`selfupdate/github.go`). Host/forensic egress indicator. `level: medium`.
+  (`selfupdate/client.go`). Host/forensic egress indicator. `level: medium`.
 - **[`kudeta_guard_audit_framing.yml`](kudeta_guard_audit_framing.yml)** — *KUDETA Platform Guard
   Audit-Log Framing*. The platform-guard control marker written to the audit log on a blocked tool
   call (`guard/guard.go`). Host/forensic indicator. `level: high`.
@@ -35,7 +27,7 @@ One rule, one observable fact. Convert them individually or as part of the whole
   is shared with standalone mitmproxy, so it is a hunting lead. `level: medium`.
 - **[`destructive_command_hunting.yml`](destructive_command_hunting.yml)** — *Destructive Command
   Execution (KUDETA Guard-List Hunting)*. Destructive shell/DB commands mirroring the KUDETA guard's
-  built-in deny list (`db/db.go` seed). Generic hunting lead, **not** an KUDETA signature. `level: medium`.
+  built-in deny list (`db/db.go` seed). Generic hunting lead, **not** a KUDETA signature. `level: medium`.
 
 ## Correlation rules (behaviour) — [`correlation/`](correlation/)
 
@@ -57,13 +49,13 @@ reference will not resolve (the [Sigma test](../tests/sigma/) asserts exactly th
   run tripping its own guard, not a document that merely quotes the marker. `event_count`, `level: high`.
 - **[`correlation/kudeta_guard_marker_then_destructive.yml`](correlation/kudeta_guard_marker_then_destructive.yml)**
   — *Guard Marker With Destructive Command*. The guard marker and a destructive command co-occurring on
-  one host within a window (defense guide §4.2, multi-stage): combining an KUDETA-specific marker with the
+  one host within a window (defense guide §4.2, multi-stage): combining a KUDETA-specific marker with the
   otherwise-generic destructive-command signal raises specificity. `temporal`, `level: high`.
 
 Thresholds and windows are conservative defaults — tune them to your baseline. The pure web multi-stage
 case (enumerate → probe → authenticate) still needs base rules specific to your environment, because that
 pattern does not reduce to a single KUDETA-unique User-Agent; a generic behavioural base template to start
-from is in the [defense guide §4.2](../../docs/defense-en.md), kept out of this tested tree because it
+from is in the [defense guide §4.2](../../docs/defense.md), kept out of this tested tree because it
 cannot be grounded in KUDETA source.
 
 ## Scope and honesty — read before deploying
@@ -77,8 +69,8 @@ cannot be grounded in KUDETA source.
   do not attribute it to KUDETA on its own.
 - **Ports and schema are host-forensic, not Sigma.** The server default `:8787` and recording proxy
   `127.0.0.1:8788` (`cmd/kudeta/main.go`), and the PostgreSQL exploration-graph schema, are best checked on
-  a suspected host, so they ship in the [indicator CSV](../indicators/) and the
-  [host-triage script](../triage/) rather than as noisy rules.
+  a suspected host, so they ship in the [indicator CSV](../indicators/kudeta_indicators.csv) and the
+  [host-triage script](../triage/kudeta_host_triage.py) rather than as noisy rules.
 - **`logsource` and field names are generic.** The rules use generic `category`/`product` log sources and
   field names (`cs-user-agent`, `CommandLine`, `TargetFilename`). Map them to your product's schema with a
   pipeline (`-p`) at convert time; see the backend notes below.
@@ -123,5 +115,5 @@ backends), and [`sigma_lint/`](../tests/sigma_lint/) (the full SigmaHQ validator
 Detection contributions are welcome. New rules should keep every indicator grounded in an observable fact,
 state limitations in the `description`, pass the SigmaHQ validator baseline cleanly
 (`sigma check --validation-config ../tests/sigma_lint/validators.yml .`), and avoid any content that reads
-as attack guidance. See [`../../CONTRIBUTING.en.md`](../../CONTRIBUTING.en.md) and the network layer in
+as attack guidance. See [`../../CONTRIBUTING.md`](../../CONTRIBUTING.md) and the network layer in
 [`../suricata/`](../suricata/) / [`../README.md`](../README.md).

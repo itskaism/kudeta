@@ -1,22 +1,13 @@
 # KUDETA indicators (machine-readable)
 
-English · [한국어](README.ko.md)
-
-> 한국어: [`kudeta_indicators.csv`](kudeta_indicators.csv) 는 KUDETA 가 실제로 내보내는 고유 지문(침해지표,
-> IoC)을 한 파일로 모은 것입니다. 위협 인텔리전스 플랫폼·SIEM 조회 테이블·호스트 분류 작업에 바로
-> 넣을 수 있게 기계가 읽는 CSV 로 둡니다. 모든 값은 이 저장소 소스에서 확인한 문자열이며, 각 행의
-> 출처 파일과 탐지 규칙을 함께 적습니다. 배경 설명은 [방어·탐지 가이드(docs/defense-ko.md)](../../docs/defense-ko.md)
-> 2절 "방어자가 관측할 수 있는 지문"에 있습니다. 자신이 소유하거나 서면 허가를 받은 시스템을 지키는
-> **방어·탐지 목적에만** 사용하십시오. 한국어 전체 문서는 **[README.ko.md](README.ko.md)** 를
-> 보십시오.
-
 A single, machine-readable list of the unique fingerprints KUDETA itself emits, for defenders who want the
-atomic indicators rather than the detection logic: drop [`kudeta_indicators.csv`](kudeta_indicators.csv)
+atomic indicators rather than the detection logic. Drop [`kudeta_indicators.csv`](kudeta_indicators.csv)
 into a threat-intelligence platform, a SIEM lookup table, or a host-triage checklist. Every value is a
 string verified in this repository's source — the same grounding the
-[detection rules](../README.md) and the defense guide
-([Korean](../../docs/defense-ko.md) · [English](../../docs/defense-en.md), section 2) rely on — and each
-row records where it comes from and which rule (if any) is built on it.
+[detection rules](../README.md) and section 2 of the
+[defense guide](../../docs/defense.md) rely on — and each row records where it comes from and which rule
+(if any) is built on it. Use the list for defending systems you own or have written permission to
+test.
 
 ## Columns
 
@@ -24,7 +15,7 @@ row records where it comes from and which rule (if any) is built on it.
 - **`type`** — the kind of indicator: `http.user-agent`, `string` (a literal to hunt for in logs/files),
   `port`, `ip-dst|port`, or `other` (a host artifact that fits none of the above, e.g. a database schema
   object name). These map onto the equivalent MISP/STIX attribute types.
-- **`value`** — the exact indicator. Preserved verbatim, including the non-ASCII guard marker.
+- **`value`** — the exact indicator. Preserved verbatim, including the guard marker's brackets.
 - **`perspective`** — `target` (observable in traffic *toward* a system KUDETA probes) or `forensic`
   (observable *on* a host where KUDETA ran or was relayed through). The defense guide keeps these apart on
   purpose; mixing them produces false conclusions.
@@ -71,8 +62,9 @@ repository does not hand-roll a second, lossy format.
   in this list. Importing them as blocking indicators would cause false positives.
 - **The norma WebFetch User-Agent is a wire signature, not an atomic indicator.** The worker's page-fetch
   tool sends `norma/0.4` during the attack phase, and Suricata sid 1000003 fires on the `norma/` prefix, but
-  that string is the norma SDK's own hardcoded User-Agent (`github.com/Autumn-27/norma/tool/webfetch.go`), shared by every tool built on
-  norma rather than an KUDETA-unique fingerprint. Importing it here as a blocking indicator would alert on all
+  that string is the norma SDK's own hardcoded User-Agent
+  (`github.com/Autumn-27/norma/tool/webfetch.go`), shared by every tool built on
+  norma rather than a KUDETA-unique fingerprint. Importing it here as a blocking indicator would alert on all
   norma-SDK traffic — the same false-positive trap the destructive commands sit in — so it is deliberately
   kept out of this list and shipped only as the network rule
   ([`../suricata/README.md`](../suricata/README.md), sid 1000003). It is also grounded in a pinned dependency
@@ -87,7 +79,7 @@ repository does not hand-roll a second, lossy format.
   drop tables, so absence does not mean safety.
 - **The host/DB rows with no `rule` have a runner.** The three indicators triaged directly rather than
   shipped as a Sigma rule — the listen ports, the recording-proxy endpoint, and this schema fingerprint —
-  are all checked by the [host-triage script](../triage/) on a suspected host, so a responder with
+  are all checked by the [host-triage script](../triage/kudeta_host_triage.py) on a suspected host, so a responder with
   shell access but no SIEM does not have to run `ss`/`netstat`/`psql` by hand.
 
 ## Verification

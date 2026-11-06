@@ -191,7 +191,7 @@ export default function OperatorsPage() {
         <div>
           <h1 className="text-lg font-semibold leading-tight">Operators</h1>
           <p className="text-muted-foreground mt-0.5 text-sm">
-            Accounts that sign in to KUDETA. Operators run tasks and read findings, assets and traffic; admins also
+            Accounts that sign in to Kudeta. Operators run tasks and read findings, assets and traffic; admins also
             manage system configuration.
           </p>
         </div>
@@ -425,7 +425,7 @@ export default function OperatorsPage() {
                         <RoleBadge role={token.role} />
                       </TableCell>
                       <TableCell className="text-muted-foreground text-xs">
-                        {token.last_used ? new Date(token.last_used).toLocaleString() : "never"}
+                        {token.last_used ? new Date(token.last_used).toLocaleString("en-US") : "never"}
                       </TableCell>
                       <TableCell>
                         <Button

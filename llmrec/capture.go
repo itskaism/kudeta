@@ -97,7 +97,7 @@ func (c *Capture) RawResponse() string {
 	}
 	var b strings.Builder
 	for i, a := range c.attempts {
-		fmt.Fprintf(&b, "===== attempt %d/%d — HTTP %d =====\n", i+1, len(c.attempts), a.status)
+		fmt.Fprintf(&b, "===== attempt %d/%d: HTTP %d =====\n", i+1, len(c.attempts), a.status)
 		body := a.body.String()
 		b.WriteString(body)
 		if !strings.HasSuffix(body, "\n") {

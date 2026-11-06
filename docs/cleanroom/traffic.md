@@ -1,4 +1,4 @@
-# traffic — clean-room behavior spec
+# traffic: behavior spec
 
 Status: spec written 2026-11-01 from the package's tests, its SQL schema as read
 by other packages, and its call sites in `server/` and `evidence/`. The
@@ -276,13 +276,13 @@ it); otherwise `exchange %s has no body record`.
 
 `query(host, contains, bodyContains, page, limit)` powers the tool: limit
 default 3, cap 10; `host` goes through `normalizeSearchHost` and matches
-`host=?`, plus — when a port was given — `url LIKE %://host:port/%`,
+`host=?`, plus, when a port was given, `url LIKE %://host:port/%`,
 `%://host:port?%` or `%://host:port`. `contains` matches `url` or
 `url_template`. `bodyContains` requires a servable FTS term and otherwise
 returns an explicit error (no FTS index / fewer than 3 characters).
 
 `normalizeSearchHost` accepts a full URL, `host:port`, `[v6]` and bare host;
-returns lower-cased host and a validated numeric port (1–65535), error when
+returns lower-cased host and a validated numeric port (1 to 65535), error when
 empty or unparseable.
 
 ## Deletion

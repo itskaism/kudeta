@@ -1359,9 +1359,9 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                   </div>
                 </TooltipTrigger>
                 <TooltipContent>
-                  Input {taskTokens.input_tokens.toLocaleString()} · Output {taskTokens.output_tokens.toLocaleString()}{" "}
-                  · Cache read {taskTokens.cache_read_tokens.toLocaleString()} · Cache write{" "}
-                  {taskTokens.cache_write_tokens.toLocaleString()}
+                  Input {taskTokens.input_tokens.toLocaleString("en-US")} · Output {taskTokens.output_tokens.toLocaleString("en-US")}{" "}
+                  · Cache read {taskTokens.cache_read_tokens.toLocaleString("en-US")} · Cache write{" "}
+                  {taskTokens.cache_write_tokens.toLocaleString("en-US")}
                 </TooltipContent>
               </Tooltip>
             )}
@@ -1601,10 +1601,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                       </span>
                     </TooltipTrigger>
                     <TooltipContent>
-                      Input {activeTokens.input_tokens.toLocaleString()} · Output{" "}
-                      {activeTokens.output_tokens.toLocaleString()} · Cache read{" "}
-                      {activeTokens.cache_read_tokens.toLocaleString()} · Cache write{" "}
-                      {activeTokens.cache_write_tokens.toLocaleString()}
+                      Input {activeTokens.input_tokens.toLocaleString("en-US")} · Output{" "}
+                      {activeTokens.output_tokens.toLocaleString("en-US")} · Cache read{" "}
+                      {activeTokens.cache_read_tokens.toLocaleString("en-US")} · Cache write{" "}
+                      {activeTokens.cache_write_tokens.toLocaleString("en-US")}
                     </TooltipContent>
                   </Tooltip>
                 )}

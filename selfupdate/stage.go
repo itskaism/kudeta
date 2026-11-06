@@ -55,17 +55,17 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 	name := AssetName(rel.TagName, runtime.GOOS, runtime.GOARCH)
 	asset, ok := rel.FindAsset(name)
 	if !ok {
-		return fmt.Errorf("이 버전은 %s/%s 용 릴리스 패키지를 제공하지 않습니다(%s 누락)", runtime.GOOS, runtime.GOARCH, name)
+		return fmt.Errorf("this release has no package for %s/%s (missing %s)", runtime.GOOS, runtime.GOARCH, name)
 	}
 
-	prog(PhaseDownload, 0, "체크섬 목록을 가져오는 중…")
+	prog(PhaseDownload, 0, "Fetching the checksum list…")
 	sums, err := fetchSums(ctx, c, rel)
 	if err != nil {
 		return err
 	}
 	want, ok := sums[name]
 	if !ok {
-		return fmt.Errorf("%s 에 %s 항목이 없어 검증되지 않은 바이너리 설치는 거부합니다", sumsAsset, name)
+		return fmt.Errorf("%s has no entry for %s, so installing an unverified binary is refused", sumsAsset, name)
 	}
 
 	// Both temporary files live in the destination directory so the final
@@ -77,37 +77,37 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 		_ = os.Remove(binPath)
 	}()
 
-	prog(PhaseDownload, 0, fmt.Sprintf("%s 내려받는 중(%s)…", name, humanSize(asset.Size)))
+	prog(PhaseDownload, 0, fmt.Sprintf("Downloading %s (%s)…", name, humanSize(asset.Size)))
 	got, err := download(ctx, c, asset, zipPath, prog)
 	if err != nil {
 		return err
 	}
 
-	prog(PhaseVerify, -1, "SHA256 을 검증하는 중…")
+	prog(PhaseVerify, -1, "Verifying SHA256…")
 	if !strings.EqualFold(got, want) {
-		return fmt.Errorf("SHA256 이 일치하지 않습니다: 기대값 %s, 실제값 %s(다운로드가 손상됐거나 바뀌었습니다)", short(want), short(got))
+		return fmt.Errorf("SHA256 does not match: expected %s, got %s (the download is corrupt or was altered)", short(want), short(got))
 	}
 
-	prog(PhaseExtract, -1, "압축을 풀고 스모크 테스트하는 중…")
+	prog(PhaseExtract, -1, "Extracting and running the smoke test…")
 	if err := extractBinary(zipPath, binPath); err != nil {
 		return err
 	}
 	if err := smokeTest(binPath); err != nil {
-		return fmt.Errorf("새 버전이 이 시스템에서 실행되지 않습니다: %w", err)
+		return fmt.Errorf("the new version does not run on this system: %w", err)
 	}
 
 	// The staged binary gets its own digest file: bootstrap re-checks it before
 	// the swap, covering the window between staging and restart.
 	binSum, err := fileSHA256(binPath)
 	if err != nil {
-		return fmt.Errorf("새 바이너리 체크섬을 계산하지 못했습니다: %w", err)
+		return fmt.Errorf("could not compute the new binary checksum: %w", err)
 	}
 	if err := os.WriteFile(p.Sum, []byte(binSum), 0o644); err != nil {
-		return fmt.Errorf("체크섬을 기록하지 못했습니다: %w", err)
+		return fmt.Errorf("could not write the checksum: %w", err)
 	}
 	if err := os.Rename(binPath, p.New); err != nil {
 		_ = os.Remove(p.Sum)
-		return fmt.Errorf("새 버전을 준비하지 못했습니다: %w", err)
+		return fmt.Errorf("could not stage the new version: %w", err)
 	}
 
 	if err := writeMarker(p.Marker, marker{
@@ -115,10 +115,10 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 		To:       strings.TrimPrefix(rel.TagName, "v"),
 		StagedAt: time.Now().Unix(),
 	}); err != nil {
-		prog(PhaseStaged, -1, "경고: 업데이트 표시 파일을 기록하지 못해 이번 업데이트는 자동 롤백 보호를 받지 못합니다")
+		prog(PhaseStaged, -1, "Warning: the upgrade marker could not be written, so this upgrade has no automatic rollback protection")
 	}
 
-	prog(PhaseStaged, 100, "새 버전이 준비되었습니다. 재시작합니다…")
+	prog(PhaseStaged, 100, "The new version is ready. Restarting…")
 	return nil
 }
 
@@ -126,21 +126,21 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 func fetchSums(ctx context.Context, c *http.Client, rel *Release) (map[string]string, error) {
 	asset, ok := rel.FindAsset(sumsAsset)
 	if !ok {
-		return nil, fmt.Errorf("이 릴리스에 %s 항목이 없어 무결성을 확인할 수 없어 업데이트를 거부합니다", sumsAsset)
+		return nil, fmt.Errorf("this release has no %s entry, so integrity cannot be checked and the update is refused", sumsAsset)
 	}
 	body, err := get(ctx, c, asset.URL)
 	if err != nil {
-		return nil, fmt.Errorf("%s 내려받기 실패: %w", sumsAsset, err)
+		return nil, fmt.Errorf("failed to download %s: %w", sumsAsset, err)
 	}
 	defer body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%s 읽기 실패: %w", sumsAsset, err)
+		return nil, fmt.Errorf("failed to read %s: %w", sumsAsset, err)
 	}
 	out := parseSums(string(raw))
 	if len(out) == 0 {
-		return nil, fmt.Errorf("%s 내용이 비었거나 형식을 알아볼 수 없습니다", sumsAsset)
+		return nil, fmt.Errorf("%s is empty or unreadable", sumsAsset)
 	}
 	return out, nil
 }
@@ -184,26 +184,26 @@ func isHexSHA256(s string) bool {
 func download(ctx context.Context, c *http.Client, a Asset, dst string, prog Progress) (string, error) {
 	body, err := get(ctx, c, a.URL)
 	if err != nil {
-		return "", fmt.Errorf("%s 내려받기 실패: %w", a.Name, err)
+		return "", fmt.Errorf("failed to download %s: %w", a.Name, err)
 	}
 	defer body.Close()
 
 	f, err := os.Create(dst)
 	if err != nil {
-		return "", fmt.Errorf("임시 파일을 만들지 못했습니다: %w", err)
+		return "", fmt.Errorf("could not create the temporary file: %w", err)
 	}
 	defer f.Close()
 
 	h := sha256.New()
 	pw := &progressWriter{total: a.Size, prog: prog, last: time.Now()}
 	if _, err := io.Copy(io.MultiWriter(f, h, pw), body); err != nil {
-		return "", fmt.Errorf("다운로드가 중단되었습니다: %w", err)
+		return "", fmt.Errorf("the download was interrupted: %w", err)
 	}
 	if err := f.Sync(); err != nil {
-		return "", fmt.Errorf("디스크에 기록하지 못했습니다: %w", err)
+		return "", fmt.Errorf("could not write to disk: %w", err)
 	}
 	if a.Size > 0 && pw.written != a.Size {
-		return "", fmt.Errorf("다운로드가 완전하지 않습니다: %d바이트를 기대했지만 %d바이트를 받았습니다", a.Size, pw.written)
+		return "", fmt.Errorf("the download is incomplete: expected %d bytes, received %d", a.Size, pw.written)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -239,7 +239,7 @@ func extractBinary(zipPath, dst string) error {
 	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return fmt.Errorf("릴리스 패키지를 열지 못했습니다: %w", err)
+		return fmt.Errorf("could not open the release package: %w", err)
 	}
 	defer zr.Close()
 
@@ -249,30 +249,30 @@ func extractBinary(zipPath, dst string) error {
 		}
 		return writeEntry(entry, dst, want)
 	}
-	return fmt.Errorf("릴리스 패키지에 %s 파일이 없습니다", want)
+	return fmt.Errorf("the release package has no %s file", want)
 }
 
 func writeEntry(entry *zip.File, dst, want string) error {
 	rc, err := entry.Open()
 	if err != nil {
-		return fmt.Errorf("%s 읽기 실패: %w", entry.Name, err)
+		return fmt.Errorf("failed to read %s: %w", entry.Name, err)
 	}
 	defer rc.Close()
 
 	f, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
-		return fmt.Errorf("새 바이너리를 쓰지 못했습니다: %w", err)
+		return fmt.Errorf("could not write the new binary: %w", err)
 	}
 	defer f.Close()
 
 	n, err := io.Copy(f, io.LimitReader(rc, maxBinarySize+1))
 	switch {
 	case err != nil:
-		return fmt.Errorf("%s 압축 해제 실패: %w", entry.Name, err)
+		return fmt.Errorf("failed to extract %s: %w", entry.Name, err)
 	case n > maxBinarySize:
-		return fmt.Errorf("릴리스 패키지의 실행 파일이 %s 보다 커서 압축 해제를 거부합니다", humanSize(maxBinarySize))
+		return fmt.Errorf("the release package binary is larger than %s, so extraction is refused", humanSize(maxBinarySize))
 	case n == 0:
-		return fmt.Errorf("릴리스 패키지의 %s 파일이 비어 있습니다", want)
+		return fmt.Errorf("the %s file in the release package is empty", want)
 	}
 	return f.Sync()
 }
@@ -281,7 +281,7 @@ func writeEntry(entry *zip.File, dst, want string) error {
 func checkWritable(dir string) error {
 	probe, err := os.CreateTemp(dir, ".kudeta-update-probe-*")
 	if err != nil {
-		return fmt.Errorf("프로그램 디렉터리 %s 에 쓸 수 없어 자동 업데이트를 할 수 없습니다(권한을 확인하거나 수동으로 업데이트하세요): %w", dir, err)
+		return fmt.Errorf("cannot write to the program directory %s, so automatic updates are unavailable (check permissions or update manually): %w", dir, err)
 	}
 	name := probe.Name()
 	_ = probe.Close()
@@ -308,7 +308,7 @@ func (w *progressWriter) Write(b []byte) (int, error) {
 	if w.total > 0 {
 		pct = int(w.written * 100 / w.total)
 	}
-	w.prog(PhaseDownload, pct, fmt.Sprintf("내려받는 중 %s / %s", humanSize(w.written), humanSize(w.total)))
+	w.prog(PhaseDownload, pct, fmt.Sprintf("Downloading %s / %s", humanSize(w.written), humanSize(w.total)))
 	return len(b), nil
 }
 

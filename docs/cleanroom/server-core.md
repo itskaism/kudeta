@@ -1,9 +1,9 @@
-# server core — clean-room behavior spec
+# server core: behavior spec
 
 Status: spec written 2026-11-01 from behavior, call sites and the package's own tests.
 Implementation is authored against this document; every file carries
-`SPDX-License-Identifier: MIT`. The exported identifiers, HTTP routes, JSON field
-names and Korean user-facing literals below are fixed.
+`SPDX-License-Identifier: AGPL-3.0-or-later`. The exported identifiers, HTTP routes, JSON field
+names and English user-facing literals below are fixed.
 
 ## Scope
 
@@ -71,29 +71,21 @@ both could match. Handler behaviour for a group stays with that group.
 localhost:5173 defaults), emit `Vary: Origin`, allow the standard method/header
 set and short-circuit `OPTIONS` with 204. Non-allowlisted origins get no CORS
 headers. `writeJSON` sets `application/json; charset=utf-8`, writes the given
-status and encodes the value. `writeErr` writes `{"error": trMsg(msg)}` with the
+status and encodes the value. `writeErr` writes `{"error": msg}` with the
 status. Bodies that are not decodable JSON yield `400` with the decoder error.
 
-## Output language (`errmsg_i18n.go`)
+## Output language
 
-`trMsg(ko)` looks the exact Korean literal up in `errCatalog` and returns the
-active-language value (`config.ActiveLanguage()`); a missing key, empty value or
-active `ko` returns the Korean source unchanged. Format templates are translated
-*before* `fmt.Sprintf`, so catalog verbs must match the source verb order.
-`logT(ko)` delegates to `config.T` for console log templates; every `logT` call
-site must have en/zh/es entries. `loadOutputLanguage` prefers the
-`output_language` setting (normalized), then `config.Language()`. `outputLanguage`
-caches that resolution in `s.outputLang`, resolving on first use.
-
-`errCatalog` maps Korean API messages to en/zh/es/ja maps; `ko` is the key and is
-not stored. `zz_i18n_consts.go` holds the shared Korean API/log constants; names
-and values are referenced by tests and peers and must not drift.
+The API ships English. `message_consts.go` holds shared user-facing literals;
+handlers pass them through `writeErr` or `fmt.Errorf` and there is no runtime
+catalog or translation lookup. Names and values are referenced by tests and
+peers and must not drift.
 
 ## Settings (`GET`/`PUT /api/settings`)
 
 `settingsPayload` echoes traffic capture, agent binding, LLM record, web-search
-(keys reduced to `*_key_set` booleans), global/search proxies, output language,
-python interpreter, workers, concurrency switch/limit (default 5 when off),
+(keys reduced to `*_key_set` booleans), global/search proxies, an output-language field kept for
+compatibility, python interpreter, workers, concurrency switch/limit (default 5 when off),
 LLM-pool switches, constraint injection switches, noa compaction, opsec
 mode/pool/strict/vpn, notify enabled/base URL/digest minutes (default when
 unset), and never the LLM API key.
@@ -185,7 +177,7 @@ types, pages `list_assets` up to `syncMaxPerType`, maps subdomain/app/service JS
 onto asset upserts (IPs alongside subdomains; http services vs other services),
 optionally upserts a company with the project's root scopes, and returns
 `{synced, companies, warnings, errors}`. Fetch/parse failures are warnings or
-errors, never abort the whole run. All user-facing strings are Korean.
+errors, never abort the whole run. All user-facing strings are English.
 
 ## Traffic ingest (`traffic_ingest.go`)
 
@@ -199,7 +191,7 @@ Authenticated `POST /api/traffic/ingest` decodes at most 50 external exchanges
 
 `NewManager` resolves an absolute data dir, opens PostgreSQL (required), recovers
 retests, ensures LLM record/usage tables, builds the asset store and interceptor
-and — with a proxy address — opens the traffic store, recovers host-delete
+and, with a proxy address, opens the traffic store, recovers host-delete
 staging and starts the recording proxy. Settings are read into memory and an
 invalid global proxy is logged and ignored; the enrichment engine is built and
 the browser MCP proxy reconciled.
@@ -222,7 +214,7 @@ pool, task delete, plus the template renderer (`globalPromptVars`,
 `validateTemplate`, `renderPrompt`, `templateFields`). Every handler first
 resolves `pg` (503 `errMgmtPGUnavailable` when absent); names/keys are validated;
 built-ins reject metadata edits/deletion; delete barriers and reference counts are
-honoured; all messages are Korean constants from `zz_i18n_consts.go`.
+honoured; all messages are English constants from `message_consts.go`.
 
 ## Error shapes
 

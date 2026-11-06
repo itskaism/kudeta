@@ -250,7 +250,7 @@ function RefList({ title, items }: { title: string; items: CoverageAssetRef[] })
           >
             <span className="font-mono text-muted-foreground shrink-0">#{ref.id}</span>
             {ref.state && <span className="text-muted-foreground shrink-0">{ref.state}</span>}
-            <span className="text-foreground min-w-32 flex-1 break-words">{ref.summary || "—"}</span>
+            <span className="text-foreground min-w-32 flex-1 break-words">{ref.summary || "-"}</span>
             {ref.inherited && ref.source_task_id && (
               <Badge variant="outline" className="shrink-0">
                 Source #{ref.source_task_id} · read-only
@@ -656,7 +656,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
           </span>
         </div>
         <p className="text-muted-foreground/80 border-border/60 border-t pt-2 leading-relaxed">
-          Force-directed layout; drag nodes and scroll to zoom. The gray "⋯" is a fold node — click it to expand more.
+          Force-directed layout; drag nodes and scroll to zoom. The gray "⋯" is a fold node. Click it to expand more.
         </p>
       </div>
 

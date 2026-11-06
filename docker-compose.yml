@@ -1,3 +1,5 @@
+name: kudeta
+
 services:
   postgres:
     image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
@@ -30,7 +32,6 @@ services:
       KUDETA_ADMIN_PASSWORD: ${KUDETA_ADMIN_PASSWORD:-}
       KUDETA_SETUP_TOKEN: ${KUDETA_SETUP_TOKEN:-}
       KUDETA_CORS_ORIGINS: ${KUDETA_CORS_ORIGINS:-}
-      KUDETA_LANG: ${KUDETA_LANG:-en}
       # Optional base64 32-byte key; when empty the app keeps data/secret.key.
       KUDETA_SECRET_KEY: ${KUDETA_SECRET_KEY:-}
     ports:

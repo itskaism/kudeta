@@ -1,4 +1,4 @@
-# guard — clean-room behavior spec
+# guard: behavior spec
 
 Status: spec written 2026-11-01 from the package's tests and its call sites in
 `server/` and `agent/`. The implementation was then authored from this
@@ -9,10 +9,10 @@ document; the exported identifiers below are fixed and callers must not change.
 The pre-execution safety boundary for every tool call of an agent session.
 A `Guard` owns a hook registry with exactly two hooks:
 
-- `PreToolUse` — scope enforcement, audit-log bookkeeping and (when an
+- `PreToolUse`: scope enforcement, audit-log bookkeeping and (when an
   interceptor is attached) user-configured rule evaluation plus the LLM
   fallback judge.
-- `PostToolUse` — failure attribution for `Bash` results only.
+- `PostToolUse`: failure attribution for `Bash` results only.
 
 The package itself hard-codes no destructive-command heuristics: those live in
 the database intercept rules and are reached only through the optional
@@ -94,14 +94,14 @@ capture is bound to this exact call), then the decision comes from
 `Interceptor.Judge`; when the judge is off/unwired the call is allowed. Switch
 on the effective action:
 
-- `deny` — log the decision as `denied` through `Interceptor.Log` and block
+- `deny`: log the decision as `denied` through `Interceptor.Log` and block
   with `systemBlockMessage(dec.Message)`.
-- `allow` — log it as `allowed` and allow.
-- `ask` — when the context is already done, block without a DB row with the
+- `allow`: log it as `allowed` and allow.
+- `ask`: when the context is already done, block without a DB row with the
   "work cancelled; platform safety controls blocked execution" reason. Else
   call `Interceptor.HandleAsk`; false blocks with the "manual approval not
   granted (user rejected or approval timed out)" reason, true allows.
-- any other action — allow.
+- any other action: allow.
 
 ## Block result shape and framing
 

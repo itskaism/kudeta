@@ -175,8 +175,8 @@ function relTime(ts: number, now: number): string {
   return `${Math.floor(seconds / 86400)} days ago`;
 }
 
-const dayFmt = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "short" });
-const clockFmt = new Intl.DateTimeFormat("zh-CN", {
+const dayFmt = new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", weekday: "short" });
+const clockFmt = new Intl.DateTimeFormat("en-US", {
   hour: "2-digit",
   minute: "2-digit",
   second: "2-digit",
@@ -254,7 +254,7 @@ function RelatedNodeCard({ node, assets }: { node: TaskNode; assets: FindingAsse
       <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
         <span>Type {meta.label}</span>
         <span>Source {node.origin || "system"}</span>
-        <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("zh-CN")}</span>
+        <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("en-US")}</span>
       </div>
       <p className="line-clamp-4 text-xs break-words">{summaryOf(node) || "(no summary)"}</p>
       <AssetList assets={assets} dense />
@@ -392,7 +392,7 @@ function BroadcastRow({
               </span>
               <span>Type {meta.label}</span>
               <span>Source {node.origin || "system"}</span>
-              <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("zh-CN")}</span>
+              <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("en-US")}</span>
             </div>
             {node.state === "deleted" && node.delete_reason && (
               <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs">
@@ -695,7 +695,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
           </SelectContent>
         </Select>
         <span className="tabular-nums">
-          {start}–{end} / {total}
+          {start}-{end} / {total}
         </span>
         <div className="ml-auto flex items-center gap-2">
           <Button

@@ -70,7 +70,6 @@ services:
       KUDETA_PG_DSN: postgres://kudeta:${BENCH_POSTGRES_PASSWORD:-bench-postgres-password}@postgres:5432/kudeta?sslmode=disable
       KUDETA_ADMIN_PASSWORD: ${BENCH_ADMIN_PASSWORD:-bench-admin-password}
       KUDETA_SETUP_TOKEN: ${BENCH_SETUP_TOKEN:-bench-setup-token}
-      KUDETA_LANG: ${BENCH_LANG:-en}
       ANTHROPIC_API_KEY: ${BENCH_ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${BENCH_OPENAI_API_KEY:-}
       KUDETA_LLM_PROVIDER: ${BENCH_LLM_PROVIDER:-}

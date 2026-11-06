@@ -33,7 +33,7 @@ const markdownReservedBytes = 320
 // names are full scanned URLs including target-controlled query strings.
 // Unescaped, a finding titled
 //
-//	로그인 SQL 인젝션\n[긴급: 계정 확인](http://attacker.tld)
+//	login SQL injection\n[Urgent: check the account](http://attacker.tld)
 //
 // renders as a clickable external link in an engineer's DingTalk room, and an
 // image beacon `![](http://attacker.tld/beacon)` gets fetched by clients,
@@ -81,10 +81,10 @@ func markdownText(s string, maxRunes int) string {
 // markdown-escaped title once made Telegram messages show `\(1\)` literally.
 func markdownTitle(m Message) string {
 	if m.Batch {
-		return fmt.Sprintf("취약점 요약 · 총 %d건", len(m.Items))
+		return fmt.Sprintf("Vulnerability digest · %d total", len(m.Items))
 	}
 	if len(m.Items) == 0 {
-		return "취약점 알림"
+		return "Vulnerability alert"
 	}
 	it := m.Items[0]
 	return fmt.Sprintf("[%s] %s", SeverityLabel(it.Severity), OneLine(it.Title(), 0))
@@ -113,7 +113,7 @@ func markdownBody(m Message, maxBytes int) (string, int) {
 
 	footer := ""
 	if m.HomeURL != "" {
-		footer = fmt.Sprintf("\n[플랫폼에서 전체 보기](%s)\n", m.HomeURL)
+		footer = fmt.Sprintf("\n[View all on the platform](%s)\n", m.HomeURL)
 	}
 	kept := packItemCount(m.Items, maxBytes, markdownReservedBytes, footer, byteSize, func(it Item, idx int) string {
 		var b strings.Builder
@@ -141,15 +141,15 @@ func markdownBody(m Message, maxBytes int) (string, int) {
 func markdownBatchIntro(m Message, items []Item, total int) string {
 	var b strings.Builder
 	if m.WindowMinutes > 0 {
-		fmt.Fprintf(&b, "**최근 %d분간 신규 취약점 %d건**", m.WindowMinutes, total)
+		fmt.Fprintf(&b, "**Last %d minutes: %d new findings**", m.WindowMinutes, total)
 	} else {
-		fmt.Fprintf(&b, "**신규 취약점 %d건**", total)
+		fmt.Fprintf(&b, "**%d new findings**", total)
 	}
 	if extra := total - len(items); extra > 0 {
-		fmt.Fprintf(&b, "(이 메시지에는 앞 %d건만 표시하며, 나머지 %d건은 다음 메시지에서 이어서 보냅니다)", len(items), extra)
+		fmt.Fprintf(&b, "(this message shows only the first %d; the remaining %d follow in the next message)", len(items), extra)
 	}
 	// The severity distribution only counts entries this message actually
-	// contains, so the "심각 3" line always agrees with the items below it.
+	// contains, so the "Critical 3" line always agrees with the items below it.
 	counts := map[string]int{}
 	for _, it := range items {
 		counts[it.Severity]++
@@ -189,28 +189,28 @@ func writeItem(b *strings.Builder, it Item, prefix string, single bool) {
 			extras = append(extras, markdownText(it.Summary, 60))
 		}
 		if len(extras) > 0 {
-			line += " — " + strings.Join(extras, " · ")
+			line += " · " + strings.Join(extras, " · ")
 		}
 		b.WriteString(line + "\n")
 		return
 	}
 	b.WriteString(line + "\n")
 	if it.IsStatusChange() {
-		fmt.Fprintf(b, "**상태 변경**: %s → %s\n",
+		fmt.Fprintf(b, "**Status change**: %s → %s\n",
 			markdownText(StatusLabel(it.FromStatus), 0), markdownText(StatusLabel(it.ToStatus), 0))
 	}
 	if it.VulnClass != "" && it.VulnClass != it.Title() {
-		fmt.Fprintf(b, "**유형**: %s\n", markdownText(it.VulnClass, 0))
+		fmt.Fprintf(b, "**Type**: %s\n", markdownText(it.VulnClass, 0))
 	}
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		fmt.Fprintf(b, "**자산**: %s\n", markdownText(a, 0))
+		fmt.Fprintf(b, "**Assets**: %s\n", markdownText(a, 0))
 	}
 	if it.Summary != "" {
 		if s := markdownText(it.Summary, maxSummaryRunes); s != "" {
-			fmt.Fprintf(b, "**개요**: %s\n", s)
+			fmt.Fprintf(b, "**Summary**: %s\n", s)
 		}
 	}
 	if it.DetailURL != "" {
-		fmt.Fprintf(b, "[상세 보기](%s)\n", it.DetailURL)
+		fmt.Fprintf(b, "[View details](%s)\n", it.DetailURL)
 	}
 }

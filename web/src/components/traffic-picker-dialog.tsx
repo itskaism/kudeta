@@ -225,7 +225,7 @@ export function TrafficPickerDialog({
                       {alreadyBound.has(exchange.id) ? <Badge variant="secondary">Bound</Badge> : null}
                     </TableCell>
                     <TableCell className="whitespace-nowrap text-xs">
-                      {new Date(exchange.ts).toLocaleString("zh-CN")}
+                      {new Date(exchange.ts).toLocaleString("en-US")}
                     </TableCell>
                     <TableCell>{exchange.status}</TableCell>
                     <TableCell>

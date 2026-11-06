@@ -60,8 +60,8 @@ func TestPreToolUsePassesEverythingAndAudits(t *testing.T) {
 // The framing is model-facing; it must stay byte-identical so the agent reads
 // a platform decision instead of a target defense.
 func TestSystemBlockMessageFraming(t *testing.T) {
-	got := systemBlockMessage("<이유>")
-	want := "[KUDETA platform control, not target defense] This call was intercepted by the platform. Reason: <이유>. This operation is forbidden."
+	got := systemBlockMessage("<reason>")
+	want := "[KUDETA platform control, not target defense] This call was intercepted by the platform. Reason: <reason>. This operation is forbidden."
 	if got != want {
 		t.Errorf("framing drifted:\n got %q\nwant %q", got, want)
 	}

@@ -429,7 +429,7 @@ export default function NotifyPage() {
                 </Select>
                 {editing && (
                   <p className="text-muted-foreground text-xs">
-                    The channel type cannot be changed — a different type means a different set of credentials; create a
+                    The channel type cannot be changed: a different type means a different set of credentials; create a
                     new channel instead.
                   </p>
                 )}

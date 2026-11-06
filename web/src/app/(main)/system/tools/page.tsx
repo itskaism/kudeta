@@ -774,7 +774,7 @@ function CustomToolDialog({
             </Select>
             {kind === "shell" && (
               <p className="text-muted-foreground text-xs">
-                Suited to well-known tools like nmap, sqlmap, ffuf — the model already knows their usage; you only need
+                Suited to well-known tools like nmap, sqlmap, ffuf: the model already knows their usage; you only need
                 to declare &quot;can be invoked in bash&quot;. The name + description are appended to the Bash
                 tool&apos;s description.
               </p>

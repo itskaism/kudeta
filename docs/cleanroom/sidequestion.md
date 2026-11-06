@@ -1,4 +1,4 @@
-# sidequestion — clean-room behavior spec
+# sidequestion: behavior spec
 
 Status: spec written 2026-11-01 from the package's tests and its call sites in
 `agent/`, `db/`, and `server/`. The implementation was then authored from this
@@ -322,8 +322,8 @@ call so cancellation can persist usage.
 | `errSideModelInterrupted` | stream ended without `message_stop` |
 | `errSideNoAnswer` | model returned no text and no tool call |
 
-All user-facing messages are Korean, except the English tool notice in
-`Answer`. `msgSideToolUnavailable` remains exported-to-package text.
+All user-facing messages are English, except the English tool notice in
+`Answer`. `msgSideToolUnavailable` carries the fixed tool notice.
 `ErrContextBudget` wrapping must preserve identity.
 
 ## Invariants

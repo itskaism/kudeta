@@ -1,8 +1,8 @@
-# web components — clean-room behavior spec
+# web components: behavior spec
 
 Status: spec written 2026-11-02 from call sites and rendered behavior of
 `web/src/components/`. Exports, props and DOM contract are fixed. Files are
-client components unless noted and carry `SPDX-License-Identifier: MIT`.
+client components unless noted and carry `SPDX-License-Identifier: AGPL-3.0-or-later`.
 Shared rules: caller props spread through and `cn` lets caller classes win;
 icon-only controls have `aria-label`; effects abort/disconnect/clear timers on
 cleanup; derived maps/callbacks are stabilized exactly where stated. Visible
@@ -118,7 +118,7 @@ pill; `dot` adds a tone dot. `ToneDot({ tone })` renders the 2 px dot.
 `TablePagination({ page, pageSize, total, onPageChange, onPageSizeChange,
 pageSizeOptions = [10,20,50] })`. Clamps page into range and reports mismatch
 through a ref-held callback in an effect. Footer has page-size select, `per
-page`, and `from–to / total total` (or `0 total`). With multiple pages: labelled
+page`, and `from/to / total total` (or `0 total`). With multiple pages: labelled
 previous/next ghost buttons and page buttons (current is outline,
 `aria-current="page"`). Window is all pages ≤7, else first/last plus current
 ±1 with ellipses.

@@ -1,18 +1,10 @@
 # KUDETA detection rules (Suricata / network)
 
-English · [한국어](README.ko.md)
-
-> 한국어: 이 디렉터리는 [방어·탐지 가이드(docs/defense-ko.md)](../../docs/defense-ko.md) 2·4절의
-> 네트워크 관측 지문을 실제로 배포 가능한 [Suricata](https://suricata.io) 규칙으로 옮긴 것입니다.
-> 로그·호스트 계층은 [`../sigma/`](../sigma/)(Sigma)가 담당합니다. 모든 규칙은 자신이 소유하거나
-> 서면 허가를 받은 시스템을 지키는 **방어·탐지 목적에만** 사용하십시오. 한국어 전체 문서는
-> **[README.ko.md](README.ko.md)** 를 보십시오.
-
 The network-layer companion to the [Sigma rules](../sigma/). These [Suricata](https://suricata.io)
-signatures cover the two KUDETA artifacts that are observable on the wire, and every indicator is grounded in a
-string or behaviour verified in this repository's source, not inferred. The host, log, and SIEM layers live
-under [`../sigma/`](../sigma/); the defense guide ([Korean](../../docs/defense-ko.md) ·
-[English](../../docs/defense-en.md)) explains the full picture.
+signatures cover the two KUDETA artifacts that are observable on the wire, and every indicator is
+grounded in a string or behaviour verified in this repository's source, not inferred. The host, log, and
+SIEM layers live under [`../sigma/`](../sigma/); the [defense guide](../../docs/defense.md) explains the
+full picture. Use the signatures for defending systems you own or have written permission to test.
 
 ## Rules — [`kudeta.rules`](kudeta.rules)
 
@@ -23,7 +15,8 @@ under [`../sigma/`](../sigma/); the defense guide ([Korean](../../docs/defense-k
   `detection_filter` rate of **30 requests in 300 s per source** — the machine-speed velocity a single-hit
   rule misses. Mirrors the Sigma correlation `kudeta_enrich_scan_velocity`. `classtype: attempted-recon`.
 - **sid 1000003** — `KUDETA worker WebFetch User-Agent`. An inbound HTTP request whose User-Agent starts with
-  `norma/` — the norma SDK's WebFetch tool (`github.com/Autumn-27/norma/tool/webfetch.go`). This UA is hardcoded across all norma
+  `norma/` — the norma SDK's WebFetch tool (`github.com/Autumn-27/norma/tool/webfetch.go`). This UA is
+  hardcoded across all norma
   versions (v0.1.0–v0.4.3, verified) and reaches the target through the recording proxy, which does not
   modify request headers (`traffic/traffic.go`). Unlike the enrich prober, this fires during the **attack
   phase** (active vulnerability probing). `classtype: attempted-recon`.
@@ -32,7 +25,8 @@ under [`../sigma/`](../sigma/); the defense guide ([Korean](../../docs/defense-k
 
 - **Two KUDETA User-Agents are network-observable.** The enrich prober sends `kudeta-enrich/1.0`
   (`enrich/enrich.go:233`) during reconnaissance; the norma SDK's WebFetch tool sends `norma/0.4`
-  (`github.com/Autumn-27/norma/tool/webfetch.go`) during the attack phase. The recording proxy (`traffic/traffic.go`) does not
+  (`github.com/Autumn-27/norma/tool/webfetch.go`) during the attack phase. The recording proxy
+  (`traffic/traffic.go`) does not
   modify request headers, so both UAs reach the target on the wire. Other worker tools (Bash subprocesses
   like `curl`, `nmap`) use their own User-Agents — detect those with generic scanner signatures and the
   behavioural SIEM rules under [`../sigma/`](../sigma/).
@@ -94,5 +88,5 @@ suricata -r enrich.pcap -S kudeta.rules -l out && \
 
 Detection contributions are welcome. New rules should keep every indicator grounded in an observable fact,
 state limitations in a comment, pass `suricata -T` cleanly, and avoid any content that reads as attack
-guidance. See [`../../CONTRIBUTING.en.md`](../../CONTRIBUTING.en.md) and the Sigma layer in
+guidance. See [`../../CONTRIBUTING.md`](../../CONTRIBUTING.md) and the Sigma layer in
 [`../sigma/`](../sigma/) / [`../README.md`](../README.md).

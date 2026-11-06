@@ -1,10 +1,10 @@
-# server orchestration — clean-room behavior spec
+# server orchestration: behavior spec
 
 Status: spec written 2026-11-01 from the HTTP surface, call sites in `server/`,
 the DB/agent contracts, and the existing behavior tests. Implementation is
 authored against this document. Every file carries
-`SPDX-License-Identifier: MIT`. Tool names, JSON keys, exported/unexported
-helper names, struct fields, DTO tags and user-visible Korean messages are
+`SPDX-License-Identifier: AGPL-3.0-or-later`. Tool names, JSON keys, exported/unexported
+helper names, struct fields, DTO tags and user-visible English messages are
 fixed because sibling files and the frontend depend on them.
 
 This slice owns the host-side cross-task tools, agent runtime assembly, platform
@@ -106,7 +106,7 @@ refresh also refreshes `goal_met`, `insert_assets` and `list_facts` from
 `agent.BuiltinToolSeeds` and preserves bindings/enabled state. Prompt reseeds
 append a default version only when the current prompt differs, unless the agent
 row does not exist or the template is empty. Reporter seed creates the
-`reporter` agent with the Korean name/description constants, seeds its prompt,
+`reporter` agent with the English name/description constants, seeds its prompt,
 sets `parallel`/`none`/5, binds its seven read/report tools and creates a
 `report_finding` tool-call trigger with `reporterToolCallMessage`. The upgrade
 rewrites only triggers whose message is exactly `reporterToolCallMessageV1`.
@@ -215,24 +215,24 @@ origin fact.
 
 The gate uses a minimum length of 80 bytes, accepts an earlier `[targetless]`
 marker, and then requires at least one of: URL, domain, IPv4, `localhost:port`,
-or absolute path. Failures return the two Korean messages; success is nil.
+or absolute path. Failures return the two English messages; success is nil.
 
 ## Goals API (`goals_api.go`)
 
 List returns `{goals:[...]}`. Add/edit/delete resolve the task, take the
-deletion barrier (409 with the per-action Korean constant), parse the goal id
+deletion barrier (409 with the per-action English constant), parse the goal id
 (path) and body. Add requires text, stores `text`/optional `vulnclass` as a
 human goal, links it under the origin fact, notifies the goal callback, revives
 the task and returns the written goal. Edit also requires the node to exist and
 be a goal, updates the payload, notifies old/new text, revives and returns the
 updated goal. Delete notifies the deleted text but does not revive. Read-back
-failures use the two per-action Korean constants.
+failures use the two per-action English constants.
 
 ## Tests
 
 Re-authored tests pin: tool/schema wiring and delegation, seed idempotence and
 binding rules, platform tool file effects, trigger validation and CRUD status
 mapping, template decode/validation/CRUD, goal gate acceptance/rejection,
-admission lifecycle, goal CRUD responses and Korean constants, reporter labels,
+admission lifecycle, goal CRUD responses and English constants, reporter labels,
 prompt-var dedup and trigger merge header behavior. DB-backed tests skip when
 Postgres is unavailable; pure tests always run.

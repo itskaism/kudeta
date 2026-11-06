@@ -65,21 +65,21 @@ export interface NavGroup {
   items: NavMainItem[];
 }
 
-// Titles are the untranslated fallback; components resolve `nav.item.<id>`.
+// Titles are the fallback; components resolve `nav.item.<id>`.
 export const sidebarItems: NavGroup[] = [
   {
     id: 1,
-    label: "Functions",
+    label: "Function",
     items: [
       { id: "dashboard", title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
       { id: "chat", title: "Chat", url: "/chat", icon: MessageSquare },
       { id: "tasks", title: "Tasks", url: "/function/tasks", icon: Target },
       { id: "findings", title: "Findings", url: "/function/findings", icon: Bug },
       { id: "traffic", title: "Traffic", url: "/function/traffic", icon: Activity },
-      { id: "commands", title: "Tool Execution", url: "/function/commands", icon: Terminal },
-      { id: "llm-records", title: "LLM Recording", url: "/function/llm-records", icon: Radio },
+      { id: "commands", title: "Tool runs", url: "/function/commands", icon: Terminal },
+      { id: "llm-records", title: "LLM records", url: "/function/llm-records", icon: Radio },
       { id: "assets", title: "Assets", url: "/function/assets", icon: Network },
-      { id: "sync", title: "Asset Sync", url: "/function/sync", icon: FolderSync },
+      { id: "sync", title: "Asset sync", url: "/function/sync", icon: FolderSync },
       { id: "workspace", title: "Workspace", url: "/function/workspace", icon: FolderOpen },
     ],
   },
@@ -88,16 +88,16 @@ export const sidebarItems: NavGroup[] = [
     label: "System",
     items: [
       { id: "llm", title: "LLM", url: "/system/llm", icon: Brain, adminOnly: true },
-      { id: "agents", title: "Agent", url: "/system/agents", icon: Bot, adminOnly: true },
+      { id: "agents", title: "Agents", url: "/system/agents", icon: Bot, adminOnly: true },
       { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug, adminOnly: true },
-      { id: "skills", title: "Skill", url: "/system/skills", icon: Sparkles },
+      { id: "skills", title: "Skills", url: "/system/skills", icon: Sparkles },
       { id: "tools", title: "Tools", url: "/system/tools", icon: Wrench, adminOnly: true },
       { id: "notify", title: "Notifications", url: "/system/notify", icon: BellRing, adminOnly: true },
-      { id: "intercept", title: "Interception Rules", url: "/system/intercept", icon: ShieldAlert },
-      { id: "asset-intercept", title: "Asset Interception", url: "/system/intercept/assets", icon: Ban },
-      { id: "approvals", title: "Approval Records", url: "/system/intercept/approvals", icon: ClipboardList },
+      { id: "intercept", title: "Interception rules", url: "/system/intercept", icon: ShieldAlert },
+      { id: "asset-intercept", title: "Asset blocking", url: "/system/intercept/assets", icon: Ban },
+      { id: "approvals", title: "Approvals", url: "/system/intercept/approvals", icon: ClipboardList },
       { id: "logs", title: "Logs", url: "/system/logs", icon: ScrollText },
-      { id: "settings", title: "System Settings", url: "/system/settings", icon: Settings2, adminOnly: true },
+      { id: "settings", title: "System settings", url: "/system/settings", icon: Settings2, adminOnly: true },
       { id: "operators", title: "Operators", url: "/system/operators", icon: Users, adminOnly: true },
     ],
   },

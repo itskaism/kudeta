@@ -8,63 +8,6 @@ import (
 	"testing"
 )
 
-func TestNormalizeLanguage(t *testing.T) {
-	cases := map[string]string{
-		"en": "en", " EN ": "en", "Ko": "ko", "zh": "zh", "ES\t": "es", "ja": "ja",
-		"": "", "fr": "", "e": "", "english": "", "ko-KR": "",
-	}
-	for in, want := range cases {
-		if got := NormalizeLanguage(in); got != want {
-			t.Errorf("NormalizeLanguage(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
-func TestLanguagePrecedence(t *testing.T) {
-	dir := t.TempDir()
-	cfg := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(cfg, []byte(`{"language":"ja"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("KUDETA_CONFIG", cfg)
-	t.Setenv("KUDETA_LANG", "")
-
-	if got := Language(); got != "ja" {
-		t.Fatalf("file language = %q, want ja", got)
-	}
-	t.Setenv("KUDETA_LANG", "ZH")
-	if got := Language(); got != "zh" {
-		t.Fatalf("env language = %q, want zh (env outranks the file)", got)
-	}
-	t.Setenv("KUDETA_LANG", "fr") // unsupported → file
-	if got := Language(); got != "ja" {
-		t.Fatalf("unsupported env must fall through, got %q", got)
-	}
-	if err := os.Remove(cfg); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("KUDETA_LANG", "")
-	if got := Language(); got != DefaultLanguage {
-		t.Fatalf("unconfigured language = %q, want %q", got, DefaultLanguage)
-	}
-}
-
-func TestActiveLanguage(t *testing.T) {
-	prev := CurrentLanguage
-	t.Cleanup(func() { CurrentLanguage = prev })
-
-	CurrentLanguage = nil
-	if got := ActiveLanguage(); got != "ko" {
-		t.Errorf("unwired hook = %q, want ko", got)
-	}
-	for hook, want := range map[string]string{"ES": "es", " ja ": "ja", "fr": "ko", "": "ko"} {
-		CurrentLanguage = func() string { return hook }
-		if got := ActiveLanguage(); got != want {
-			t.Errorf("hook %q = %q, want %q", hook, got, want)
-		}
-	}
-}
-
 // TestPathResolution covers each candidate in turn. KUDETA_CONFIG is returned
 // verbatim and never probed.
 func TestPathResolution(t *testing.T) {
@@ -106,7 +49,7 @@ func TestLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := Load()
-	if c.Database.Host != "h" || c.Database.Port != 1 || c.SkillDir != "s" || c.Language != "es" {
+	if c.Database.Host != "h" || c.Database.Port != 1 || c.SkillDir != "s" {
 		t.Errorf("loaded %+v", c)
 	}
 

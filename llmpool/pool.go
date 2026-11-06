@@ -58,7 +58,7 @@ type Member struct {
 const RankActive = int(^uint(0)>>1) - 1
 
 // ErrExhausted is wrapped by the error returned once every member failed.
-var ErrExhausted = errors.New("LLM 페일오버: 모든 프로필을 사용할 수 없습니다")
+var ErrExhausted = errors.New("LLM failover: no profile is available")
 
 // Pool is an llm.Provider over a fixed, ordered chain. Members are immutable
 // after construction and all mutable state is shared or atomic, so it is safe

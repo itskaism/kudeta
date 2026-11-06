@@ -71,7 +71,7 @@ export function TablePagination({
         <span>per page</span>
         {total > 0 ? (
           <span className="tabular-nums">
-            {firstRow}–{lastRow} / {total} total
+            {firstRow}-{lastRow} / {total} total
           </span>
         ) : (
           <span>0 total</span>

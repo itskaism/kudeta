@@ -32,15 +32,15 @@ func TestDoJSONStatusClassification(t *testing.T) {
 		permanent bool
 		phrase    string
 	}{
-		{http.StatusTooManyRequests, false, "요청을 제한하거나"},
-		{http.StatusRequestTimeout, false, "요청을 제한하거나"},
-		{http.StatusInternalServerError, false, "오류가 발생했습니다"},
-		{http.StatusBadGateway, false, "오류가 발생했습니다"},
-		{http.StatusServiceUnavailable, false, "오류가 발생했습니다"},
-		{http.StatusBadRequest, true, "요청을 거부했습니다"},
-		{http.StatusUnauthorized, true, "요청을 거부했습니다"},
-		{http.StatusForbidden, true, "요청을 거부했습니다"},
-		{http.StatusNotFound, true, "요청을 거부했습니다"},
+		{http.StatusTooManyRequests, false, "rate-limited the request"},
+		{http.StatusRequestTimeout, false, "rate-limited the request"},
+		{http.StatusInternalServerError, false, "returned an error"},
+		{http.StatusBadGateway, false, "returned an error"},
+		{http.StatusServiceUnavailable, false, "returned an error"},
+		{http.StatusBadRequest, true, "rejected the request"},
+		{http.StatusUnauthorized, true, "rejected the request"},
+		{http.StatusForbidden, true, "rejected the request"},
+		{http.StatusNotFound, true, "rejected the request"},
 	}
 	for _, tc := range cases {
 		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
@@ -178,7 +178,7 @@ func TestDoJSONMarshalFailureIsPermanent(t *testing.T) {
 	if err == nil || !IsPermanent(err) {
 		t.Fatalf("want a permanent error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "요청 본문을 만들지 못했습니다") {
+	if !strings.Contains(err.Error(), "could not build the request body") {
 		t.Errorf("message = %v", err)
 	}
 }
@@ -188,7 +188,7 @@ func TestDoJSONBadRequestURLIsPermanentAndRedacted(t *testing.T) {
 	if err == nil || !IsPermanent(err) {
 		t.Fatalf("want a permanent error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "요청 주소가 올바르지 않습니다") {
+	if !strings.Contains(err.Error(), "request address is invalid") {
 		t.Errorf("message = %v", err)
 	}
 	if strings.Contains(err.Error(), leakToken) {
@@ -205,7 +205,7 @@ func TestDoJSONTransportFailureIsRetryable(t *testing.T) {
 	if IsPermanent(err) {
 		t.Fatalf("transport failures are retryable: %v", err)
 	}
-	if !strings.Contains(err.Error(), "요청에 실패했습니다") {
+	if !strings.Contains(err.Error(), "request failed") {
 		t.Errorf("message = %v", err)
 	}
 }
@@ -241,7 +241,7 @@ func TestDoJSONRedirectLimit(t *testing.T) {
 	if err == nil {
 		t.Fatal("unbounded redirect chain accepted")
 	}
-	if !strings.Contains(err.Error(), "리다이렉트가 너무 많습니다") {
+	if !strings.Contains(err.Error(), "too many redirects") {
 		t.Errorf("message = %v", err)
 	}
 }

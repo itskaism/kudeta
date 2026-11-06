@@ -38,8 +38,8 @@ import type {
 import { cn } from "@/lib/utils";
 
 function fmtTime(value?: string) {
-  if (!value) return "—";
-  return new Date(value).toLocaleString("zh-CN", {
+  if (!value) return "-";
+  return new Date(value).toLocaleString("en-US", {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -57,7 +57,7 @@ function decisionSource(row: InterceptApprovalRow) {
 function originLabel(row: InterceptApprovalRow) {
   if (row.task_id) return row.task_id;
   if (row.conversation_id) return `Conversation #${row.conversation_id}`;
-  return "—";
+  return "-";
 }
 
 // Navigates only after the execution lookup succeeds, so a broken record does

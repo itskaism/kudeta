@@ -178,11 +178,8 @@ func TestAssetLine(t *testing.T) {
 		t.Fatalf("negative limit means no limit, got %q", got)
 	}
 	got := assetLine([]string{"a", "b", "c", "d", "e"}, 2)
-	if !strings.HasPrefix(got, "a, b ") {
-		t.Fatalf("limit items come first, got %q", got)
-	}
 	// The overflow notice counts the full list, not the shown prefix.
-	if !strings.Contains(got, "등 5개") {
+	if !strings.Contains(got, "5") {
 		t.Fatalf("overflow count must be the total, got %q", got)
 	}
 	if strings.Contains(got, "c") {

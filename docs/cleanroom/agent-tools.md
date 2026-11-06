@@ -1,8 +1,8 @@
-# agent tools — clean-room behavior spec
+# agent tools: behavior spec
 
 Status: spec written 2026-11-01 from the package's call sites, tests, and observed
 runtime contracts. Implementation is authored against this document. Every file
-in scope carries `SPDX-License-Identifier: MIT`; exported identifiers, struct
+in scope carries `SPDX-License-Identifier: AGPL-3.0-or-later`; exported identifiers, struct
 field names used by sibling files, tool names, JSON keys, and result shapes are
 fixed.
 
@@ -25,16 +25,16 @@ The package is `agent`. Store types come from `db`; tool primitives come from
 ## ToolSet
 
 `ToolSet` is per run and mutable. Fields (names are contract):
-- `findingRecorder FindingRecorder` — optional atomic finding writer.
-- `as *db.AssetStore`, `cs *db.CompanyStore` — optional asset/company stores;
+- `findingRecorder FindingRecorder`: optional atomic finding writer.
+- `as *db.AssetStore`, `cs *db.CompanyStore`: optional asset/company stores;
   nil makes their tools answer a tool error, never panic.
-- `ts *db.ExplorationStore` — optional exploration graph; nil makes
+- `ts *db.ExplorationStore`: optional exploration graph; nil makes
   exploration tools answer a refusal naming the missing task context.
-- `worker string` — origin label written into nodes.
-- `taskID int64` — 0 means "no task".
+- `worker string`: origin label written into nodes.
+- `taskID int64`: 0 means "no task".
 - `coverageDisabled` is inverted so the zero value means coverage enabled.
-- `ownerNode int64` — lineage anchor for asset writes; 0 = none.
-- `GoalMet bool`, `Reason string`, `writes WriteCounts` — run outcome counters.
+- `ownerNode int64`: lineage anchor for asset writes; 0 = none.
+- `GoalMet bool`, `Reason string`, `writes WriteCounts`: run outcome counters.
 - `killWork func(int64) error`, `steerWork func(int64, string) error`,
   `enrich EnrichTrigger`.
 - `notify func()`, `notifyFinding func(int64, string)`,

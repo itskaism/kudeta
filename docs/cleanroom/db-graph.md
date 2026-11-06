@@ -1,4 +1,4 @@
-# db (graph) — clean-room behavior spec
+# db (graph): behavior spec
 
 Authored 2026-11-01 from package behavior, tests and call sites. Foundation
 (`db.go`, `schema.sql`, `constants.go`) is owned elsewhere.
@@ -14,7 +14,7 @@ Authored 2026-11-01 from package behavior, tests and call sites. Foundation
 | `*_test.go` | re-authored integration coverage |
 
 Exported names, struct fields, JSON tags, SQL result shapes and signatures are
-kept. Every file starts with `// SPDX-License-Identifier: MIT`.
+kept. Every file starts with `// SPDX-License-Identifier: AGPL-3.0-or-later`.
 
 ## Text sanitation
 

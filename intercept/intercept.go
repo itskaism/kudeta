@@ -26,15 +26,15 @@ import (
 
 // User-facing review and decision messages.
 const (
-	msgReviewContextIncomplete = "검토 맥락이 완전하지 않아 사람의 확인이 필요합니다: "
-	msgModelApprovalFailed     = "모델 승인에 실패하여 실패 정책에 따라 처리합니다: "
-	msgModelOutputUnparsable   = "모델 출력을 해석할 수 없어 실패 정책에 따라 처리합니다"
-	msgToolApprovalRequestFmt  = "도구 %s 승인 요청 (#%d)"
-	reasonWorkCanceled         = "작업이 취소되었습니다"
-	reasonWorkCanceledPreExec  = "실행 전에 작업이 취소되었습니다"
-	reasonApprovalTimeout      = "승인 시간이 초과되어 시간 초과 정책에 따라 처리합니다"
-	reasonManualDeny           = "사람이 실행을 거부했습니다"
-	reasonManualAllow          = "사람이 실행을 허용했습니다"
+	msgReviewContextIncomplete = "review context is incomplete, so a human needs to check: "
+	msgModelApprovalFailed     = "model approval failed, so the failure policy applies: "
+	msgModelOutputUnparsable   = "the model output could not be parsed, so the failure policy applies"
+	msgToolApprovalRequestFmt  = "tool %s requests approval (#%d)"
+	reasonWorkCanceled         = "the work was cancelled"
+	reasonWorkCanceledPreExec  = "the work was cancelled before execution"
+	reasonApprovalTimeout      = "approval timed out, so the timeout policy applies"
+	reasonManualDeny           = "a human denied execution"
+	reasonManualAllow          = "a human allowed execution"
 )
 
 // ctxKey is unexported so context keys cannot collide with other packages.
@@ -539,9 +539,9 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 func defaultMessage(action, name string) string {
 	switch action {
 	case "deny":
-		return "가로채기 규칙 [" + name + "] 이(가) 이 도구 실행을 차단합니다"
+		return "Intercept rule [" + name + "] blocks this tool call"
 	case "ask":
-		return "가로채기 규칙 [" + name + "] 은(는) 사용자 승인이 필요합니다. 기다려 주세요"
+		return "Intercept rule [" + name + "] needs user approval. Wait for the decision"
 	default:
 		return ""
 	}
@@ -592,7 +592,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	})
 	activity := db.Activity{
 		Kind:    "intercept_request",
-		Summary: fmt.Sprintf("tool %s requests approval (#%d)", toolName, pendingID),
+		Summary: fmt.Sprintf(msgToolApprovalRequestFmt, toolName, pendingID),
 		Detail:  string(detail),
 	}
 
@@ -606,8 +606,8 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	}
 
 	cancel := func() bool {
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false)
+		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", reasonWorkCanceled)
+		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", reasonWorkCanceledPreExec, false)
 		return false
 	}
 
@@ -651,7 +651,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 }
 
 // ErrAlreadyDecided is returned when a request is no longer pending.
-var ErrAlreadyDecided = errors.New("승인 요청이 이미 처리되었거나 존재하지 않습니다")
+var ErrAlreadyDecided = errors.New("approval request was already decided or does not exist")
 
 // Decide resolves a pending request from the HTTP decide endpoint.
 func (i *Interceptor) Decide(pendingID int64, allowed bool) error {

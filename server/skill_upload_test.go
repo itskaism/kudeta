@@ -126,7 +126,7 @@ func TestUploadSkillZstdAndChineseNames(t *testing.T) {
 	dir := t.TempDir()
 	data := buildZip(t,
 		zipFile{name: "chinese-skill/SKILL.md", body: zhSkillMD, method: zipMethodZstd},
-		zipFile{name: "chinese-skill/references/notes doc.md", body: "reference", method: zipMethodZstd},
+		zipFile{name: "chinese-skill/references/说明 文档.md", body: "reference", method: zipMethodZstd},
 		zipFile{name: "chinese-skill/scripts/run.py", body: "print(1)", method: zip.Deflate},
 	)
 	rec, out := uploadZip(t, dir, "chinese-skill.zip", data)
@@ -136,7 +136,7 @@ func TestUploadSkillZstdAndChineseNames(t *testing.T) {
 	if out["name"] != "chinese-skill" {
 		t.Fatalf("name = %v", out["name"])
 	}
-	for _, rel := range []string{"SKILL.md", "references/notes doc.md", "scripts/run.py"} {
+	for _, rel := range []string{"SKILL.md", "references/说明 文档.md", "scripts/run.py"} {
 		if _, err := os.Stat(filepath.Join(dir, "chinese-skill", rel)); err != nil {
 			t.Errorf("missing %q: %v", rel, err)
 		}
@@ -154,7 +154,7 @@ func TestUploadSkillGBKNames(t *testing.T) {
 	dir := t.TempDir()
 	data := buildZip(t,
 		zipFile{name: gbk("chinese-skill/SKILL.md"), body: zhSkillMD, method: zip.Deflate, nonUTF8: true},
-		zipFile{name: gbk("chinese-skill/reference-materials.md"), body: "content", method: zip.Deflate, nonUTF8: true},
+		zipFile{name: gbk("chinese-skill/参考资料.md"), body: "content", method: zip.Deflate, nonUTF8: true},
 	)
 	rec, out := uploadZip(t, dir, "skill.zip", data)
 	if rec.Code != 201 {
@@ -163,7 +163,7 @@ func TestUploadSkillGBKNames(t *testing.T) {
 	if out["name"] != "chinese-skill" {
 		t.Fatalf("name = %v", out["name"])
 	}
-	if _, err := os.Stat(filepath.Join(dir, "chinese-skill", "reference-materials.md")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "chinese-skill", "参考资料.md")); err != nil {
 		t.Errorf("GBK entry not extracted: %v", err)
 	}
 }
@@ -175,7 +175,7 @@ func TestUploadSkillUnsupportedMethod(t *testing.T) {
 		t.Fatalf("status = %d, want 400 (body %s)", rec.Code, rec.Body)
 	}
 	msg, _ := out["error"].(string)
-	if !strings.Contains(msg, "Deflate64") || !strings.Contains(msg, "지원하지 않는 압축 방식") {
+	if !strings.Contains(msg, "Deflate64") {
 		t.Fatalf("error = %q, want a Deflate64 message", msg)
 	}
 }
@@ -194,7 +194,7 @@ func TestUploadSkillEncrypted(t *testing.T) {
 	if rec.Code != 400 {
 		t.Fatalf("status = %d, want 400 (body %s)", rec.Code, rec.Body)
 	}
-	if msg, _ := out["error"].(string); !strings.Contains(msg, "암호화") {
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "encrypted") {
 		t.Fatalf("error = %q, want an encryption hint", msg)
 	}
 }

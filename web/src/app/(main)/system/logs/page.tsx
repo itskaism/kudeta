@@ -5,6 +5,7 @@ import * as React from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { APP_CONFIG } from "@/config/app-config";
 import { sseUrl } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LogLine } from "@/lib/types";
@@ -16,7 +17,7 @@ const MOCK_LOGS: LogLine[] = [
     ts: "2026-07-26T03:55:00Z",
     level: "info",
     tag: "engine",
-    text: "KUDETA v0.1.0 backend listening on :8787 (workers=3)",
+    text: `${APP_CONFIG.name} v${APP_CONFIG.version} backend listening on :8787 (workers=3)`,
   },
   {
     seq: 2,

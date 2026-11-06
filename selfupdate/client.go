@@ -65,7 +65,7 @@ func NewClient(proxy string) *http.Client {
 		Timeout:   30 * time.Minute,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
-				return fmt.Errorf("리다이렉트가 너무 많습니다")
+				return fmt.Errorf("too many redirects")
 			}
 			return checkURL(req.URL)
 		},
@@ -75,10 +75,10 @@ func NewClient(proxy string) *http.Client {
 // checkURL enforces HTTPS and the host allowlist.
 func checkURL(u *url.URL) error {
 	if u.Scheme != "https" {
-		return fmt.Errorf("HTTPS 가 아닌 주소를 거부합니다: %s", u.Scheme+"://"+u.Host)
+		return fmt.Errorf("refusing a non-HTTPS address: %s", u.Scheme+"://"+u.Host)
 	}
 	if !allowedHosts[strings.ToLower(u.Hostname())] {
-		return fmt.Errorf("GitHub 도메인이 아닌 주소를 거부합니다: %s", u.Hostname())
+		return fmt.Errorf("refusing an address outside GitHub domains: %s", u.Hostname())
 	}
 	return nil
 }
@@ -97,26 +97,26 @@ func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
 
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("GitHub 에 연결하지 못했습니다(시스템 설정에서 전역 프록시를 지정할 수 있습니다): %w", err)
+		return nil, fmt.Errorf("could not connect to GitHub (a global proxy can be set in the system settings): %w", err)
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusForbidden, http.StatusTooManyRequests:
-		return nil, fmt.Errorf("GitHub API 요청 한도에 걸렸습니다(시간당 60회). 잠시 뒤 다시 시도하세요")
+		return nil, fmt.Errorf("hit the GitHub API rate limit (60 requests per hour). Try again later")
 	case http.StatusNotFound:
-		return nil, fmt.Errorf("저장소 %s 에 아직 정식 릴리스가 없습니다", Repo)
+		return nil, fmt.Errorf("repository %s has no stable release yet", Repo)
 	default:
-		return nil, fmt.Errorf("GitHub 응답 코드 %d", resp.StatusCode)
+		return nil, fmt.Errorf("GitHub returned status code %d", resp.StatusCode)
 	}
 
 	var rel Release
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("릴리스 응답을 해석하지 못했습니다: %w", err)
+		return nil, fmt.Errorf("could not parse the release response: %w", err)
 	}
 	if strings.TrimSpace(rel.TagName) == "" {
-		return nil, fmt.Errorf("릴리스에 tag 가 없습니다")
+		return nil, fmt.Errorf("the release has no tag")
 	}
 	return &rel, nil
 }

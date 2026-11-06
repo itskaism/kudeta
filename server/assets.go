@@ -14,7 +14,7 @@ import (
 	"github.com/itskaism/kudeta/db"
 )
 
-const errCompanyRequestTooLarge = "요청 본문이 너무 큽니다"
+const errCompanyRequestTooLarge = "request body is too large"
 
 const maxCompanyMutationBodyBytes = 2 << 20
 

@@ -1,8 +1,8 @@
-# agent/prompt — clean-room behavior spec
+# agent/prompt: behavior spec
 
 Status: spec written 2026-11-01 from observed behavior, call sites and tests.
 Implementation is authored against this document. Every file carries
-`SPDX-License-Identifier: MIT`. Exported names, struct fields, prompt strings,
+`SPDX-License-Identifier: AGPL-3.0-or-later`. Exported names, struct fields, prompt strings,
 and rendering precedence are fixed.
 
 ## Scope
@@ -33,16 +33,10 @@ or an error.
 
 ## Output language (`outputlang.go`)
 
-`OutputLanguage func() string` is nil by default. `defaultOutputLang` is `ko`;
-`SupportedOutputLangs` is `[en ko zh es ja]`. `normalizeLang` keeps a supported
-code else returns the default; `resolveOutputLang` normalizes a non-empty hook
-value else returns the default. `langPhrase`/`langBare` map codes to display
-names (native gloss in the former).
-
-`langDirective(code)` returns the code-owned display-language tail: user-facing
-prose uses the selected language, technical excerpts stay verbatim, and the zh
-variant affirms Chinese instead of forbidding it. Unknown codes fall back to the
-default. Every user-facing builder appends it last.
+`langDirective()` takes no argument and returns a fixed English tail: every
+natural-language string shown to the user is English, while commands, payloads,
+code, paths, URLs and log excerpts stay verbatim. Every user-facing builder
+appends it last. There is no runtime language hook or supported-code table.
 
 ## Catalog (`promptcatalog.go`)
 

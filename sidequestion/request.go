@@ -45,21 +45,21 @@ const DefaultOutputTokens = 8192
 // into the rolling summary.
 const MaxRecentExchanges = 20
 
-const msgSideToolUnavailable = "곁질문 도구를 사용할 수 없습니다"
-const sideSummaryFailedPrefix = "곁질문 요약에 실패했습니다"
+const msgSideToolUnavailable = "Side questions cannot execute tool operations; send operation requests in the main session."
+const sideSummaryFailedPrefix = "Failed to summarize the side question"
 
 // ErrContextBudget is the sentinel for a context that cannot be reduced into
 // the model budget. Callers branch on it with errors.Is.
-var ErrContextBudget = errors.New("곁질문 컨텍스트가 압축 후에도 모델 예산을 초과합니다. 질문 범위를 좁히거나 모델 컨텍스트 설정을 조정하세요")
+var ErrContextBudget = errors.New("the side question context exceeds the model budget even after compaction. Narrow the question or adjust the model context settings")
 
 var (
-	errSideSummaryCallCap    = errors.New("곁질문 컨텍스트 정리가 이번 처리 상한에 도달했습니다. 질문 범위를 좁힌 뒤 다시 시도해 주세요.")
-	errSideSummaryIncomplete = errors.New("곁질문 요약이 완전히 생성되지 않았습니다. 다시 시도해 주세요.")
-	errSideSummaryOverBudget = errors.New("곁질문 요약이 예산 이내로 줄어들지 않았습니다. 다시 시도해 주세요.")
-	errSideHistoryCursor     = errors.New("곁질문 기록 커서가 유효하지 않습니다.")
-	errSideCompactionStalled = errors.New("곁질문 압축으로 컨텍스트를 더 줄이지 못해 재시도를 중단했습니다.")
-	errSideModelInterrupted  = errors.New("모델 응답이 중단되었습니다. 다시 질문해 주세요.")
-	errSideNoAnswer          = errors.New("모델이 답변을 반환하지 않았습니다.")
+	errSideSummaryCallCap    = errors.New("side question context cleanup reached the per-run cap. Narrow the question and try again.")
+	errSideSummaryIncomplete = errors.New("the side question summary was not generated completely. Try again.")
+	errSideSummaryOverBudget = errors.New("the side question summary did not shrink within budget. Try again.")
+	errSideHistoryCursor     = errors.New("the side question history cursor is invalid.")
+	errSideCompactionStalled = errors.New("side question compaction could not reduce the context further, so retries stopped.")
+	errSideModelInterrupted  = errors.New("the model response was interrupted. Ask the question again.")
+	errSideNoAnswer          = errors.New("the model returned no answer.")
 )
 
 // EstimateInputTokens approximates the prompt cost of req. Message content

@@ -1,4 +1,4 @@
-# Package `mcphttp` — behavior specification
+# Package `mcphttp`: behavior spec
 
 Independent reimplementation target. Derived from observed client/server behavior (the
 inherited tests plus a streamable-HTTP fake server) and from the call sites in `server/`.
@@ -53,7 +53,7 @@ being set first.
    or 120 s when `timeoutSeconds <= 0`. With `insecure`, install a transport with
    `TLSClientConfig{InsecureSkipVerify: true}`.
 2. Store `server`, `url`, headers, protocol `2025-06-18`, then `initialize(ctx)`; on error
-   return `nil, err` (no cleanup needed — nothing is streaming yet).
+   return `nil, err` (no cleanup needed, nothing is streaming yet).
 
 `initialize` calls `initialize` with `protocolVersion`, empty `capabilities`, and
 `clientInfo{"name":"kudeta","version":"0.2"}`, then notifies `notifications/initialized` with
@@ -69,7 +69,7 @@ For every request:
   configured headers, and `Mcp-Session-Id` when a session id is known.
 - If the client has no session id and the response carries `Mcp-Session-Id`, store it (only
   then; it is never overwritten).
-- Any status outside 200–299 → `"mcp http <status>: <snippet>"`, snippet = up to 2048 bytes of
+- Any status outside 200 to 299 → `"mcp http <status>: <snippet>"`, snippet = up to 2048 bytes of
   body, trimmed.
 - Notifications stop there and return `nil` (the server is expected to answer 202 with no body).
 - Requests inspect `Content-Type`: `text/event-stream` prefix → `parseSSE(body, id)`; otherwise

@@ -40,7 +40,7 @@ func TestFindingsCSV(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("want header + 2 rows, got %d", len(rows))
 	}
-	wantHeader := []string{"ID", "이름", "유형", "심각도", "상태", "소속 작업", "발견 시각", "개요", "트래픽 증거 개수", "트래픽 증거 ID"}
+	wantHeader := []string{"ID", "Name", "Type", "Severity", "Status", "Task", "Found at", "Summary", "Traffic evidence count", "Traffic evidence IDs"}
 	if strings.Join(rows[0], "|") != strings.Join(wantHeader, "|") {
 		t.Errorf("header = %v", rows[0])
 	}
@@ -48,7 +48,7 @@ func TestFindingsCSV(t *testing.T) {
 	if rows[1][0] != "2" || rows[1][8] != "2" || rows[1][9] != "7,8" || rows[1][7] != "comma, here" {
 		t.Errorf("row content = %v", rows[1])
 	}
-	if rows[2][0] != "1" || rows[2][3] != "low" || rows[2][4] != "pending" || rows[2][1] != "미분류" {
+	if rows[2][0] != "1" || rows[2][3] != "low" || rows[2][4] != "pending" || rows[2][1] != "Uncategorized" {
 		t.Errorf("defaults = %v", rows[2])
 	}
 	if fs[0].ID != 1 || fs[1].ID != 2 {
@@ -71,7 +71,7 @@ func TestFindingFilename(t *testing.T) {
 		{testFinding(2, "info", "한글#이름", ""), "info_한글_이름__2.md"},
 		{testFinding(3, "critical", "..dots..", ""), "critical_..dots..__3.md"},
 		{testFinding(4, "high", "a b+c(d)e", ""), "high_a_b_c_d_e__4.md"},
-		{testFinding(6, "", "", ""), "info_미분류__6.md"},
+		{testFinding(6, "", "", ""), "info_Uncategorized__6.md"},
 		{testFinding(7, "low", "-.x.-", ""), "low_-.x.-__7.md"},
 	}
 	for _, c := range cases {

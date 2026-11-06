@@ -1,4 +1,4 @@
-# server-assets — clean-room behavior spec
+# server-assets: behavior spec
 
 Status: spec written 2026-11-01 from the handlers, their tests and the `db`
 contracts they call. The implementation follows this document. Route names,
@@ -11,7 +11,7 @@ constraints and task categories. Package `server`; handlers use `s.m` and the
 shared helpers `pg`/`s.pg` (missing database → 503), `pathInt`, `decode`,
 `writeJSON`, `writeErr`, `parseTaskID`, `normalizeBatchTaskIDs`, `taskDTO`,
 `resolvedTaskStatus`, `rfc3339`, `i64s`, `s.m.Assets()` and the company/asset
-stores. User-facing errors are the `zz_i18n_consts.go` constants named below;
+stores. User-facing errors are the `message_consts.go` constants named below;
 a bare `writeErr` string is quoted where no constant exists.
 
 ## Invariants
@@ -20,7 +20,7 @@ a bare `writeErr` string is quoted where no constant exists.
   (`bad asset id`, `bad rule id`, `bad task id`, `bad constraint id`,
   `bad task category id`, `invalid company id`, `invalid id`).
 - Request bodies are capped by `http.MaxBytesReader`; overflow is 413 with the
-  slice's Korean "body too large" constant (companies use
+  slice's English "body too large" constant (companies use
   `errCompanyRequestTooLarge`, task assets `errTaskAssetRequestTooLarge`,
   categories `errTaskCatRequestTooLarge`) except where stated.
 - Company and asset stores are reached only through
@@ -116,7 +116,7 @@ Rules persist only; matching lives in `db`. `assetInterceptRuleReq` is
 `errAssetInterceptInvalidExactIPFmt`); `cidr` via `net.ParseCIDR` (400
 `errAssetInterceptInvalidCIDRFmt`); accepted free-form kinds are
 `exact_domain`, `exact_url`, `fuzzy_domain`, `fuzzy_ip`, `fuzzy_url`; anything
-else 400 `errAssetInterceptInvalidKindFmt`. Messages pass through `trMsg`.
+else 400 `errAssetInterceptInvalidKindFmt`. Messages use the constants directly.
 
 - `GET /api/asset-intercept/rules` → `{rules}` (empty array when nil).
 - `POST /api/asset-intercept/rules` → created rule.

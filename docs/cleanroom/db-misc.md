@@ -1,4 +1,4 @@
-# db misc — spec (clean-room)
+# db misc: behavior spec
 
 Behavior contract for the small DB helpers owned by the main thread. No code
 transcription; callers and tests define the surface.
@@ -8,7 +8,7 @@ transcription; callers and tests define the surface.
 Key-value table `settings(key primary key, value, updated_at)`.
 
 - `GetSetting(key) (value, ok, err)`: unset key → `("", false, nil)`; read failure →
-  `("", false, err)` — the ok/error split is load-bearing, auth must not read a
+  `("", false, err)`, the ok/error split is load-bearing, auth must not read a
   failure as "unset".
 - `SetSetting(key, value)`: upsert, updates `updated_at` on conflict.
 - `InsertSettingIfAbsent(key, value) (inserted, err)`: insert-only under the primary
@@ -43,7 +43,7 @@ Key-value table `settings(key primary key, value, updated_at)`.
 Circuit-breaker persistence `llm_profile_health(profile_id pk, fails, trips,
 open_until, last_error, last_at)`.
 
-- `LoadLLMHealth`: only rows whose `open_until` is non-null and in the future —
+- `LoadLLMHealth`: only rows whose `open_until` is non-null and in the future;
   expired rows are not resurrected after restart; empty `last_error` becomes `""`.
 - `SaveLLMHealth`: upsert all mutable fields and stamp `last_at=now()`.
 - `ClearLLMHealth`: delete one profile's row.

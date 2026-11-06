@@ -31,7 +31,7 @@ func goalGateCheck(goal string) error {
 		return nil
 	}
 	if len(text) < goalMinLen {
-		return errors.New("목표가 테스트 가능한 목적을 담기에는 너무 짧습니다(최소 80자): 대상과 성공 기준을 적으세요. 진짜 대상 없는 분석 작업에만 [targetless] 표시를 붙이세요")
+		return errors.New("The goal is too short to hold a testable objective (80 characters minimum): write the target and the success criteria. Add the [targetless] marker only for analysis work with no real target")
 	}
 	if goalURLRE.MatchString(text) || goalDomainRE.MatchString(text) ||
 		goalIPv4RE.MatchString(text) || goalLocalhostRE.MatchString(text) || goalPathRE.MatchString(text) {

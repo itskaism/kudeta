@@ -1,8 +1,8 @@
-# server interception, approvals and scheduling — clean-room behavior spec
+# server interception, approvals and scheduling: behavior spec
 
 Status: spec written 2026-11-02 from the HTTP surface, the `db`/`guard`/`intercept`
 contracts and the existing behavior tests. The implementation is authored from
-this document. Every file carries `SPDX-License-Identifier: MIT`.
+this document. Every file carries `SPDX-License-Identifier: AGPL-3.0-or-later`.
 
 Tool names, route paths, JSON keys, status codes, exported/unexported helper
 names and user-visible messages are fixed because routes, the frontend and

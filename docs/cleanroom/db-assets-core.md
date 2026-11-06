@@ -1,8 +1,8 @@
-# db assets core — clean-room behavior spec
+# db assets core: behavior spec
 
 Status: spec written 2026-11-01 from behavior, tests, schema and call sites in
 `server/`, `agent/`, `enrich/` and `db/task_assets*.go`. Implementation is
-authored against this document. Every file carries `SPDX-License-Identifier: MIT`.
+authored against this document. Every file carries `SPDX-License-Identifier: AGPL-3.0-or-later`.
 ## Scope
 
 `assets.go` (model, upserts, queries, deletes, host lookups), `asset_dsl.go`

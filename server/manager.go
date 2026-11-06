@@ -300,10 +300,7 @@ const (
 	// LLM proxy.
 	settingGlobalProxy = "global_proxy"
 	settingWorkers     = "workers"
-	// settingOutputLanguage selects the runtime response language
-	// ("en"/"ko"/"zh"/"es"/"ja"); missing means the configured default.
-	settingOutputLanguage = "output_language"
-	settingLLMRecord      = "llm_record"
+	settingLLMRecord   = "llm_record"
 	// LLM failover (round-robin), off by default. When on, an agent on the globally
 	// active profile hops to the next profile after an unavailable one (no credit,
 	// dead key, rate limit, service error). settingLLMPoolBindFallback matters only

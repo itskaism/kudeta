@@ -35,57 +35,57 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 	items := sortForExport(fs)
 
 	var b strings.Builder
-	b.WriteString("# 취약점 요약 보고서\n\n")
-	fmt.Fprintf(&b, "- **생성 시각**: %s\n", generatedAt.Format(timestampLayout))
-	fmt.Fprintf(&b, "- **취약점 총계**: %d건\n", len(items))
+	b.WriteString("# Vulnerability summary report\n\n")
+	fmt.Fprintf(&b, "- **Generated at**: %s\n", generatedAt.Format(timestampLayout))
+	fmt.Fprintf(&b, "- **Total findings**: %d\n", len(items))
 	machine := 0
 	for _, f := range items {
 		if f.VerificationState == db.VerificationReproduced || f.VerificationState == db.VerificationFixed {
 			machine++
 		}
 	}
-	fmt.Fprintf(&b, "- **HTTP 증거 검증 완료**: %d건 (triage와 별개)\n\n", machine)
+	fmt.Fprintf(&b, "- **HTTP evidence validated**: %d (separate from triage)\n\n", machine)
 
 	counts := make(map[string]int, len(items))
 	for _, f := range items {
 		counts[f.Severity]++
 	}
-	b.WriteString("## 요약\n\n| 심각도 | 개수 |\n| --- | --- |\n")
+	b.WriteString("## Summary\n\n| Severity | Count |\n| --- | --- |\n")
 	for _, row := range [...]struct{ key, label string }{
-		{"critical", "심각"},
-		{"high", "높음"},
-		{"medium", "중간"},
-		{"low", "낮음"},
+		{"critical", "Critical"},
+		{"high", "High"},
+		{"medium", "Medium"},
+		{"low", "Low"},
 	} {
 		fmt.Fprintf(&b, "| %s | %d |\n", row.label, counts[row.key])
 	}
 	b.WriteString("\n")
 
 	if len(items) == 0 {
-		b.WriteString("_일치하는 취약점이 없습니다._\n")
+		b.WriteString("_No matching findings._\n")
 		return b.String()
 	}
 
-	b.WriteString("## 취약점 상세\n\n")
+	b.WriteString("## Finding details\n\n")
 	for i, f := range items {
 		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f.Name, f.VulnClass))
 		if f.VulnClass != "" {
-			fmt.Fprintf(&b, "- **유형**: %s\n", f.VulnClass)
+			fmt.Fprintf(&b, "- **Type**: %s\n", f.VulnClass)
 		}
-		fmt.Fprintf(&b, "- **처리 상태 (triage)**: %s\n", nz(f.Status, "pending"))
-		fmt.Fprintf(&b, "- **검증 상태 (independent retester)**: %s\n", verificationLabel(f))
+		fmt.Fprintf(&b, "- **Triage status**: %s\n", nz(f.Status, "pending"))
+		fmt.Fprintf(&b, "- **Verification status (independent retester)**: %s\n", verificationLabel(f))
 		if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
-			fmt.Fprintf(&b, "- **소속 작업**: %s\n", desc)
+			fmt.Fprintf(&b, "- **Task**: %s\n", desc)
 		}
-		fmt.Fprintf(&b, "- **발견 시각**: %s\n\n", f.CreatedAt.Format(timestampLayout))
+		fmt.Fprintf(&b, "- **Found at**: %s\n\n", f.CreatedAt.Format(timestampLayout))
 		if summary := strings.TrimSpace(f.Summary); summary != "" {
 			fmt.Fprintf(&b, "%s\n\n", summary)
 		}
 		if evidence := strings.TrimSpace(f.Evidence); evidence != "" {
-			fmt.Fprintf(&b, "**증거:**\n\n```\n%s\n```\n\n", evidence)
+			fmt.Fprintf(&b, "**Evidence:**\n\n```\n%s\n```\n\n", evidence)
 		}
 		if detail := strings.TrimSpace(f.Report); detail != "" {
-			fmt.Fprintf(&b, "**상세 보고서:**\n\n%s\n\n", detail)
+			fmt.Fprintf(&b, "**Detailed report:**\n\n%s\n\n", detail)
 		}
 		b.WriteString(verificationSection(f))
 		b.WriteString(trafficSection(f, false))
@@ -99,25 +99,25 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), findingTitle(f.Name, f.VulnClass))
 	if f.VulnClass != "" {
-		fmt.Fprintf(&b, "- **유형**: %s\n", f.VulnClass)
+		fmt.Fprintf(&b, "- **Type**: %s\n", f.VulnClass)
 	}
-	fmt.Fprintf(&b, "- **심각도**: %s\n", nz(f.Severity, "info"))
-	fmt.Fprintf(&b, "- **처리 상태 (triage)**: %s\n", nz(f.Status, "pending"))
-	fmt.Fprintf(&b, "- **검증 상태 (independent retester)**: %s\n", verificationLabel(f))
+	fmt.Fprintf(&b, "- **Severity**: %s\n", nz(f.Severity, "info"))
+	fmt.Fprintf(&b, "- **Triage status**: %s\n", nz(f.Status, "pending"))
+	fmt.Fprintf(&b, "- **Verification status (independent retester)**: %s\n", verificationLabel(f))
 	if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
-		fmt.Fprintf(&b, "- **소속 작업**: %s\n", desc)
+		fmt.Fprintf(&b, "- **Task**: %s\n", desc)
 	}
-	fmt.Fprintf(&b, "- **발견 시각**: %s\n", f.CreatedAt.Format(timestampLayout))
-	fmt.Fprintf(&b, "- **생성 시각**: %s\n\n", generatedAt.Format(timestampLayout))
+	fmt.Fprintf(&b, "- **Found at**: %s\n", f.CreatedAt.Format(timestampLayout))
+	fmt.Fprintf(&b, "- **Generated at**: %s\n\n", generatedAt.Format(timestampLayout))
 
 	if summary := strings.TrimSpace(f.Summary); summary != "" {
-		fmt.Fprintf(&b, "## 개요\n\n%s\n\n", summary)
+		fmt.Fprintf(&b, "## Summary\n\n%s\n\n", summary)
 	}
 	if evidence := strings.TrimSpace(f.Evidence); evidence != "" {
-		fmt.Fprintf(&b, "## 증거\n\n```\n%s\n```\n\n", evidence)
+		fmt.Fprintf(&b, "## Evidence\n\n```\n%s\n```\n\n", evidence)
 	}
 	if detail := strings.TrimSpace(f.Report); detail != "" {
-		fmt.Fprintf(&b, "## 상세 보고서\n\n%s\n", detail)
+		fmt.Fprintf(&b, "## Detailed report\n\n%s\n", detail)
 	}
 	b.WriteString(verificationSection(f))
 	b.WriteString(trafficSection(f, true))
@@ -140,15 +140,15 @@ func verificationLabel(f *db.DBFinding) string {
 	case db.VerificationFixed:
 		return "independent retester: fixed; healthy control and negative HTTP assertions validated" + retest + at
 	case db.VerificationRetesting:
-		return "retest in progress — no finalized assessment"
+		return "retest in progress, no finalized assessment"
 	case db.VerificationInconclusive:
-		return "inconclusive — no validated conclusion"
+		return "inconclusive, no validated conclusion"
 	case db.VerificationFailed:
-		return "retest failed/stopped — no current validated conclusion"
+		return "retest failed or stopped, no current validated conclusion"
 	case db.VerificationCandidate:
-		return "candidate — pending independent retest"
+		return "candidate, pending independent retest"
 	default:
-		return "legacy — no independent HTTP evidence validation"
+		return "legacy, no independent HTTP evidence validation"
 	}
 }
 
@@ -182,7 +182,7 @@ func verificationSection(f *db.DBFinding) string {
 		if receipt.Valid {
 			b.WriteString("**Validated HTTP observations:**\n\n")
 		} else {
-			b.WriteString("**Retest observations — not finalized or invalid:**\n\n")
+			b.WriteString("**Retest observations, not finalized or invalid:**\n\n")
 		}
 		for _, ref := range receipt.Proof {
 			fmt.Fprintf(&b, "- proof `%s` → snapshot `%s` · HTTP %d · resp-sha256 `%s`%s\n", ref.TrafficID, ref.SnapshotID, ref.Status, ref.RespHash, truncatedTag(ref.Truncated))
@@ -191,7 +191,7 @@ func verificationSection(f *db.DBFinding) string {
 			fmt.Fprintf(&b, "- baseline `%s` → snapshot `%s` · HTTP %d · resp-sha256 `%s`%s\n", ref.TrafficID, ref.SnapshotID, ref.Status, ref.RespHash, truncatedTag(ref.Truncated))
 		}
 		if receipt.Reason != "" {
-			fmt.Fprintf(&b, "- 판정: %s\n", receipt.Reason)
+			fmt.Fprintf(&b, "- Verdict: %s\n", receipt.Reason)
 		}
 		b.WriteString("\n")
 	}
@@ -229,7 +229,7 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("\xEF\xBB\xBF")
 	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"ID", "이름", "유형", "심각도", "상태", "소속 작업", "발견 시각", "개요", "트래픽 증거 개수", "트래픽 증거 ID"})
+	_ = w.Write([]string{"ID", "Name", "Type", "Severity", "Status", "Task", "Found at", "Summary", "Traffic evidence count", "Traffic evidence IDs"})
 	for _, f := range items {
 		_ = w.Write([]string{
 			fmt.Sprintf("%d", f.ID),
@@ -264,19 +264,19 @@ func trafficSection(f *db.DBFinding, attachments bool) string {
 		return ""
 	}
 	var out strings.Builder
-	out.WriteString("\n## 관련 트래픽 증거\n\n")
-	fmt.Fprintf(&out, "증거 버전: %d, 바인딩 개수: %d.\n\n", f.EvidenceVersion, len(f.TrafficBindings))
+	out.WriteString("\n## Related traffic evidence\n\n")
+	fmt.Fprintf(&out, "Evidence version: %d, binding count: %d.\n\n", f.EvidenceVersion, len(f.TrafficBindings))
 	if stale {
-		out.WriteString("증거가 변경되어 상세 보고서를 갱신해야 합니다.\n\n")
+		out.WriteString("Evidence changed, so the detailed report needs an update.\n\n")
 	}
 	for i, b := range f.TrafficBindings {
-		fmt.Fprintf(&out, "%d. **증거 #%d · %s**: `%s %s`, 상태 코드 %d\n", i+1, b.ID, b.Role,
+		fmt.Fprintf(&out, "%d. **Evidence #%d · %s**: `%s %s`, status code %d\n", i+1, b.ID, b.Role,
 			b.Snapshot.Method, strings.ReplaceAll(b.Snapshot.URL, "`", "%60"), b.Snapshot.Status)
 		if b.Note != "" {
 			fmt.Fprintf(&out, "   %s\n", strings.ReplaceAll(b.Note, "\n", "\n   "))
 		}
 		if attachments {
-			fmt.Fprintf(&out, "   [요청 메시지](evidence/%d/%d/request.http) · [응답 메시지](evidence/%d/%d/response.http)\n",
+			fmt.Fprintf(&out, "   [Request message](evidence/%d/%d/request.http) · [Response message](evidence/%d/%d/response.http)\n",
 				f.ID, b.ID, f.ID, b.ID)
 		}
 	}

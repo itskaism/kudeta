@@ -102,7 +102,7 @@ export function LayoutControls() {
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button size="icon">
+        <Button size="icon" aria-label="Layout preferences">
           <Settings />
         </Button>
       </PopoverTrigger>
@@ -110,13 +110,13 @@ export function LayoutControls() {
         <div className="flex flex-col gap-5">
           <div className="space-y-1.5">
             <h4 className="font-medium text-sm leading-none">Preferences</h4>
-            <p className="text-muted-foreground text-xs">Customize your dashboard layout preferences.</p>
+            <p className="text-muted-foreground text-xs">Theme, font, and layout for this console.</p>
           </div>
           <div className="space-y-3 **:data-[slot=toggle-group]:w-full **:data-[slot=toggle-group-item]:flex-1 **:data-[slot=toggle-group-item]:text-xs">
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Theme Preset</Label>
+              <Label className="font-medium text-xs">Theme preset</Label>
               <Select value={themePreset} onValueChange={changePreset}>
-                <SelectTrigger size="sm" className="w-full text-xs">
+                <SelectTrigger size="sm" aria-label="Theme preset" className="w-full text-xs">
                   <SelectValue placeholder="Preset" />
                 </SelectTrigger>
                 <SelectContent>
@@ -139,9 +139,9 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Fonts</Label>
+              <Label className="font-medium text-xs">Font</Label>
               <Select value={font} onValueChange={changeFont}>
-                <SelectTrigger size="sm" className="w-full text-xs">
+                <SelectTrigger size="sm" aria-label="Font" className="w-full text-xs">
                   <SelectValue placeholder="Select font" />
                 </SelectTrigger>
                 <SelectContent>
@@ -157,12 +157,13 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Theme Mode</Label>
+              <Label className="font-medium text-xs">Theme mode</Label>
               <ToggleGroup
                 size="sm"
                 spacing={0}
                 variant="outline"
                 type="single"
+                aria-label="Theme mode"
                 value={themeMode}
                 onValueChange={changeMode}
               >
@@ -179,12 +180,13 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Page Layout</Label>
+              <Label className="font-medium text-xs">Page layout</Label>
               <ToggleGroup
                 size="sm"
                 spacing={0}
                 variant="outline"
                 type="single"
+                aria-label="Page layout"
                 value={contentLayout}
                 onValueChange={changeContentLayout}
               >
@@ -192,18 +194,19 @@ export function LayoutControls() {
                   Centered
                 </ToggleGroupItem>
                 <ToggleGroupItem value="full-width" aria-label="Toggle full-width">
-                  Full Width
+                  Full width
                 </ToggleGroupItem>
               </ToggleGroup>
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Navbar Behavior</Label>
+              <Label className="font-medium text-xs">Navbar behavior</Label>
               <ToggleGroup
                 size="sm"
                 spacing={0}
                 variant="outline"
                 type="single"
+                aria-label="Navbar behavior"
                 value={navbarStyle}
                 onValueChange={changeNavbarStyle}
               >
@@ -217,12 +220,13 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Sidebar Style</Label>
+              <Label className="font-medium text-xs">Sidebar style</Label>
               <ToggleGroup
                 size="sm"
                 spacing={0}
                 variant="outline"
                 type="single"
+                aria-label="Sidebar style"
                 value={sidebarVariant}
                 onValueChange={changeSidebarVariant}
               >
@@ -239,26 +243,27 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Sidebar Collapse Mode</Label>
+              <Label className="font-medium text-xs">Sidebar collapse mode</Label>
               <ToggleGroup
                 size="sm"
                 spacing={0}
                 variant="outline"
                 type="single"
+                aria-label="Sidebar collapse mode"
                 value={sidebarCollapsible}
                 onValueChange={changeCollapseMode}
               >
                 <ToggleGroupItem value="icon" aria-label="Toggle icon">
                   Icon
                 </ToggleGroupItem>
-                <ToggleGroupItem value="offcanvas" aria-label="Toggle offcanvas">
+                <ToggleGroupItem value="offcanvas" aria-label="Toggle off-canvas">
                   OffCanvas
                 </ToggleGroupItem>
               </ToggleGroup>
             </div>
 
             <Button type="button" size="sm" variant="outline" className="w-full text-xs" onClick={restoreDefaults}>
-              Restore Defaults
+              Restore defaults
             </Button>
           </div>
         </div>

@@ -12,7 +12,7 @@ Constraints:
 
 ## Root layout (`src/app/layout.tsx`)
 
-Server component. Emits `<html>` with `lang` from `resolveLocale()` and the default
+Server component. Emits `<html lang="en">` and the default
 `data-theme-mode|theme-preset|content-layout|navbar-style|sidebar-variant|sidebar-collapsible|font`
 attributes, plus `suppressHydrationWarning`. `<head>` runs `ThemeBootScript` before paint. `<body>`
 carries `fontVars` + `min-h-screen antialiased` and nests `IntlRuntimeProvider` →
@@ -38,7 +38,7 @@ switcher and account switcher. Children sit in a padded, overflow-safe flex colu
 
 ## Sidebar
 
-`AppSidebar` renders the logo link (`/function/tasks`), `NavMain`, and footer `NavUser`. Once the
+`AppSidebar` renders the text wordmark link (`/function/tasks`, single `K` when collapsed), `NavMain`, and footer `NavUser`. Once the
 preference store is synced, store variant/collapsible override props.
 
 `NavMain` groups `sidebarItems`. Group headings translate via `nav.group.*` mapping (`1=function`,
@@ -91,18 +91,13 @@ titles, urls and Lucide icons.
 
 ## i18n
 
-- `config.ts`: locales en/ko/zh/es/ja, default `en`, native labels, cookie/storage key
-  `kudeta_locale`, `isLocale` guard and env-only `resolveLocale()` (`NEXT_PUBLIC_LOCALE`, otherwise
-  default).
-- `locale-store.ts`: `useSyncExternalStore` over localStorage plus same-tab listeners; setter writes
-  storage and a one-year cookie and notifies. Server snapshot is the build locale.
-- `intl-runtime-provider.tsx`: bundles all five message files, chooses messages by active locale,
-  mirrors `<html lang>` after mount, and supplies the resolved timezone to
-  `NextIntlClientProvider`.
-- `request.ts`: per-locale static import loaders returning `{locale, messages}` from
-  `resolveLocale()` without dynamic request APIs.
-- `datetime.ts`: BCP47 date locale from the stored locale, defaulting to the build locale during SSR.
-- `config.test.ts`: locale list/labels, guard narrowing and env fallback.
+English only, with no language switch. `messages/en.json` holds the few remaining message
+namespaces (navigation, search, status labels, update copy, not-found).
+
+- `intl-runtime-provider.tsx`: bundles the English catalog, passes `locale="en"` and the runtime
+  timezone to `NextIntlClientProvider`.
+- `request.ts`: returns `{locale: "en", messages}` from the static import, without request APIs.
+- Everything else renders hardcoded English. No locale store, cookie, or per-locale formatting.
 
 ## Fonts
 
@@ -166,5 +161,4 @@ only when already there, renders `Transcript`/`ApprovalExecutionFocus`, token to
 
 ## Acceptance
 
-Spec-first rewrite complete; all named exports/props preserved; `npx tsc --noEmit` clean; scoped
-vitest for `src/i18n` green; every listed file carries `// SPDX-License-Identifier: MIT`.
+Spec-first rewrite complete; all named exports/props preserved; `npx tsc --noEmit` clean; every listed file carries `// SPDX-License-Identifier: MIT`.

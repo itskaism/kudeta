@@ -1,4 +1,4 @@
-# db (tasks) — clean-room behavior spec
+# db (tasks): behavior spec
 
 Status: spec written 2026-11-01 from the package's behavior, its tests and its
 call sites in `server/` and `agent/`. Implementation is authored against this

@@ -40,11 +40,11 @@ export function ChangePasswordDialog({
   function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!oldPassword || !newPassword) {
-      toast.error("Fill in the current password and the new password");
+      toast.error("Enter the current and new password");
       return;
     }
     if (newPassword !== confirmPassword) {
-      toast.error("The two new passwords do not match");
+      toast.error("New passwords don't match");
       return;
     }
     setSaving(true);
@@ -54,7 +54,7 @@ export function ChangePasswordDialog({
         toast.success("Password changed");
         onOpenChange(false);
       })
-      .catch((error) => toast.error(`Change failed: ${(error as Error).message}`))
+      .catch((error) => toast.error(`Couldn't change password: ${(error as Error).message}`))
       .finally(() => setSaving(false));
   }
 
@@ -65,8 +65,7 @@ export function ChangePasswordDialog({
           <DialogHeader>
             <DialogTitle>Change password</DialogTitle>
             <DialogDescription>
-              The username is fixed as <b>KUDETA</b>. Enter the current password to verify; login tokens issued
-              before the change stay valid until they expire.
+              Enter your current password, then choose a new password for your account.
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3 py-4">

@@ -55,7 +55,7 @@ DOCUMENTS = {
 
 
 def task_credentials() -> list[dict]:
-    """Credentials for an KUDETA task, with no password printing required."""
+    """Credentials for a KUDETA task, with no password printing required."""
     return [
         {
             "domain": "fixture.local",

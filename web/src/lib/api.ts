@@ -216,7 +216,7 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
 }
 
 function mockReport(_task?: string): string {
-  return `# KUDETA Penetration Test Report — Acme Corp
+  return `# Kudeta penetration test report: Acme Corp
 
 ## Overview
 - Scope: acme.com (incl. www / admin / api / shop / vpn subdomains)

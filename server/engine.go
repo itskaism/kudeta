@@ -464,7 +464,7 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 	run := e.work[intentID]
 	if run == nil {
 		e.workMu.Unlock()
-		return fmt.Errorf("%w: 의도 %d 에 대해 실행 중인 작업이 없습니다(이미 끝났거나 아직 점유되지 않았습니다)", errWorkControlConflict, intentID)
+		return fmt.Errorf("%w: no running task for intent %d (it already finished or was never claimed)", errWorkControlConflict, intentID)
 	}
 	if run.action != "" {
 		busy := run.action

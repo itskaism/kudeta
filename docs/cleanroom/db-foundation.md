@@ -1,4 +1,4 @@
-# db (foundation) — clean-room behavior spec
+# db (foundation): behavior spec
 
 Status: spec written 2026-11-01 from the package's behavior, its tests and its call
 sites in `cmd/`, `agent/`, `server/`, `guard/`, `intercept/`, `evidence/` and
@@ -15,7 +15,7 @@ The package foundation only:
 | `constants.go` | exploration node kinds, digest states, edge relations |
 | `nkey.go` | natural-key normalization and URL templating |
 | `digest.go` | cold-node counters, stamps, digests and covers edges |
-| `testmain_test.go`, `zz_locale_helpers_test.go`, `jsonb_clean_test.go`, `db_test.go` | harness and foundation tests |
+| `testmain_test.go`, `jsonb_clean_test.go`, `db_test.go` | harness and foundation tests |
 
 Domain files (`assets.go`, `findings.go`, `tasks.go`, …) stay inherited in this
 wave. Every exported identifier and signature below is fixed. `settings.go` is
@@ -171,12 +171,12 @@ column in the documented order, so archive restores that use
 
 ### Functions
 
-- `set_updated_at()` — trigger function, `NEW.updated_at = now()`.
-- `try_inet(text) inet` — `IMMUTABLE STRICT`, returns NULL instead of raising.
-- `sync_task_asset_links()` — after insert/update of `assets.task_ids`: inserts
+- `set_updated_at()`: trigger function, `NEW.updated_at = now()`.
+- `try_inet(text) inet`: `IMMUTABLE STRICT`, returns NULL instead of raising.
+- `sync_task_asset_links()`: after insert/update of `assets.task_ids`: inserts
   a `system` link for each live task id, then deletes links for ids no longer
   present.
-- `stop_deleted_conversation_retest()` — on conversation delete, marks its
+- `stop_deleted_conversation_retest()`: on conversation delete, marks its
   pending/running retests `stopped` with `error='retest session deleted'`.
 
 Triggers `trg_*_upd` call `set_updated_at()` on every table with `updated_at`;

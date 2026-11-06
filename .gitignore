@@ -72,6 +72,9 @@ posture-runs/
 benchmark-results/
 deploy/c2/bin/
 
+# runtime screenshots, reports and logs captured outside the source tree
+/run/
+
 # host backups and their at-rest encryption passphrase
 /backups/
 /deploy/backup.pass

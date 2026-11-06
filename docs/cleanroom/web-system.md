@@ -1,10 +1,10 @@
-# web system — clean-room behavior spec
+# web system: behavior spec
 
 Status: spec written 2026-11-02 from routes, rendered behavior and API call
 sites under `web/src/app/(main)/system/` plus `web/src/components/agent-editor.tsx`.
 Exported component names, props, route paths and visible behavior are fixed.
 Every file is a client component except the approvals route and carries
-`// SPDX-License-Identifier: MIT`.
+`// SPDX-License-Identifier: AGPL-3.0-or-later`.
 
 Shared rules: `api` from `@/lib/api` is the only data layer; every mutation
 refreshes from the server (optimistic only where stated, always reverting on

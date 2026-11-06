@@ -287,6 +287,12 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
 	}
+	// One-shot: the display language is fixed English, so drop any runtime
+	// language row an older install stored. Deleting unconditionally stays
+	// idempotent and also catches a stale client writing it again.
+	if _, err := d.Exec(`DELETE FROM settings WHERE key = 'output_language'`); err != nil {
+		return fmt.Errorf("retire output_language setting: %w", err)
+	}
 	// Browser MCP, disabled until the user turns it on. Insert-if-missing so
 	// later edits (args, env, enabled, visibility) survive restarts; the capture
 	// toggle rewrites proxy/CA at runtime.

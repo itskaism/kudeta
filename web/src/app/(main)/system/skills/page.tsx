@@ -42,7 +42,7 @@ import { cn } from "@/lib/utils";
 
 function formatTime(timestamp?: string) {
   if (!timestamp) return "Never called";
-  return new Date(timestamp).toLocaleString("zh-CN", {
+  return new Date(timestamp).toLocaleString("en-US", {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -153,7 +153,7 @@ function SkillsOverview({
     return (
       <div className="flex h-full items-center justify-center">
         <p className="text-muted-foreground text-sm">
-          No skills yet — click &quot;Create&quot; or &quot;Upload archive&quot; on the left to get started
+          No skills yet. Click &quot;Create&quot; or &quot;Upload archive&quot; on the left to get started
         </p>
       </div>
     );
@@ -894,7 +894,7 @@ export default function SkillsPage() {
 
               {skills.length === 0 && (
                 <p className="text-muted-foreground p-3 text-xs">
-                  No skills yet — click &quot;Create&quot; to get started
+                  No skills yet. Click &quot;Create&quot; to get started
                 </p>
               )}
             </div>
@@ -975,10 +975,10 @@ export default function SkillsPage() {
                           >
                             <span className="text-muted-foreground tabular-nums">{formatTime(call.ts)}</span>
                             <Badge variant="outline" className="font-normal">
-                              {call.agent_key || "—"}
+                              {call.agent_key || "-"}
                             </Badge>
                             <span className="text-muted-foreground ml-auto">
-                              {call.task_id > 0 ? `Task #${call.task_id}` : call.session_id ? "Chat session" : "—"}
+                              {call.task_id > 0 ? `Task #${call.task_id}` : call.session_id ? "Chat session" : "-"}
                             </span>
                           </div>
                         ))}
@@ -1140,7 +1140,7 @@ export default function SkillsPage() {
                   value={newName}
                   onChange={(event) => setNewName(event.target.value)}
                 />
-                <p className="text-muted-foreground text-xs">Lowercase letters / digits / hyphens, 1–64 characters</p>
+                <p className="text-muted-foreground text-xs">Lowercase letters / digits / hyphens, 1-64 characters</p>
               </div>
               <div className="grid gap-1.5">
                 <Label htmlFor="sk-desc">

@@ -58,7 +58,7 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			as := s.assetStore()
 			if as == nil {
-				return actool.Errorf("asset library not initialized"), nil
+				return actool.Errorf("asset library not initialised"), nil
 			}
 			var args struct {
 				Host string `json:"host"`
@@ -209,7 +209,7 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			_ = json.Unmarshal(in, &args)
 			args.Key = strings.TrimSpace(args.Key)
 			if !reToolKey.MatchString(args.Key) {
-				return actool.Errorf("key는 소문자로 시작하고 소문자·숫자·밑줄만 사용할 수 있습니다"), nil
+				return actool.Errorf("key must start with a lowercase letter and use only lowercase letters, digits and underscores"), nil
 			}
 			if args.Kind != "shell" && args.Kind != "command" && args.Kind != "script" && args.Kind != "http" {
 				return actool.Errorf("kind must be shell / command / script / http"), nil

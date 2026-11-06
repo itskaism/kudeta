@@ -1,6 +1,6 @@
-# evidence — behavior specification
+# evidence: behavior spec
 
-Status: clean-room target. Derivation: call sites in `server/finding_traffic.go`,
+Status: behavior-spec target. Derivation: call sites in `server/finding_traffic.go`,
 `server/finding_traffic_export.go`, `server/task_archives.go`,
 `server/server.go`, `agent/finding_recorder_test.go` plus the package's own
 integration tests, and the SQL in `db/finding_traffic.go` /
@@ -92,7 +92,7 @@ bodies, the expected SHA-256 (`""` means "trust the reader"). Steps:
 4. `Sync`, `Close`, resolve the destination path.
 5. If the destination already exists: re-verify its bytes against the hash and
    length; on mismatch return the verification error. On success bump the
-   file's mtime to the current time — this renews the GC grace period for a
+   file's mtime to the current time, this renews the GC grace period for a
    body restored but not yet committed to SQL. Do not rewrite the file.
 6. Otherwise create the shard directory, rename the staged file into place,
    and `fsync` the shard directory before reporting success.
@@ -229,17 +229,17 @@ background goroutine.
 
 ## Error shapes
 
-- `invalid evidence hash` — malformed hash (length, case, hex).
-- `incomplete body: expected %d bytes, read %d bytes` — short/long source.
-- `original traffic body hash mismatch` — source bytes disagree with the
+- `invalid evidence hash`: malformed hash (length, case, hex).
+- `incomplete body: expected %d bytes, read %d bytes`: short/long source.
+- `original traffic body hash mismatch`: source bytes disagree with the
   traffic store's recorded hash.
-- `evidence body verification failed: <hash>` — stored/destination file
+- `evidence body verification failed: <hash>`: stored/destination file
   corrupt relative to its name.
 - `side must be request or response`.
 - `archived evidence snapshot metadata hash mismatch`.
-- `db.ErrEvidenceNotFound` — binding id absent from the finding.
+- `db.ErrEvidenceNotFound`: binding id absent from the finding.
 - `db.ErrEvidenceConflict`, `db.ErrFindingNotFound`, `db.ErrTaskArchiveState`
-  — propagated unchanged from `db` locks/rows.
+ , propagated unchanged from `db` locks/rows.
 - Filesystem errors are propagated unwrapped (a `*PathError`, etc.).
 
 ## Invariants

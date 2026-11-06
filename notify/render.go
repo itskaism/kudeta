@@ -148,7 +148,7 @@ func assetLine(assets []string, limit int) string {
 	if limit <= 0 || len(assets) <= limit {
 		return strings.Join(assets, ", ")
 	}
-	return strings.Join(assets[:limit], ", ") + " 등 " + itoa(len(assets)) + "개"
+	return strings.Join(assets[:limit], ", ") + " (" + itoa(len(assets)) + " total)"
 }
 
 // itoa formats an integer without pulling strconv into render paths.

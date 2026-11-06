@@ -209,8 +209,8 @@ elif not extra:
     ok("every MISP attribute corresponds to a CSV row")
 
 
-print("== 4/5  the non-ASCII guard marker is preserved verbatim ==")
-MARKER = "【KUDETA 平台管控·非目标防御】"
+print("== 4/5  the guard marker is preserved verbatim ==")
+MARKER = "[KUDETA platform control, not target defense]"
 csv_has = any(r["value"] == MARKER for r in csv_rows)
 misp_has = MARKER in actual_values
 if csv_has and misp_has:

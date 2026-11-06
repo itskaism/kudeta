@@ -90,17 +90,17 @@ type webhookItem struct {
 func (webhookChannel) Validate(cfg map[string]any) error {
 	raw := cfgString(cfg, "url")
 	if raw == "" {
-		return errors.New("대상 URL이 없습니다")
+		return errors.New("target URL is missing")
 	}
 	if err := validateHTTPURL(raw); err != nil {
-		return fmt.Errorf("대상 URL이 올바르지 않습니다: %w", err)
+		return fmt.Errorf("target URL is invalid: %w", err)
 	}
 	if m := strings.ToUpper(cfgString(cfg, "method")); m != "" && m != http.MethodGet && m != http.MethodPost && m != http.MethodPut && m != http.MethodPatch {
-		return fmt.Errorf("지원하지 않는 메서드입니다: %s (GET/POST/PUT/PATCH 중에서 선택하세요)", m)
+		return fmt.Errorf("unsupported method: %s (choose GET/POST/PUT/PATCH)", m)
 	}
 	if tpl := cfgString(cfg, "body_template"); tpl != "" {
 		if _, err := parseWebhookTemplate(tpl); err != nil {
-			return fmt.Errorf("요청 본문 템플릿 문법이 올바르지 않습니다: %w", err)
+			return fmt.Errorf("request body template syntax is invalid: %w", err)
 		}
 	}
 	return nil
@@ -128,7 +128,7 @@ func (c webhookChannel) Send(ctx context.Context, cfg map[string]any, m Message)
 		// verbatim instead of double-escaping the user's structure into a
 		// JSON string.
 		if !json.Valid([]byte(body)) {
-			return 0, Permanent(errors.New("요청 본문 템플릿의 렌더링 결과가 올바른 JSON이 아닙니다"))
+			return 0, Permanent(errors.New("the rendered request body template is not valid JSON"))
 		}
 		payload = json.RawMessage(body)
 	}
@@ -158,11 +158,11 @@ func renderWebhookBody(tpl string, m Message) (string, error) {
 	}
 	t, err := parseWebhookTemplate(tpl)
 	if err != nil {
-		return "", fmt.Errorf("요청 본문 템플릿 문법이 올바르지 않습니다: %w", err)
+		return "", fmt.Errorf("request body template syntax is invalid: %w", err)
 	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, newWebhookTemplateData(m)); err != nil {
-		return "", fmt.Errorf("요청 본문 템플릿을 렌더링하지 못했습니다: %w", err)
+		return "", fmt.Errorf("could not render the request body template: %w", err)
 	}
 	return buf.String(), nil
 }

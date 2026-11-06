@@ -46,7 +46,7 @@ export function OpsecCard({
       onPool(draft);
       toast.success("Proxy pool saved");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Save failed");
+      toast.error(error instanceof Error ? error.message : "Couldn't save");
     } finally {
       setSaving(false);
     }
@@ -61,8 +61,8 @@ export function OpsecCard({
           <span className="text-muted-foreground text-xs font-normal">{enabled ? "on" : "off"}</span>
         </CardTitle>
         <CardDescription>
-          Rotating browser identity, jittered cadence, shuffled wordlists and the noise doctrine in every prompt. Off
-          makes every call a plain curl again.
+          Rotating browser identity, jittered cadence, shuffled wordlists, and the noise doctrine in every prompt. Off
+          returns every call to a plain curl.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
@@ -80,7 +80,7 @@ export function OpsecCard({
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="opsec-pool" className="text-xs">
-            Proxy pool (one per line, socks5:// preferred; sticky per host)
+            Proxy pool (one per line, socks5:// preferred, sticky per host)
           </Label>
           <textarea
             id="opsec-pool"

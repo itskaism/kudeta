@@ -39,7 +39,7 @@ func TestCompareVersions(t *testing.T) {
 }
 
 func TestOrUnknown(t *testing.T) {
-	if got := orUnknown(" "); got != "알 수 없는 버전" {
+	if got := orUnknown(" "); got != "unknown version" {
 		t.Errorf("empty = %q", got)
 	}
 	if got := orUnknown("1.2.3"); got != "1.2.3" {

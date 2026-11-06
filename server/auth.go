@@ -56,34 +56,34 @@ const (
 )
 
 // User-facing auth messages. The screens toast them verbatim, so they are
-// Korean and pinned as constants: the catalog test parses this block and
-// requires an entry per value. token stays untranslated as a technical term.
+// pinned as constants instead of scattered literals. token stays as-is as a
+// technical term.
 const (
-	authErrUnauthorized         = "인증이 필요합니다"
-	authErrTokenInvalid         = "token 이 유효하지 않거나 만료되었습니다"
-	authErrPasswordAlreadySet   = "비밀번호가 이미 설정되어 있습니다"
-	authErrPasswordEmpty        = "비밀번호를 입력해 주세요"
-	authErrPasswordTooShort     = "비밀번호는 최소 8자 이상이어야 합니다"
-	authErrPasswordTooLong      = "비밀번호는 72바이트를 넘을 수 없습니다"
-	authErrNewPasswordEmpty     = "새 비밀번호를 입력해 주세요"
-	authErrPasswordHash         = "비밀번호 암호화에 실패했습니다"
-	authErrSaveFailedPrefix     = "저장에 실패했습니다: "
-	authErrTokenGen             = "token 생성에 실패했습니다"
-	authErrBadRequest           = "요청 형식이 올바르지 않습니다"
-	authErrPasswordNotInit      = "비밀번호가 초기화되지 않았습니다. 먼저 비밀번호를 설정해 주세요"
-	authErrCurrentPasswordWrong = "현재 비밀번호가 올바르지 않습니다"
-	authErrBadCredential        = "사용자 이름 또는 비밀번호가 올바르지 않습니다"
-	authErrSetupTokenInvalid    = "설정 토큰이 올바르지 않습니다. 서버 콘솔 로그의 [auth] 줄에 출력된 설정 토큰을 입력해 주세요"
-	authErrTooManyAttempts      = "실패한 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요"
-	authErrTOTPRequired         = "2단계 인증 코드를 입력해 주세요"
+	authErrUnauthorized         = "Authentication is required"
+	authErrTokenInvalid         = "The token is invalid or has expired"
+	authErrPasswordAlreadySet   = "A password has already been set"
+	authErrPasswordEmpty        = "Enter a password"
+	authErrPasswordTooShort     = "The password must be at least 8 characters"
+	authErrPasswordTooLong      = "The password must not exceed 72 bytes"
+	authErrNewPasswordEmpty     = "Enter a new password"
+	authErrPasswordHash         = "Failed to encrypt the password"
+	authErrSaveFailedPrefix     = "Failed to save: "
+	authErrTokenGen             = "Failed to generate a token"
+	authErrBadRequest           = "The request format is invalid"
+	authErrPasswordNotInit      = "The password has not been initialised. Set a password first"
+	authErrCurrentPasswordWrong = "The current password is incorrect"
+	authErrBadCredential        = "Incorrect username or password"
+	authErrSetupTokenInvalid    = "The setup token is incorrect. Enter the setup token printed on the [auth] line of the server console log"
+	authErrTooManyAttempts      = "Too many failed attempts. Try again later"
+	authErrTOTPRequired         = "Enter your two-factor authentication code"
 	// A failed read must not be answered as "not initialized": the screens
 	// would route a user into /setup, whose submit path can overwrite the
 	// existing admin password.
-	authErrDataSourceUnavailable = "데이터 소스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요"
-	authErrForbidden             = "이 작업에는 관리자 권한이 필요합니다"
-	authErrTaskForbidden         = "다른 사용자의 작업입니다"
-	authErrLegacyTaskAdminOnly   = "소유자가 없는 기존 작업은 관리자만 사용할 수 있습니다"
-	authErrTaskScopeRequired     = "먼저 사용할 작업을 선택해 주세요"
+	authErrDataSourceUnavailable = "The data source is temporarily unavailable. Try again shortly"
+	authErrForbidden             = "This action requires administrator rights"
+	authErrTaskForbidden         = "This task belongs to another user"
+	authErrLegacyTaskAdminOnly   = "Legacy tasks without an owner are administrator-only"
+	authErrTaskScopeRequired     = "Select a task to work with first"
 )
 
 // validatePassword returns "" when the password passes, else the message.
@@ -125,7 +125,7 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 			if old, rerr := os.ReadFile(legacy); rerr == nil {
 				if werr := os.WriteFile(path, old, 0o600); werr == nil {
 					_ = os.Remove(legacy)
-					log.Printf(logT("[auth] JWT 키를 %s 에서 %s 로 이전(탐색 가능한 워크스페이스 밖으로 이동)"), legacy, path)
+					log.Printf("[auth] moved JWT key from %s to %s (out of the discoverable workspace)", legacy, path)
 				}
 			}
 		}
@@ -142,7 +142,7 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	if err := os.WriteFile(path, []byte(key), 0o600); err != nil {
 		return nil, fmt.Errorf("write jwt key: %w", err)
 	}
-	log.Printf(logT("[auth] 새 JWT 키를 %s 에 기록"), path)
+	log.Printf("[auth] wrote new JWT key to %s", path)
 	return []byte(key), nil
 }
 
@@ -300,26 +300,26 @@ func (s *Server) bootstrapAuth() {
 	}
 	hash, err := s.reloadPassHash()
 	if err != nil {
-		log.Printf(logT("[auth] 비밀번호 상태를 읽지 못해 첫 실행 초기화를 건너뜁니다: %v"), err)
+		log.Printf("[auth] could not read the password state; skipping first-run initialisation: %v", err)
 		return
 	}
 	if hash != "" {
 		if _, err := s.m.pg.EnsureLegacyOperator(hash); err != nil {
-			log.Printf(logT("[auth] KUDETA 운영자 계정을 준비하지 못했습니다: %v"), err)
+			log.Printf("[auth] failed to prepare the KUDETA operator account: %v", err)
 		}
 		return
 	}
 	if pw := os.Getenv(adminPasswordEnv); pw != "" {
 		if utf8.RuneCountInString(pw) < minPasswordLen {
-			log.Printf(logT("[auth] %s 가 %d자 미만이라 무시합니다. 설정 토큰 방식으로 초기화하세요"), adminPasswordEnv, minPasswordLen)
+			log.Printf("[auth] ignoring %s because it is shorter than %d characters; initialise with the setup token instead", adminPasswordEnv, minPasswordLen)
 		} else if len(pw) > maxPasswordBytes {
-			log.Printf(logT("[auth] %s 가 %d바이트를 넘어 무시합니다. 설정 토큰 방식으로 초기화하세요"), adminPasswordEnv, maxPasswordBytes)
+			log.Printf("[auth] ignoring %s because it exceeds %d bytes; initialise with the setup token instead", adminPasswordEnv, maxPasswordBytes)
 		} else if hashed, herr := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost); herr != nil {
-			log.Printf(logT("[auth] %s 해시 생성 실패: %v"), adminPasswordEnv, herr)
+			log.Printf("[auth] failed to hash %s: %v", adminPasswordEnv, herr)
 		} else if inserted, ierr := s.m.pg.InsertSettingIfAbsent(authPassKey, string(hashed)); ierr != nil {
 			// Insert-if-absent, not upsert: a second instance with another env
 			// value must not overwrite the password the first one stored.
-			log.Printf(logT("[auth] %s 저장 실패: %v"), adminPasswordEnv, ierr)
+			log.Printf("[auth] failed to store %s: %v", adminPasswordEnv, ierr)
 		} else if !inserted {
 			hash, _ := s.reloadPassHash()
 			_, _ = s.m.pg.EnsureLegacyOperator(hash)
@@ -327,7 +327,7 @@ func (s *Server) bootstrapAuth() {
 		} else {
 			s.setPassHash(string(hashed))
 			_, _ = s.m.pg.EnsureLegacyOperator(string(hashed))
-			log.Printf(logT("[auth] 환경 변수 %s 로 관리자 비밀번호를 초기화했습니다(사용자 이름 KUDETA)"), adminPasswordEnv)
+			log.Printf("[auth] initialised the admin password from environment variable %s (username KUDETA)", adminPasswordEnv)
 			return
 		}
 	}
@@ -344,17 +344,17 @@ func (s *Server) currentSetupToken() string {
 	}
 	if pinned := strings.TrimSpace(os.Getenv(setupTokenEnv)); pinned != "" {
 		s.setupToken = pinned
-		log.Printf(logT("[auth] 관리자 비밀번호가 아직 설정되지 않았습니다. 설정 토큰은 환경 변수 %s 값입니다(로그에 출력하지 않음)"), setupTokenEnv)
+		log.Printf("[auth] the admin password has not been set yet. The setup token is the value of environment variable %s (not printed to the log)", setupTokenEnv)
 		return pinned
 	}
 	tok, err := randomToken(setupTokenLen)
 	if err != nil {
-		log.Printf(logT("[auth] 설정 토큰 생성 실패: %v"), err)
+		log.Printf("[auth] failed to generate the setup token: %v", err)
 		return ""
 	}
 	s.setupToken = tok
-	log.Printf(logT("[auth] 관리자 비밀번호가 아직 설정되지 않았습니다. 설정 토큰: %s"), tok)
-	log.Print(logT("[auth] 첫 화면(/setup)의 \"설정 토큰\" 칸에 위 값을 입력하거나 POST /api/auth/init 본문의 setup_token 으로 보내십시오. 이 토큰은 네트워크로 전달되지 않으며 이 콘솔 로그에서만 확인할 수 있습니다"))
+	log.Printf("[auth] the admin password has not been set yet. Setup token: %s", tok)
+	log.Print("[auth] enter the value above in the \"Setup token\" field on the first screen (/setup), or send it as setup_token in the POST /api/auth/init body. This token is never sent over the network and is only visible in this console log")
 	return tok
 }
 
@@ -495,7 +495,7 @@ func (s *Server) WarnIfExposed(addr string) {
 	if hash, err := s.cachedPassHash(); err != nil || hash != "" {
 		return
 	}
-	log.Printf(logT("[auth] 경고: 관리자 비밀번호가 아직 설정되지 않았는데 서버가 %q 에 바인딩되어 다른 호스트에서도 접속할 수 있습니다. 설정 토큰 없이는 초기화할 수 없지만, 초기 설정을 마칠 때까지 이 포트를 외부 네트워크에 노출하지 마십시오(기본값 127.0.0.1:8787)"), addr)
+	log.Printf("[auth] warning: the admin password has not been set yet and the server is bound to %q, so other hosts can connect. Initialisation still requires the setup token, but do not expose this port to external networks until initial setup is complete (default 127.0.0.1:8787)", addr)
 }
 
 // extractToken reads a bearer header, the kudeta_token cookie, or ?token=
@@ -607,7 +607,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.checkSetupToken(req.SetupToken) {
 		s.limiter().fail(key)
-		log.Printf(logT("[auth] 초기 설정 거부: 설정 토큰 불일치 (client=%s)"), clientLogID(r))
+		log.Printf("[auth] initial setup rejected: setup token mismatch (client=%s)", clientLogID(r))
 		writeErr(w, http.StatusForbidden, authErrSetupTokenInvalid)
 		return
 	}
@@ -626,7 +626,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	}
 	inserted, err := pg.InsertSettingIfAbsent(authPassKey, string(hash))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, trMsg(authErrSaveFailedPrefix)+err.Error())
+		writeErr(w, http.StatusInternalServerError, authErrSaveFailedPrefix+err.Error())
 		return
 	}
 	if !inserted {
@@ -642,7 +642,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, authErrTokenGen)
 		return
 	}
-	log.Printf(logT("[auth] 관리자 비밀번호를 초기화했습니다 (client=%s)"), clientLogID(r))
+	log.Printf("[auth] admin password initialised (client=%s)", clientLogID(r))
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok})
 }
 
@@ -688,7 +688,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
 		s.limiter().fail(key)
-		log.Printf(logT("[auth] 비밀번호 변경 거부: 현재 비밀번호 불일치 (client=%s)"), clientLogID(r))
+		log.Printf("[auth] password change rejected: current password mismatch (client=%s)", clientLogID(r))
 		writeErr(w, http.StatusUnauthorized, authErrCurrentPasswordWrong)
 		return
 	}
@@ -698,12 +698,12 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.SetOperatorPassword(op.ID, string(newHash)); err != nil {
-		writeErr(w, http.StatusInternalServerError, trMsg(authErrSaveFailedPrefix)+err.Error())
+		writeErr(w, http.StatusInternalServerError, authErrSaveFailedPrefix+err.Error())
 		return
 	}
 	if op.Username == db.LegacyOperatorUsername {
 		if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
-			writeErr(w, http.StatusInternalServerError, trMsg(authErrSaveFailedPrefix)+err.Error())
+			writeErr(w, http.StatusInternalServerError, authErrSaveFailedPrefix+err.Error())
 			return
 		}
 		s.setPassHash(string(newHash))
@@ -714,7 +714,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, authErrTokenGen)
 		return
 	}
-	log.Printf(logT("[auth] 관리자 비밀번호를 변경했습니다. 기존 세션은 모두 무효화됩니다 (client=%s)"), clientLogID(r))
+	log.Printf("[auth] admin password changed; all existing sessions are invalidated (client=%s)", clientLogID(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token": tok})
 }
 
@@ -760,7 +760,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, db.ErrOperatorNotFound) || op == nil {
 			_ = bcrypt.CompareHashAndPassword([]byte(dummyPasswordHash), []byte(req.Password))
 			s.limiter().fail(key)
-			log.Printf(logT("[auth] 로그인 실패: 알 수 없는 사용자 이름 %q (client=%s)"), username, clientLogID(r))
+			log.Printf("[auth] login failed: unknown username %q (client=%s)", username, clientLogID(r))
 			writeErr(w, http.StatusUnauthorized, authErrBadCredential)
 			return
 		}
@@ -769,13 +769,13 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
 		s.limiter().fail(key)
-		log.Printf(logT("[auth] 로그인 실패 (client=%s)"), clientLogID(r))
+		log.Printf("[auth] login failed (client=%s)", clientLogID(r))
 		writeErr(w, http.StatusUnauthorized, authErrBadCredential)
 		return
 	}
 	if op.Disabled {
 		s.limiter().fail(key)
-		log.Printf(logT("[auth] 로그인 거부: 비활성화된 계정 %q (client=%s)"), op.Username, clientLogID(r))
+		log.Printf("[auth] login rejected: disabled account %q (client=%s)", op.Username, clientLogID(r))
 		writeErr(w, http.StatusUnauthorized, errAccountDisabled)
 		return
 	}

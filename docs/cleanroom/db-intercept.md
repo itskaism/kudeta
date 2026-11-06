@@ -1,4 +1,4 @@
-# db/intercept, task assets, task scope — clean-room behavior spec
+# db/intercept, task assets, task scope: behavior spec
 
 Status: written 2026-11-01 from inherited behavior, its tests and call sites in
 `server/`, `agent/` and `intercept/`. Implemented from this document. Exported

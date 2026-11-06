@@ -44,7 +44,7 @@ export function AccountSwitcher({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Avatar className="size-8 rounded-lg">
+          <Avatar className="size-8 rounded-lg" aria-label="Account menu">
             <AvatarImage src={activeUser.avatar || undefined} alt={activeUser.name} />
             <AvatarFallback>{getInitials(activeUser.name)}</AvatarFallback>
           </Avatar>

@@ -50,10 +50,18 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton asChild>
-              <Link prefetch={false} href="/function/tasks">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src="/logo.png" alt="KUDETA" width={40} height={40} className="shrink-0" />
-                <span className="font-semibold text-base">{APP_CONFIG.name}</span>
+              <Link
+                prefetch={false}
+                href="/function/tasks"
+                aria-label={APP_CONFIG.name}
+                className="flex items-center gap-2"
+              >
+                <span aria-hidden className="hidden font-heading font-semibold text-lg group-data-[collapsible=icon]:inline">
+                  K
+                </span>
+                <span className="font-heading font-semibold text-lg tracking-tight group-data-[collapsible=icon]:hidden">
+                  {APP_CONFIG.name}
+                </span>
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>

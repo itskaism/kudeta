@@ -31,7 +31,6 @@ type rbacRig struct {
 
 func newRBACRig(t *testing.T) *rbacRig {
 	t.Helper()
-	pinKorean(t)
 	if _, _, err := db.DSN(); err != nil {
 		t.Skipf("no database config (%v) — skipping", err)
 	}
@@ -276,7 +275,7 @@ func TestDisabledOperator(t *testing.T) {
 	if code, body := rig.do("POST", "/api/auth/login", "", map[string]any{
 		"username": "rbac-disabled", "password": "rbac-rbac-disabled-pass",
 	}); code != http.StatusUnauthorized ||
-		(body["error"] != errAccountDisabled && body["error"] != trMsg(errAccountDisabled)) {
+		body["error"] != errAccountDisabled {
 		t.Fatalf("disabled login = %d %v", code, body)
 	}
 }

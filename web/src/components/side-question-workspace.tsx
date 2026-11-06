@@ -110,7 +110,7 @@ function SidePanel({
         {side.snapshot ? (
           <>
             <p>{side.snapshot.model.model}</p>
-            <p>Context updated {new Date(side.snapshot.captured_at).toLocaleString()}</p>
+            <p>Context updated {new Date(side.snapshot.captured_at).toLocaleString("en-US")}</p>
           </>
         ) : (
           "Ask anytime after the main agent's first run"
@@ -147,8 +147,8 @@ function SidePanel({
               <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
                 <Badge variant="secondary">{statusLabels[item.status]}</Badge>
                 <span className="truncate">{item.model.model}</span>
-                <time dateTime={item.snapshot_at} title={new Date(item.snapshot_at).toLocaleString()}>
-                  Context {new Date(item.snapshot_at).toLocaleTimeString()}
+                <time dateTime={item.snapshot_at} title={new Date(item.snapshot_at).toLocaleString("en-US")}>
+                  Context {new Date(item.snapshot_at).toLocaleTimeString("en-US")}
                 </time>
               </div>
               {item.context?.estimated_input_tokens != null && (

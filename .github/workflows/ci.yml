@@ -63,10 +63,7 @@ jobs:
       - name: govulncheck
         run: '"$(go env GOPATH)/bin/govulncheck" -scan=symbol ./...'
 
-  # Secret scan over the full history. .gitleaks-baseline.json holds the findings that
-  # predate the gate (test fixtures and research evidence); anything new fails the job.
-  # Refresh the baseline deliberately with:
-  #   gitleaks detect --source . --report-format json --report-path .gitleaks-baseline.json
+  # Secret scan over the full history. Every finding fails the job.
   gitleaks:
     runs-on: ubuntu-latest
     steps:
@@ -83,7 +80,7 @@ jobs:
           ( cd /tmp && grep " gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz$" gitleaks.sums | sha256sum -c - )
           tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
       - name: gitleaks
-        run: /tmp/gitleaks detect --source . --redact --no-banner --exit-code 1 --baseline-path .gitleaks-baseline.json
+        run: /tmp/gitleaks detect --source . --redact --no-banner --exit-code 1
 
   # Guard the supply-chain pinning itself: every Dockerfile FROM must carry a digest,
   # and every workflow image reference too. Cheap and runs in seconds.

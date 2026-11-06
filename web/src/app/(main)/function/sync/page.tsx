@@ -329,7 +329,7 @@ function SyncWorkbench() {
             <Checkbox checked={selected.has(project.id)} onCheckedChange={() => toggle(project.id)} />
           </TableCell>
           <TableCell className="font-medium">{project.name}</TableCell>
-          <TableCell>{project.tag ? <Badge variant="secondary">{project.tag}</Badge> : "—"}</TableCell>
+          <TableCell>{project.tag ? <Badge variant="secondary">{project.tag}</Badge> : "-"}</TableCell>
           <TableCell className="text-right">{project.AssetCount ?? 0}</TableCell>
         </TableRow>
       ));
@@ -342,10 +342,10 @@ function SyncWorkbench() {
         <TableCell className="font-medium">{task.name}</TableCell>
         <TableCell>
           <Badge variant={task.progress === 100 ? "secondary" : "outline"}>
-            {task.progress != null ? `${task.progress}%` : "—"}
+            {task.progress != null ? `${task.progress}%` : "-"}
           </Badge>
         </TableCell>
-        <TableCell className="text-muted-foreground text-xs">{task.endTime || task.creatTime || "—"}</TableCell>
+        <TableCell className="text-muted-foreground text-xs">{task.endTime || task.creatTime || "-"}</TableCell>
       </TableRow>
     ));
   };

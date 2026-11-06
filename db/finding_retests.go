@@ -16,10 +16,10 @@ import (
 const FindingRetestAgentKey = "retester"
 
 // Terminal retest reasons are persisted in finding_retests.error and shown in
-// the retest panel, so they stay user-facing Korean.
+// the retest panel.
 const (
-	retestNoConclusionReason   = "에이전트가 재검증 결론을 저장하지 않았습니다. 대화를 확인한 뒤 다시 재검증해 주세요"
-	retestServiceRestartReason = "서비스가 재시작되어 재검증이 중단되었습니다. 다시 시작해 주세요"
+	retestNoConclusionReason   = "The agent did not save a retest conclusion. Check the conversation, then retest again"
+	retestServiceRestartReason = "The service restarted and the retest stopped. Start it again"
 )
 
 // ErrRetestNotRunning means the retest is terminal or has not started.

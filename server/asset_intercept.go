@@ -17,10 +17,10 @@ import (
 // touch it.
 
 const (
-	errAssetInterceptPatternEmpty      = "패턴을 입력하세요"
-	errAssetInterceptInvalidExactIPFmt = "exact_ip 는 올바른 IP 주소여야 합니다: %s"
-	errAssetInterceptInvalidCIDRFmt    = "cidr 는 올바른 네트워크 대역이어야 합니다(예: 192.168.0.0/16): %s"
-	errAssetInterceptInvalidKindFmt    = "kind 값이 올바르지 않습니다: %s"
+	errAssetInterceptPatternEmpty      = "Enter a pattern"
+	errAssetInterceptInvalidExactIPFmt = "exact_ip must be a valid IP address: %s"
+	errAssetInterceptInvalidCIDRFmt    = "cidr must be a valid network range (e.g., 192.168.0.0/16): %s"
+	errAssetInterceptInvalidKindFmt    = "Invalid kind value: %s"
 )
 
 type assetInterceptRuleReq struct {
@@ -53,14 +53,14 @@ func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	switch req.Kind {
 	case "exact_ip":
 		if net.ParseIP(req.Pattern) == nil {
-			return fmt.Errorf(trMsg(errAssetInterceptInvalidExactIPFmt), req.Pattern)
+			return fmt.Errorf(errAssetInterceptInvalidExactIPFmt, req.Pattern)
 		}
 	case "cidr":
 		if _, _, err := net.ParseCIDR(req.Pattern); err != nil {
-			return fmt.Errorf(trMsg(errAssetInterceptInvalidCIDRFmt), req.Pattern)
+			return fmt.Errorf(errAssetInterceptInvalidCIDRFmt, req.Pattern)
 		}
 	default:
-		return fmt.Errorf(trMsg(errAssetInterceptInvalidKindFmt), req.Kind)
+		return fmt.Errorf(errAssetInterceptInvalidKindFmt, req.Kind)
 	}
 	return nil
 }

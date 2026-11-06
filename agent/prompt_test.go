@@ -85,74 +85,24 @@ func TestPromptWorkerTrafficTailDependsOnCapture(t *testing.T) {
 	}
 }
 
-func TestOutputLanguageNormalizesSupportedCodes(t *testing.T) {
-	previous := OutputLanguage
-	t.Cleanup(func() { OutputLanguage = previous })
-
-	OutputLanguage = nil
-	if got := resolveOutputLang(); got != defaultOutputLang {
-		t.Fatalf("nil hook must use the default %q, got %q", defaultOutputLang, got)
-	}
-	for _, code := range SupportedOutputLangs {
-		OutputLanguage = func() string { return code }
-		if got := resolveOutputLang(); got != code {
-			t.Fatalf("supported code %q resolved to %q", code, got)
+func TestOutputLanguageDirective(t *testing.T) {
+	directive := langDirective()
+	for _, want := range []string{"Output language contract", "in English", "verbatim"} {
+		if !strings.Contains(directive, want) {
+			t.Fatalf("directive lacks %q: %q", want, directive)
 		}
 	}
-}
-
-func TestOutputLanguageEmptyAndUnknownFallBack(t *testing.T) {
-	previous := OutputLanguage
-	t.Cleanup(func() { OutputLanguage = previous })
-
-	OutputLanguage = func() string { return "" }
-	if got := resolveOutputLang(); got != defaultOutputLang {
-		t.Fatalf("empty hook must use the default, got %q", got)
-	}
-	OutputLanguage = func() string { return "fr" }
-	if got := resolveOutputLang(); got != defaultOutputLang {
-		t.Fatalf("unknown hook value must use the default, got %q", got)
-	}
-	if got := normalizeLang("fr"); got != defaultOutputLang {
-		t.Fatalf("normalizeLang must reject unknown codes, got %q", got)
+	if !strings.HasPrefix(directive, "\n\n") {
+		t.Fatal("directive must start with a blank-line separator")
 	}
 }
 
-func TestOutputLanguageNames(t *testing.T) {
-	for _, code := range SupportedOutputLangs {
-		if langPhrase[code] == "" || langBare[code] == "" {
-			t.Fatalf("language %q lacks display names", code)
-		}
-	}
-	if len(langPhrase) != len(SupportedOutputLangs) || len(langBare) != len(SupportedOutputLangs) {
-		t.Fatal("display-name maps must match the supported set")
-	}
-}
-
-func TestOutputLanguageDirectiveTail(t *testing.T) {
-	previous := OutputLanguage
-	t.Cleanup(func() { OutputLanguage = previous })
-
-	OutputLanguage = func() string { return "ja" }
+func TestOutputLanguageDirectiveIsFinalTail(t *testing.T) {
 	got := plannerSystem("g", "/data", "/data")
-	if !strings.Contains(got, langPhrase["ja"]) || !strings.Contains(got, "输出语言规约") {
-		t.Fatalf("planner must append the Japanese directive: %q", got[len(got)-200:])
+	if !strings.Contains(got, "Output language contract") {
+		t.Fatalf("planner must append the directive: %q", got[len(got)-200:])
 	}
-	if strings.LastIndex(got, "输出语言规约") < strings.LastIndex(got, "Intermediate artifact output rules") {
+	if strings.LastIndex(got, "Output language contract") < strings.LastIndex(got, "Intermediate artifact output rules") {
 		t.Fatal("the directive must be the final code-owned tail")
-	}
-
-	OutputLanguage = func() string { return "zh" }
-	zh := langDirective("zh")
-	if !strings.Contains(zh, langPhrase["zh"]) {
-		t.Fatalf("zh directive must name Chinese: %q", zh)
-	}
-	if strings.Contains(zh, "绝不能把中文输出给用户") {
-		t.Fatal("zh display must not forbid Chinese output")
-	}
-
-	OutputLanguage = func() string { return "unsupported" }
-	if !strings.Contains(langDirective(resolveOutputLang()), langPhrase[defaultOutputLang]) {
-		t.Fatal("unknown language must fall back to the default directive")
 	}
 }

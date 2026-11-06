@@ -8,7 +8,7 @@
 #
 # To build the image manually, prepare the binary yourself first:
 #   cd web && npm run build:static && cd ..
-#   cp -r web/out server/webui/dist
+#   rsync -a --delete web/out/ server/webui/dist/
 #   CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/kudeta ./cmd/kudeta
 #   docker build -t kudeta:local .
 # sliver-client only: the server runs outside the box.

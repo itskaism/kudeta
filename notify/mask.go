@@ -79,9 +79,9 @@ type ErrDestinationChangedWithoutCredentials struct {
 }
 
 func (e *ErrDestinationChangedWithoutCredentials) Error() string {
-	return "대상 주소(" + strings.Join(e.Changed, ", ") + ")가 변경되었습니다. 자격 증명 필드(" +
-		strings.Join(e.Missing, ", ") + ")를 함께 다시 입력하세요: 새 값을 넣거나, 비워 두어 더는 자격 증명이 필요 없음을 표시하세요. " +
-		"기존 자격 증명은 이전 주소에만 유효하므로, 그대로 사용하면 새 주소에 넘겨주는 셈입니다."
+	return "The destination address (" + strings.Join(e.Changed, ", ") + ") changed. Re-enter the credential fields (" +
+		strings.Join(e.Missing, ", ") + ") along with it: provide new values, or leave them empty to mark that credentials are no longer needed. " +
+		"Existing credentials are only valid for the previous address, so reusing them hands them to the new address."
 }
 
 // PrepareConfigUpdate merges channel config and handles the security-sensitive
@@ -117,7 +117,7 @@ func (e *ErrDestinationChangedWithoutCredentials) Error() string {
 func PrepareConfigUpdate(kind string, stored, incoming map[string]any) (map[string]any, error) {
 	channel, ok := Get(kind)
 	if !ok {
-		return nil, fmt.Errorf("등록되지 않은 채널 유형입니다: %q", kind)
+		return nil, fmt.Errorf("unregistered channel kind: %q", kind)
 	}
 	secrets := channel.SecretKeys()
 	destinations := channel.DestinationKeys()
@@ -199,7 +199,7 @@ func rejectMaskedInContainers(incoming map[string]any, secretKeys []string) erro
 			continue
 		}
 		if strings.Contains(string(encoded), MaskedPrefix) {
-			return fmt.Errorf("%s 필드의 내용에 마스킹 표시(%q)가 들어 있습니다. 이 필드는 전체를 비워 두어 기존 값을 유지하거나 전체를 새 값으로 제출해야 하며, 구조체 내부에 마스킹 표시를 끼워 넣을 수 없습니다",
+			return fmt.Errorf("the %s field contains the masking marker (%q). Leave the whole field empty to keep the existing value or submit the whole field as a new value; the marker cannot be embedded inside the struct",
 				key, MaskedPrefix)
 		}
 	}

@@ -22,7 +22,6 @@ func dsnFixture(t *testing.T, body string) string {
 
 func TestPostgresDSNPrecedence(t *testing.T) {
 	path := dsnFixture(t, `{"database":{"host":"10.1.2.3","port":6000,"user":"u","password":"p","dbname":"d","sslmode":"require"}}`)
-	t.Setenv("KUDETA_LANG", "en")
 	t.Setenv("KUDETA_PG_DSN", "")
 
 	dsn, source, err := PostgresDSN()
@@ -94,82 +93,6 @@ func TestRedact(t *testing.T) {
 	for in, want := range cases {
 		if got := Redact(in); got != want {
 			t.Errorf("Redact(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
-func TestDSNErrorLocalized(t *testing.T) {
-	dsnFixture(t, `{}`)
-	t.Setenv("KUDETA_PG_DSN", "")
-
-	t.Setenv("KUDETA_LANG", "")
-	msg := dsnError(t)
-	if hasHangul(msg) {
-		t.Errorf("English default contains Hangul: %q", msg)
-	}
-	requireIdentifiers(t, msg)
-
-	t.Setenv("KUDETA_LANG", "ko")
-	ko := dsnError(t)
-	if !hasHangul(ko) || hasHan(ko) {
-		t.Errorf("Korean error not Korean-only: %q", ko)
-	}
-	requireIdentifiers(t, ko)
-
-	for _, lang := range []string{"zh", "es", "ja"} {
-		t.Setenv("KUDETA_LANG", lang)
-		got := dsnError(t)
-		if got == "" || got == ko {
-			t.Errorf("%s error missing or untranslated: %q", lang, got)
-		}
-		if !hasHanOrLatin(got) {
-			t.Errorf("%s error has no letters: %q", lang, got)
-		}
-	}
-}
-
-func TestDSNSourceLocalized(t *testing.T) {
-	path := dsnFixture(t, `{"database":{"dsn":"postgres://d"}}`)
-	t.Setenv("KUDETA_LANG", "ko")
-	t.Setenv("KUDETA_PG_DSN", "")
-
-	if _, source, err := PostgresDSN(); err != nil {
-		t.Fatal(err)
-	} else if !hasHangul(source) || !strings.Contains(source, path) {
-		t.Errorf("dsn source = %q, want Korean with path", source)
-	}
-
-	if err := os.WriteFile(path, []byte(`{"database":{"user":"u"}}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, source, err := PostgresDSN(); err != nil {
-		t.Fatal(err)
-	} else if !hasHangul(source) {
-		t.Errorf("field source = %q, want Korean", source)
-	}
-
-	t.Setenv("KUDETA_PG_DSN", "postgres://e")
-	if _, source, err := PostgresDSN(); err != nil {
-		t.Fatal(err)
-	} else if !hasHangul(source) {
-		t.Errorf("env source = %q, want Korean", source)
-	}
-}
-
-func dsnError(t *testing.T) string {
-	t.Helper()
-	_, _, err := PostgresDSN()
-	if err == nil {
-		t.Fatal("want an error")
-	}
-	return err.Error()
-}
-
-func requireIdentifiers(t *testing.T, msg string) {
-	t.Helper()
-	for _, id := range []string{"KUDETA_PG_DSN", "database", "dsn", "host/user/dbname"} {
-		if !strings.Contains(msg, id) {
-			t.Errorf("error must keep %q verbatim: %q", id, msg)
 		}
 	}
 }

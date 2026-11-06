@@ -13,7 +13,7 @@ import (
 // action=block intercepts, action=allow whitelists. Enforcement is done by
 // db.EvaluateAssetGate; this file only persists them.
 
-const errTaskInterceptInvalidAction = "action 은 block 또는 allow 여야 합니다"
+const errTaskInterceptInvalidAction = "action must be block or allow"
 
 type taskInterceptRuleReq struct {
 	Enabled bool   `json:"enabled"`

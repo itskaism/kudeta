@@ -74,7 +74,7 @@ function ArchiveStateBadge({ state }: { state: TaskArchiveState }) {
 }
 
 function formatArchiveBytes(bytes: number): string {
-  if (bytes <= 0) return "—";
+  if (bytes <= 0) return "-";
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -82,7 +82,7 @@ function formatArchiveBytes(bytes: number): string {
 }
 
 function archiveCompressionLabel(archive: TaskArchive): string {
-  if (archive.original_size <= 0 || archive.compressed_size <= 0) return "—";
+  if (archive.original_size <= 0 || archive.compressed_size <= 0) return "-";
   const saved = Math.max(0, 100 - (archive.compressed_size / archive.original_size) * 100);
   return `${formatArchiveBytes(archive.compressed_size)} · saves ${saved.toFixed(0)}%`;
 }
@@ -92,9 +92,9 @@ function archiveDataTotal(archive: TaskArchive): number {
 }
 
 function archiveDate(value?: string): string {
-  if (!value) return "—";
+  if (!value) return "-";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? "-" : date.toLocaleString("en-US");
 }
 
 function ArchiveDeleteDialog({
@@ -118,7 +118,7 @@ function ArchiveDeleteDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>Permanently delete {archives.length} task archives?</AlertDialogTitle>
           <AlertDialogDescription className="[overflow-wrap:anywhere]">
-            About {formatArchiveBytes(bytes)} of archive packages and {rows.toLocaleString()} related data snapshots
+            About {formatArchiveBytes(bytes)} of archive packages and {rows.toLocaleString("en-US")} related data snapshots
             will be permanently deleted. This action cannot be undone.
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -430,7 +430,7 @@ export function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                     >
                       {archiveCompressionLabel(archive)}
                     </TableCell>
-                    <TableCell className="text-xs tabular-nums">{archiveDataTotal(archive).toLocaleString()}</TableCell>
+                    <TableCell className="text-xs tabular-nums">{archiveDataTotal(archive).toLocaleString("en-US")}</TableCell>
                     <TableCell>
                       <div className="flex min-w-0 flex-col gap-1.5">
                         <ArchiveStateBadge state={archive.state} />

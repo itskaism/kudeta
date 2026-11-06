@@ -32,10 +32,10 @@ import (
 	"github.com/itskaism/kudeta/db"
 )
 
-// validSkillName applies the agentskills.io name rules, loosened so that names in
-// Chinese (or any other non-Latin script) are usable too: ASCII letters must stay
-// lowercase, non-ASCII letters and digits pass through untouched. A name is 1-64
-// runes and begins with a letter; it may not end on or repeat a hyphen.
+// validSkillName applies the agentskills.io name rules, loosened so that names
+// in non-Latin scripts are usable too: ASCII letters must stay lowercase,
+// non-ASCII letters and digits pass through untouched. A name is 1-64 runes and
+// begins with a letter; it may not end on or repeat a hyphen.
 //
 // The name also becomes a directory below skillDir, so anything that could be read
 // as a path component (separators, dots, spaces, control characters) stays out.
@@ -278,7 +278,7 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Key, req.Name = strings.TrimSpace(req.Key), strings.TrimSpace(req.Name)
 	if !reAgentKey.MatchString(req.Key) {
-		writeErr(w, 400, "key는 소문자로 시작하고 소문자·숫자·밑줄만 사용할 수 있습니다")
+		writeErr(w, 400, "key must start with a lowercase letter and use only lowercase letters, digits and underscores")
 		return
 	}
 	if req.Name == "" {
@@ -1390,7 +1390,7 @@ func skillNameFromFrontmatter(md []byte) string {
 		}
 		if inFM && strings.HasPrefix(t, "name:") {
 			v := strings.TrimSpace(strings.TrimPrefix(t, "name:"))
-			return strings.Trim(v, `"'`) // quoted names (e.g. Chinese) are fine
+			return strings.Trim(v, `"'`) // quoted names are fine
 		}
 	}
 	return ""
@@ -1463,7 +1463,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name (taken from the name field of SKILL.md): "+name+
-			"(max 64 chars, starts with a letter, only lowercase letters/digits/hyphens or non-ASCII letters such as Chinese, no spaces, dots, or path separators)")
+			"(max 64 chars, starts with a letter, only lowercase letters/digits/hyphens or non-ASCII letters, no spaces, dots, or path separators)")
 		return
 	}
 

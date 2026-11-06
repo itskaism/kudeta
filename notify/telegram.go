@@ -40,14 +40,14 @@ func (telegramChannel) DestinationKeys() []string { return []string{"base_url"} 
 
 func (telegramChannel) Validate(cfg map[string]any) error {
 	if cfgString(cfg, "bot_token") == "" {
-		return errors.New("Bot Token이 없습니다")
+		return errors.New("bot token is missing")
 	}
 	if cfgString(cfg, "chat_id") == "" {
-		return errors.New("Chat ID가 없습니다")
+		return errors.New("chat ID is missing")
 	}
 	if base := cfgString(cfg, "base_url"); base != "" {
 		if err := validateHTTPURL(base); err != nil {
-			return fmt.Errorf("API 주소가 올바르지 않습니다: %w", err)
+			return fmt.Errorf("API address is invalid: %w", err)
 		}
 	}
 	return nil
@@ -78,7 +78,7 @@ func (c telegramChannel) Send(ctx context.Context, cfg map[string]any, m Message
 		Description string `json:"description"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return 0, fmt.Errorf("Telegram 응답을 해석하지 못했습니다: %w (%s)", err, snippet(raw))
+		return 0, fmt.Errorf("could not parse the Telegram response: %w (%s)", err, snippet(raw))
 	}
 	if res.OK {
 		return kept, nil
@@ -87,9 +87,9 @@ func (c telegramChannel) Send(ctx context.Context, cfg map[string]any, m Message
 	// parameters, 401 wrong token, 403 blocked, 404 unknown chat) are
 	// configuration problems that retrying cannot heal.
 	if res.ErrorCode == 429 {
-		return 0, fmt.Errorf("Telegram 요청 제한에 걸렸습니다: %s", res.Description)
+		return 0, fmt.Errorf("Telegram rate limit hit: %s", res.Description)
 	}
-	return 0, Permanent(fmt.Errorf("Telegram 응답 오류 %d: %s", res.ErrorCode, res.Description))
+	return 0, Permanent(fmt.Errorf("Telegram response error %d: %s", res.ErrorCode, res.Description))
 }
 
 // telegramEndpoint assembles the sendMessage address. An empty base_url uses
@@ -107,7 +107,7 @@ func telegramEndpoint(cfg map[string]any) (string, error) {
 	if err != nil {
 		// The error must not pass through: the address contains the bot token,
 		// and at this point not even the address should be echoed.
-		return "", fmt.Errorf("API 주소를 조합하지 못했습니다 (API 주소: %s)", redactRequestTarget(base))
+		return "", fmt.Errorf("could not build the API address (API address: %s)", redactRequestTarget(base))
 	}
 	return u.String(), nil
 }
@@ -121,7 +121,7 @@ func telegramHTML(m Message) (string, int) {
 		// Telegram's cap is characters, so packing measures runes too.
 		footer := ""
 		if m.HomeURL != "" {
-			footer = fmt.Sprintf("\n\n<a href=\"%s\">플랫폼에서 전체 보기</a>", telegramEscapeAttr(m.HomeURL))
+			footer = fmt.Sprintf("\n\n<a href=\"%s\">View all on the platform</a>", telegramEscapeAttr(m.HomeURL))
 		}
 		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, runeSize, func(it Item, idx int) string {
 			return telegramBatchLine(it, idx+1)
@@ -140,20 +140,20 @@ func telegramHTML(m Message) (string, int) {
 	}
 	it := m.Items[0]
 	if it.IsStatusChange() {
-		b.WriteString(fmt.Sprintf("\n<b>상태 변경</b>: %s → %s",
+		b.WriteString(fmt.Sprintf("\n<b>Status change</b>: %s → %s",
 			telegramEscape(StatusLabel(it.FromStatus)), telegramEscape(StatusLabel(it.ToStatus))))
 	}
 	if it.VulnClass != "" && it.VulnClass != it.Title() {
-		b.WriteString("\n<b>유형</b>: " + telegramEscape(it.VulnClass))
+		b.WriteString("\n<b>Type</b>: " + telegramEscape(it.VulnClass))
 	}
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		b.WriteString("\n<b>자산</b>: " + telegramEscape(a))
+		b.WriteString("\n<b>Assets</b>: " + telegramEscape(a))
 	}
 	if s := OneLine(it.Summary, maxSummaryRunes); s != "" {
-		b.WriteString("\n<b>개요</b>: " + telegramEscape(s))
+		b.WriteString("\n<b>Summary</b>: " + telegramEscape(s))
 	}
 	if it.DetailURL != "" {
-		b.WriteString(fmt.Sprintf("\n\n<a href=\"%s\">상세 보기</a>", telegramEscapeAttr(it.DetailURL)))
+		b.WriteString(fmt.Sprintf("\n\n<a href=\"%s\">View details</a>", telegramEscapeAttr(it.DetailURL)))
 	}
 	return TruncateHTML(b.String(), telegramTextLimit), 1
 }
@@ -165,7 +165,7 @@ const telegramReservedRunes = 160
 // telegramBatchLine renders one digest line (unescaped; the caller escapes).
 func telegramBatchLine(it Item, idx int) string {
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		return fmt.Sprintf("%d. %s · %s — %s", idx, SeverityLabel(it.Severity), it.Title(), a)
+		return fmt.Sprintf("%d. %s · %s · %s", idx, SeverityLabel(it.Severity), it.Title(), a)
 	}
 	return fmt.Sprintf("%d. %s · %s", idx, SeverityLabel(it.Severity), it.Title())
 }
@@ -174,12 +174,12 @@ func telegramBatchLine(it Item, idx int) string {
 // items this message actually holds, not the whole batch, otherwise the header
 // promises more than the message delivers.
 func telegramBatchTitle(m Message, items []Item, total int) string {
-	title := fmt.Sprintf("취약점 요약 · 총 %d건", total)
+	title := fmt.Sprintf("Vulnerability digest · %d total", total)
 	if extra := total - len(items); extra > 0 {
-		title += fmt.Sprintf(" (앞 %d건만 표시, 나머지 %d건은 다음 메시지에서 이어집니다)", len(items), extra)
+		title += fmt.Sprintf(" (showing the first %d, the remaining %d follow in the next message)", len(items), extra)
 	}
 	if m.WindowMinutes > 0 {
-		title = fmt.Sprintf("최근 %d분간 · %s", m.WindowMinutes, title)
+		title = fmt.Sprintf("Last %d minutes · %s", m.WindowMinutes, title)
 	}
 	return title
 }

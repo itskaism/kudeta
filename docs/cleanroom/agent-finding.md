@@ -1,4 +1,4 @@
-# agent/finding — clean-room behavior spec
+# agent/finding: behavior spec
 
 Status: spec written 2026-11-01 from the package's behavior, its tests and its
 call sites in `agent/`, `server/`, `evidence/` and `sidequestion/`.
@@ -68,7 +68,7 @@ cannot keep binding after the user disables the feature.
 (planner, custom chat agents included) sees the same API contract. It never
 reintroduces a tool that resolution removed.
 
-Disabled branch — return a copy with:
+Disabled branch, return a copy with:
 
 - `bind_finding_traffic` dropped for every role;
 - `traffic_search`, `traffic_get` and `traffic_blob` dropped for the
@@ -79,7 +79,7 @@ Disabled branch — return a copy with:
   left as-is;
 - empty guidance.
 
-Enabled branch — return a copy and, per tool name, append these notes to the
+Enabled branch, return a copy and, per tool name, append these notes to the
 description:
 
 - `report_finding`: the report agent verifies and binds by default; the reporter
@@ -192,7 +192,7 @@ All three helpers return `""` rather than an error.
 `constraintBlock(ts *db.ExplorationStore)`: nil store, list error or no rows →
 `""`. Rows are trimmed; blank text skipped; `kind == "allow"` joins the allowed
 list, every other kind the forbidden list. No kept rows → `""`. Otherwise:
-header `[Operation constraints (highest priority, above every exploration/expansion heuristic below; before generating any intent or executing any action you must first self-check for violations — if it violates a constraint, do not proceed)]`,
+header `[Operation constraints (highest priority, above every exploration/expansion heuristic below; before generating any intent or executing any action you must first self-check for violations, if it violates a constraint, do not proceed)]`,
 `\nAllowed operations:\n` + newline-joined bullets when any, `\nForbidden operations:\n` + bullets when any,
 then the footer: discovering a target/port/host outside the constraints does
 not grant authorization; out-of-scope facts are recorded only, with no intents

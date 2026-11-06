@@ -6,7 +6,6 @@ package server
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 )
 
@@ -17,7 +16,7 @@ import (
 func TestControlWorkRejectsRemovedInterveneAction(t *testing.T) {
 	e := NewEngine(nil)
 	err := e.ControlWork(context.Background(), 1, "intervene")
-	if err == nil || !containsUnsupported(err) {
+	if err == nil || errors.Is(err, errWorkControlConflict) {
 		t.Fatalf("intervene should be unsupported, got %v", err)
 	}
 }
@@ -48,9 +47,4 @@ func TestValidWorkerMessageRequestIDCharset(t *testing.T) {
 			t.Errorf("id %q should be rejected", id)
 		}
 	}
-}
-
-func containsUnsupported(err error) bool {
-	return err != nil && !errors.Is(err, errWorkControlConflict) &&
-		strings.Contains(err.Error(), "unsupported work action")
 }

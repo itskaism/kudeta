@@ -10,6 +10,7 @@ server/webui/dist
 **/*.pyc
 /kudeta
 data
+run
 *.db
 transcripts
 bench/kv

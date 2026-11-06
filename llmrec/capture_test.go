@@ -79,7 +79,7 @@ func TestCaptureKeepsEveryRetryInOrder(t *testing.T) {
 	if strings.Index(raw, "rate_limit") > strings.Index(raw, "data: ok") {
 		t.Fatalf("attempt order lost: %q", raw)
 	}
-	for _, want := range []string{"attempt 1/2 — HTTP 429", "attempt 2/2 — HTTP 200"} {
+	for _, want := range []string{"attempt 1/2: HTTP 429", "attempt 2/2: HTTP 200"} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("missing %q in %q", want, raw)
 		}

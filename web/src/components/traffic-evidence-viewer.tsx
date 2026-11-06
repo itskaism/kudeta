@@ -100,7 +100,7 @@ export function TrafficEvidenceViewer({
               <TabsContent key={side} value={side}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-muted-foreground">
-                    Body {detail[side].total.toLocaleString()} bytes{detail[side].truncated ? " · preview" : ""}
+                    Body {detail[side].total.toLocaleString("en-US")} bytes{detail[side].truncated ? " · preview" : ""}
                   </span>
                   <Button
                     variant="outline"

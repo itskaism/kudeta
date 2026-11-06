@@ -20,13 +20,13 @@ import (
 // streaming and the exit signal for the supervisor.
 
 const (
-	updateMsgPreparing          = "준비 중…"
-	updateMsgFailed             = "업데이트 실패"
-	updateMsgStaged             = "새 버전이 준비되었습니다. 재시작 중…"
-	updateErrNotReleaseFmt      = "현재 버전 %q 은(는) 정식 릴리스 버전이 아니므로 원클릭 업데이트를 사용할 수 없습니다"
-	updateErrAlreadyLatestFmt   = "이미 최신 버전입니다 (%s)"
-	updateErrInProgress         = "이미 업데이트가 진행 중입니다"
-	updateErrRollbackInProgress = "업데이트가 진행 중이어서 롤백할 수 없습니다"
+	updateMsgPreparing          = "Preparing…"
+	updateMsgFailed             = "Update failed"
+	updateMsgStaged             = "The new version is staged. Restarting…"
+	updateErrNotReleaseFmt      = "The current version %q is not a release build, so one-click update is unavailable"
+	updateErrAlreadyLatestFmt   = "Already on the latest version (%s)"
+	updateErrInProgress         = "An update is already running"
+	updateErrRollbackInProgress = "An update is in progress, so rollback is unavailable"
 )
 
 var (

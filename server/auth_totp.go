@@ -93,7 +93,7 @@ func (s *Server) totpSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.operatorTOTPEnabled(op) {
-		writeErr(w, 409, "2단계 인증이 이미 켜져 있습니다")
+		writeErr(w, 409, "Two-factor authentication is already on")
 		return
 	}
 	key, err := totp.Generate(totp.GenerateOpts{Issuer: totpIssuer, AccountName: op.Username})
@@ -142,11 +142,11 @@ func (s *Server) totpEnable(w http.ResponseWriter, r *http.Request) {
 		secret, _, _ = s.m.pg.GetSetting(settingTOTPSecret)
 	}
 	if secret == "" {
-		writeErr(w, 400, "먼저 2단계 인증 설정을 시작해 주세요")
+		writeErr(w, 400, "Start two-factor setup first")
 		return
 	}
 	if !validTOTP(secret, req.Code) {
-		writeErr(w, 400, "인증 코드가 올바르지 않습니다")
+		writeErr(w, 400, "The authentication code is incorrect")
 		return
 	}
 	codes, err := newRecoveryCodes(8)

@@ -464,7 +464,7 @@ export const TaskRow = React.memo(function TaskRow({
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
           `${task.goals_met}/${task.goals_total}`
         ) : (
-          <span className="text-muted-foreground">—</span>
+          <span className="text-muted-foreground">-</span>
         )}
       </TableCell>
       <TableCell className="text-center text-xs tabular-nums">
@@ -494,7 +494,7 @@ export const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell className="text-right text-xs whitespace-nowrap tabular-nums">
         {duration <= 0 ? (
-          <span className="text-muted-foreground">—</span>
+          <span className="text-muted-foreground">-</span>
         ) : (
           <span className={task.status === "running" ? "text-foreground" : "text-muted-foreground"}>
             {fmtDuration(duration)}
@@ -518,7 +518,7 @@ export const TaskRow = React.memo(function TaskRow({
             <span className="text-foreground">{fmtTokens(task.tokens.output_tokens)}</span>
           </span>
         ) : (
-          "—"
+          "-"
         )}
       </TableCell>
       <TableCell className="bg-card group-hover:bg-muted/50 sticky right-0 z-10 text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
@@ -545,7 +545,7 @@ function fmtTokens(value: number): string {
 }
 
 function fmtDuration(seconds: number): string {
-  if (seconds <= 0) return "—";
+  if (seconds <= 0) return "-";
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
@@ -557,7 +557,7 @@ function fmtDuration(seconds: number): string {
 }
 
 function fmtDateTime(unix?: number): string {
-  if (!unix || unix <= 0) return "—";
+  if (!unix || unix <= 0) return "-";
   const date = new Date(unix * 1000);
   const pad = (value: number) => String(value).padStart(2, "0");
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;

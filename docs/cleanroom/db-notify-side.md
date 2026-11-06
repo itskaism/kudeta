@@ -1,4 +1,4 @@
-# db notify + side questions — spec (clean-room)
+# db notify + side questions: behavior spec
 
 Behavior contract for `db/notification.go`, `db/notification_delivery.go` and
 `db/side_questions.go`. The files are the persistence layer only: rendering,
@@ -74,7 +74,7 @@ HTTP transport and rate token buckets live in `server`/`notify`.
   `FOR UPDATE SKIP LOCKED` up to limit, parse each snapshot (parse failure is
   tolerated and the event just matches nothing), route through `notify.Match`,
   bulk-insert one delivery per (event, channel), mark every selected event
-  `fanned_out=true` — including events that matched no channel — and commit.
+  `fanned_out=true`, including events that matched no channel, and commit.
   Returns the number of events consumed and deliveries created.
 - Selected event kind overrides the snapshot's `Kind` field before matching.
 - `NotificationAssetNames(ctx, ids)`: empty input → nil,nil. One `IN` query
@@ -155,7 +155,7 @@ Errors: `ErrSideBusy` (a running request exists in the session) and
   order.
 - `StartSideRequest(snapshot, clientID, question)`: lock parent and session
   generation `FOR UPDATE`; an existing (session, generation, client) row is
-  idempotent — same question returns it with `created=false`, different
+  idempotent, same question returns it with `created=false`, different
   question errors; a running row → `ErrSideBusy`; otherwise insert a `running`
   request with a UUID, the snapshot model and capture time, returning it with
   `created=true`.

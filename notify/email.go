@@ -47,17 +47,17 @@ func (emailChannel) DestinationKeys() []string { return []string{"host", "port",
 
 func (emailChannel) Validate(cfg map[string]any) error {
 	if cfgString(cfg, "host") == "" {
-		return errors.New("SMTP 서버 주소가 없습니다")
+		return errors.New("SMTP server address is missing")
 	}
 	port := cfgInt(cfg, "port")
 	if port <= 0 || port > 65535 {
-		return errors.New("SMTP 포트가 올바르지 않습니다 (1-65535 범위여야 합니다)")
+		return errors.New("SMTP port is invalid (must be in the 1-65535 range)")
 	}
 	if cfgString(cfg, "from") == "" {
-		return errors.New("발신자 주소가 없습니다")
+		return errors.New("sender address is missing")
 	}
 	if len(cfgStrings(cfg, "to")) == 0 {
-		return errors.New("수신자 주소가 최소 하나 필요합니다")
+		return errors.New("at least one recipient address is required")
 	}
 	return nil
 }
@@ -91,7 +91,7 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	if !implicitTLS {
 		if ok, _ := client.Extension("STARTTLS"); ok {
 			if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-				return 0, fmt.Errorf("STARTTLS 실패: %w", err)
+				return 0, fmt.Errorf("STARTTLS failed: %w", err)
 			}
 		}
 	}
@@ -103,28 +103,28 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 			// to be translated, otherwise the operator sees only
 			// "unencrypted connection" and no way forward.
 			if strings.Contains(err.Error(), "unencrypted connection") {
-				return 0, Permanent(fmt.Errorf("자격 증명 전송을 거부했습니다: 연결이 암호화되지 않았습니다. TLS 를 켜거나, 465 포트(암시적 TLS)를 사용하거나, 「TLS 사용」을 체크하세요 (%w)", err))
+				return 0, Permanent(fmt.Errorf("credentials were not sent: the connection is unencrypted. Enable TLS, use port 465 (implicit TLS), or check \"Use TLS\" (%w)", err))
 			}
-			return 0, Permanent(fmt.Errorf("SMTP 인증 실패: %w", err))
+			return 0, Permanent(fmt.Errorf("SMTP authentication failed: %w", err))
 		}
 	}
 	if err := client.Mail(from); err != nil {
-		return 0, smtpStageError(fmt.Sprintf("발신자 %s 주소가 거부되었습니다", from), err)
+		return 0, smtpStageError(fmt.Sprintf("sender address %s was rejected", from), err)
 	}
 	for _, rcpt := range to {
 		if err := client.Rcpt(rcpt); err != nil {
-			return 0, smtpStageError(fmt.Sprintf("수신자 %s 주소가 거부되었습니다", rcpt), err)
+			return 0, smtpStageError(fmt.Sprintf("recipient address %s was rejected", rcpt), err)
 		}
 	}
 	w, err := client.Data()
 	if err != nil {
-		return 0, fmt.Errorf("SMTP DATA 실패: %w", err)
+		return 0, fmt.Errorf("SMTP DATA failed: %w", err)
 	}
 	if _, err := w.Write([]byte(msg)); err != nil {
-		return 0, fmt.Errorf("메일 본문 쓰기 실패: %w", err)
+		return 0, fmt.Errorf("writing the mail body failed: %w", err)
 	}
 	if err := w.Close(); err != nil {
-		return 0, fmt.Errorf("메일 제출 실패: %w", err)
+		return 0, fmt.Errorf("submitting the mail failed: %w", err)
 	}
 	// A Quit failure does not change the fact that the server accepted the
 	// mail, so its error is dropped.
@@ -162,13 +162,13 @@ func emailDial(ctx context.Context, addr, host string, implicitTLS bool) (*smtp.
 		conn, err = d.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("SMTP 서버 연결 실패: %w", err)
+		return nil, fmt.Errorf("SMTP server connection failed: %w", err)
 	}
 	_ = conn.SetDeadline(time.Now().Add(emailSessionTimeout))
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("SMTP 핸드셰이크 실패: %w", err)
+		return nil, fmt.Errorf("SMTP handshake failed: %w", err)
 	}
 	return client, nil
 }

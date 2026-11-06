@@ -58,7 +58,7 @@ func writeTaskForbidden(w http.ResponseWriter, t *Task) {
 	if t != nil {
 		owner = t.CreatedBy
 	}
-	writeJSON(w, http.StatusForbidden, map[string]any{"error": trMsg(msg), "owner": owner})
+	writeJSON(w, http.StatusForbidden, map[string]any{"error": msg, "owner": owner})
 }
 
 // authorizeTaskRequest is the per-request scope gate. It returns false after
@@ -305,7 +305,7 @@ func (s *Server) authorizeArchive(w http.ResponseWriter, identity *authIdentity,
 		return false
 	}
 	if archive == nil {
-		writeErr(w, http.StatusNotFound, "보관을 찾을 수 없습니다")
+		writeErr(w, http.StatusNotFound, "Archive not found")
 		return false
 	}
 	managed, err := s.m.pg.GetTask(archive.TaskID)
@@ -328,7 +328,7 @@ func (s *Server) authorizeArchive(w http.ResponseWriter, identity *authIdentity,
 func (s *Server) authorizeArchiveID(w http.ResponseWriter, identity *authIdentity, raw string) bool {
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
-		writeErr(w, http.StatusBadRequest, "보관 id 가 유효하지 않습니다")
+		writeErr(w, http.StatusBadRequest, "The archive id is invalid")
 		return false
 	}
 	return s.authorizeArchive(w, identity, id)

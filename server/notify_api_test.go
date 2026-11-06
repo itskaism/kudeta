@@ -217,7 +217,7 @@ func TestNotifyRealtimeDeliveryEndToEnd(t *testing.T) {
 		t.Fatalf("messages = %d, want 1", hook.count())
 	}
 	text := hookText(t, hook.last(t))
-	for _, want := range []string{"SQL injection", "높음", "개요"} {
+	for _, want := range []string{"SQL injection", "High", "Summary"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("body missing %q:\n%s", want, text)
 		}
@@ -306,10 +306,10 @@ func TestNotifyCreateValidation(t *testing.T) {
 		payload map[string]any
 		want    string
 	}{
-		{"invalid kind", map[string]any{"name": "x", "kind": "nope"}, "채널 유형이 올바르지 않습니다"},
+		{"invalid kind", map[string]any{"name": "x", "kind": "nope"}, "Channel kind is invalid"},
 		{"missing name", map[string]any{"kind": notify.KindDingTalk, "config": map[string]any{"webhook": "https://e.com/h"}}, notifyErrNameMissing},
 		{"missing webhook", map[string]any{"name": "x", "kind": notify.KindDingTalk, "config": map[string]any{}}, "Webhook"},
-		{"bad webhook scheme", map[string]any{"name": "x", "kind": notify.KindDingTalk, "config": map[string]any{"webhook": "file:///etc/passwd"}}, "Webhook 주소"},
+		{"bad webhook scheme", map[string]any{"name": "x", "kind": notify.KindDingTalk, "config": map[string]any{"webhook": "file:///etc/passwd"}}, "Webhook address"},
 		{"invalid mode", map[string]any{"name": "x", "kind": notify.KindDingTalk, "mode": "sometimes", "config": map[string]any{"webhook": "https://e.com/h"}}, notifyErrModeInvalid},
 	}
 	for _, tc := range cases {
@@ -352,7 +352,7 @@ func TestNotifyChannelRateDefaultAndZero(t *testing.T) {
 		t.Fatalf("negative rate: %d %s", rec.Code, rec.Body)
 	}
 	raw, _ = json.Marshal(map[string]any{"filter": map[string]any{"min_severity": "urgent"}})
-	if rec := f.request("PATCH", fmt.Sprintf("/api/notify/channels/%d", zeroID), string(raw)); rec.Code != 400 || !strings.Contains(rec.Body.String(), "최소 심각도") {
+	if rec := f.request("PATCH", fmt.Sprintf("/api/notify/channels/%d", zeroID), string(raw)); rec.Code != 400 || !strings.Contains(rec.Body.String(), "minimum severity") {
 		t.Fatalf("invalid filter: %d %s", rec.Code, rec.Body)
 	}
 
@@ -414,7 +414,7 @@ func TestNotifyDigestAggregates(t *testing.T) {
 		t.Fatalf("messages = %d, want 1", hook.count())
 	}
 	text := hookText(t, hook.last(t))
-	if !strings.Contains(text, "최근 30분") || !strings.Contains(text, "신규 취약점 3건") {
+	if !strings.Contains(text, "Last 30 minutes") || !strings.Contains(text, "3 new findings") {
 		t.Fatalf("digest wording missing:\n%s", text)
 	}
 	for i := 1; i <= 3; i++ {
@@ -466,7 +466,7 @@ func TestNotifyStatusChangeRequiresOptIn(t *testing.T) {
 	found := false
 	for i := range hook.count() {
 		text := hookText(t, hook.body(t, i))
-		if strings.Contains(text, "상태 변경") && strings.Contains(text, "수정됨") {
+		if strings.Contains(text, "Status change") && strings.Contains(text, "Fixed") {
 			found = true
 		}
 	}
@@ -508,7 +508,7 @@ func TestNotifyTestEndpoint(t *testing.T) {
 	if hook.count() != 1 {
 		t.Fatalf("messages = %d, want 1", hook.count())
 	}
-	if text := hookText(t, hook.last(t)); !strings.Contains(text, "Test") && !strings.Contains(text, "테스트") {
+	if text := hookText(t, hook.last(t)); !strings.Contains(text, "notification channel test") {
 		t.Fatalf("test message not recognizable: %s", text)
 	}
 	bad := f.createChannel(t, map[string]any{
@@ -694,7 +694,7 @@ FROM notification_deliveries WHERE channel_id=$1`, chID, db.NotifyStateSent, db.
 	if sent == 0 || pending == 0 || sent+pending != total {
 		t.Fatalf("sent=%d pending=%d total=%d", sent, pending, total)
 	}
-	if text := hookText(t, hook.last(t)); !strings.Contains(text, "나머지") {
+	if text := hookText(t, hook.last(t)); !strings.Contains(text, "remaining") {
 		t.Fatalf("body does not mention the remainder:\n%.400s", text)
 	}
 	var maxAttempts int

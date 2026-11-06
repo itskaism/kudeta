@@ -1,4 +1,4 @@
-# db/findings — clean-room behavior spec
+# db/findings: behavior spec
 
 Status: spec written 2026-11-01 from the package's behavior, its tests, its schema
 and its call sites in `server/`, `agent/`, `evidence/`, `report/` and
@@ -6,7 +6,7 @@ and its call sites in `server/`, `agent/`, `evidence/`, `report/` and
 
 ## Scope
 
-The finding domain of package `db` — the standalone `findings` table, its
+The finding domain of package `db`, the standalone `findings` table, its
 asset tree, its retest sessions, and the retained traffic evidence attached to
 it:
 
@@ -41,7 +41,7 @@ Adding a finding:
 func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error)
 ```
 
-- `taskID` and `nodeID` are stored as NULL when 0 (or negative — anything not
+- `taskID` and `nodeID` are stored as NULL when 0 (or negative: anything not
   `> 0`); otherwise as the given id.
 - `assetIDs` marshals to JSON; nil becomes the JSON text `[]`
   (marshal errors are ignored).
@@ -75,8 +75,8 @@ finding after task deletion still reads (description empty). `scanFindings`
 scans exactly that order into `DBFinding` and decodes `asset_ids`; a decode
 failure is ignored and leaves an empty/nil slice.
 
-- `ListFindings(limit)` — newest first, limit defaults to 500 when `<= 0`.
-- `GetFinding(id)` — projection plus `COALESCE(f.report, '')`; `nil, nil` when
+- `ListFindings(limit)`: newest first, limit defaults to 500 when `<= 0`.
+- `GetFinding(id)`: projection plus `COALESCE(f.report, '')`; `nil, nil` when
   absent. This is the only read that returns the report.
 
 `ListFindingsForExport(f, ids)` returns unpaginated export rows with the report
@@ -95,7 +95,7 @@ with asset-scope resolution. Order in both modes is severity rank descending
 
 - `Severity`/`Status`/`VulnClass` compare equal (`f.<col> = $n`) when non-empty.
 - `TaskID == FindingUnassignedTask` (`"__unassigned__"`) matches
-  `(f.task_id IS NULL OR t.id IS NULL)` — findings created without a task and
+  `(f.task_id IS NULL OR t.id IS NULL)`, findings created without a task and
   findings retained after their task was deleted share one bucket. Otherwise a
   positive integer task id compares `f.task_id = $n`; empty/unparsable is no
   filter.
@@ -139,8 +139,8 @@ severity first, then the same tiebreak).
 `FindingStats()` returns `Total`, `Pending`, `Critical`, `High`, `Medium`,
 `Low`, the sorted distinct non-empty `VulnClasses`, and the task dropdown
 (`Tasks`). It starts from one aggregate row over `findings`, then distinct
-vulnclasses sorted ascending, then tasks that still have a `task_id` — name and
-description `COALESCE`d, newest-found first — and finally folds every archived
+vulnclasses sorted ascending, then tasks that still have a `task_id`, name and
+description `COALESCE`d, newest-found first, and finally folds every archived
 task aggregate (`archivedTaskAggregates`): its totals and vulnclasses are added
 and the class list is re-sorted. Archived tasks never contribute dropdown
 entries. `VulnClasses` and `Tasks` are always non-nil slices.
@@ -151,7 +151,7 @@ entries. `VulnClasses` and `Tasks` are always non-nil slices.
 
 ## Mutation
 
-- `SetFindingStatus(id, status)` — low-level bare update, returns rows affected;
+- `SetFindingStatus(id, status)`: low-level bare update, returns rows affected;
   it does not register a notification. Production uses
   `SetFindingStatusWithNotify`.
 - `setFindingCol(id, col, jsonKey, val)` (private; column and key are trusted
@@ -373,7 +373,7 @@ marked stale with `-1`. Rows affected are returned.
 
 ## Retests
 
-`FindingRetestAgentKey` is `retester`. Terminal reasons are user-facing Korean
+`FindingRetestAgentKey` is `retester`. Terminal reasons are user-facing English
 constants: `retestNoConclusionReason` (the agent saved no conclusion) and
 `retestServiceRestartReason` (the service restarted).
 

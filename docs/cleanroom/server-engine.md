@@ -1,4 +1,4 @@
-# server (engine) — clean-room behavior spec
+# server (engine): behavior spec
 
 Status: spec written 2026-11-01 from observed behavior, call sites and tests.
 Implementation is authored against this document. The area owns the scheduler,
@@ -16,7 +16,7 @@ the DB.
 | `engine_*_test.go`, `task_*_test.go`, `manager_*_test.go` | behavior coverage for the above, delete/admission regressions, metrics, localization |
 
 Identifiers listed below keep their names and signatures so callers compile
-unchanged. User-facing errors are Korean, using `zz_i18n_consts.go` where a
+unchanged. User-facing errors are English, using `message_consts.go` where a
 constant exists. Log lines stay diagnostic English.
 
 ## Engine state
@@ -128,7 +128,7 @@ pause still needs owner resume. There is no detached human-message run path.
 callback that sends the final error on the done channel.
 
 `ControlWork` accepts `pause|cancel`. Missing work wraps
-`errWorkControlConflict` in Korean; a second action uses
+`errWorkControlConflict` in English; a second action uses
 `errWorkControlBusyFmt`. The first caller records the action, cancels with the
 matching cause, and waits on done, the caller context or 30 s. Abandoning the
 wait uses `errWorkControlWaitFmt` and releases only that reservation; the cause

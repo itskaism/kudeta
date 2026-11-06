@@ -1,4 +1,4 @@
-# Package `report` — behavior contract
+# Package `report`: behavior spec
 
 The task report and finding exports use canonical `db.DBFinding` rows. Graph
 registration is not evidence of confirmation. Markdown is a human deliverable,
@@ -62,7 +62,7 @@ Markdown links to `evidence/<findingID>/<bindingID>/request.http` and
 
 CSV retains a UTF-8 BOM and these columns:
 
-`ID,이름,유형,심각도,상태,소속 작업,발견 시각,개요,트래픽 증거 개수,트래픽 증거 ID`
+`ID,Name,Type,Severity,Status,Task,Found at,Summary,Traffic evidence count,Traffic evidence IDs`
 
 Rows contain ID, display title, vulnerability class, severity, human triage,
 task description, time, trimmed summary, traffic-binding count and comma-joined

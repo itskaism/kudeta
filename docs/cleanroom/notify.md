@@ -1,10 +1,10 @@
-# Package `notify` — behavior specification
+# Package `notify`: behavior spec
 
 Independent reimplementation target. Derived from observed behavior (the package's
 tests plus the call sites in `db/notification.go`, `db/finding_traffic.go`,
 `server/notifier.go`, `server/notify_api.go`), not from the inherited comments.
-Korean literals, emoji labels and the ` — ` / ` · ` separators are wire format and
-must be preserved byte-for-byte.
+English literals, emoji labels and the ` · ` separator are wire format and must
+be preserved byte-for-byte.
 
 Purpose: an IM/email delivery adapter layer for findings notifications. It is a
 leaf package that imports the standard library only. The delivery engine, rate
@@ -72,38 +72,32 @@ Unknown severities rank 0, so any non-empty `min` blocks them (skip rather than
 misroute when in doubt). `AtLeast("", "low")` is false; `AtLeast("critical", "")`
 is true.
 
-`var Lang func() string` is the injected output-language hook (wired by the
-server; nil in tests). `labelLang()` accepts exactly `en`, `ko`, `zh`, `es`, `ja`
-and falls back to `ko` for nil, invalid or unknown values.
+Severity labels (emoji + space + word):
 
-Severity labels (emoji + space + word), per language:
+| key | label |
+|---|---|
+| critical | 🔴 Critical |
+| high | 🟠 High |
+| medium | 🟡 Medium |
+| low | 🔵 Low |
 
-| key | ko | en | zh | es | ja |
-|---|---|---|---|---|---|
-| critical | 🔴 심각 | 🔴 Critical | 🔴 严重 | 🔴 Crítico | 🔴 重大 |
-| high | 🟠 높음 | 🟠 High | 🟠 高危 | 🟠 Alto | 🟠 高 |
-| medium | 🟡 중간 | 🟡 Medium | 🟡 中危 | 🟡 Medio | 🟡 中 |
-| low | 🔵 낮음 | 🔵 Low | 🔵 低危 | 🔵 Bajo | 🔵 低 |
+Status labels for the nine keys `pending`, `in_progress`, `confirmed`,
+`resolved`, `fixed`, `false_positive`, `ignored`, `duplicate`, `risk_accepted`:
 
-Status labels, per language, for the nine keys `pending`, `in_progress`,
-`confirmed`, `resolved`, `fixed`, `false_positive`, `ignored`, `duplicate`,
-`risk_accepted`:
+| key | label |
+|---|---|
+| pending | Pending |
+| in_progress | In progress |
+| confirmed | Confirmed |
+| resolved | Resolved |
+| fixed | Fixed |
+| false_positive | False positive |
+| ignored | Ignored |
+| duplicate | Duplicate |
+| risk_accepted | Risk accepted |
 
-| key | ko | en | zh | es | ja |
-|---|---|---|---|---|---|
-| pending | 처리 대기 | Pending | 待处理 | Pendiente | 対応待ち |
-| in_progress | 처리 중 | In progress | 处理中 | En curso | 対応中 |
-| confirmed | 확인됨 | Confirmed | 已确认 | Confirmado | 確認済み |
-| resolved | 처리됨 | Resolved | 已处理 | Resuelto | 対応済み |
-| fixed | 수정됨 | Fixed | 已修复 | Corregido | 修正済み |
-| false_positive | 오탐 | False positive | 误报 | Falso positivo | 誤検知 |
-| ignored | 무시 | Ignored | 忽略 | Ignorado | 無視 |
-| duplicate | 중복 | Duplicate | 重复 | Duplicado | 重複 |
-| risk_accepted | 위험 수용 | Risk accepted | 接受风险 | Riesgo aceptado | リスク受容 |
-
-`SeverityLabel(severity)` and `StatusLabel(status)` return the current-language
-value; unknown inputs are echoed unchanged (never invented). The Korean table is
-what the localization golden tests pin.
+`SeverityLabel(severity)` and `StatusLabel(status)` return the label; unknown
+inputs are echoed unchanged (never invented).
 
 ## Event payload and message types
 
@@ -137,7 +131,7 @@ type Item struct {
     FromStatus, ToStatus string
 }
 func (i Item) IsStatusChange() bool // FromStatus != "" || ToStatus != ""
-func (i Item) Title() string        // Name, else VulnClass, else "(이름 없는 취약점)"
+func (i Item) Title() string        // Name, else VulnClass, else "(untitled finding)"
 ```
 
 `Title` never returns an empty string.
@@ -228,7 +222,7 @@ delivering beats silently dropping a critical finding.
 
 `ValidMinSeverity` accepts `""` and the four rank keys only. `Validate` is the
 write-time gate; it rejects anything else with
-`"올바르지 않은 최소 심각도입니다: %q. low / medium / high / critical 중에서 선택하거나, 비워 두면 제한하지 않습니다"`.
+`"invalid minimum severity: %q. Choose low / medium / high / critical, or leave it empty for no limit"`.
 The read path stays lenient so historical bad values never break a channel.
 
 `Match` never errors and evaluates in order:
@@ -273,7 +267,7 @@ keywords are trimmed and blank keywords never match.
 - `byteSize(s) = len(s)`, `runeSize(s) = utf8.RuneCountInString(s)`.
 - `assetLine(assets []string, limit int) string`: empty when no assets; all
   assets joined with `", "` when within `limit` (`limit <= 0` = no limit);
-  otherwise the first `limit` joined with `", "` plus `" 등 " + count + "개"`.
+  otherwise the first `limit` joined with `", "` plus `", and " + count + " more"`.
 - `itoa(n int) string`: minimal integer formatting without importing strconv in
   render paths.
 
@@ -293,8 +287,8 @@ they can forge links, image beacons, list items or quotes.
 `markdownTitle(m)` is unescaped raw text shared by four renderers (each output
 format applies its own escaping):
 
-- `m.Batch`: `"취약점 요약 · 총 %d건"` with `len(m.Items)`.
-- No items: `"취약점 알림"`.
+- `m.Batch`: `"Vulnerability digest · %d total"` with `len(m.Items)`.
+- No items: `"Vulnerability alert"`.
 - Otherwise: `"[%s] %s"` with `SeverityLabel(severity)` and `OneLine(title, 0)`.
 
 `markdownBody(m, maxBytes) (string, int)`:
@@ -302,34 +296,35 @@ format applies its own escaping):
 - Single: `writeItem(items[0], "", true)`, then `TruncateBytes(body, maxBytes)`,
   kept = 1. An oversized single item still ships (truncation covers it).
   Empty items: `("", 0)`.
-- Batch: `footer = "\n[플랫폼에서 전체 보기](%s)\n"` when `HomeURL != ""`, else
-  `""`. `kept = packItemCount(items, maxBytes, markdownReservedBytes, footer,
+- Batch: footer is a newline, the link `[View all on the platform]` with the
+  `HomeURL` target, and a newline when `HomeURL != ""`; otherwise empty. `kept = packItemCount(items, maxBytes, markdownReservedBytes, footer,
   byteSize, batchLineRenderer)` where the renderer numbers lines `"%d. "` and
   calls `writeItem(it, prefix, false)`. Body = `markdownBatchIntro(m, items,
   len(m.Items))` + the kept lines + footer, then `TruncateBytes(body, maxBytes)`.
 
 `markdownBatchIntro(m, items, total)`:
 
-1. `"**최근 %d분간 신규 취약점 %d건**"` when `WindowMinutes > 0`, else
-   `"**신규 취약점 %d건**"`; `total` is the whole batch size.
-2. When `total > len(items)`: `"(이 메시지에는 앞 %d건만 표시하며, 나머지 %d건은 다음 메시지에서 이어서 보냅니다)"`.
+1. `"**Last %d minutes: %d new findings**"` when `WindowMinutes > 0`, else
+   `"**%d new findings**"`; `total` is the whole batch size.
+2. When `total > len(items)`: `"(this message shows only the first %d; the remaining %d follow in the next message)"`.
 3. Severity counts of the **included** items only, in fixed order
-   critical/high/medium/low, each `"%s %d"` with the localized label, joined
+   critical/high/medium/low, each `"%s %d"` with the severity label, joined
    with `" · "`, on its own line (omitted when all zero).
 4. Terminated with `"\n\n"`.
 
 `writeItem(b *strings.Builder, it Item, prefix string, single bool)`:
 
 - Line 1 both modes: `prefix + "**" + SeverityLabel + " · " + markdownText(Title, 0) + "**"`.
-- Batch (`single == false`): one line; extras joined with `" — "` (asset line,
-  then `markdownText(Summary, 60)` when non-empty), appended after `" — "`
+- Batch (`single == false`): one line; extras joined with `" · "` (asset line,
+  then `markdownText(Summary, 60)` when non-empty), appended after `" · "`
   when any exist; line ends `"\n"`.
 - Single: the title line, then optional lines:
-  - `"**상태 변경**: %s → %s"` with localized status labels (status change only);
-  - `"**유형**: %s"` when `VulnClass != "" && VulnClass != it.Title()`;
-  - `"**자산**: %s"` with the asset line;
-  - `"**개요**: %s"` with `markdownText(Summary, maxSummaryRunes)` when non-empty;
-  - `"[상세 보기](%s)"` when `DetailURL != ""` (URL is admin-configured, unescaped).
+  - `"**Status change**: %s → %s"` with status labels (status change only);
+  - `"**Type**: %s"` when `VulnClass != "" && VulnClass != it.Title()`;
+  - `"**Assets**: %s"` with the asset line;
+  - `"**Summary**: %s"` with `markdownText(Summary, maxSummaryRunes)` when non-empty;
+  - a `[View details]` link to `DetailURL` when non-empty (the URL is
+    admin-configured and unescaped).
 
 ## Feishu rendering
 
@@ -342,8 +337,8 @@ with low). `feishuMaxCardBytes = 24000` (conservative card budget).
 - Batch: `packItemCount` with `feishuMaxCardBytes`, `markdownReservedBytes`,
   `""` footer, `byteSize`, `feishuBatchLine(it, idx+1)`; then elements: intro
   div (`markdownBatchIntro`), one div per kept batch line, and a
-  `"플랫폼에서 전체 보기"` button when `HomeURL != ""`.
-- Single (items present): one `feishuItemLines(it)` div, plus a `"상세 보기"`
+  `"View all on the platform"` button when `HomeURL != ""`.
+- Single (items present): one `feishuItemLines(it)` div, plus a `"View details"`
   button when `DetailURL != ""`; kept = 1.
 - Card skeleton: `{"config":{"wide_screen_mode":true},
   "header":{"title":{"tag":"plain_text","content":markdownTitle(m)},
@@ -356,7 +351,7 @@ with low). `feishuMaxCardBytes = 24000` (conservative card budget).
 `feishuItemLines(it)` mirrors the single-item markdown block exactly (same
 labels, same conditions, same `markdownText` treatment), without the detail
 link (the button carries it). `feishuBatchLine(it, index)` is
-`"**%d. %s · %s**"` (index, label, escaped title) plus `" — " + asset line`
+`"**%d. %s · %s**"` (index, label, escaped title) plus `" · " + asset line`
 when assets exist. All external text goes through `markdownText` because lark_md
 parses links and emphasis.
 
@@ -367,25 +362,25 @@ parses links and emphasis.
 `telegramHTML(m) (string, int)`:
 
 - Always starts with `"<b>" + telegramEscape(markdownTitle(m)) + "</b>\n"`.
-- Batch: footer `"\n\n<a href=\"%s\">플랫폼에서 전체 보기</a>"` (escaped attr) when
+- Batch: footer `"\n\n<a href=\"%s\">View all on the platform</a>"` (escaped attr) when
   `HomeURL != ""`; `kept = packItemCount(..., telegramTextLimit,
   telegramReservedRunes, footer, runeSize, lineRenderer)` with
   `telegramBatchLine(it, idx+1)`; then rebuild: `<b>` +
   `telegramEscape(telegramBatchTitle(m, items, len(m.Items)))` + `</b>`, one
   `"\n" + escape(line)` per kept item, the footer; final `TruncateHTML` against
   the limit.
-- Single: optional `"\n<b>상태 변경</b>: %s → %s"`, `"\n<b>유형</b>: "`,
-  `"\n<b>자산</b>: "`, `"\n<b>개요</b>: "` (summary via `OneLine(., maxSummaryRunes)`),
-  and `"\n\n<a href=\"%s\">상세 보기</a>"` when `DetailURL != ""`; kept = 1;
+- Single: optional `"\n<b>Status change</b>: %s → %s"`, `"\n<b>Type</b>: "`,
+  `"\n<b>Assets</b>: "`, `"\n<b>Summary</b>: "` (summary via `OneLine(., maxSummaryRunes)`),
+  and `"\n\n<a href=\"%s\">View details</a>"` when `DetailURL != ""`; kept = 1;
   final `TruncateHTML`. Empty items: title only, kept = 0.
 
-`telegramBatchTitle(m, items, total)`: `"취약점 요약 · 총 %d건"` with `total`;
-when `total > len(items)` append `" (앞 %d건만 표시, 나머지 %d건은 다음 메시지에서 이어집니다)"`;
-when `WindowMinutes > 0` prefix `"최근 %d분간 · "`. The visible count is the
+`telegramBatchTitle(m, items, total)`: `"Vulnerability digest · %d total"` with `total`;
+when `total > len(items)` append `" (showing the first %d, the remaining %d follow in the next message)"`;
+when `WindowMinutes > 0` prefix `"Last %d minutes · "`. The visible count is the
 **included** count so the header cannot claim more than the message holds.
 
 `telegramBatchLine(it, idx)` (unescaped; caller escapes):
-`"%d. %s · %s — %s"` with the asset line, or `"%d. %s · %s"` without.
+`"%d. %s · %s · %s"` with the asset line, or `"%d. %s · %s"` without.
 
 `telegramEscape` replaces `&`, `<`, `>` with entities in that order.
 `telegramEscapeAttr` additionally escapes `"` as `&quot;` (an unescaped quote
@@ -405,12 +400,12 @@ encoding at assembly).
 `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;color:#262626;line-height:1.6;">`;
 batch renders `htmlBatchIntro` then `htmlItem(it, false)` for every item, single
 renders `htmlItem(items[0], true)`; when `HomeURL != ""` appends
-`<p style="margin:16px 0 0;"><a href="%s" style="color:#1677ff;">플랫폼에서 전체 보기</a></p>`
+`<p style="margin:16px 0 0;"><a href="%s" style="color:#1677ff;">View all on the platform</a></p>`
 (escaped attr); closes the div; `TruncateHTML(b.String(), maxRunes)`
 (`maxRunes <= 0` = unlimited).
 
-`htmlBatchIntro(m)`: `<h2 style="font-size:16px;margin:0 0 4px;">최근 %d분간 신규 취약점 %d건</h2>`
-or `<h2 style="font-size:16px;margin:0 0 4px;">신규 취약점 %d건</h2>`; then
+`htmlBatchIntro(m)`: `<h2 style="font-size:16px;margin:0 0 4px;">Last %d minutes: %d new findings</h2>`
+or `<h2 style="font-size:16px;margin:0 0 4px;">%d new findings</h2>`; then
 severity counts as `<span style="color:%s;font-weight:600;">%s %d</span>`
 (escaped label, severity color) in critical/high/medium/low order joined with
 `" &middot; "`, wrapped in `<p style="margin:0 0 12px;">…</p>` when any.
@@ -421,9 +416,9 @@ full / 3px + 4px/10px/8px compact); title row
 `<div style="font-weight:600;">%s &middot; %s</div>` (escaped label and title).
 Compact: extras row `<div style="color:#595959;font-size:13px;">%s</div>` with
 asset line and `OneLine(Summary, 60)` joined by `" &middot; "` when present.
-Full adds: `<div><b>상태 변경</b>: %s → %s</div>`, `<div><b>유형</b>: %s</div>`,
-`<div><b>자산</b>: %s</div>`, `<div><b>개요</b>: %s</div>` (OneLine 120), and
-`<div style="margin-top:6px;"><a href="%s" style="color:#1677ff;">상세 보기</a></div>`
+Full adds: `<div><b>Status change</b>: %s → %s</div>`, `<div><b>Type</b>: %s</div>`,
+`<div><b>Assets</b>: %s</div>`, `<div><b>Summary</b>: %s</div>` (OneLine 120), and
+`<div style="margin-top:6px;"><a href="%s" style="color:#1677ff;">View details</a></div>`
 (escaped attr). `htmlEscape` handles `&`, `<`, `>`; `htmlEscapeAttr` adds `"`.
 
 ## HTTP transport (http.go)
@@ -438,14 +433,14 @@ ranges are deliberately allowed (self-hosted relays are normal deployments).
 
 `blockInternalDial(_, address, _)`: passes when the opt-in is set; otherwise
 splits host:port, rejects unparseable hosts with
-`"대상 주소를 해석할 수 없습니다: %q"`, and rejects blocked IPs with
-`"로컬 또는 링크 로컬 주소 %s 로는 전송하지 않습니다 (로컬 서비스로 보내야 하면 %s=1 로 설정하세요)"`.
+`"could not parse the target address: %q"`, and rejects blocked IPs with
+`"not sending to the local or link-local address %s (set %s=1 to reach a local service)"`.
 
 Transport: a clone of `http.DefaultTransport` (preserving all tuning) with
 `DialContext` = dialer `Timeout: 10s`, `Control: blockInternalDial`. Client:
 `Timeout: 15s`, that transport, and `CheckRedirect` refusing after 5 hops
-(`"리다이렉트가 너무 많습니다"`) and any cross-host hop
-(`"다른 호스트로의 리다이렉트는 허용하지 않습니다 (%s → %s)"`). Credentials live in
+(`"too many redirects"`) and any cross-host hop
+(`"redirects to another host are not allowed (%s → %s)"`). Credentials live in
 the URL for most channels, so following a redirect to another host hands them
 over. It deliberately does not use the global outbound proxy.
 
@@ -454,18 +449,18 @@ over. It deliberately does not use the global outbound proxy.
 `doJSON(ctx, method, url, headers, payload) ([]byte, error)`:
 
 - `payload == nil` sends no body (GET / bodyless endpoints). Marshal failure →
-  `Permanent("요청 본문을 만들지 못했습니다: %w")` (a local bug will not heal).
-- Request build failure → `Permanent("요청 주소가 올바르지 않습니다: %s")` with
+  `Permanent("could not build the request body: %w")` (a local bug will not heal).
+- Request build failure → `Permanent("request address is invalid: %s")` with
   `redactRequestTarget` (never the raw URL).
 - `Content-Type: application/json; charset=utf-8` set only when a payload
   exists; custom headers set afterwards, last write wins.
-- Transport error → `"요청에 실패했습니다: %s"` with `redactTransportError`
+- Transport error → `"request failed: %s"` with `redactTransportError`
   (retryable).
-- Body read is limited to `respBodyLimit`; read error → `"응답을 읽지 못했습니다: %w"`.
+- Body read is limited to `respBodyLimit`; read error → `"could not read the response: %w"`.
 - 2xx returns the body. 429 and 408 → retryable
-  `"상대 서버가 요청을 제한하거나 응답이 지연되었습니다 (HTTP %d): %s"`.
-  5xx → retryable `"상대 서버에 오류가 발생했습니다 (HTTP %d): %s"`.
-  Other 4xx → `Permanent("상대 서버가 요청을 거부했습니다 (HTTP %d): %s")`.
+  `"the remote server rate-limited the request or responded slowly (HTTP %d): %s"`.
+  5xx → retryable `"the remote server returned an error (HTTP %d): %s"`.
+  Other 4xx → `Permanent("the remote server rejected the request (HTTP %d): %s")`.
 
 `snippet(raw) = OneLine(string(raw), 200)`: single-line bounded context for
 `last_error` columns and tables.
@@ -473,11 +468,11 @@ over. It deliberately does not use the global outbound proxy.
 `redactRequestTarget(raw)`: the single URL-redaction shape, deliberately coarse
 because credentials sit in the query (DingTalk, WeCom), at the path tail
 (Feishu) or mid-path (Telegram); result is `scheme + "://" + host + "/…"`, or
-`"(주소를 해석할 수 없음)"` when parsing fails or host is empty (the raw string is
+`"(address cannot be parsed)"` when parsing fails or host is empty (the raw string is
 never echoed).
 
 `redactTransportError(err)`: for `*url.Error` returns `"%s %s: %s"` (Op, host,
-inner error) or `"%s %s: 알 수 없는 오류"` when the inner error is nil; anything
+inner error) or `"%s %s: unknown error"` when the inner error is nil; anything
 else goes through `redactURLsInText`. `redactURLsInText` rewrites every
 `http://`/`https://`-prefixed run (terminated by space, tab, newline or a quote)
 via `redactRequestTarget` and leaves other text untouched.
@@ -491,33 +486,33 @@ deliveries API response, server logs and the test-send 502 body.
 
 Rate 20/min (over-sending is silently dropped server-side while HTTP stays
 200). Secrets: `webhook`, `secret` (the URL carries the access token).
-Destination: `webhook`. Validate: missing webhook → `"Webhook 주소가 없습니다"`;
-invalid → `"Webhook 주소가 올바르지 않습니다: %w"`.
+Destination: `webhook`. Validate: missing webhook → `"Webhook address is missing"`;
+invalid → `"Webhook address is invalid: %w"`.
 
 `dingTalkSignedURL(hook, secret, now)`: empty secret returns the hook unchanged
 (robots without signing are supported). Otherwise timestamp is
 `now.UnixMilli()`; HMAC-SHA256 with **key = secret** over
 `timestamp + "\n" + secret`, base64 std encoding; `timestamp` and `sign` are
 added as query parameters while preserving existing ones. URL parse failure →
-`"Webhook 주소를 해석하지 못했습니다: %s"` with the redacted target.
+`"could not parse the webhook address: %s"` with the redacted target.
 
 `Send`: validate (failure is `Permanent`), sign, then:
 
 - Single item with `DetailURL`: `actionCard` payload with `title`, `text`,
-  `"btnOrientation": "0"`, `singleTitle: "상세 보기"`, `singleURL` = detail URL.
+  `"btnOrientation": "0"`, `singleTitle: "View details"`, `singleURL` = detail URL.
 - Otherwise `markdown` payload with `title` and `text` from
   `markdownBody(m, 20000)` (no official byte limit; the cap guards against
   pathological evidence).
 - POST via `doJSON`. Response `{"errcode":0,"errmsg":…}` means success;
-  parse failure → `"DingTalk 응답을 해석하지 못했습니다: %w (%s)"`;
-  nonzero errcode → `Permanent("DingTalk에서 오류가 발생했습니다 (%d): %s")`
+  parse failure → `"could not parse the DingTalk response: %w (%s)"`;
+  nonzero errcode → `Permanent("DingTalk returned an error (%d): %s")`
   (301000 signature failure and 310000 keyword mismatch are configuration
   errors, retrying cannot heal them). Success returns the kept count.
 
 `validateHTTPURL(raw)` (shared by five channels): parse failure →
-`"주소를 해석할 수 없습니다 (%s)"` (redacted; `url.Error` echoes the full URL with
+`"could not parse the address (%s)"` (redacted; `url.Error` echoes the full URL with
 credentials); scheme must be `http`/`https` → else
-`"http 또는 https 만 지원합니다. 받은 값: %q"`; empty host → `"호스트 이름이 없습니다"`;
+`"only http and https are supported, got %q"`; empty host → `"host name is missing"`;
 a literal IP that is blocked (and no opt-in) → the blocked-address message.
 The dial-stage guard remains the real enforcement point (DNS rebinding), this
 is an early, actionable hint at save time.
@@ -529,16 +524,16 @@ the whole credential; no signing exists). `weComMarkdownLimit = 4096` bytes,
 the tightest limit of the six channels; `Send` truncates client-side with
 `markdownBody(m, weComMarkdownLimit)` because a rejected batch loses
 everything while truncation delivers the prefix. Validate texts match
-DingTalk's. Response mapping: parse failure → `"WeCom 응답을 해석하지 못했습니다: %w (%s)"`;
+DingTalk's. Response mapping: parse failure → `"could not parse the WeCom response: %w (%s)"`;
 `errcode == 45009` (rolling rate window) → retryable
-`"WeCom 요청이 제한되었습니다 (%d): %s"`; any other nonzero errcode (93000 invalid
-key) → `Permanent("WeCom에서 오류가 발생했습니다 (%d): %s")`.
+`"WeCom rate limit hit (%d): %s"`; any other nonzero errcode (93000 invalid
+key) → `Permanent("WeCom returned an error (%d): %s")`.
 
 ## Feishu
 
 Rate 100/min (~5/s). Secrets: `webhook`, `secret`. Destination: `webhook`.
 Validate texts match DingTalk's. `feishuSign(timestamp, secret)` is
-`base64(HMAC-SHA256(key = timestamp + "\n" + secret, message = empty))` — the
+`base64(HMAC-SHA256(key = timestamp + "\n" + secret, message = empty))`, the
 exact inverse of DingTalk's parameter roles; copying either implementation to
 the other fails with 19021.
 
@@ -546,29 +541,29 @@ the other fails with 19021.
 `{"msg_type":"interactive","card":card}` plus `timestamp` (unix seconds as
 string) and `sign` only when a secret is configured; POST; response accepts
 both field namings (`code`/`msg` and `StatusCode`/`StatusMessage`); parse
-failure → `"Feishu 응답을 해석하지 못했습니다: %w (%s)"`; nonzero code or
-StatusCode → `Permanent("Feishu에서 오류가 발생했습니다 (%d): %s")`. Success
+failure → `"could not parse the Feishu response: %w (%s)"`; nonzero code or
+StatusCode → `Permanent("Feishu returned an error (%d): %s")`. Success
 returns kept.
 
 ## Telegram
 
 Rate 20/min. Secret: `bot_token` only (`chat_id` is a recipient, not a
 secret). Destination: `base_url` (it decides where the token is sent).
-Validate: `"Bot Token이 없습니다"`, `"Chat ID가 없습니다"`, and for a non-empty
-`base_url` the shared URL check wrapped as `"API 주소가 올바르지 않습니다: %w"`.
+Validate: `"bot token is missing"`, `"chat ID is missing"`, and for a non-empty
+`base_url` the shared URL check wrapped as `"API address is invalid: %w"`.
 
 `telegramEndpoint(cfg)`: `base = cfgString("base_url")`, default
 `"https://api.telegram.org"`, trailing `/` trimmed, then
 `base + "/bot" + token + "/sendMessage"`. Parse failure →
-`"API 주소를 조합하지 못했습니다 (API 주소: %s)"` (redacted base).
+`"could not build the API address (API address: %s)"` (redacted base).
 
 `Send`: validate (Permanent), build endpoint, payload
 `{"chat_id":…, "text":…, "parse_mode":"HTML", "disable_web_page_preview":false}`
 with `telegramHTML`'s text; POST; response `{"ok":bool,"error_code":int,
-"description":string}`; parse failure → `"Telegram 응답을 해석하지 못했습니다: %w (%s)"`;
+"description":string}`; parse failure → `"could not parse the Telegram response: %w (%s)"`;
 `ok` → kept; `error_code == 429` → retryable
-`"Telegram 요청 제한에 걸렸습니다: %s"`; anything else (400/401/403/404) →
-`Permanent("Telegram 응답 오류 %d: %s")`.
+`"Telegram rate limit hit: %s"`; anything else (400/401/403/404) →
+`Permanent("Telegram response error %d: %s")`.
 
 ## Generic Webhook
 
@@ -586,20 +581,20 @@ cannot break the envelope.
 `webhookItem{FindingID, Name, VulnClass, Severity, SeverityLabel, Summary,
 Assets, DetailURL, FromStatus, ToStatus, StatusLabel}` are pure data (no
 exported methods, so templates cannot call into behavior). `SentAt` is
-RFC3339 now. `StatusLabel` is `"from → to"` with localized labels for status
-changes, empty otherwise. Template funcs are exactly `json` (marshal to a JSON
+RFC3339 now. `StatusLabel` is `"from → to"` with status labels for status changes,
+empty otherwise. Template funcs are exactly `json` (marshal to a JSON
 fragment) and `jsons` (marshal, then re-marshal as a string and strip the
 outer quotes, for embedding one JSON document inside another's string value).
 Parsing uses `missingkey=zero`.
 
-Validate: missing url → `"대상 URL이 없습니다"`; invalid →
-`"대상 URL이 올바르지 않습니다: %w"`; method (uppercased) must be empty or one of
-GET/POST/PUT/PATCH → else `"지원하지 않는 메서드입니다: %s (GET/POST/PUT/PATCH 중에서 선택하세요)"`;
-non-empty template must parse → else `"요청 본문 템플릿 문법이 올바르지 않습니다: %w"`.
+Validate: missing url → `"target URL is missing"`; invalid →
+`"target URL is invalid: %w"`; method (uppercased) must be empty or one of
+GET/POST/PUT/PATCH → else `"unsupported method: %s (choose GET/POST/PUT/PATCH)"`;
+non-empty template must parse → else `"request body template syntax is invalid: %w"`.
 
 `Send`: validate (Permanent); method default POST; GET sends no body; otherwise
 render (blank template → default), require `json.Valid` → else
-`Permanent("요청 본문 템플릿의 렌더링 결과가 올바른 JSON이 아닙니다")`, send as
+`Permanent("the rendered request body template is not valid JSON")`, send as
 `json.RawMessage` (no double escaping). `content_type` overrides the
 `Content-Type` header after custom headers. No truncation: the receiver is the
 user's own service and the body size is their template's decision, so all items
@@ -613,8 +608,8 @@ Rate 60/min. Secret: `password`. Destinations: `host`, `port`, `tls` (changing
 the transport requires re-affirming the password, including when switching TLS
 off).
 
-Validate: `"SMTP 서버 주소가 없습니다"`, `"SMTP 포트가 올바르지 않습니다 (1-65535 범위여야 합니다)"`,
-`"발신자 주소가 없습니다"`, `"수신자 주소가 최소 하나 필요합니다"`.
+Validate: `"SMTP server address is missing"`, `"SMTP port is invalid (must be in the 1-65535 range)"`,
+`"sender address is missing"`, `"at least one recipient address is required"`.
 
 `emailDial(ctx, addr, host, implicitTLS)`: implicit TLS dials with
 `tls.DialWithDialer` (ServerName host, MinVersion TLS 1.2); otherwise a plain
@@ -622,23 +617,23 @@ dial; both use a dialer with `Control: blockInternalDial` (SMTP is otherwise
 the SSRF gap: it can reach loopback and the cloud metadata endpoint, and the
 handshake error line gets echoed via `last_error`). The session deadline is set
 immediately after dialing, before `smtp.NewClient`, because the underlying
-connection is not reachable later. Dial failure → `"SMTP 서버 연결 실패: %w"`;
-handshake failure → `"SMTP 핸드셰이크 실패: %w"`.
+connection is not reachable later. Dial failure → `"SMTP server connection failed: %w"`;
+handshake failure → `"SMTP handshake failed: %w"`.
 
 `Send`: validate (Permanent); build the message (failure Permanent); dial;
 when not implicit TLS and the server advertises STARTTLS, upgrade
-(`"STARTTLS 실패: %w"`); when `username != ""`, AUTH PLAIN; the unencrypted-
+(`"STARTTLS failed: %w"`); when `username != ""`, AUTH PLAIN; the unencrypted-
 connection refusal is translated to
-`"자격 증명 전송을 거부했습니다: 연결이 암호화되지 않았습니다. TLS 를 켜거나, 465 포트(암시적 TLS)를 사용하거나, 「TLS 사용」을 체크하세요 (%w)"`
-(permanent), other auth failures → `Permanent("SMTP 인증 실패: %w")`. No
+`"credentials were not sent: the connection is unencrypted. Enable TLS, use port 465 (implicit TLS), or check \"Use TLS\" (%w)"`
+(permanent), other auth failures → `Permanent("SMTP authentication failed: %w")`. No
 username means no AUTH (some relays reject uninvited AUTH). `MAIL FROM` /
 `RCPT TO` failures go through `smtpStageError`:
-`"발신자 %s 주소가 거부되었습니다"` / `"수신자 %s 주소가 거부되었습니다"` plus the
+`"sender address %s was rejected"` / `"recipient address %s was rejected"` plus the
 server reply; a 5xx reply is `Permanent`, a 4xx (greylisting) is retryable, an
 unparseable reply is retryable (never kill a maybe-transient failure for lack
 of a code). `smtpReplyCode` reads the first three digits, else 0. DATA open →
-`"SMTP DATA 실패: %w"`, write → `"메일 본문 쓰기 실패: %w"`, close →
-`"메일 제출 실패: %w"`. `Quit` errors are ignored (the message is already
+`"SMTP DATA failed: %w"`, write → `"writing the mail body failed: %w"`, close →
+`"submitting the mail failed: %w"`. `Quit` errors are ignored (the message is already
 accepted). Delivered count is `len(m.Items)` (no truncation).
 
 `buildEmailMessage(from, to, m)`: `From:`, `To:` (comma-joined), `Subject:` via
@@ -668,15 +663,15 @@ survive (partial update).
 
 `ErrDestinationChangedWithoutCredentials{Changed []string, Missing []string}`
 with `Error()` exactly:
-`"대상 주소(" + join(Changed, ", ") + ")가 변경되었습니다. 자격 증명 필드(" + join(Missing, ", ") + ")를 함께 다시 입력하세요: 새 값을 넣거나, 비워 두어 더는 자격 증명이 필요 없음을 표시하세요. 기존 자격 증명은 이전 주소에만 유효하므로, 그대로 사용하면 새 주소에 넘겨주는 셈입니다."`.
+`"The destination address (" + join(Changed, ", ") + ") changed. Re-enter the credential fields (" + join(Missing, ", ") + ") along with it: provide new values, or leave them empty to mark that credentials are no longer needed. Existing credentials are only valid for the previous address, so reusing them hands them to the new address."`.
 
 `PrepareConfigUpdate(kind, stored, incoming)`:
 
-1. Unknown kind → error `"등록되지 않은 채널 유형입니다: %q"`.
+1. Unknown kind → error `"unregistered channel kind: %q"`.
 2. `rejectMaskedInContainers` first (before the early return): for every
    non-string secret value present in `incoming`, if its JSON encoding contains
    `MaskedPrefix`, reject with
-   `"%s 필드의 내용에 마스킹 표시(%q)가 들어 있습니다. 이 필드는 전체를 비워 두어 기존 값을 유지하거나 전체를 새 값으로 제출해야 하며, 구조체 내부에 마스킹 표시를 끼워 넣을 수 없습니다"`.
+   `"the %s field contains the masking marker (%q). Leave the whole field empty to keep the existing value or submit the whole field as a new value; the marker cannot be embedded inside the struct"`.
    A buried sentinel would otherwise be stored literally and silently break
    auth later.
 3. Collect destination keys that changed: present in `incoming`, not a masked
@@ -695,14 +690,13 @@ as equal to a missing key is required: `MergeConfig` deletes blank strings, so
 the second save of a channel whose optional destination field stayed blank
 (`base_url`) must not suddenly see "the address changed".
 
-## Error-message localization
+## Error messages
 
 Every user-visible message (validation errors, send failures, redaction
-placeholders) is Korean; technical tokens (`Webhook`, `Bot Token`, `Chat ID`,
-`SMTP`, `URL`, HTTP codes, platform names DingTalk/Feishu/WeCom) stay Latin.
-The golden tests assert Korean (Hangul present, no Han characters) for every
-message. Unknown severities, statuses and channel values are echoed, never
-invented.
+placeholders) is English; technical tokens (`Webhook`, `SMTP`, `URL`, HTTP
+codes, platform names DingTalk/Feishu/WeCom) stay Latin. The tests reject Han
+or Hangul characters in rendered labels and messages. Unknown severities,
+statuses and channel values are echoed, never invented.
 
 ## Invariants
 

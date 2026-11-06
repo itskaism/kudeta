@@ -1,4 +1,4 @@
-# server LLM — spec (clean-room)
+# server LLM: behavior spec
 
 Behavior contract for `server/task_llm.go`, `server/llmpool.go`,
 `server/llmretry.go` and `server/task_resolution.go`. Authored from the pinned
@@ -76,10 +76,10 @@ int64 and `llmProfilePinFrom` reports `(0, false)` for nil/absent contexts.
 
 `taskLLMStreamHooks` supplies three callbacks:
 
-- `current(ctx)` — the selection to try.
-- `exhaust(selection, cause)` — persist the failure at the selection's
+- `current(ctx)`: the selection to try.
+- `exhaust(selection, cause)`: persist the failure at the selection's
   revision and return `db.TaskLLMTransition`.
-- `transition(selection, transition, cause)` — emit the operator audit.
+- `transition(selection, transition, cause)`: emit the operator audit.
 
 The production hooks call
 `MarkTaskLLMProfileQuotaExhaustedAtRevision(taskID, profileID, revision, reason)`
@@ -122,7 +122,7 @@ context stops it.
      transition restarts the loop on the replacement chain.
 5. Profile id 0 or a non-quota failure surfaces the buffered events plus the
    error without touching chain state.
-6. Quota failure: mark exhausted. A mark error yields the combined error — as a
+6. Quota failure: mark exhausted. A mark error yields the combined error, as a
    `taskLLMError` when the stream committed (tool execution may already have
    run) and bare when not. Emit an advanced, non-stale transition. A committed
    stream or an exhausted chain yields `taskLLMError`; otherwise loop on the

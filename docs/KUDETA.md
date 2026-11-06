@@ -1,12 +1,13 @@
-# KUDETA — what this repository is
+# Kudeta: what this repository is
 
-KUDETA is an autonomous offensive-security rig: blackhat posture, stealth-first,
-zero paid dependency, evidence-grade output. Own module path
-(`github.com/itskaism/kudeta`), own identity, own release, own direction.
+Kudeta is an autonomous offensive-security rig for authorized engagements. It
+takes a blackhat posture, keeps traffic quiet where it can, and writes findings
+as evidence rather than prose. The module path is `github.com/itskaism/kudeta`.
 
-Licensed AGPL-3.0-or-later. Practically: run it, host it, sell a service on it.
-If you modify it and expose that version to users over a network, publish the
-source. No registration, no subscription, no field-of-use limit.
+The codebase began from ARTEX by Autumn-27. It is licensed AGPL-3.0-or-later:
+run it, host it, sell a service on it. If you modify it and expose that version
+to users over a network, publish the source. No registration, no subscription,
+no field-of-use limit.
 
 ## Assembled controls
 
@@ -38,7 +39,7 @@ operator-managed prerequisites.
 
 | Capability | In the image | External |
 |---|---|---|
-| Web recon, fuzzing, WAF probe | nuclei, httpx, subfinder, katana, ffuf, dalfox, sqlmap, `arsenal` chains | — |
+| Web recon, fuzzing, WAF probe | nuclei, httpx, subfinder, katana, ffuf, dalfox, sqlmap, `arsenal` chains | none |
 | SMB / LDAP / Kerberos / ADCS | netexec, impacket suite, certipy, enum4linux-ng, smbclient, ldapsearch, kerbrute, hashcat, john, responder, mitm6, `/opt/windows-tools` triage exes via `wine` | Neo4j + BloodHound CE server (collection zips are produced locally) |
 | Cloud accounts | aws, az, gcloud CLIs, cloudfox, prowler | the account credentials/contexts themselves |
 | Kubernetes | kubectl, trivy, kube-bench, grpcurl (etcd v3), curl/kubelet | a kubeconfig; control-plane host access for `kube-bench` |
@@ -47,7 +48,7 @@ operator-managed prerequisites.
 | Payload build and smoke | mingw-w64, nasm, sRDI, Donut, wine, checksec, ROPgadget | osslsigncode (signing), `xvfb-run` for GUI payloads |
 | Tunnels / C2 | chisel, ligolo-ng, sliver-client, mythic launcher, `opsec-c2` | the C2 servers themselves |
 | OSINT | theHarvester, amass, bbot, whois, dnsrecon | API keys for the paid sources |
-| Evidence | `evidence/`, SHA-256 snapshots, detection export | — |
+| Evidence | `evidence/`, SHA-256 snapshots, detection export | none |
 
 The executor never receives a Docker socket or host device mounts. Its Linux
 namespace boundary shares the host kernel; it is not a VM.
@@ -73,18 +74,23 @@ namespace boundary shares the host kernel; it is not a VM.
 - **HTTP(S) is the bounded network adapter.** Browser/MCP/WebSearch integrations
   without an adapter, raw sockets and protocol upgrades do not execute. The
   lexical scope extractor remains an advisory preflight, not the final boundary.
-- **The reasoning prompts stay in their benchmarked language.** Output language
-  (`KUDETA_LANG`, settings) changes user-facing text only.
-- **License split.** Our code is MIT-style; inherited KUDETA files remain AGPL, so a
-  public deployment should link its source. Private use carries no new duty.
+- **The reasoning prompts keep their benchmarked wording.** Only user-facing
+  text is English.
+- **One licence.** The repository is AGPL-3.0-or-later; third-party tools keep
+  their own licences.
 
 ## Deployment
 
 ```bash
-cp .env.example .env      # POSTGRES_PASSWORD, KUDETA_ADMIN_PASSWORD (16+ chars), KUDETA_SETUP_TOKEN
+cp .env.example .env          # POSTGRES_PASSWORD, KUDETA_ADMIN_PASSWORD (16+ chars), KUDETA_SETUP_TOKEN
 docker compose -f docker-compose.yml -f deploy/compose.hardened.yml up -d
 # → https://kudeta.localhost (or your DNS name once Caddy has a certificate)
 ```
+
+The compose file fixes the project name to `kudeta`; volume and container names
+do not follow the checkout directory. Compose pulls the GHCR image by default.
+Before the first publish, build `kudeta:local` as described in the README and
+run with `KUDETA_IMAGE=kudeta:local`.
 
 Nightly: `deploy/backup.sh cron 04:30` installs the crontab. Restore: `deploy/RESTORE.md`.
 
@@ -93,7 +99,7 @@ credentials) are sealed with AES-256-GCM. The key comes from
 `KUDETA_SECRET_KEY` (base64, 32 bytes; generate with `openssl rand -base64 32`)
 or, when unset, is generated once at
 `<data>/secret.key` with mode `0600`. **Back up that file together with the
-database** — or keep the key in a secret manager and inject it — because a
+database**, or keep the key in a secret manager and inject it, because a
 restored database without the original key leaves every `enc:v1:` value
 unreadable. Legacy plaintext rows are encrypted once on startup and need no
 manual step.
@@ -115,7 +121,7 @@ In System → LLM Profiles, create and activate:
 | Context window | `1000` K tokens |
 | Maximum output | `131072`, using the default `max_tokens` wire field |
 
-The OMP model declaration advertises 1,048,576 context tokens; KUDETA's local
+The OMP model declaration advertises 1,048,576 context tokens; Kudeta's local
 compaction ceiling remains 1,000,000. These are configured limits, not proof that
 a full-window request was exercised. The output setting is a ceiling per reply.
 Pricing remains unset unless an operator supplies verified EUR-per-million
@@ -154,7 +160,7 @@ rejected. Delivery is not acknowledgment: a failed pre-turn run must not
 acknowledge unseen messages. Explicit operator replies use the same durable bus.
 
 Each child receives its own brief, selected graph context, executable tool
-subset, transcript and intent workspace—not the parent transcript or provider
+subset, transcript and intent workspace, not the parent transcript or provider
 credentials. Tool selection can only narrow the approved role. Scope cannot
 expand through delegation. The system namespace `Worker-<digits>` is reserved
 for implicit graph workers.
@@ -178,8 +184,8 @@ The task Sessions surface exposes the roster and mailbox through
 `/api/tasks/{id}/agents` and `/api/tasks/{id}/agents/{agentID}/messages`.
 Task ownership applies to every route. Queued agents accept durable messages
 before a claim; sending ordinary mail never resumes a paused engagement. Reply
-targets and acknowledgments remain explicit. This is the KUDETA graph plus named
-coordination—not a copy of OMP's generic session runtime. `spawn_task` still means
+targets and acknowledgments remain explicit. This is the Kudeta graph plus named
+coordination, not a copy of OMP's generic session runtime. `spawn_task` still means
 a complete engagement, and UI SSE is not an unrestricted agent broadcast bus.
 
 ## Independent retesting
@@ -336,7 +342,7 @@ relabelled as machine-verified. With `finding_retest_auto` enabled (default) and
 a task-bound finding, one durable retest is queued by the unique-active index and
 started through the normal retest session under a two-run cap. The retester gets a
 fresh conversation, private session workspace/cookies and only a finding/assets/
-constraints snapshot — never the worker transcript. It cannot spawn workers or
+constraints snapshot, never the worker transcript. It cannot spawn workers or
 report findings; the current role/profile and engagement gateway stay authoritative.
 
 The execution gateway observer records every forwarded HTTP exchange into the

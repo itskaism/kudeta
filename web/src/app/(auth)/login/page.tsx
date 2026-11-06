@@ -12,6 +12,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { APP_CONFIG } from "@/config/app-config";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
@@ -57,14 +58,14 @@ export default function LoginPage() {
       .then(({ initialized }) => {
         if (!initialized) router.replace("/setup");
       })
-      .catch(() => setError("Unable to connect to the backend service"))
+      .catch(() => setError("Can't reach the backend service"))
       .finally(() => setChecking(false));
   }, [router]);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!agreed) {
-      setError("Please read and agree to the Terms of Use first");
+      setError("Read and agree to the terms of use first");
       return;
     }
     setLoading(true);
@@ -88,29 +89,27 @@ export default function LoginPage() {
   if (checking) {
     return (
       <div role="status" className="flex min-h-dvh items-center justify-center text-muted-foreground">
-        Checking login state…
+        Checking sign-in state…
       </div>
     );
   }
 
   return (
-    <div className="flex h-dvh">
+    <main className="flex min-h-dvh">
       <div className="hidden flex-col items-center justify-center bg-primary p-12 text-center lg:flex lg:w-1/3">
         <div className="relative flex items-center justify-center">
-          <div className="absolute size-80 rounded-full border border-primary-foreground/10" />
-          <div className="absolute size-60 rounded-full border border-primary-foreground/15" />
-          <div className="absolute size-40 rounded-full border border-primary-foreground/20" />
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/logo.png" alt="KUDETA" width={160} height={160} className="relative brightness-0 invert" />
+          <span className="relative font-heading text-6xl font-semibold text-primary-foreground tracking-tight">
+            {APP_CONFIG.name}
+          </span>
         </div>
       </div>
 
       <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">
-        <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
+        <div className="w-full max-w-md space-y-10 py-8 lg:py-16">
           <div className="space-y-4 text-center">
             <h2 className="text-2xl font-medium tracking-tight">Sign in</h2>
             <p className="mx-auto max-w-xl text-muted-foreground">
-              Welcome back — enter your password to continue using KUDETA
+              Enter your credentials to sign in to {APP_CONFIG.name}.
             </p>
           </div>
           <form onSubmit={submit} className="flex flex-col gap-4">
@@ -158,20 +157,26 @@ export default function LoginPage() {
                 onCheckedChange={(value) => setAgreed(value === true)}
                 className="mt-0.5"
               />
-              <Label htmlFor="agree-terms" className="text-sm font-normal leading-relaxed text-muted-foreground">
-                I have read and agree to
+              <div className="text-sm font-normal leading-relaxed text-muted-foreground">
+                <Label htmlFor="agree-terms" className="font-normal">
+                  I have read and agree to
+                </Label>{" "}
                 <button
                   type="button"
                   onClick={() => setTermsOpen(true)}
-                  className="mx-0.5 font-medium text-primary underline-offset-4 hover:underline"
+                  className="font-medium text-primary underline-offset-4 hover:underline"
                 >
-                  Terms of Use
+                  terms of use
                 </button>
-              </Label>
+              </div>
             </div>
-            {error && <p className="text-sm text-destructive">{error}</p>}
+            {error && (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            )}
             <Button type="submit" className="w-full" disabled={loading || !password || !agreed || (needTotp && !totp)}>
-              {loading ? "Signing in..." : "Sign in"}
+              {loading ? "Signing in…" : "Sign in"}
             </Button>
           </form>
         </div>
@@ -184,9 +189,9 @@ export default function LoginPage() {
               <ShieldCheck className="size-5" />
             </div>
             <div className="space-y-0.5">
-              <DialogTitle className="text-base">KUDETA Terms of Use and Disclaimer</DialogTitle>
+              <DialogTitle className="text-base">{APP_CONFIG.name} terms of use and disclaimer</DialogTitle>
               <p className="text-xs text-muted-foreground">
-                Version v1.1 · Effective 2026-10-11 · Please read all the following terms in full before signing in
+                Version v1.1 · Effective 2026-10-11 · Read the terms before signing in
               </p>
             </div>
           </DialogHeader>
@@ -194,17 +199,17 @@ export default function LoginPage() {
           <div
             ref={termsBodyRef}
             onScroll={onTermsScroll}
+            tabIndex={0}
+            aria-label="Terms of use"
             className="max-h-[60vh] space-y-5 overflow-y-auto px-6 py-5 text-sm leading-relaxed text-muted-foreground"
           >
             <p className="rounded-lg border bg-muted/40 p-3 text-foreground/80">
-              This Terms of Use and Disclaimer (the "Statement") is the agreement between you and the KUDETA
-              project authors and contributors regarding your use of this software. Please read it carefully and
-              fully understand each provision before use, especially the disclaimer, liability-limitation, and
-              prohibition clauses highlighted in bold or color blocks.
+              This notice is the agreement between you and the {APP_CONFIG.name} authors and contributors for use of
+              this software. Read every article before signing in, especially the marked disclaimer, liability, and
+              prohibition clauses.
               <span className="font-medium text-foreground">
                 {" "}
-                Once you download, install, access, or use this software in any way, you are deemed to have read,
-                understood, and agreed to be bound by all of this Statement.
+                Downloading, installing, accessing, or using the software means you accept all of it.
               </span>
             </p>
 
@@ -213,15 +218,13 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   1
                 </span>
-                Article 1 · Definitions and Open-Source License
+                Article 1 · License
               </h4>
               <p className="pl-7">
-                This software (KUDETA) is an open-source program released under the GNU Affero General Public
-                License v3.0 (AGPL-3.0). You may freely use, copy, modify, and distribute it under that license;
-                however, any derivative work (including online services provided to third parties over a network)
-                must likewise be open-sourced under the AGPL-3.0 license with the complete corresponding source
-                code made public to its users. The full AGPL-3.0 terms are governed by the accompanying LICENSE
-                file.
+                {APP_CONFIG.name} is licensed under the GNU Affero General Public License v3.0 or later
+                (AGPL-3.0-or-later). You may use, copy, modify, and distribute it under that license. If you
+                modify the software and let users interact with it over a network, offer those users the
+                corresponding source as the license requires. The LICENSE file contains the full terms.
               </p>
             </section>
 
@@ -230,16 +233,13 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   2
                 </span>
-                Article 2 · Permitted Scope of Use
+                Article 2 · Permitted use
               </h4>
               <p className="pl-7">
-                This software is a security-testing platform. You may use it for: personal study, code research,
-                and technical verification in environments you set up yourself; security testing of systems you
-                own; security testing of third-party systems when you hold the owner's explicit authorization; and
-                testing within the written scope of a bug bounty or vulnerability disclosure program, in
-                compliance with that program's rules of engagement. You are responsible for obtaining and keeping
-                proof of authorization, for staying inside the authorized scope, and for the safety and
-                proportionality of every action the software takes on your behalf.
+                Use {APP_CONFIG.name} for study, code research, and verification in environments you control. You may
+                test third-party systems when their owner authorizes it, and test within a bug bounty or disclosure
+                program's written scope under its rules. Keep proof of authorization, stay in scope, and judge the
+                safety of each action the software takes for you.
               </p>
             </section>
 
@@ -249,26 +249,22 @@ export default function LoginPage() {
                   3
                 </span>
                 <AlertTriangle className="size-4" />
-                Article 3 · Prohibited Conduct
+                Article 3 · Prohibited conduct
               </h4>
               <ul className="ml-7 list-decimal space-y-1.5 rounded-lg border border-destructive/20 bg-destructive/5 p-3 pl-8 text-foreground/80 marker:text-destructive/70">
                 <li>
-                  Strictly forbidden: scanning, probing, exploiting, or attacking any system whose owner has not
-                  explicitly authorized you to test it, or exceeding the authorized scope or a program's rules of
-                  engagement once granted;
+                  Scanning, probing, exploiting, or attacking a system without the owner's explicit authorization, or
+                  beyond the granted scope.
                 </li>
                 <li>
-                  Strictly forbidden: using this software for illegal intrusion, data theft, extortion, denial of
-                  service (DoS/DDoS), or any destructive or criminal activity;
+                  Illegal intrusion, data theft, extortion, denial of service (DoS/DDoS), or other destructive or
+                  criminal activity.
                 </li>
                 <li>
-                  Strictly forbidden: removing, tampering with, or circumventing any copyright, license, or
-                  security notice in this software or its output;
+                  Removing, altering, or bypassing a copyright, license, or security notice in the software or its
+                  output.
                 </li>
-                <li>
-                  Strictly forbidden: engaging in any conduct that violates the laws, regulations, or regulatory
-                  rules of your country or region.
-                </li>
+                <li>Any conduct that breaks the laws, regulations, or regulatory rules that apply to you.</li>
               </ul>
             </section>
 
@@ -277,13 +273,11 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   4
                 </span>
-                Article 4 · Intellectual Property
+                Article 4 · Intellectual property
               </h4>
               <p className="pl-7">
-                The copyright and related intellectual property of this software belong to the project authors
-                and contributors, who grant you the corresponding rights within the scope of the AGPL-3.0
-                license. Beyond the rights expressly granted by that license, this Statement grants you no other
-                rights, expressly or by implication.
+                Copyright and related rights belong to the authors and contributors, who grant you the rights set by
+                AGPL-3.0. Beyond that license, this notice grants no express or implied rights.
               </p>
             </section>
 
@@ -292,13 +286,12 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   5
                 </span>
-                Article 5 · Data and Privacy
+                Article 5 · Data and privacy
               </h4>
               <p className="pl-7">
-                This software is a self-deployable open-source program; the authors run no centralized service and
-                neither collect nor upload your usage data. All data you generate, process, or touch while using
-                it stays under your control, and you are responsible for its legality and security; any
-                consequence of improper data handling is yours to bear.
+                {APP_CONFIG.name} is self-hosted. Configured model providers, notification services, and other
+                integrations may receive data when used. Review those services before sending sensitive
+                information. You are responsible for the data you process and the services you configure.
               </p>
             </section>
 
@@ -307,18 +300,15 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   6
                 </span>
-                Article 6 · Compliance and Legal Liability
+                Article 6 · Compliance and liability
               </h4>
               <p className="pl-7">
-                You must comply on your own with all laws and regulations of your country or region on
-                cybersecurity, data security and personal-information protection, computer crime, and the like
-                (for example, laws on unauthorized access to computer systems, on personal-data protection, and on
-                the responsibilities of security researchers and penetration testers in your jurisdiction).
+                Follow the laws and regulations that apply to you on cybersecurity, data protection, privacy, and
+                computer crime, including the rules for security researchers and penetration testers in your
+                jurisdiction.
                 <span className="font-medium text-foreground">
                   {" "}
-                  All legal liability and consequences arising from your violation of the above laws and
-                  regulations or of this Statement are borne by you alone and have nothing to do with this
-                  software's authors and contributors.
+                  You alone bear the legal consequences of breaking those rules or this notice.
                 </span>
               </p>
             </section>
@@ -328,16 +318,14 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   7
                 </span>
-                Article 7 · Disclaimer and Limitation of Liability
+                Article 7 · Disclaimer and liability
               </h4>
               <p className="pl-7">
-                This software is provided on an "AS IS" and "AS AVAILABLE" basis, without any express or implied
-                warranty, including but not limited to warranties of merchantability, fitness for a particular
-                purpose, accuracy, and non-infringement. To the maximum extent permitted by applicable law, this
-                software's authors and contributors are not liable for any direct, indirect, incidental, special,
-                or consequential loss arising from using or being unable to use this software (regardless of
-                whether it is used properly), including but not limited to data loss, system damage, business
-                interruption, loss of profit, or legal disputes.
+                The software comes "AS IS" and "AS AVAILABLE", with no express or implied warranty, including
+                merchantability, fitness for a purpose, accuracy, and non-infringement. To the extent the law allows,
+                the authors and contributors are not liable for direct, indirect, incidental, special, or
+                consequential loss from using the software or being unable to use it, including data loss, system
+                damage, business interruption, lost profit, or legal disputes.
               </p>
             </section>
 
@@ -346,21 +334,20 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   8
                 </span>
-                Article 8 · Changes to the Terms and Final Interpretation
+                Article 8 · Changes and interpretation
               </h4>
               <p className="pl-7">
-                The authors may update this Statement from time to time as laws, regulations, or project
-                development require; the updated version ships with the project and takes effect on its
-                publication date, and your continued use of this software means you accept the revised terms. To
-                the extent permitted by law, the authors hold the final right of interpretation of this Statement.
-                If any provision of this Statement is held invalid, the remaining provisions stay in effect.
+                The authors may update this notice as laws or the project require. The new version ships with the
+                project and applies from its publication date. Continued use accepts the revised terms. To the extent
+                the law allows, the authors have the final say on interpretation. If one provision is invalid, the
+                rest stays in force.
               </p>
             </section>
           </div>
 
           <DialogFooter className="mx-0 mb-0 flex-col items-stretch gap-2 rounded-b-xl px-6 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-xs text-muted-foreground">
-              {readToEnd ? "You have read all the terms" : "Scroll the terms to the bottom to confirm"}
+            <p role="status" className="text-xs text-muted-foreground">
+              {readToEnd ? "Terms read to the end" : "Scroll to the end to accept"}
             </p>
             <DialogClose asChild>
               <Button
@@ -377,6 +364,6 @@ export default function LoginPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+    </main>
   );
 }

@@ -1,4 +1,4 @@
-# db llm config — spec (clean-room)
+# db llm config: behavior spec
 
 Behavior contract for `db/config.go` plus the LLM record-table migration it is
 gated with. Authored from the call sites and the pinned behavior tests; the
@@ -102,9 +102,9 @@ Return the profile id (the new id on insert).
 
 Sentinels:
 
-- `ErrActiveLLMProfileDelete` — active row may not be deleted.
-- `ErrLLMProfileReferencesChanged` — retry budget exhausted.
-- `ErrLLMProfileNotFound` — no such profile.
+- `ErrActiveLLMProfileDelete`: active row may not be deleted.
+- `ErrLLMProfileReferencesChanged`: retry budget exhausted.
+- `ErrLLMProfileNotFound`: no such profile.
 
 `DeleteProfile(id)` delegates to `DeleteProfileContext(ctx, id)`.
 

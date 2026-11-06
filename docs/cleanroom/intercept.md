@@ -1,4 +1,4 @@
-# intercept — clean-room behavior spec
+# intercept: behavior spec
 
 Status: spec written 2026-11-01 from the package's tests and its call sites in
 `guard/`, `agent/` and `server/`. The implementation was then authored from
@@ -74,7 +74,7 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool)
 func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string)
 func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) bool
 func (i *Interceptor) Decide(pendingID int64, allowed bool) error
-var ErrAlreadyDecided = errors.New("승인 요청이 이미 처리되었거나 존재하지 않습니다")
+var ErrAlreadyDecided = errors.New("approval request was already decided or does not exist")
 
 const BackgroundUserMessage = "user_message"
 type ReviewBackground struct {
@@ -148,8 +148,8 @@ rule that matches wins:
   otherwise → `strings.Contains(subject, pattern)`.
 
 The hit message is the rule message, or the derived default when the rule has
-none: deny → `가로채기 규칙 [<name>] 이(가) 이 도구 실행을 차단합니다`,
-ask → `가로채기 규칙 [<name>] 은(는) 사용자 승인이 필요합니다. 기다려 주세요`,
+none: deny → `Intercept rule [<name>] blocks this tool call`,
+ask → `Intercept rule [<name>] needs user approval. Wait for the decision`,
 allow → empty.
 
 The resulting `Decision` carries the rule id/name, the action, the message,
@@ -208,7 +208,7 @@ every remaining bound call: a missing result is never presented as success.
 fallback flag, model input + digest, rule name/config digest/profile id) and
 sets `execution_status = "not_started"`. `status == "allowed"`: effective
 action `allow`, execution `awaiting_result` (or `unknown` when the correlation
-is not exact), and drops the replay snapshot (user message, context) — those
+is not exact), and drops the replay snapshot (user message, context), those
 rows are written for every call the judge sees. `status == "denied"`:
 effective `deny`, execution `not_executed`.
 
@@ -247,20 +247,19 @@ false)`.
 
 The review context gets `TimeoutSeconds` as deadline. `BuildReviewInput` is
 built first: invalid arguments cannot be reviewed faithfully and produce
-`ask` + `ModelFallback` + `검토 맥락이 완전하지 않아 사람의 확인이 필요합니다: <err>`
+`ask` + `ModelFallback` + `review context is incomplete, so a human needs to check: <err>`
 regardless of fail action. Otherwise the marshalled input is kept and the
 reviewer is called.
 
 Reviewer error → `ModelFallback`, action = configured fail action, message
-`모델 승인에 실패하여 실패 정책에 따라 처리합니다: <err>`. Invalid/empty
-verdict action → same with `모델 출력을 해석할 수 없어 실패 정책에 따라 처리합니다`.
+`model approval failed, so the failure policy applies: <err>`. Invalid/empty
+verdict action → same with `the model output could not be parsed, so the failure policy applies`.
 Non-zero profile ids returned by the reviewer replace the configured one; the
 decision always carries it.
 
 `RuleID` stays 0 (history stores NULL for model verdicts). A stored model input
 is kept with its digest; the config (with the final profile) is hashed into
-`ConfigDigest`. The message is prefixed `[model] ` — either the localized
-action label when the reviewer gave none, or the reviewer's own text when it is
+`ConfigDigest`. The message is prefixed `[model] `, either the action label when the reviewer gave none, or the reviewer's own text when it is
 not already prefixed. `ask` always sets `TimeoutEnabled`, the configured ask
 timeout and ask timeout action. Result is `(Decision, true)`.
 
@@ -284,11 +283,11 @@ outcome.
    `convID != 0`, otherwise through the task emitter when present.
 4. No timeout enabled → wait for the channel or cancellation.
 5. Timeout enabled → `TimeoutSeconds` (≤ 0 → 60) timer.
-6. Cancellation in either wait: resolve `denied`/`deny` with `work cancelled`,
-   complete the audit `not_executed`/`work cancelled before execution`, return
-   false.
-7. Timer fires: `ResolveIntercept(id, "timeout", action, 승인 시간이 초과되어 시간
-   초과 정책에 따라 처리합니다)` where action is `allow` only for timeout action
+6. Cancellation in either wait: resolve `denied`/`deny` with `the work was
+   cancelled`, complete the audit `not_executed`/`the work was cancelled before
+   execution`, return false.
+7. Timer fires: `ResolveIntercept(id, "timeout", action, approval timed out, so the
+   timeout policy applies)` where action is `allow` only for timeout action
    `allow`. A resolve error returns false; if the row was already decided
    concurrently the stored status/effective action decides.
 8. A channel value returns it directly.
@@ -297,7 +296,7 @@ A rule `ask` created with an empty conversation id still inserts
 (`conversation_id` NULL) so the approvals page shows it.
 
 `Decide(id, allowed)` maps the bool to status `allowed`/`denied`, effective
-action and reason (`사람이 실행을 허용했습니다` / `사람이 실행을 거부했습니다`),
+action and reason (`a human allowed execution` / `a human denied execution`),
 resolves, returns `ErrAlreadyDecided` when the row was no longer pending, and
 otherwise wakes the waiter with the bool.
 
@@ -332,7 +331,6 @@ comment as `Reason`; any failure returns the zero `Verdict`.
 
 ## Action labels
 
-`judgeActionLabel(action)` maps allow/deny/ask through `config.ActiveLanguage`
-(`en`/`ko`/`zh`/`es`/`ja`, unknown language or action falls back to the Korean
-label / the raw action). The enum keys are never translated; the `[model]`
-marker stays literal.
+`judgeActionLabel(action)` returns the label for allow/deny/ask (English keeps
+the key) and passes an unknown action through. The enum keys are identifiers;
+the `[model]` marker stays literal.

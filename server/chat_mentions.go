@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -26,18 +27,29 @@ const (
 // Labels are display-only; the visible token survives drafts, uploads, retries
 // and history. The server trusts only the canonical type and numeric id.
 var chatMentionKindLabel = map[string]string{
-	"finding": "취약점", "asset": "자산", "company": "기업", "endpoint": "엔드포인트",
-	"ip": "IP", "app": "앱", "root_domain": "도메인", "subdomain": "서브도메인", "service": "서비스",
-}
-
-var chatMentionPattern = regexp.MustCompile(`@\[(漏洞|资产|企业|接口|IP|应用|域名|子域名|服务|finding|asset|company|endpoint|app|root_domain|domain|subdomain|service)#([0-9]+)(?: [^\]\r\n]*)?\]`)
-
-var chatMentionKinds = map[string]string{
 	"finding": "finding", "asset": "asset", "company": "company", "endpoint": "endpoint",
-	"IP": "ip", "app": "app", "domain": "root_domain", "subdomain": "subdomain", "service": "service",
-	"漏洞": "finding", "资产": "asset", "企业": "company", "接口": "endpoint",
-	"应用": "app", "域名": "root_domain", "子域名": "subdomain", "服务": "service",
+	"ip": "IP", "app": "app", "root_domain": "domain", "subdomain": "subdomain", "service": "service",
 }
+
+// chatMentionKinds inverts the display table, so a visible token maps back to
+// its canonical kind.
+var chatMentionKinds = func() map[string]string {
+	m := make(map[string]string, len(chatMentionKindLabel))
+	for kind, label := range chatMentionKindLabel {
+		m[strings.ToLower(label)] = kind
+	}
+	return m
+}()
+
+// chatMentionPattern accepts every display token followed by #id.
+var chatMentionPattern = func() *regexp.Regexp {
+	labels := make([]string, 0, len(chatMentionKindLabel))
+	for _, label := range chatMentionKindLabel {
+		labels = append(labels, regexp.QuoteMeta(label))
+	}
+	sort.Strings(labels)
+	return regexp.MustCompile(`(?i)@\[(` + strings.Join(labels, "|") + `)#([0-9]+)(?: [^\]\r\n]*)?\]`)
+}()
 
 type chatMentionRef struct {
 	Kind string
@@ -59,7 +71,7 @@ func parseChatMentions(message string) ([]chatMentionRef, error) {
 		if err != nil || id <= 0 {
 			return nil, &chatMentionInputError{errChatMentionBadID}
 		}
-		kind := chatMentionKinds[match[1]]
+		kind := chatMentionKinds[strings.ToLower(match[1])]
 		dedupeKey := kind + ":" + strconv.FormatInt(id, 10)
 		if seen[dedupeKey] {
 			continue

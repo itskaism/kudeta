@@ -105,7 +105,7 @@ func TestBlockInternalDial(t *testing.T) {
 		if err == nil {
 			t.Fatal("hostname accepted at the dial stage")
 		}
-		if !strings.Contains(err.Error(), "대상 주소를 해석할 수 없습니다") {
+		if !strings.Contains(err.Error(), "could not parse the target address") {
 			t.Errorf("message = %v", err)
 		}
 	})

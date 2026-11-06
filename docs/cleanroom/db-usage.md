@@ -1,4 +1,4 @@
-# db usage — clean-room behavior spec
+# db usage: behavior spec
 
 Status: spec written 2026-11-01 from behavior, existing tests, schema and call
 sites in `llmrec/`, `server/` and `db/`. Implementation is authored against this
@@ -6,7 +6,7 @@ document. Foundation (`DB`, `settings`, `coordinateWithSchemaMigration`,
 `archivedTaskAggregates`, `llm_profiles` columns) is already owned and out of
 scope; this spec covers the metering ledger, the retry-policy settings row, the
 tool catalog and the two re-authored tests. Every file carries
-`SPDX-License-Identifier: MIT`.
+`SPDX-License-Identifier: AGPL-3.0-or-later`.
 
 ## Scope
 
@@ -48,7 +48,7 @@ script, commits. Rollback runs on every early return.
 `InsertLLMUsage` appends one row. Empty `TaskID`/`Worker`/`Model`/`ProfileName`
 become SQL NULL via `NULLIF`; `ExplorationID` is stored only when `> 0`
 (otherwise NULL); counters and status are written verbatim. No validation and no
-retry — callers treat an error as log-and-continue.
+retry, callers treat an error as log-and-continue.
 
 `ParseExpID` parses a session's exploration segment as base-10 `int64`; empty,
 malformed or negative input yields `0`.
@@ -127,7 +127,7 @@ value through `SetSetting`.
 
 `Tool` fields/tags are fixed: `Key` (`key`), `System` (`system`),
 `Description`, `Schema` (`json.RawMessage`), `Agents []string`, `Enabled`,
-`Kind`, `Exec`, `Deferred`, plus `Calls` — a runtime ledger aggregate that is
+`Kind`, `Exec`, `Deferred`, plus `Calls`, a runtime ledger aggregate that is
 never stored in `tools`. `toolCols` is the nine read columns in struct order.
 
 Empty `schema` defaults to `{}`; empty `agents` to `[]` on every write.

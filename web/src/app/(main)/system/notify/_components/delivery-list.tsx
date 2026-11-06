@@ -124,7 +124,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
               rows.map((delivery) => (
                 <TableRow key={delivery.id}>
                   <TableCell className="text-muted-foreground text-xs whitespace-nowrap">
-                    {new Date(delivery.created_at).toLocaleString("zh-CN", { hour12: false })}
+                    {new Date(delivery.created_at).toLocaleString("en-US", { hour12: false })}
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2">

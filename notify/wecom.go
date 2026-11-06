@@ -40,10 +40,10 @@ func (weComChannel) DestinationKeys() []string { return []string{"webhook"} }
 func (weComChannel) Validate(cfg map[string]any) error {
 	hook := cfgString(cfg, "webhook")
 	if hook == "" {
-		return errors.New("Webhook 주소가 없습니다")
+		return errors.New("Webhook address is missing")
 	}
 	if err := validateHTTPURL(hook); err != nil {
-		return fmt.Errorf("Webhook 주소가 올바르지 않습니다: %w", err)
+		return fmt.Errorf("Webhook address is invalid: %w", err)
 	}
 	return nil
 }
@@ -70,7 +70,7 @@ func (c weComChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 		ErrMsg  string `json:"errmsg"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return 0, fmt.Errorf("WeCom 응답을 해석하지 못했습니다: %w (%s)", err, snippet(raw))
+		return 0, fmt.Errorf("could not parse the WeCom response: %w (%s)", err, snippet(raw))
 	}
 	if res.ErrCode != 0 {
 		// 45009 means the API call exceeded the limit. The platform's rate
@@ -78,10 +78,10 @@ func (c weComChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 		// the channel's rate_per_min is set too aggressively and lowering it
 		// is the real fix, with the retry as the safety net.
 		if res.ErrCode == 45009 {
-			return 0, fmt.Errorf("WeCom 요청이 제한되었습니다 (%d): %s", res.ErrCode, res.ErrMsg)
+			return 0, fmt.Errorf("WeCom rate limit hit (%d): %s", res.ErrCode, res.ErrMsg)
 		}
 		// 93000 is an invalid webhook key: permanent, retrying cannot heal it.
-		return 0, Permanent(fmt.Errorf("WeCom에서 오류가 발생했습니다 (%d): %s", res.ErrCode, res.ErrMsg))
+		return 0, Permanent(fmt.Errorf("WeCom returned an error (%d): %s", res.ErrCode, res.ErrMsg))
 	}
 	return kept, nil
 }

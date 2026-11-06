@@ -124,7 +124,7 @@ func TestLifecycleAdmissionRechecksBarrierAfterLock(t *testing.T) {
 			t.Fatal("barrier not installed")
 		}
 		server.concMu.Unlock()
-		if err := <-done; err == nil || !strings.Contains(err.Error(), "삭제하는 중") {
+		if err := <-done; err == nil || !strings.Contains(err.Error(), "being deleted") {
 			t.Fatalf("operation passed a barrier installed while waiting: %v", err)
 		}
 		server.engine.AbortDelete(task.ID, false)

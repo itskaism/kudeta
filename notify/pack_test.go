@@ -57,7 +57,7 @@ func TestMarkdownBodyPacksWholeItemsWithinByteLimit(t *testing.T) {
 	}
 	// The head must state how many items this message holds and how many
 	// continue, or the reader takes the head count as the whole batch.
-	if !strings.Contains(body, "나머지") || !strings.Contains(body, "다음 메시지에서") {
+	if !strings.Contains(body, "remaining") || !strings.Contains(body, "next message") {
 		t.Fatalf("head should state the continuation:\n%s", head(body, 400))
 	}
 	// Exactly the first kept items must appear.
@@ -77,7 +77,7 @@ func TestMarkdownBodyKeepsEverythingWhenUnderLimit(t *testing.T) {
 	if kept != len(m.Items) {
 		t.Fatalf("unlimited should keep all items, got kept=%d", kept)
 	}
-	if strings.Contains(body, "나머지") {
+	if strings.Contains(body, "remaining") {
 		t.Fatalf("no continuation notice when nothing was cut:\n%s", body)
 	}
 }
@@ -114,7 +114,7 @@ func TestTelegramPackingUsesRuneBudget(t *testing.T) {
 	if kept <= 0 || kept >= len(m.Items) {
 		t.Fatalf("expected a partial fit, got %d", kept)
 	}
-	if !strings.Contains(text, "다음 메시지") {
+	if !strings.Contains(text, "next message") {
 		t.Fatalf("continuation notice missing:\n%.300s", text)
 	}
 }

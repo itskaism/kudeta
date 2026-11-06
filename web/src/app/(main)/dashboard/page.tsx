@@ -44,7 +44,7 @@ const dailyTrendConfig = {
 } satisfies ChartConfig;
 
 function fmtRel(timestamp?: string | number): string {
-  if (!timestamp) return "—";
+  if (!timestamp) return "-";
   const elapsed = Date.now() - (typeof timestamp === "number" ? timestamp * 1000 : Date.parse(timestamp));
   const seconds = Math.floor(elapsed / 1000);
   if (seconds < 60) return `${seconds}s ago`;
@@ -539,7 +539,7 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <ZapIcon className="size-3" /> Token usage
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{tokenTotal || "—"}</div>
+            <div className="text-2xl font-semibold tabular-nums">{tokenTotal || "-"}</div>
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">
             In {fmtTokens(displayedTokens.input)} (incl. cache {fmtTokens(displayedTokens.cacheRead)}) · Out{" "}
@@ -637,7 +637,7 @@ export default function DashboardPage() {
           <div className="flex flex-col gap-4">
             <div>
               <div className="text-[10px] text-muted-foreground">Total (input+output)</div>
-              <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">{tokenTotal || "—"}</div>
+              <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">{tokenTotal || "-"}</div>
               <div className="mt-0.5 text-[10px] text-muted-foreground">{displayedTokens.taskCount} tasks</div>
             </div>
 
@@ -933,14 +933,14 @@ export default function DashboardPage() {
                           </span>
                         </div>
                       ) : (
-                        <span className="text-muted-foreground">—</span>
+                        <span className="text-muted-foreground">-</span>
                       )}
                     </td>
                     <td className="px-4 py-3 tabular-nums">
                       {(task.in_flight ?? 0) > 0 ? (
                         <span className="font-semibold">{task.in_flight}</span>
                       ) : (
-                        <span className="text-muted-foreground">—</span>
+                        <span className="text-muted-foreground">-</span>
                       )}
                     </td>
                     <td className="px-4 py-3 tabular-nums text-muted-foreground">

@@ -84,7 +84,7 @@ func TestDingTalkSignParseErrorIsRedacted(t *testing.T) {
 	if err == nil {
 		t.Fatal("unparseable hook accepted")
 	}
-	if !strings.Contains(err.Error(), "Webhook 주소를 해석하지 못했습니다") {
+	if !strings.Contains(err.Error(), "could not parse the webhook address") {
 		t.Errorf("message = %v", err)
 	}
 	assertNoLeak(t, err.Error(), leakToken)
@@ -116,7 +116,7 @@ func TestValidateHTTPURLMissingHost(t *testing.T) {
 	if err == nil {
 		t.Fatal("host-less URL accepted")
 	}
-	if !strings.Contains(err.Error(), "호스트 이름이 없습니다") {
+	if !strings.Contains(err.Error(), "host name is missing") {
 		t.Errorf("message = %v", err)
 	}
 }
@@ -126,7 +126,7 @@ func TestValidateHTTPURLSchemeMessage(t *testing.T) {
 	if err == nil {
 		t.Fatal("ftp accepted")
 	}
-	if !strings.Contains(err.Error(), "http 또는 https") {
+	if !strings.Contains(err.Error(), "http and https") {
 		t.Errorf("message should name the supported schemes: %v", err)
 	}
 	if !strings.Contains(err.Error(), `"ftp"`) {
@@ -166,7 +166,7 @@ func TestValidateHTTPURLParseErrorIsRedacted(t *testing.T) {
 	if err == nil {
 		t.Fatal("malformed URL accepted")
 	}
-	if !strings.Contains(err.Error(), "주소를 해석할 수 없습니다") {
+	if !strings.Contains(err.Error(), "could not parse the address") {
 		t.Errorf("message = %v", err)
 	}
 	assertNoLeak(t, err.Error(), leakToken)

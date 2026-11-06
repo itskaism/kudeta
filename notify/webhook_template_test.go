@@ -184,7 +184,7 @@ func TestTemplateMustRenderJSON(t *testing.T) {
 	if err == nil || !IsPermanent(err) {
 		t.Fatalf("want a permanent error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "올바른 JSON") {
+	if !strings.Contains(err.Error(), "not valid JSON") {
 		t.Errorf("message should name the JSON problem: %v", err)
 	}
 }
@@ -194,7 +194,7 @@ func TestWebhookItemStatusLabel(t *testing.T) {
 	m.Items[0].FromStatus = "pending"
 	m.Items[0].ToStatus = "fixed"
 	data := newWebhookTemplateData(m)
-	if got := data.Items[0].StatusLabel; got != "처리 대기 → 수정됨" {
+	if got := data.Items[0].StatusLabel; got != "Pending → Fixed" {
 		t.Errorf("status label = %q", got)
 	}
 	if data.Items[0].FromStatus != "pending" || data.Items[0].ToStatus != "fixed" {
@@ -225,7 +225,7 @@ func TestTemplateRenderErrorIsPermanent(t *testing.T) {
 	if err == nil || !IsPermanent(err) {
 		t.Fatalf("want a permanent render error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "렌더링하지 못했습니다") {
+	if !strings.Contains(err.Error(), "render the request body template") {
 		t.Errorf("message = %v", err)
 	}
 }
@@ -233,7 +233,7 @@ func TestTemplateRenderErrorIsPermanent(t *testing.T) {
 func TestRenderWebhookBodyParseError(t *testing.T) {
 	if _, err := renderWebhookBody("{{", alertMsg()); err == nil {
 		t.Fatal("broken template accepted")
-	} else if !strings.Contains(err.Error(), "문법이 올바르지 않습니다") {
+	} else if !strings.Contains(err.Error(), "template syntax is invalid") {
 		t.Errorf("message = %v", err)
 	}
 }

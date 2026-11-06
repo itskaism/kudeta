@@ -1,4 +1,4 @@
-# enrich — behavior spec
+# enrich: behavior spec
 
 Engine-side, non-AI asset auto-completion. A bounded worker pool resolves domain
 assets over DNS (dnsx) and probes web assets over HTTP through the recording proxy,
@@ -72,7 +72,7 @@ is already suppressed.
 4. A and AAAA values are merged and de-duplicated (order-preserving), then each IP is
    upserted with `BoundDomains = {host}`.
 5. Every A value is upserted as a subdomain record of type `"A"`, every AAAA as
-   `"AAAA"`, every CNAME as `"CNAME"` — one upsert per value, each carrying that single
+   `"AAAA"`, every CNAME as `"CNAME"`, one upsert per value, each carrying that single
    value as `RecordValue`. An empty record type set causes no upserts.
 6. Upsert errors are ignored; a failed record does not abort the remaining records.
 

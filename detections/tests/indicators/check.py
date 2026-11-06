@@ -75,12 +75,12 @@ INDICATORS = [
     {
         "label": "self-update egress User-Agent",
         "value": "kudeta-selfupdate",
-        "sources": ["selfupdate/github.go", "selfupdate/stage.go"],
+        "sources": ["selfupdate/client.go", "selfupdate/stage.go"],
         "rules": ["detections/sigma/kudeta_selfupdate_egress.yml"],
     },
     {
         "label": "platform-guard audit framing marker",
-        "value": "【KUDETA 平台管控·非目标防御】",
+        "value": "[KUDETA platform control, not target defense]",
         "sources": ["guard/guard.go"],
         "rules": ["detections/sigma/kudeta_guard_audit_framing.yml"],
     },

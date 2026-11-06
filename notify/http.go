@@ -81,10 +81,10 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	}
 	ip := net.ParseIP(host)
 	if ip == nil {
-		return fmt.Errorf("대상 주소를 해석할 수 없습니다: %q", host)
+		return fmt.Errorf("could not parse the target address: %q", host)
 	}
 	if isBlockedDialIP(ip) {
-		return fmt.Errorf("로컬 또는 링크 로컬 주소 %s 로는 전송하지 않습니다 (로컬 서비스로 보내야 하면 %s=1 로 설정하세요)", ip, AllowLocalTargetsEnv)
+		return fmt.Errorf("not sending to the local or link-local address %s (set %s=1 to reach a local service)", ip, AllowLocalTargetsEnv)
 	}
 	return nil
 }
@@ -118,10 +118,10 @@ var httpClient = &http.Client{
 	Transport: notifyTransport,
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
-			return errors.New("리다이렉트가 너무 많습니다")
+			return errors.New("too many redirects")
 		}
 		if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-			return fmt.Errorf("다른 호스트로의 리다이렉트는 허용하지 않습니다 (%s → %s)", via[0].URL.Host, req.URL.Host)
+			return fmt.Errorf("redirects to another host are not allowed (%s → %s)", via[0].URL.Host, req.URL.Host)
 		}
 		return nil
 	},
@@ -147,7 +147,7 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		if err != nil {
 			// A marshal failure is a local bug (bad config field types);
 			// retrying will not fix it.
-			return nil, Permanent(fmt.Errorf("요청 본문을 만들지 못했습니다: %w", err))
+			return nil, Permanent(fmt.Errorf("could not build the request body: %w", err))
 		}
 		body = bytes.NewReader(raw)
 	}
@@ -156,7 +156,7 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		// An invalid URL is almost always a misconfigured address, so
 		// permanent. The raw error must not pass through either: url.Parse
 		// error text contains the full address.
-		return nil, Permanent(fmt.Errorf("요청 주소가 올바르지 않습니다: %s", redactRequestTarget(url)))
+		return nil, Permanent(fmt.Errorf("request address is invalid: %s", redactRequestTarget(url)))
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -175,12 +175,12 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		// credential flows into notification_deliveries.last_error (plaintext
 		// in the database), the delivery history response (bypassing the
 		// channel config mask), server logs and the test-send 502 body.
-		return nil, fmt.Errorf("요청에 실패했습니다: %s", redactTransportError(err))
+		return nil, fmt.Errorf("request failed: %s", redactTransportError(err))
 	}
 	defer resp.Body.Close()
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, respBodyLimit))
 	if readErr != nil {
-		return nil, fmt.Errorf("응답을 읽지 못했습니다: %w", readErr)
+		return nil, fmt.Errorf("could not read the response: %w", readErr)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return raw, nil
@@ -188,12 +188,12 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 	// 429 (rate limit) and 408 (timeout) deserve a retry; other 4xx are config
 	// or permission problems and retrying is pointless.
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("상대 서버가 요청을 제한하거나 응답이 지연되었습니다 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("the remote server rate-limited the request or responded slowly (HTTP %d): %s", resp.StatusCode, snippet(raw))
 	}
 	if resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("상대 서버에 오류가 발생했습니다 (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("the remote server returned an error (HTTP %d): %s", resp.StatusCode, snippet(raw))
 	}
-	return nil, Permanent(fmt.Errorf("상대 서버가 요청을 거부했습니다 (HTTP %d): %s", resp.StatusCode, snippet(raw)))
+	return nil, Permanent(fmt.Errorf("the remote server rejected the request (HTTP %d): %s", resp.StatusCode, snippet(raw)))
 }
 
 // snippet squeezes a response body into a short single line for error
@@ -223,7 +223,7 @@ func snippet(raw []byte) string {
 func redactRequestTarget(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return "(주소를 해석할 수 없음)"
+		return "(address cannot be parsed)"
 	}
 	return u.Scheme + "://" + u.Host + "/…"
 }
@@ -244,7 +244,7 @@ func redactTransportError(err error) string {
 		if uerr.Err != nil {
 			return fmt.Sprintf("%s %s: %s", uerr.Op, host, uerr.Err)
 		}
-		return fmt.Sprintf("%s %s: 알 수 없는 오류", uerr.Op, host)
+		return fmt.Sprintf("%s %s: unknown error", uerr.Op, host)
 	}
 	// Non-*url.Error errors (redirect-policy failures, third-party custom
 	// errors) may still carry addresses; redact uniformly.

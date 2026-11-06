@@ -112,7 +112,7 @@ function FindingRow({
           <StatusBadge domain="finding" value={finding.status} dot />
         )}
         <span className="hidden shrink-0 text-xs text-muted-foreground md:block">
-          {new Date(finding.ts).toLocaleString("zh-CN")}
+          {new Date(finding.ts).toLocaleString("en-US")}
         </span>
         {finding.finding_id && (
           <Link

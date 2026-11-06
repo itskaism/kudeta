@@ -372,7 +372,7 @@ func TestEmailSendReportsStageNames(t *testing.T) {
 	if err == nil {
 		t.Fatal("want an error")
 	}
-	if !strings.Contains(err.Error(), "수신자 a@example.com 주소가 거부되었습니다") {
+	if !strings.Contains(err.Error(), "recipient address a@example.com was rejected") {
 		t.Errorf("message should name the stage and address: %v", err)
 	}
 }
@@ -398,7 +398,7 @@ func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
 	if !IsPermanent(err) {
 		t.Errorf("want a permanent error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "암호화되지 않았습니다") {
+	if !strings.Contains(err.Error(), "unencrypted") {
 		t.Errorf("message should explain the encryption problem: %v", err)
 	}
 }
@@ -406,7 +406,7 @@ func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
 func TestEmailDialFailures(t *testing.T) {
 	t.Run("connection refused", func(t *testing.T) {
 		_, err := emailDial(context.Background(), "127.0.0.1:1", "127.0.0.1", false)
-		if err == nil || !strings.Contains(err.Error(), "SMTP 서버 연결 실패") {
+		if err == nil || !strings.Contains(err.Error(), "SMTP server connection failed") {
 			t.Fatalf("message = %v", err)
 		}
 	})
@@ -425,7 +425,7 @@ func TestEmailDialFailures(t *testing.T) {
 			_, _ = c.Write([]byte("not smtp at all\r\n"))
 		}()
 		_, err = emailDial(context.Background(), ln.Addr().String(), "127.0.0.1", false)
-		if err == nil || !strings.Contains(err.Error(), "SMTP 핸드셰이크 실패") {
+		if err == nil || !strings.Contains(err.Error(), "SMTP handshake failed") {
 			t.Fatalf("message = %v", err)
 		}
 	})
@@ -493,7 +493,7 @@ func TestEmailSendAuthFailureIsPermanent(t *testing.T) {
 	if err == nil || !IsPermanent(err) {
 		t.Fatalf("want a permanent auth error, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "SMTP 인증 실패") || !strings.Contains(err.Error(), "535") {
+	if !strings.Contains(err.Error(), "SMTP authentication failed") || !strings.Contains(err.Error(), "535") {
 		t.Errorf("message = %v", err)
 	}
 }
@@ -504,7 +504,7 @@ func TestEmailSendSTARTTLSFailure(t *testing.T) {
 		f.startTLSReply = "454 4.7.0 TLS not available"
 	})
 	_, err := (emailChannel{}).Send(context.Background(), emailCfg(t, f, nil), alertMsg())
-	if err == nil || !strings.Contains(err.Error(), "STARTTLS 실패") {
+	if err == nil || !strings.Contains(err.Error(), "STARTTLS failed") {
 		t.Fatalf("message = %v", err)
 	}
 	// The upgrade failure is retryable; a later attempt may succeed.
@@ -517,14 +517,14 @@ func TestEmailSendDataStageFailures(t *testing.T) {
 	t.Run("DATA refused", func(t *testing.T) {
 		f := newFakeSMTP(t, func(f *fakeSMTP) { f.dataReply = "451 4.3.0 try later" })
 		_, err := (emailChannel{}).Send(context.Background(), emailCfg(t, f, nil), alertMsg())
-		if err == nil || !strings.Contains(err.Error(), "SMTP DATA 실패") {
+		if err == nil || !strings.Contains(err.Error(), "SMTP DATA failed") {
 			t.Fatalf("message = %v", err)
 		}
 	})
 	t.Run("submission rejected", func(t *testing.T) {
 		f := newFakeSMTP(t, func(f *fakeSMTP) { f.endReply = "550 5.7.1 rejected" })
 		_, err := (emailChannel{}).Send(context.Background(), emailCfg(t, f, nil), alertMsg())
-		if err == nil || !strings.Contains(err.Error(), "메일 제출 실패") {
+		if err == nil || !strings.Contains(err.Error(), "submitting the mail failed") {
 			t.Fatalf("message = %v", err)
 		}
 	})

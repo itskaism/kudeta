@@ -282,7 +282,7 @@ export function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           </div>
         ) : (
           <p className="text-muted-foreground text-sm">
-            No task-level rules. A "Block" hit forbids testing; "Allow" is a whitelist — once configured, this task only
+            No task-level rules. A "Block" hit forbids testing; "Allow" is a whitelist: once configured, this task only
             permits assets that match an allow rule (no whitelist when unconfigured).
           </p>
         )}

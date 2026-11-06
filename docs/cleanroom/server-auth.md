@@ -1,8 +1,8 @@
-# server auth + ask-operator — clean-room behavior spec
+# server auth + ask-operator: behavior spec
 
 Status: spec written 2026-11-01 from observed behavior and call sites;
 implementation is authored against it and every file carries
-`SPDX-License-Identifier: MIT`. The product has one admin account, `KUDETA`.
+`SPDX-License-Identifier: AGPL-3.0-or-later`. The product has one admin account, `Kudeta`.
 This slice owns first-run setup, login, password change, JWT issue/verify, the
 failed-attempt limiter, the exposure warning, the auth middleware, and
 `ask_operator`, which pauses an intent for a human answer.
@@ -13,14 +13,14 @@ failed-attempt limiter, the exposure warning, the auth middleware, and
 its screenshot staging. Tests: `auth_test.go` (policy table), `auth_setup_test.go`
 (DB-less contract), `auth_init_db_test.go` (DB rig and flows),
 `auth_harden_sync_test.go` (fail-closed, byte cap, env bootstrap),
-`auth_localized_test.go` (Korean messages), `ask_operator_test.go` (staging,
+`auth_message_test.go` (English messages), `ask_operator_test.go` (staging,
 activity shape, description).
 
 Fixed identifiers (tests, `server.go`, `auth_totp.go` and `docs/KUDETA.md` depend on them): `authPassKey`, `authErr*`, `validatePassword`, `loadOrCreateJWTKey`, `randomToken`, `appClaims`, `uaFingerprint`, `signJWT`, `verifyJWT`, `signingKey`, `readPassHash`, `passHashCacheTTL`, `cachedPassHash`, `setPassHash`, `reloadPassHash`, `verifyToken`, `bootstrapAuth`, `currentSetupToken`, `checkSetupToken`, `clearSetupToken`, `limiter`, `authLimiter`, `authAttempts`, `newAuthLimiter`, `allow`, `fail`, `reset`, `clientKey`, `clientLogID`, `isLoopbackAddr`, `WarnIfExposed`, `extractToken`, `requireAuth`, `authStatus`, `authInit`, `authChangePassword`, `authLogin`, `toolAskOperator`, `stageAskOperatorImage`, `askOperatorMaxImage`, `askOperatorImageExt`. Test-visible constants: `jwtKeyFilename`, `jwtTTL`, `keyChars`, `setupTokenEnv`, `adminPasswordEnv`, `minPasswordLen`, `maxPasswordBytes`, `setupTokenLen`, `authFreeFailures`, `authFailureWindow`, `authCooldownBase`, `authCooldownMax`, `authLimiterMaxItems`.
 
 ## User-facing messages
 
-All handler errors are the following Korean constants, defined as one `const`
+All handler errors are the following English constants, defined as one `const`
 block of plain string literals in `auth.go` (the catalog test parses those
 literals; every value already has en/zh/es/ja translations in
 `server/errmsg_catalog.go`):
@@ -33,7 +33,7 @@ literals; every value already has en/zh/es/ja translations in
 `authErrSetupTokenInvalid`, `authErrTooManyAttempts`, `authErrTOTPRequired`,
 `authErrDataSourceUnavailable`.
 
-The text is exactly the current Korean text; do not retranslate. Errors are
+The text is exactly the current English text; do not retranslate. Errors are
 written with `writeErr(w, code, msg)` from `server.go`; `s.pg(w)` is the DB
 accessor that writes its own 503 and returns nil when PostgreSQL is not
 connected (handlers then return immediately). Bodies are decoded with
@@ -53,7 +53,7 @@ password with their own message before calling it.
 jwtKeyFilename)`. `keyDir` is the project base dir, deliberately outside the
 browsable workspace; the legacy location `dataDir/jwt.key` is migrated once:
 if the new file is absent and the legacy file reads, write it at the new path
-`0o600`, remove the legacy file and log the move (translated with `logT`).
+`0o600`, remove the legacy file and log the move.
 A file whose trimmed content is at least 32 characters is returned trimmed;
 otherwise a fresh `randomToken(32)` key is generated, written `0600` and logged.
 Read/write failures are wrapped and returned.
@@ -68,12 +68,12 @@ the rand error unchanged.
 \`json:"ua,omitempty"\``. `uaFingerprint(ua)` is `""` for an empty UA, else the
 first 16 hex characters of `sha256("kudeta-ua:" + ua)`.
 
-`signJWT(key, ua ...string)` issues an HS256 token with subject `KUDETA`,
+`signJWT(key, ua ...string)` issues an HS256 token with subject `Kudeta`,
 `IssuedAt` now and `ExpiresAt` now + `jwtTTL` (7 days). The first optional UA,
 when passed, is stored as its fingerprint; with no UA the token is unbound.
 `verifyJWT(tokenStr, key, ua ...string)` parses with `appClaims`, requires an
-HMAC signing method and a valid registered-claim set, and — when a UA was
-passed and the claim is non-empty — requires the claim to equal
+HMAC signing method and a valid registered-claim set, and, when a UA was
+passed and the claim is non-empty, requires the claim to equal
 `uaFingerprint(ua[0])`. An empty claim verifies an unbound token. Any parse
 error or invalid token is false.
 
@@ -171,7 +171,7 @@ hash (503 on error) and cache it; a present hash is 403
 `authErrSetupTokenInvalid`, counts one `fail`, logs with `clientLogID`. Then
 empty password 400 `authErrPasswordEmpty`, then `validatePassword`. Hash with
 bcrypt (500 `authErrPasswordHash`). `InsertSettingIfAbsent`; error is 500
-`trMsg(authErrSaveFailedPrefix)+err.Error()`; `inserted=false` is 403 already
+`authErrSaveFailedPrefix+err.Error()`; `inserted=false` is 403 already
 set. On success cache, clear the setup token, `reset` the limiter, sign an
 unbound token (500 `authErrTokenGen`), log, and return 200 `{"token": tok}`.
 
@@ -187,7 +187,7 @@ reset the limiter, sign an unbound token, log the invalidation, and answer 200
 
 `authLogin` (POST): limiter else 429. Decode `{username, password, totp}` (400).
 Read the hash (503 on error); missing/empty is 403 `authErrPasswordNotInit`.
-Always run `bcrypt.CompareHashAndPassword`; username must be exactly `KUDETA`
+Always run `bcrypt.CompareHashAndPassword`; username must be exactly `Kudeta`
 and the comparison must pass, else 401 `authErrBadCredential` with one `fail`
 and a log. `checkSecondFactor(pg, totp)` from `auth_totp.go`: an error is 503
 data source unavailable, a false answer is 401
@@ -222,8 +222,8 @@ in a worker intent run. Resolve the task by decimal TaskID with
 here to resume it with your answer)"`, with `NodeID` set to the intent id, and
 emit through `s.engine.emitActivity`. Pause with
 `s.applyIntentControl(context.Background(), t, ri.IntentID, "pause",
-firstLine(q, 120), "")` — the detached context is required because the pause
-cancels the run — and return `"Error: question delivered but pausing the intent
+firstLine(q, 120), "")`, the detached context is required because the pause
+cancels the run, and return `"Error: question delivered but pausing the intent
 failed: " + err`. Success text says the question was delivered, the intent is
 pausing, and the agent should record facts and stop.
 
@@ -243,11 +243,11 @@ Path: "uploads/"+name, Size: st.Size()}`.
 account. `api_tokens` (id, operator_id cascade, name, unique SHA-256 hash, role,
 last_used, created_at) carries machine credentials. `ensureOperatorSchema` in
 `db/operators.go` creates both idempotently and copies `auth.password_hash` into
-a KUDETA admin row; `bootstrapAuth` and every password write keep that row in
-step so `reset-password.sh` still applies to KUDETA. Login resolves operators and
+a Kudeta admin row; `bootstrapAuth` and every password write keep that row in
+step so `reset-password.sh` still applies to Kudeta. Login resolves operators and
 rejects disabled accounts with `errAccountDisabled`. JWTs carry `sub` (username)
 and `role`; `requireAuth` loads the row, verifies the hash-bound signature
-(KUDETA may also hold a raw file-key token), attaches the identity and returns
+(Kudeta may also hold a raw file-key token), attaches the identity and returns
 403 for non-admins on `/api/operators`, `/api/settings`, `/api/llm`, `/api/mcp`,
 `/api/notify`, `/api/agents`, `/api/tools` and `/api/update`. An API token
 authenticates as its operator with `min(operator.role, token.role)` and touches
@@ -261,7 +261,7 @@ deleted and an operator cannot delete itself.
 ## Tests
 
 Re-authored against this spec. The DB rig (`authTestRig`, `newAuthTestRig`,
-`do`, `expect`, fields `s`/`h`) and `assertKoreanError` stay because
+`do`, `expect`, fields `s`/`h`) and `assertEnglishError` stay because
 `auth_totp_test.go` embeds the former; DB tests skip when `db.DSN()` fails.
 Coverage includes: a rejected init stores nothing, the bcrypt cap is a 400, and
 an outside reset revokes tokens after the cache TTL.

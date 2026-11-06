@@ -264,7 +264,7 @@ function FindingDetailInner() {
                   {finding.vulnclass ? (
                     <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{finding.vulnclass}</code>
                   ) : (
-                    <span className="text-muted-foreground">—</span>
+                    <span className="text-muted-foreground">-</span>
                   )}
                 </FieldRow>
 
@@ -282,7 +282,7 @@ function FindingDetailInner() {
                       ))}
                     </div>
                   ) : (
-                    <span className="text-muted-foreground">—</span>
+                    <span className="text-muted-foreground">-</span>
                   )}
                 </FieldRow>
 
@@ -297,12 +297,12 @@ function FindingDetailInner() {
                       <ArrowUpRightIcon className="size-3 shrink-0" />
                     </Link>
                   ) : (
-                    <span className="text-muted-foreground">— (task deleted)</span>
+                    <span className="text-muted-foreground">(task deleted)</span>
                   )}
                 </FieldRow>
 
                 <FieldRow label="Found at">
-                  <span className="tabular-nums">{new Date(finding.ts).toLocaleString("zh-CN")}</span>
+                  <span className="tabular-nums">{new Date(finding.ts).toLocaleString("en-US")}</span>
                 </FieldRow>
               </CardContent>
             </Card>

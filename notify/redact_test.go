@@ -134,7 +134,7 @@ func TestRedactRequestTarget(t *testing.T) {
 	// raw string.
 	for _, bad := range []string{"", "://", "not a url", "http://", "file:///etc/passwd", "http://[::1"} {
 		got := redactRequestTarget(bad)
-		if got != "(주소를 해석할 수 없음)" {
+		if got != "(address cannot be parsed)" {
 			t.Errorf("redactRequestTarget(%q) = %q", bad, got)
 		}
 	}
@@ -162,7 +162,7 @@ func TestRedactTransportError(t *testing.T) {
 func TestRedactTransportErrorWithoutInner(t *testing.T) {
 	got := redactTransportError(&url.Error{Op: "Get", URL: "https://api.example/bot" + leakToken})
 	assertNoLeak(t, got, leakToken)
-	if !strings.Contains(got, "알 수 없는 오류") {
+	if !strings.Contains(got, "unknown error") {
 		t.Errorf("nil cause should be named: %q", got)
 	}
 }
@@ -221,7 +221,7 @@ func TestCrossHostRedirectIsRefused(t *testing.T) {
 		t.Error("target was contacted, so the credential went out")
 	}
 	assertNoLeak(t, err.Error(), leakToken)
-	if !strings.Contains(err.Error(), "다른 호스트로의 리다이렉트") {
+	if !strings.Contains(err.Error(), "redirects to another host") {
 		t.Errorf("message = %v", err)
 	}
 }

@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import packageJson from "../../package.json";
 
-// Build-time product identity. The calendar year is evaluated when the module is
-// bundled, so the exported footer line always reflects the running build.
+// Build-time product identity, also used as the single source for links.
 export const APP_CONFIG = {
-  name: "KUDETA",
+  name: "Kudeta",
   version: packageJson.version,
-  copyright: `© ${new Date().getFullYear()}, KUDETA.`,
+  repo: "https://github.com/itskaism/kudeta",
   meta: {
-    title: "KUDETA — Autonomous Penetration Testing Console",
-    description: "Console for the LLM-driven autonomous penetration testing system",
+    title: "Kudeta | Autonomous penetration testing console",
+    description: "Operator console for the autonomous penetration testing system.",
   },
 };

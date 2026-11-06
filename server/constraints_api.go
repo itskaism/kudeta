@@ -38,7 +38,7 @@ type constraintRequest struct {
 }
 
 // decodeConstraintRequest trims the text and normalizes the kind, writing the
-// Korean validation message on failure.
+// validation message on failure.
 func decodeConstraintRequest(w http.ResponseWriter, r *http.Request) (text, kind string, ok bool) {
 	var body constraintRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

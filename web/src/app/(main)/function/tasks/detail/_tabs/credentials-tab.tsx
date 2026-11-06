@@ -37,7 +37,7 @@ function CredentialRow({
       </Badge>
       <div className="ml-auto flex items-center gap-1">
         <code className="max-w-40 truncate rounded bg-muted px-2 py-0.5 text-sm">
-          {credential.password === "" ? "— agent generates —" : revealed ? credential.password : hiddenPassword}
+          {credential.password === "" ? "generated on use" : revealed ? credential.password : hiddenPassword}
         </code>
         {credential.password !== "" ? (
           <>
@@ -150,7 +150,7 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
         <EmptyHeader>
           <EmptyTitle>No test accounts</EmptyTitle>
           <EmptyDescription>
-            Add one below, or declare them when creating the task — the agent reuses them for authenticated testing.
+            Add one below, or declare them when creating the task. The agent reuses them for authenticated testing.
           </EmptyDescription>
         </EmptyHeader>
       </Empty>

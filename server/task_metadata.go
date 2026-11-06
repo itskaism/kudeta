@@ -66,6 +66,6 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	s.auditTaskAction(task, r, "작업 정보 수정")
+	s.auditTaskAction(task, r, "Edited task details")
 	writeJSON(w, http.StatusOK, taskDTO(task, s.resolvedTaskStatus(task)))
 }

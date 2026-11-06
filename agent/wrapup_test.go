@@ -10,10 +10,9 @@ import (
 	"github.com/Autumn-27/norma/harness"
 )
 
-// Wrap-up text is the last thing a user reads, so it is Korean (or English),
-// free of untranslated Han characters, and keeps every tool name and the
-// one-sentence plain-text instruction.
-func TestWrapupPromptsLocalized(t *testing.T) {
+// Wrap-up text is the last thing a user reads, so it is English and keeps every
+// tool name and the one-sentence plain-text instruction.
+func TestWrapupPromptsEnglish(t *testing.T) {
 	prompts := map[string]string{
 		"settleWrapUpPrompt":        settleWrapUpPrompt,
 		"plannerWrapUpDefault":      plannerWrapUpDefault,
@@ -39,11 +38,11 @@ func TestWrapupPromptsLocalized(t *testing.T) {
 		return false
 	}
 	for name, prompt := range prompts {
-		if !inTable(prompt, unicode.Hangul) && !hasLatin(prompt) {
-			t.Errorf("%s has neither Korean nor English text", name)
+		if !hasLatin(prompt) {
+			t.Errorf("%s has no English text", name)
 		}
-		if inTable(prompt, unicode.Han) {
-			t.Errorf("%s still contains Han characters", name)
+		if inTable(prompt, unicode.Hangul) || inTable(prompt, unicode.Han) {
+			t.Errorf("%s still contains Hangul or Han characters", name)
 		}
 	}
 	require := func(name, prompt string, fragments ...string) {

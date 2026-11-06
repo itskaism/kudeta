@@ -37,7 +37,7 @@ import type { LLMRecordDetail, LLMRecordItem, LLMTask } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN", {
+  return new Date(ts).toLocaleString("en-US", {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -352,7 +352,7 @@ export default function LLMRecordsPage() {
 
         <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
           <span className="tabular-nums">
-            {rangeStart}–{rangeEnd} / {total}
+            {rangeStart}-{rangeEnd} / {total}
           </span>
           <Button
             variant="outline"

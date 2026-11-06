@@ -1,4 +1,4 @@
-# selfupdate — clean-room behavior spec
+# selfupdate: behavior spec
 
 Status: spec written 2026-11-01 from the package's tests and its call sites in
 `server/update.go`. The implementation is authored against this document; every
@@ -45,7 +45,7 @@ With executable `<dir>/<stem><ext>` (symlinks resolved when possible):
 * `Marker` is `<dir>/<stem>.upgrade.json`.
 
 `ext` is preserved so Windows keeps `.exe` on every artifact. An executable
-lookup failure is a Korean error.
+lookup failure is a English error.
 
 ```go
 type marker struct {
@@ -126,7 +126,7 @@ release-assets.githubusercontent.com
 raw.githubusercontent.com
 ```
 
-Non-HTTPS and foreign-host errors are Korean and keep `HTTPS` / `GitHub`
+Non-HTTPS and foreign-host errors are English and keep `HTTPS` / `GitHub`
 verbatim.
 
 `FetchLatest` GETs `https://api.github.com/repos/itskaism/KUDETA/releases/latest`
@@ -141,7 +141,7 @@ with headers `Accept: application/vnd.github+json` and
 | 200 | JSON decode into `Release` |
 | empty/whitespace `tag_name` | error mentioning `tag` |
 
-Transport failures are Korean and mention that a global proxy can be configured.
+Transport failures are English and mention that a global proxy can be configured.
 
 ## Staging (`Stage`)
 
@@ -166,7 +166,7 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 A nil `prog` is replaced by a no-op. `Stage`:
 
 1. resolves paths and probes `p.Dir` with `checkWritable` (creates and removes a
-   temp probe; failure is a Korean error naming the directory);
+   temp probe; failure is a English error naming the directory);
 2. requires an asset named `AssetName(rel.TagName, runtime.GOOS, runtime.GOARCH)`;
 3. downloads `SHA256SUMS`, requires an entry for the asset;
 4. downloads the asset to `p.New + ".zip.part"` (progress phase downloading),
@@ -180,7 +180,7 @@ A nil `prog` is replaced by a no-op. `Stage`:
    `StagedAt: now`; a marker write failure only emits a warning progress line;
 10. emits the staged progress line.
 
-All temporary files are removed on return by defers. Errors are Korean and the
+All temporary files are removed on return by defers. Errors are English and the
 short digest is elided. Progress percentages are `0..100` only while
 downloading and `-1` otherwise.
 
@@ -229,15 +229,15 @@ Otherwise it resolves paths (failure logs and continues) and then:
 
 `applyStaged` verifies the staged file. On failure it logs, removes the staged
 files and the marker, and returns `Continue, State{FailedStage: true, Detail:
-Korean prefix + error}`. On success it swaps, sets `Attempts = 0`, fills
+English prefix + error}`. On success it swaps, sets `Attempts = 0`, fills
 `StagedAt` when zero, writes the marker, logs, and returns `Restart,
 State{Pending: true}`.
 
 `confirmOrRollback` increments `Attempts` and writes the marker back. Above
 `maxAttempts` it rolls back: success removes the marker, logs, and returns
-`Restart, State{RolledBack: true, Detail: Korean prefix + From version}`; a
+`Restart, State{RolledBack: true, Detail: English prefix + From version}`; a
 rollback failure removes the marker, logs, and returns `Continue,
-State{Detail: Korean failure text}`. At or below the limit it logs and returns
+State{Detail: English failure text}`. At or below the limit it logs and returns
 `Continue, State{Pending: true}`.
 
 `verifyStaged` reads `p.Sum`, hashes `p.New`, compares trimmed values
@@ -286,9 +286,9 @@ True when `/.dockerenv` exists, or `/proc/1/cgroup` contains `docker` or
 
 ## Errors and state text
 
-Every user-facing error is Korean, with command/flag/host/asset identifiers kept
-verbatim. `orUnknown` turns an empty version into the Korean "unknown version"
-text. `State.Detail` is a user-facing Korean sentence and may append the wrapped
+Every user-facing error is English, with command/flag/host/asset identifiers kept
+verbatim. `orUnknown` turns an empty version into the English "unknown version"
+text. `State.Detail` is a user-facing English sentence and may append the wrapped
 error.
 
 ## Invariants

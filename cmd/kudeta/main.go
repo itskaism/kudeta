@@ -25,18 +25,11 @@ import (
 // version is injected with -ldflags "-X main.version=<tag>"; local builds say dev.
 var version = "dev"
 
-const banner = `
-  ______ ____  _____ _______ ______ __  __
- |  ____/ __ \|  __ \__   __|  ____|\ \/ /
- | |__ | |  | | |__) | | |  | |__   \  /
- |  __|| |  | |  _  /  | |  |  __|  /  \
- | |   | |__| | | \ \  | |  | |____/ /\ \
- |_|    \____/|_|  \_\ |_|  |______/_/  \_\
-`
+const banner = "\n  Kudeta\n"
 
 func printBanner(addr string) {
 	fmt.Print(banner)
-	fmt.Println("  autonomous offensive security rig")
+	fmt.Println("  Authorized penetration testing console")
 	fmt.Printf("  %s · %s/%s · %s · %s\n\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version(), addr)
 }
 

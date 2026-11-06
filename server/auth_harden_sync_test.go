@@ -65,7 +65,6 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 // 73 bytes passes the old handler checks but makes bcrypt fail at hash time;
 // the byte cap must turn it into a 400 first.
 func TestAuthInitRejectsTooLongPasswordDB(t *testing.T) {
-	pinKorean(t)
 	rig := newAuthTestRig(t)
 	code, body := rig.do("POST", "/api/auth/init", "", map[string]any{
 		"password":    strings.Repeat("a", maxPasswordBytes+1),

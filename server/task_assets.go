@@ -10,7 +10,7 @@ import (
 	"github.com/itskaism/kudeta/db"
 )
 
-const errTaskAssetScopeConflict = "scope 와 asset_ids 는 동시에 제출할 수 없습니다"
+const errTaskAssetScopeConflict = "scope and asset_ids cannot be submitted at the same time"
 
 const maxTaskAssetRequestBytes = 512 << 10
 

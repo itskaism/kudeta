@@ -27,18 +27,18 @@ const (
 )
 
 const (
-	errOperatorNameInvalid   = "사용자 이름은 1~64자의 영문·숫자·점·밑줄·하이픈이어야 합니다"
-	errOperatorRoleInvalid   = "역할은 admin 또는 operator 여야 합니다"
-	errOperatorExists        = "이미 존재하는 사용자 이름입니다"
-	errOperatorNotFound      = "운영자를 찾을 수 없습니다"
-	errOperatorLastAdmin     = "마지막 관리자 계정은 강등하거나 삭제할 수 없습니다"
-	errOperatorSelfDelete    = "현재 로그인한 계정은 삭제할 수 없습니다"
-	errOperatorPasswordEmpty = "새 비밀번호를 입력해 주세요"
-	errAPITokenNameEmpty     = "token 이름을 입력해 주세요"
-	errAPITokenNameTooLong   = "token 이름이 너무 깁니다"
-	errAPITokenNotFound      = "token 을 찾을 수 없습니다"
-	errAPITokenRoleTooHigh   = "token 역할이 운영자 역할보다 높을 수 없습니다"
-	errAccountDisabled       = "비활성화된 계정입니다"
+	errOperatorNameInvalid   = "The username must be 1-64 characters of letters, digits, dots, underscores or hyphens"
+	errOperatorRoleInvalid   = "The role must be admin or operator"
+	errOperatorExists        = "That username already exists"
+	errOperatorNotFound      = "Operator not found"
+	errOperatorLastAdmin     = "The last administrator account cannot be demoted or deleted"
+	errOperatorSelfDelete    = "The account you are signed in with cannot be deleted"
+	errOperatorPasswordEmpty = "Enter a new password"
+	errAPITokenNameEmpty     = "Enter a token name"
+	errAPITokenNameTooLong   = "The token name is too long"
+	errAPITokenNotFound      = "Token not found"
+	errAPITokenRoleTooHigh   = "The token role cannot exceed the operator role"
+	errAccountDisabled       = "This account is disabled"
 )
 
 var operatorNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
@@ -275,7 +275,7 @@ func (s *Server) createOperator(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	log.Printf(logT("[auth] 운영자 %q 생성 (role=%s)"), op.Username, op.Role)
+	log.Printf("[auth] created operator %q (role=%s)", op.Username, op.Role)
 	writeJSON(w, http.StatusCreated, op)
 }
 
@@ -381,7 +381,7 @@ func (s *Server) deleteOperator(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	log.Printf(logT("[auth] 운영자 %q 삭제"), target.Username)
+	log.Printf("[auth] deleted operator %q", target.Username)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -429,7 +429,7 @@ func (s *Server) resetOperatorPassword(w http.ResponseWriter, r *http.Request) {
 		_ = pg.SetSetting(authPassKey, string(hash))
 		s.setPassHash(string(hash))
 	}
-	log.Printf(logT("[auth] 운영자 %q 비밀번호 재설정"), op.Username)
+	log.Printf("[auth] reset the password of operator %q", op.Username)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -523,7 +523,7 @@ func (s *Server) createAPIToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	log.Printf(logT("[auth] %q 운영자의 API token %q 생성 (role=%s)"), target.Username, name, role)
+	log.Printf("[auth] created API token %q for operator %q (role=%s)", target.Username, name, role)
 	row.OperatorName = target.Username
 	writeJSON(w, http.StatusCreated, map[string]any{"token": raw, "record": row})
 }
@@ -663,5 +663,5 @@ func (s *Server) createTaskAttributed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t.CreatedBy = actor
-	s.auditTaskAction(t, r, "작업 생성: "+t.Description)
+	s.auditTaskAction(t, r, "Created task: "+t.Description)
 }

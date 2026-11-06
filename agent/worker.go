@@ -296,7 +296,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
 	// caCert only exists while the recording MITM is on, which is exactly when the
 	// traffic_* tools are registered — so it gates section [B].
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + workerRuntimeBlock + langDirective(resolveOutputLang())
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + workerRuntimeBlock + langDirective()
 }
 
 // intentAssetIDs pulls the intent's asset_ids array (written by add_intent);

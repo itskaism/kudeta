@@ -2,7 +2,7 @@
 import * as React from "react";
 
 const MOBILE_BREAKPOINT = 768;
-// At 768–1279px an expanded sidebar squeezes tables and cards; callers collapse
+// At 768-1279px an expanded sidebar squeezes tables and cards; callers collapse
 // the sidebar to icons below this width.
 export const TABLET_BREAKPOINT = 1280;
 

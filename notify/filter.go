@@ -74,7 +74,7 @@ func ValidMinSeverity(s string) bool {
 // semantics so historical bad values never make a channel unreadable.
 func (f Filter) Validate() error {
 	if !ValidMinSeverity(f.MinSeverity) {
-		return fmt.Errorf("올바르지 않은 최소 심각도입니다: %q. low / medium / high / critical 중에서 선택하거나, 비워 두면 제한하지 않습니다", f.MinSeverity)
+		return fmt.Errorf("invalid minimum severity: %q. Choose low / medium / high / critical, or leave it empty for no limit", f.MinSeverity)
 	}
 	return nil
 }

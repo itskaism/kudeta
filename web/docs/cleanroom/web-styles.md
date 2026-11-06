@@ -9,7 +9,7 @@ output. New source carries `SPDX-License-Identifier: MIT`.
 ## Scope
 
 `src/app/globals.css`, `src/styles/presets/*.css`,
-`src/styles/flag-icons/flags.css`, the i18n/theme scripts under `src/scripts/`,
+`src/styles/flag-icons/flags.css`, the theme scripts under `src/scripts/`,
 `src/proxy.ts`, `src/proxy.disabled.ts`, `next-env.d.ts`, `vitest.config.ts`.
 
 ## `globals.css`
@@ -105,57 +105,11 @@ RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TA
 TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG
 VI VN VU WF WS XA XC XK XO YE YT ZA ZM ZW
 
-## `i18n-keys.ts`
-`KeyDiff { missing: string[]; extra: string[] }`.
-`flattenKeys(tree, prefix = "")`: recursive object walk; null, arrays and
-primitives are leaves added only when `prefix` is non-empty; arrays are not
-indexed.
-`diffKeys(baseline, target)`: sorted `missing` (baseline minus target) and
-`extra` (target minus baseline).
-`isInSync(diff)`: both arrays empty.
+## `messages/en.json`
 
-## `check-i18n-keys.ts`
-
-Reads `web/messages/ko.json` as baseline and `en/zh/es/ja` as targets, using
-`diffKeys`/`flattenKeys`/`isInSync`. Prints a 64-char `─` rule, a header with
-the baseline key count, one `[OK] <locale>.json — 일치` or
-`[FAIL] <locale>.json — 불일치` line per target (missing/extra counts and up to
-20 keys when failing), the rule again, then success text or an error and
-`process.exit(1)`. Sorted keys and Korean output are contract.
-
-## `i18n-keys.test.ts`
-Vitest suite: all five locale key sets equal to `ko` (non-zero baseline
-asserted); the synthetic baseline `a,a.b,a.c` vs target `a,a.b,a.d` yields
-missing `a.c` / extra `a.d` and `isInSync === false`; flattening
-`{a:{b:"x"},c:["y"]}` yields `{a.b,c}`.
-
-## `extract-i18n.ts`
-
-Recursively parses `src/**/*.ts|tsx` with the TypeScript AST, skipping
-`scripts`, `node_modules`, `.next`, and files with no Han character
-(`\p{Script=Han}`). Records three kinds:
-
-- string: string literal (including substitution-free template literals) whose
-  text contains Han;
-- template: substitution template whose literal parts contain Han; text is
-  rebuilt with `{var0}`, `{var1}`… markers and the original expressions are
-  kept as placeholders;
-- jsx: JSX text whose whitespace-collapsed, trimmed form contains Han.
-
-Namespaces come from the file path relative to `src`: strip `.ts(x)`, strip
-route-group parentheses and one leading `_` per segment, replace runs of
-non-alphanumeric (except Hangul) with `-`. Keys are the first 8 hex chars of
-the SHA-1 of the text, stored under `ns\0key` (unique). Occurrences are
-`path:line`.
-
-Outputs under `web/messages/` (mkdir recursive): `zh.json` (nested
-namespace→key→text), `ko.json` (same skeleton, empty strings),
-`zh.sources.json` (key→text/kind/placeholders/sorted occurrences, keys
-sorted). Trees are recursively key-sorted. Re-extraction replaces extracted
-top-level namespaces and preserves existing top-level namespaces that the
-scan did not produce; unreadable/missing JSON becomes `{}`. Ends with a
-summary report (counts by kind, occurrence total, namespace count, top 15
-namespaces, Han-line coverage) and file list.
+Only the remaining runtime message namespaces are kept: `nav`, `search`, `header`,
+`settingsPage.update`, `notFound`, and `status`. All other copy is
+hardcoded English, so there is no locale key-parity check or extraction script.
 
 ## `generate-theme-presets.ts`
 Scans `src/styles/presets/*.css`; errors if absent. Per file reads first

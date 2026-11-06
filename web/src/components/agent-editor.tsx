@@ -491,7 +491,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   <span className="text-muted-foreground flex-1 truncate">{version.note}</span>
                   {version.ts && (
                     <span className="text-muted-foreground/60 shrink-0 tabular-nums">
-                      {new Date(version.ts).toLocaleDateString("zh-CN", {
+                      {new Date(version.ts).toLocaleDateString("en-US", {
                         month: "2-digit",
                         day: "2-digit",
                         hour: "2-digit",
@@ -545,7 +545,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   {viewVersion?.note || "(no note)"}
                   {viewVersion?.ts && (
                     <span className="text-muted-foreground/60 ml-2">
-                      {new Date(viewVersion.ts).toLocaleString("zh-CN")}
+                      {new Date(viewVersion.ts).toLocaleString("en-US")}
                     </span>
                   )}
                 </DialogDescription>

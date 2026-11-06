@@ -35,7 +35,7 @@ function fmtSize(bytes: number) {
 }
 
 function fmtTime(ms: number) {
-  return new Date(ms).toLocaleString("zh-CN", {
+  return new Date(ms).toLocaleString("en-US", {
     year: "2-digit",
     month: "2-digit",
     day: "2-digit",
@@ -222,7 +222,7 @@ export default function WorkspacePage() {
                     </button>
                   </TableCell>
                   <TableCell className="text-muted-foreground text-right font-mono text-xs">
-                    {entry.dir ? "—" : fmtSize(entry.size)}
+                    {entry.dir ? "-" : fmtSize(entry.size)}
                   </TableCell>
                   <TableCell className="text-muted-foreground text-xs">{fmtTime(entry.mtime)}</TableCell>
                   <TableCell>

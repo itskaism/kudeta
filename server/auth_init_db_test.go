@@ -83,7 +83,6 @@ func (r *authTestRig) expect(code, got int, body map[string]any, wantErr string)
 }
 
 func TestAuthInitRequiresSetupTokenDB(t *testing.T) {
-	pinKorean(t)
 	rig := newAuthTestRig(t)
 	s := rig.s
 	s.bootstrapAuth()
@@ -197,7 +196,6 @@ func TestAuthInitRequiresSetupTokenDB(t *testing.T) {
 }
 
 func TestAuthLoginThrottledDB(t *testing.T) {
-	pinKorean(t)
 	rig := newAuthTestRig(t)
 	hash, err := bcrypt.GenerateFromPassword([]byte("operator-pass-123"), bcrypt.DefaultCost)
 	if err != nil {
@@ -222,7 +220,6 @@ func TestAuthLoginThrottledDB(t *testing.T) {
 }
 
 func TestAuthBootstrapAdminPasswordEnvDB(t *testing.T) {
-	pinKorean(t)
 	rig := newAuthTestRig(t)
 	t.Setenv(adminPasswordEnv, "env-admin-pass-123")
 	rig.s.bootstrapAuth()

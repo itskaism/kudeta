@@ -69,7 +69,17 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
 export function NavMain({ items }: NavMainProps) {
   const t = useTranslations("nav");
   const rawPath = usePathname();
-  // Route segments may be Chinese and therefore percent-encoded.
+  const { setOpenMobile } = useSidebar();
+  const previousPath = React.useRef(rawPath);
+
+  React.useEffect(() => {
+    if (previousPath.current !== rawPath) {
+      previousPath.current = rawPath;
+      setOpenMobile(false);
+    }
+  }, [rawPath, setOpenMobile]);
+
+  // Route segments may be percent-encoded.
   const path = (() => {
     try {
       return decodeURIComponent(rawPath);

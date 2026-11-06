@@ -1,4 +1,4 @@
-# llmpool — clean-room behavior spec
+# llmpool: behavior spec
 
 Status: spec written 2026-11-01 from the package's tests and its call sites in
 `server/`, `db/`, and `sidequestion/`. The implementation is then authored from
@@ -104,8 +104,8 @@ the chain slice itself in chain order; `Head` returns its first element.
 
 Two failure classes exist:
 
-* **Failover-eligible** — the next member may be tried.
-* **Terminal** — the failure is handed to the caller and the chain stops.
+* **Failover-eligible**: the next member may be tried.
+* **Terminal**: the failure is handed to the caller and the chain stops.
 
 `shouldFailover(ctx, err)`:
 
@@ -149,8 +149,8 @@ minutes. The default transient threshold is 3 consecutive failures.
 The policy applies from the next `Trip`; it does not retime open breakers.
 
 `Trip(id, errMsg, hard)` under the lock: create the state if absent, increment
-`Fails`, stamp `LastError`/`LastAt`, and — when `hard` or when the threshold is
-positive and reached — increment `Trips`, set `OpenUntil = now + cooldown(Trips)`,
+`Fails`, stamp `LastError`/`LastAt`, and, when `hard` or when the threshold is
+positive and reached, increment `Trips`, set `OpenUntil = now + cooldown(Trips)`,
 reset `Fails` to 0 and report true. It persists a snapshot of every failure
 (not only openings) after unlocking, so `tripped` tells the caller to log once.
 
@@ -217,16 +217,16 @@ Content size recursively counts `Text`, `Thinking`, `Input`, `Name`, and nested
 ## Error text
 
 Exhaustion is user-facing: a worker records it in the run transcript. The
-sentinel reads `LLM 페일오버: 모든 프로필을 사용할 수 없습니다` (Korean, no Han
-characters). The surfaced wrapper keeps that text as its prefix and the last
-provider failure after it. All logging is English.
+sentinel reads `LLM failover: no profile is available`. The surfaced wrapper
+keeps that text as its prefix and the last provider failure after it. All
+logging is English.
 
 ## Invariants
 
 * Chain order is the caller's; this package only filters and rotates within
   equal-rank runs.
 * A request is never sent to a member whose known window is smaller than the
-  estimate, and never to an open breaker, unless every member is filtered out —
+  estimate, and never to an open breaker, unless every member is filtered out;
   then the head is probed.
 * Rotation is monotonic and per-pool; two pools do not share a counter.
 * `Pass` clears everything; a failure streak is consecutive, not cumulative.

@@ -82,9 +82,9 @@ func TestExtractBinaryNested(t *testing.T) {
 	body := makeZip(t, map[string]string{
 		"pkg/README.md":      "readme",
 		"pkg/skills/a.md":    "skill",
-		"pkg/kudeta":          "#!/bin/sh\nexit 0\n",
+		"pkg/kudeta":         "#!/bin/sh\nexit 0\n",
 		"pkg/config.example": "{}",
-		"kudeta/":             "",
+		"kudeta/":            "",
 	})
 	if err := os.WriteFile(zipPath, body, 0o644); err != nil {
 		t.Fatal(err)
@@ -150,7 +150,7 @@ func TestDownload(t *testing.T) {
 		t.Errorf("written %q", got)
 	}
 
-	if _, err := download(ctx, responding(200, "hi"), Asset{Name: "a", URL: "https://github.com/a", Size: 5}, dst, nil); err == nil || !strings.Contains(err.Error(), "완전하지") {
+	if _, err := download(ctx, responding(200, "hi"), Asset{Name: "a", URL: "https://github.com/a", Size: 5}, dst, nil); err == nil || !strings.Contains(err.Error(), "incomplete") {
 		t.Errorf("short body = %v", err)
 	}
 	if _, err := download(ctx, responding(500, ""), asset, dst, nil); err == nil {

@@ -83,7 +83,7 @@ function MethodBadge({ method }: { method: string }) {
         METHOD_CLASS[upper] ?? "bg-muted text-muted-foreground",
       )}
     >
-      {upper || "—"}
+      {upper || "-"}
     </span>
   );
 }
@@ -424,7 +424,7 @@ export default function AssetsPage() {
                   <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{asset.domain}</TableCell>
-                <TableCell className="text-xs">{asset.icp || "—"}</TableCell>
+                <TableCell className="text-xs">{asset.icp || "-"}</TableCell>
                 <TableCell className="text-xs">
                   {companyName(asset.company_id) || <span className="text-muted-foreground">Unassigned</span>}
                 </TableCell>
@@ -464,7 +464,7 @@ export default function AssetsPage() {
                   <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{asset.ip}</TableCell>
-                <TableCell className="font-mono text-xs">{asset.c_segment || "—"}</TableCell>
+                <TableCell className="font-mono text-xs">{asset.c_segment || "-"}</TableCell>
                 <TableCell>
                   <Chips items={asset.bound_domains ?? []} mono />
                 </TableCell>
@@ -512,10 +512,10 @@ export default function AssetsPage() {
                   <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{asset.domain}</TableCell>
-                <TableCell className="font-mono text-xs">{asset.root_domain || "—"}</TableCell>
-                <TableCell className="text-xs">{asset.record_type || "—"}</TableCell>
+                <TableCell className="font-mono text-xs">{asset.root_domain || "-"}</TableCell>
+                <TableCell className="text-xs">{asset.record_type || "-"}</TableCell>
                 <TableCell className="max-w-xs truncate font-mono text-xs">
-                  {(Array.isArray(asset.record_value) ? asset.record_value.join(", ") : asset.record_value) || "—"}
+                  {(Array.isArray(asset.record_value) ? asset.record_value.join(", ") : asset.record_value) || "-"}
                 </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
@@ -552,10 +552,10 @@ export default function AssetsPage() {
                 <TableCell className="w-8 pr-0">
                   <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
                 </TableCell>
-                <TableCell className="text-xs font-medium">{asset.app_name || "—"}</TableCell>
-                <TableCell className="font-mono text-xs">{asset.bundle_id || "—"}</TableCell>
-                <TableCell className="text-xs">{asset.category || "—"}</TableCell>
-                <TableCell className="text-xs">{asset.app_icp || "—"}</TableCell>
+                <TableCell className="text-xs font-medium">{asset.app_name || "-"}</TableCell>
+                <TableCell className="font-mono text-xs">{asset.bundle_id || "-"}</TableCell>
+                <TableCell className="text-xs">{asset.category || "-"}</TableCell>
+                <TableCell className="text-xs">{asset.app_icp || "-"}</TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
                     variant="ghost"
@@ -589,7 +589,7 @@ export default function AssetsPage() {
             {currentRows.map((asset) => {
               const isHttp = asset.service_type === "http";
               const service = asset.service_name || (isHttp ? "http" : "") || asset.service_type || "";
-              let domainCell: React.ReactNode = "—";
+              let domainCell: React.ReactNode = "-";
               if (isHttp && asset.url) {
                 domainCell = (
                   <a
@@ -611,14 +611,14 @@ export default function AssetsPage() {
                   </TableCell>
                   <TableCell className="text-xs">
                     <Badge variant={isHttp ? "default" : "secondary"} className="font-mono text-[10px]">
-                      {service || "—"}
+                      {service || "-"}
                     </Badge>
                   </TableCell>
                   <TableCell className="max-w-[14rem] truncate font-mono text-xs" title={asset.domain || asset.url}>
                     {domainCell}
                   </TableCell>
-                  <TableCell className="font-mono text-xs">{asset.ip || "—"}</TableCell>
-                  <TableCell className="font-mono text-xs tabular-nums">{asset.port || "—"}</TableCell>
+                  <TableCell className="font-mono text-xs">{asset.ip || "-"}</TableCell>
+                  <TableCell className="font-mono text-xs tabular-nums">{asset.port || "-"}</TableCell>
                   <TableCell>
                     {asset.status_code != null ? (
                       <span
@@ -627,18 +627,18 @@ export default function AssetsPage() {
                         {asset.status_code}
                       </span>
                     ) : (
-                      "—"
+                      "-"
                     )}
                   </TableCell>
                   <TableCell className="max-w-[12rem] truncate text-xs" title={asset.page_title}>
-                    {asset.page_title || "—"}
+                    {asset.page_title || "-"}
                   </TableCell>
                   <TableCell>
                     <Chips items={asset.technologies ?? []} />
                   </TableCell>
                   <TableCell>
                     {(asset.auth ?? []).length === 0 ? (
-                      <span className="text-xs text-muted-foreground">—</span>
+                      <span className="text-xs text-muted-foreground">-</span>
                     ) : (
                       (asset.auth ?? []).map((authItem, index) => {
                         const item = authItem as Record<string, string>;
@@ -691,7 +691,7 @@ export default function AssetsPage() {
                   <MethodBadge method={asset.method || ""} />
                 </TableCell>
                 <TableCell className="max-w-sm truncate font-mono text-xs" title={asset.url}>
-                  {asset.url || "—"}
+                  {asset.url || "-"}
                 </TableCell>
                 <TableCell>
                   <Chips
@@ -882,7 +882,7 @@ function AssetCard({
             </SelectContent>
           </Select>
           <span className="tabular-nums">
-            {start}–{end} / {total}
+            {start}-{end} / {total}
           </span>
           {pageCount > 1 ? (
             <div className="flex items-center gap-2">
@@ -917,7 +917,7 @@ function AssetCard({
 
 function Chips({ items, mono }: { items: string[]; mono?: boolean }) {
   const clean = items.filter(Boolean);
-  if (clean.length === 0) return <span className="text-xs text-muted-foreground">—</span>;
+  if (clean.length === 0) return <span className="text-xs text-muted-foreground">-</span>;
   return (
     <div className="flex flex-wrap gap-1">
       {clean.map((item, index) => (

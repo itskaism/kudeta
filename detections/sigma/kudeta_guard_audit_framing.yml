@@ -1,0 +1,26 @@
+title: KUDETA Platform Guard Audit-Log Framing
+id: 3add497e-36cb-47c4-8993-df8f98585ef7
+status: experimental
+description: |
+    Detects the control-framing string the KUDETA platform guard writes when it blocks a tool call.
+    A blocked call is framed with the literal prefix shown below, which tells the agent that the
+    platform blocked it and not the target. Finding that prefix in a host's application or audit
+    logs strongly supports that KUDETA ran on that host. This is a host and forensic indicator,
+    not a target-side signal.
+references:
+    - https://github.com/itskaism/kudeta/blob/main/docs/defense.md
+    - https://github.com/itskaism/kudeta
+author: KUDETA defense guide
+date: 2026-10-05
+tags:
+    - attack.execution
+    - attack.t1059
+logsource:
+    category: application
+detection:
+    keywords:
+        - '[KUDETA platform control, not target defense]'
+    condition: keywords
+falsepositives:
+    - Logs that quote this defense guide or the KUDETA source code for documentation purposes.
+level: high

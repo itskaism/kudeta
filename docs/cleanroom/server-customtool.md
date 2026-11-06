@@ -1,4 +1,4 @@
-# server custom tools — spec (clean-room)
+# server custom tools: behavior spec
 
 Behavior contract for `server/customtool.go`: the user-defined tool CRUD
 endpoints, the dry-run endpoint and the three executors (command, Python script,
@@ -10,10 +10,10 @@ and keep their shape.
 
 A `tools` row with `system=false`. `kind` selects the executor:
 
-- `command` — a shell command template, run through the shared Bash low level;
-- `script` — Python source, run by the configured interpreter;
-- `http` — one native request;
-- `shell` — an environment declaration only; never callable.
+- `command`: a shell command template, run through the shared Bash low level;
+- `script`: Python source, run by the configured interpreter;
+- `http`: one native request;
+- `shell`: an environment declaration only; never callable.
 
 An empty schema becomes the thin `{args:string}` shape so `{args}` can be
 interpolated. HTTP needs named placeholders, so it requires at least one schema
@@ -37,8 +37,8 @@ localized `errCustomTool*` constants.
 - Create: decode (400 on failure), trim the key, validate it against
   `reToolKey` (400 `errCustomToolKeyFormat`), validate the kind (400
   `errCustomToolKindInvalid`), require HTTP schema properties (400
-  `errCustomToolHTTPSchemaRequired`), reject an existing key — built-in or
-  custom — with 409 `errCustomToolKeyExists`, then `CreateCustomTool`. Success
+  `errCustomToolHTTPSchemaRequired`), reject an existing key, built-in or
+  custom, with 409 `errCustomToolKeyExists`, then `CreateCustomTool`. Success
   is 200 `{"key":key}`.
 - Update: read `{key}`, load the row (500 on error); a missing or `system` row
   is 400 `errCustomToolEditCustomOnly`. Decode and validate kind/schema as

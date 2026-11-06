@@ -33,7 +33,7 @@ const (
 // errArchiveStagedAndOriginalCoexist reports the impossible-looking state where a
 // package and its delete staging copy both exist; the operator sees it in the
 // archive job's error column.
-const errArchiveStagedAndOriginalCoexist = "보관 패키지의 원본 파일과 삭제 임시 파일이 동시에 존재합니다"
+const errArchiveStagedAndOriginalCoexist = "Both the archive package's original file and its delete temp file exist"
 
 type archiveFileMove struct {
 	Source   string `json:"source"`

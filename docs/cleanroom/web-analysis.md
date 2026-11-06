@@ -1,8 +1,8 @@
-# web-analysis — findings, traffic, assets, approvals, workspace
+# web-analysis: findings, traffic, assets, approvals, workspace: behavior spec
 
-Scope: the analysis surfaces of the KUDETA web client. Routes keep their
+Scope: the analysis surfaces of the Kudeta web client. Routes keep their
 existing URLs and query parameters; components keep every export and prop key.
-All new files carry `SPDX-License-Identifier: MIT`.
+All new files carry `SPDX-License-Identifier: AGPL-3.0-or-later`.
 
 ## Routes
 
@@ -104,7 +104,7 @@ pages without splicing; `ApprovalExecutionFocus` renders that status bar.
 
 ## Invariants
 
-- Numbers are formatted with `toLocaleString("zh-CN")` where shown as times.
+- Date and number formatting uses English (`en-US`).
 - Mutations refetch counts; failed mutations revert optimistic state.
 - Dialogs close only when not busy; submit buttons disable while in flight.
 - Empty, skeleton and error states exist for every async region.

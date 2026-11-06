@@ -66,7 +66,7 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 	}
 	if err == nil && strings.TrimSpace(out.Text) == "" {
 		if out.ToolUse {
-			out.Text = "Side questions cannot execute tool operations; please send operation requests in the main session."
+			out.Text = msgSideToolUnavailable
 		} else {
 			err = errSideNoAnswer
 		}

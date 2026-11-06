@@ -1,6 +1,6 @@
-# llmrec — behavior specification
+# llmrec: behavior spec
 
-Status: clean-room target. Derivation: call sites in `agent/provider.go`,
+Status: behavior-spec target. Derivation: call sites in `agent/provider.go`,
 `agent/provider_capture_test.go`, `agent/provider_capture_e2e_test.go`,
 `server/server.go`, `server/intercept.go`, `server/task_llm.go`,
 `server/side_questions.go`, `server/llmrec_raw_test.go`, plus the package's own
@@ -24,11 +24,11 @@ Two optional string attributes ride the context. Both trim whitespace and leave
 the context untouched when the trimmed value is empty; readers tolerate `nil`
 contexts and return `""`.
 
-- **Task id** — `WithTaskID` / `TaskIDFrom`, key type `taskIDContextKey`.
+- **Task id**: `WithTaskID` / `TaskIDFrom`, key type `taskIDContextKey`.
   Registry task ids are distinct from exploration ids. When absent, the
   recorder falls back to the exploration id parsed from the session (legacy,
   non-task callers).
-- **Worker lane override** — `WithWorker` / `workerFrom`, key type
+- **Worker lane override**: `WithWorker` / `workerFrom`, key type
   `workerContextKey`. When absent the lane comes from the session string. It
   exists for calls made outside worker/planner sessions (the intercept judge),
   which attach `judge` explicitly so the ledger can attribute that spend.
@@ -141,7 +141,7 @@ Every method is safe on a `nil` receiver.
 - `RawRequest()`: the first request body or `""`.
 - `RawResponse()`: zero attempts → `""`; exactly one → the untouched bytes
   (replayable, no framing); two or more → each attempt preceded by
-  `===== attempt <i>/<n> — HTTP <status> =====\n` and terminated with a newline
+  `===== attempt <i>/<n>, HTTP <status> =====\n` and terminated with a newline
   when its body lacks one, in attempt order.
 - `Attempts() []Attempt`: every attempt in order with status, bodies
   undelimited, for diagnostics such as "HTTP 401 + body".

@@ -1,4 +1,4 @@
-# server-chat — clean-room behavior spec
+# server-chat: behavior spec
 
 Status: spec written 2026-11-01 from the package's tests, its database API and
 its call sites in `agent/`, `db/`, `intercept/` and `sidequestion/`. The
@@ -8,7 +8,7 @@ with other server files are fixed.
 Scope: conversation threads and their agent turns, chat attachment uploads,
 `@[...]` record mentions, command/LLM-record listings, and the side-question HTTP
 channel. All handlers live in package `server` and use `s.pg(w)` (missing DB →
-503) unless stated otherwise. Error strings are the `zz_i18n_consts.go`
+503) unless stated otherwise. Error strings are the `message_consts.go`
 constants named below.
 
 ## Invariants
@@ -30,25 +30,25 @@ constants named below.
 `conversationListItem` embeds `*db.Conversation` and adds `running` from
 `chatBusy` (read under `chatMu`).
 
-- `GET /api/conversations` — database order (pinned first, then recently
+- `GET /api/conversations`: database order (pinned first, then recently
   updated); `{"conversations": [...]}`.
-- `POST /api/conversations` — JSON `{agent_key, title, llm_profile_id?}`.
+- `POST /api/conversations`: JSON `{agent_key, title, llm_profile_id?}`.
   Trimmed `agent_key` is required, at most 120 runes and must resolve through
   `GetAgentByKey`; unknown agent → 404 `convErrAgentNotFound`. A profile must
   pass `loadProfileConfig` or 400 `convErrLLMProfile`. Blank title becomes
   `convDefaultTitle`; over 200 runes → 400 `convErrTitleTooLong`. Returns the
   created conversation.
-- `PATCH /api/conversations/{id}` — JSON `{title?, pinned?}`; at least one field
+- `PATCH /api/conversations/{id}`: JSON `{title?, pinned?}`; at least one field
   required (`convErrTitleOrPinned`). Trimmed title must be non-empty
   (`convErrTitleEmpty`) and at most 200 runes. Applies
   `db.ConversationPatch`; a missing row after update → 404. Returns the updated
   row. Re-pinning keeps the original `pinned_at`.
-- `PATCH /api/conversations/{id}/profile` — JSON `{llm_profile_id}`; null clears
+- `PATCH /api/conversations/{id}/profile`: JSON `{llm_profile_id}`; null clears
   the override. Profile validity as above. Returns `{"ok": true}`.
-- `DELETE /api/conversations/{id}` — cancels that conversation's running turn
+- `DELETE /api/conversations/{id}`: cancels that conversation's running turn
   and its side questions, deletes the row, returns `{"deleted": id}`.
-- `POST /api/conversations/delete/batch` — JSON `{ids}`. Positive ids only,
-  duplicates collapsed, 1–100 unique ids (`convErrIDsCount`). Cancels each
+- `POST /api/conversations/delete/batch`: JSON `{ids}`. Positive ids only,
+  duplicates collapsed, 1 to 100 unique ids (`convErrIDsCount`). Cancels each
   conversation's run and side questions, deletes present rows in one statement,
   and answers `{"items":[{id, ok, error?}]}` in input order; absent ids carry
   `"conversation not found"`.
@@ -66,12 +66,12 @@ it.
     (default 200); returns the page, cursor = last returned id (or `before` when
     empty), `running`, and `hasMore` from the database. Items are mapped through
     `activityDTOs`.
-- `GET /api/conversations/{id}/messages/{seq}` — full lazy detail blob
+- `GET /api/conversations/{id}/messages/{seq}`: full lazy detail blob
   `{"detail": ...}`; bad seq → 400 `"bad seq"`.
-- `POST /api/conversations/{id}/stop` — no registered cancel → 200
+- `POST /api/conversations/{id}/stop`: no registered cancel → 200
   `{"status":"idle"}`; else cancel with `agent.AbortChatStoppedByUser` and 200
   `{"status":"stopping"}`.
-- `POST /api/conversations/{id}/messages` — JSON `{message, attachments?}`.
+- `POST /api/conversations/{id}/messages`: JSON `{message, attachments?}`.
   Trimmed message plus at least one attachment is required
   (`convErrMessageEmpty`). Mentions are expanded first (see below). The
   conversation's resolved chat agent must exist, else 503 with
@@ -158,7 +158,7 @@ user activity described above.
 Wire tokens are `@[<label>#<id>[ <display>]]`; labels accept both the Chinese
 tokens and `finding|asset|company|endpoint|IP|app|domain|subdomain|service`.
 `chatMentionKinds` canonicalizes them (`IP`→`ip`, `domain`→`root_domain`).
-`chatMentionKindLabel` supplies Korean display labels.
+`chatMentionKindLabel` supplies English display labels.
 
 - `parseChatMentions` collects unique `kind:id` refs; id must parse and be > 0
   (`errChatMentionBadID`); more than 10 refs → `errChatMentionTooMany`.
@@ -172,14 +172,14 @@ tokens and `finding|asset|company|endpoint|IP|app|domain|subdomain|service`.
   each ref a `kind #id:` JSON record: findings include assets; companies include
   scope; assets include the asset and its company; a non-asset kind whose asset
   type differs is not found. A nil record → `errChatMentionNotFoundFmt` with the
-  Korean label. JSON strings over 16000 runes and arrays over 100 entries are
+  English label. JSON strings over 16000 runes and arrays over 100 entries are
   truncated with visible markers by `boundChatMentionValue`; whole output over
   384 KiB → `errChatMentionTooLarge`.
 
 ## Side questions
 
 `initSideQuestions` allocates `sideQuestionState`, reads
-`KUDETA_BTW_MAX_OUTPUT_TOKENS` (256–32768), marks persisted running requests
+`KUDETA_BTW_MAX_OUTPUT_TOKENS` (256 to 32768), marks persisted running requests
 interrupted, and installs a publisher that keeps only newer `(run_id, version)`
 snapshots per parent key as `latest` + `pending`. A 250 ms goroutine flushes
 `pending` through `SaveSideSnapshot`; `ErrSideParentGone` and success clear the
@@ -207,7 +207,7 @@ task and non-stopped intent.
 - DELETE cancels the session's runs and clears history (`{"cleared":true}`).
 - GET returns the newest 20 history items, current running request, next cursor
   and snapshot metadata `{captured_at, model, available, reason}`.
-- POST requires a 1–4000 rune question and valid request id
+- POST requires a 1 to 4000 rune question and valid request id
   (`sideErrBadQuestion`), a non-deleting task, and idempotency per client id
   (same question → 200 replay; different → `sideErrRequestIDReused`). No
   snapshot → `sideErrNoSnapshot`; invalid provider → 409; one run per key
@@ -222,12 +222,12 @@ task and non-stopped intent.
 
 ## Commands and LLM records
 
-- `GET /api/commands` — `page`, `size` (defaults 0/50), `q`, `task` (lenient
+- `GET /api/commands`: `page`, `size` (defaults 0/50), `q`, `task` (lenient
   int64 filter) → `{commands,total}`.
-- `GET /api/commands/stats` — same filters → `{stats}` (empty on no DB).
-- `GET /api/llm/records` — model/session/task filters → `{records,total}`.
-- `GET /api/llm/records/by-model` — required task → `{models}` (empty on no DB).
-- `GET /api/tokens/usage` — `days` (default 365) → `{by_profile,daily}`.
+- `GET /api/commands/stats`: same filters → `{stats}` (empty on no DB).
+- `GET /api/llm/records`: model/session/task filters → `{records,total}`.
+- `GET /api/llm/records/by-model`: required task → `{models}` (empty on no DB).
+- `GET /api/tokens/usage`: `days` (default 365) → `{by_profile,daily}`.
 - `GET /api/llm/records/tasks` → `{tasks}`.
-- `DELETE /api/llm/records` — required task → `{deleted}`.
-- `GET /api/llm/records/{id}` — numeric id, else 400; absent row → 404.
+- `DELETE /api/llm/records`: required task → `{deleted}`.
+- `GET /api/llm/records/{id}`: numeric id, else 400; absent row → 404.

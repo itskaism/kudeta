@@ -22,7 +22,7 @@ func TestVerifyStagedRejectsUnrunnable(t *testing.T) {
 	requireUnix(t)
 	p := testPaths(t)
 	staged(t, p, "boom", 1)
-	if err := verifyStaged(p); err == nil || !strings.Contains(err.Error(), "스모크") {
+	if err := verifyStaged(p); err == nil || !strings.Contains(err.Error(), "smoke test") {
 		t.Fatalf("unrunnable binary = %v", err)
 	}
 }
@@ -141,7 +141,7 @@ func TestConfirmWithoutBackupStopsRestarting(t *testing.T) {
 	if action != Continue || st.RolledBack {
 		t.Fatalf("action=%v state=%+v", action, st)
 	}
-	if !strings.Contains(st.Detail, "롤백도 실패") {
+	if !strings.Contains(st.Detail, "rollback also failed") {
 		t.Errorf("detail = %q", st.Detail)
 	}
 	if _, err := os.Stat(p.Marker); !os.IsNotExist(err) {

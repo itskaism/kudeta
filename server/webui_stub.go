@@ -13,7 +13,7 @@ import "net/http"
 // export into the binary:
 //
 //	cd web && npm run build:static     # writes web/out
-//	cp -r web/out server/webui/dist
+//	rsync -a --delete web/out/ server/webui/dist/
 //	go build -tags embedui ./cmd/kudeta
 func (s *Server) webuiHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

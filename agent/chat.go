@@ -81,7 +81,7 @@ func chatWorkDirSpec(workDir string) string {
 // chatSystem renders the prompt body stored for agentKey. Custom keys have no
 // in-code default, so DefaultAssistantPrompt is both seed and fallback.
 func chatSystem(agentKey, dataDir, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir) + langDirective(resolveOutputLang())
+	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir) + langDirective()
 }
 
 // chatVars holds the runtime variables a custom prompt may reference. Any other

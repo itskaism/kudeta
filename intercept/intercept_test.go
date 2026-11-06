@@ -85,7 +85,7 @@ func TestMatchUsesPriorityAndTarget(t *testing.T) {
 	if !ok || dec.Action != "deny" || dec.RuleName != "high-deny" {
 		t.Fatalf("decision = %+v %v", dec, ok)
 	}
-	if dec.Message != "가로채기 규칙 [high-deny] 이(가) 이 도구 실행을 차단합니다" {
+	if dec.Message != "Intercept rule [high-deny] blocks this tool call" {
 		t.Fatalf("default message = %q", dec.Message)
 	}
 	if dec.RuleID == 0 || dec.ConfigDigest == "" {
@@ -264,7 +264,6 @@ func TestJudgeVerdictsAndMetadata(t *testing.T) {
 }
 
 func TestJudgeEmptyMessageGetsALabel(t *testing.T) {
-	useLanguage(t, "en")
 	d := openDB(t)
 	ic := enableJudge(t, d, func(context.Context, int64, string, ReviewInput) (Decision, error) {
 		return Decision{Action: "allow"}, nil

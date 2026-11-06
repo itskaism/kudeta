@@ -1,19 +1,11 @@
 # KUDETA host triage
 
-English · [한국어](README.ko.md)
-
-> 한국어: [`kudeta_host_triage.py`](kudeta_host_triage.py) 는 KUDETA 가 돌았다고 의심되는 **호스트 한 대에서 직접**
-> 돌리는 읽기 전용 분류(triage) 스크립트입니다. SIEM(Sigma)·네트워크 센서(Suricata)·위협 인텔리전스
-> 플랫폼(지표 CSV·MISP)을 쓰는 방어자 말고, SIEM 없이 의심 호스트의 셸 앞에 선 대응자를 위한 것입니다.
-> 리슨 포트·기록 프록시 아티팩트·로그 마커·PostgreSQL 스키마를 저장소 소스에 근거해 점검하고, 각 발견에
-> 같은 한계(포트는 바꿀 수 있음, CA 파일명은 단독 mitmproxy 와 공유됨 등)를 함께 적습니다. 자신이 소유하거나
-> 서면 허가를 받은 호스트에만 사용하십시오. 한국어 전체 문서는 **[README.ko.md](README.ko.md)** 를 보십시오.
-
-A read-only triage helper you run **on a single suspected host** to answer "did KUDETA run here?" from
-local state. The rest of this directory serves defenders who run a SIEM ([Sigma](../sigma/)), a network
-sensor ([Suricata](../suricata/)), or a threat-intelligence platform (the [indicators](../indicators/)).
-This script serves the other responder: the one at a host's shell, with no SIEM, who needs a quick,
-defensible answer from what is on the box.
+A read-only triage helper you run on a single suspected host to answer "did KUDETA run here?" from local
+state. The rest of this directory serves defenders who run a SIEM ([Sigma](../sigma/)), a network sensor
+([Suricata](../suricata/)), or a threat-intelligence platform (the [indicators](../indicators/)). This
+script serves the other responder: the one at a host's shell, with no SIEM, who needs a quick and
+defensible answer from what is on the box. Use it only on hosts you own or have written permission to
+examine.
 
 It operationalizes the same fingerprints the rest of the directory ships, **plus the three host/DB
 indicators the [indicator list](../indicators/kudeta_indicators.csv) deliberately carries without a Sigma
@@ -33,9 +25,9 @@ carries the same honest caveat as the matching Sigma rule or indicator row.
   ([`traffic/traffic.go`](../../traffic/traffic.go); the data directory default is `data/` next to the binary).
   The CA is the trust anchor of an adversary-in-the-middle traffic recorder (ATT&CK T1557).
 - **Log markers** — the enrichment prober UA `kudeta-enrich/1.0` ([`enrich/enrich.go`](../../enrich/enrich.go)),
-  the self-update egress UA `kudeta-selfupdate` ([`selfupdate/github.go`](../../selfupdate/github.go)), and
+  the self-update egress UA `kudeta-selfupdate` ([`selfupdate/client.go`](../../selfupdate/client.go)), and
   the platform-guard audit marker ([`guard/guard.go`](../../guard/guard.go); kept verbatim, including the
-  non-ASCII framing, so the grep matches) in the log file(s) you point it at. Rotated logs compressed as
+  brackets, so the grep matches) in the log file(s) you point it at. Rotated logs compressed as
   `.gz`/`.bz2`/`.xz` are decompressed and scanned too, so the host's log history is covered; a format with
   no standard-library codec (`.zst`/`.lz4`) is reported as **skipped** rather than silently treated as
   clean — decompress it first or `grep` it by hand.

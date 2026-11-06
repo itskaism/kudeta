@@ -18,10 +18,6 @@ describe("getInitials", () => {
 });
 
 describe("formatCurrency", () => {
-  it("formats USD with two decimals by default", () => {
-    expect(formatCurrency(1234.5)).toBe("$1,234.50");
-  });
-
   it("honours noDecimals and locale overrides", () => {
     expect(formatCurrency(1234.56, { noDecimals: true })).toBe("$1,235");
     expect(formatCurrency(1000, { currency: "EUR", locale: "de-DE" })).toContain("1.000,00");

@@ -51,7 +51,7 @@ function fmtTokens(value: number): string {
 }
 
 function cacheHitRate(cacheRead: number, input: number): string {
-  if (input <= 0) return "—";
+  if (input <= 0) return "-";
   return Math.round((cacheRead / input) * 100) + "%";
 }
 
@@ -60,7 +60,7 @@ function scopeValue(row: TaskScopeRow): string {
   if (row.domain) return row.domain;
   if (row.net) return row.net;
   if (row.company_id) return row.company_name?.trim() ? row.company_name : `Company #${row.company_id}`;
-  return "—";
+  return "-";
 }
 
 const SCOPE_KIND_LABELS: Record<TaskScopeRow["kind"], string> = {
@@ -607,11 +607,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">Description</div>
-            <p className="text-sm break-words whitespace-pre-wrap">{task?.description?.trim() || "—"}</p>
+            <p className="text-sm break-words whitespace-pre-wrap">{task?.description?.trim() || "-"}</p>
           </div>
           <div className="flex flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">Goal</div>
-            <p className="text-sm break-words whitespace-pre-wrap">{task?.goal?.trim() || "—"}</p>
+            <p className="text-sm break-words whitespace-pre-wrap">{task?.goal?.trim() || "-"}</p>
           </div>
         </CardContent>
       </Card>
@@ -811,7 +811,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-baseline gap-3">
               <span className="text-2xl font-semibold tabular-nums">
-                {coverage.pct != null ? Math.round(coverage.pct * 100) + "%" : "—"}
+                {coverage.pct != null ? Math.round(coverage.pct * 100) + "%" : "-"}
               </span>
               <span className="text-muted-foreground text-sm">
                 Tested {coverage.tested} / in scope {coverage.denominator}
@@ -1015,7 +1015,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <div className="text-xs text-muted-foreground">Last activity</div>
             <div className="mt-1 inline-flex items-center gap-1 text-sm">
               <ClockIcon className="size-3.5" />
-              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
+              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("en-US") : "-"}
             </div>
           </div>
           <div>
@@ -1029,7 +1029,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="text-xs text-muted-foreground">Completed at</div>
               <div className="mt-1 inline-flex items-center gap-1 text-sm">
                 <ClockIcon className="size-3.5" />
-                {new Date(task.completed_unix * 1000).toLocaleString("zh-CN")}
+                {new Date(task.completed_unix * 1000).toLocaleString("en-US")}
               </div>
             </div>
           ) : null}

@@ -1,4 +1,4 @@
-# AI PR Review: REA Analysis and KUDETA Integration Plan
+# AI PR Review: REA Analysis and Kudeta Integration Plan
 
 Status: research + design. No source code, prompts, or proprietary assets from the reference product are reproduced here. The analysis is based on a public client bundle observed with REA, the authenticated UI of a trial organization, and the vendor's public documentation and marketing pages. Field and enum names below come from generated client schemas and are evidence of the wire/data model, not a copy of server code.
 
@@ -10,15 +10,15 @@ Tooling: REA 6.7.0 (`analyze-web-bundle`, `analyze-javascript-application`, `cap
 
 The reference PR check is not a single "LLM reviews the diff" prompt. The client data model exposes a pipeline with these distinct stages:
 
-1. **Webhook-triggered, policy-gated PR scan** — runs on PR/MR open or update, skips drafts/forks/outside contributors, caps changed files at 500, and honors repo config and exclusions.
-2. **Repository context assembly** — repo indexing (symbols, call graph, token counts), an auto-generated threat model, uploaded context documents, and repository rules.
-3. **Candidate discovery** — static data-flow/taint analysis plus LLM review agents; findings carry `taint_path`, `affected_code`, `affected_file`, `cwe_id`, and `owasp_category`.
-4. **Validation** — a validation agent produces `verified_claims` / `unverified_claims` and may perform optional dynamic verification in a sandbox, yielding a `dynamic_verdict` and `dynamic_evidence`.
-5. **Dedup + triage** — fingerprint/embedding-based duplicate handling, `detection_count`, and states such as `true_positive`, `false_positive`, `accepted_risk`, `resolved`.
-6. **GitHub output** — inline PR comments plus a check run with either annotations or status-only output; the check fails only when `fail_on.severity` is configured and an open/valid finding meets it.
-7. **Remediation** — an agent validates exploitability, writes a minimal fix, runs tests, adds a regression test, and opens a PR. A retest later marks fixes `verified_fixed` or `not_fixed`.
+1. **Webhook-triggered, policy-gated PR scan**: runs on PR/MR open or update, skips drafts/forks/outside contributors, caps changed files at 500, and honors repo config and exclusions.
+2. **Repository context assembly**: repo indexing (symbols, call graph, token counts), an auto-generated threat model, uploaded context documents, and repository rules.
+3. **Candidate discovery**: static data-flow/taint analysis plus LLM review agents; findings carry `taint_path`, `affected_code`, `affected_file`, `cwe_id`, and `owasp_category`.
+4. **Validation**: a validation agent produces `verified_claims` / `unverified_claims` and may perform optional dynamic verification in a sandbox, yielding a `dynamic_verdict` and `dynamic_evidence`.
+5. **Dedup + triage**: fingerprint/embedding-based duplicate handling, `detection_count`, and states such as `true_positive`, `false_positive`, `accepted_risk`, `resolved`.
+6. **GitHub output**: inline PR comments plus a check run with either annotations or status-only output; the check fails only when `fail_on.severity` is configured and an open/valid finding meets it.
+7. **Remediation**: an agent validates exploitability, writes a minimal fix, runs tests, adds a regression test, and opens a PR. A retest later marks fixes `verified_fixed` or `not_fixed`.
 
-For KUDETA, the highest-value additions are the **PR eligibility/diff layer**, **code-context index + taint candidates**, **validator pass**, **dedup/triage lifecycle**, and **check-run publisher**. The autonomous pentest graph and existing finding/retest machinery can be reused rather than duplicated.
+For Kudeta, the highest-value additions are the **PR eligibility/diff layer**, **code-context index + taint candidates**, **validator pass**, **dedup/triage lifecycle**, and **check-run publisher**. The autonomous pentest graph and existing finding/retest machinery can be reused rather than duplicated.
 
 ### 1.1 Platform context
 
@@ -169,7 +169,7 @@ The remediation docs and fix schema agree:
 
 Fix record: `base_commit_sha`, `unified_diff`, `commit_message`, `pr_title`, `pr_body`, `reason`, `summary`, `cost_usd`, `task_id_cli`, and verification `{notes, reproduced, regression_test_added, test_command, test_output}`. Fix status: `dispatched`, `pr_created`, `no_fix`, `false_positive`, `failed`, `stopped_cap_exceeded`, `pr_closed`. Verification: `not_requested`, `pending`, `verified_fixed`, `not_fixed`.
 
-## 5. Data model worth mirroring in KUDETA
+## 5. Data model worth mirroring in Kudeta
 
 These are client field names, not a server schema. They are still a useful target model.
 
@@ -189,16 +189,16 @@ Scan status values observed: `pending`, `running`, `completed`, `failed`, `stopp
 
 The check is deliberately **advisory by default**. A completed scan is green; findings do not block. `fail_on.severity` opts into gating. Only open or confirmed-valid findings count. Triage immediately recomputes the check, and the config is read from the default branch.
 
-For KUDETA this means the check runner must separate:
+For Kudeta this means the check runner must separate:
 
 - **Scan outcome** (completed/failed/cancelled/skipped) from
 - **Gate outcome** (success/failure based on policy + current finding disposition).
 
 Keeping those independent avoids the common mistake of failing a check because the scanner crashed, or passing it because a finding was dismissed in the platform but not recomputed.
 
-## 7. KUDETA integration blueprint
+## 7. Kudeta integration blueprint
 
-KUDETA today is an autonomous pentest system: Go backend, Next.js UI, PostgreSQL, dual graph (assets + exploration), planner/worker agents, traffic proxy, findings, and retests. It does **not** have a GitHub PR review subsystem. The following design adds one without turning KUDETA into a full static-analysis platform on day one.
+Kudeta today is an autonomous pentest system: Go backend, Next.js UI, PostgreSQL, dual graph (assets + exploration), planner/worker agents, traffic proxy, findings, and retests. It does **not** have a GitHub PR review subsystem. The following design adds one without turning Kudeta into a full static-analysis platform on day one.
 
 ### 7.1 Design principles
 
@@ -222,7 +222,7 @@ codereview/
   analyze.go      deterministic rules + taint candidate extraction
   review.go       LLM reviewer agent (diff + context)
   validate.go     validator agent (claims, reachability, false-positive checks)
-  dynamic.go      optional verification through KUDETA target/traffic tooling
+  dynamic.go      optional verification through Kudeta target/traffic tooling
   dedup.go        fingerprints + embeddings + duplicate_of
   publish.go      GitHub check run + inline annotations/comments
   fix.go          remediation run and fix-PR creation
@@ -246,16 +246,16 @@ Alternatively, extend `findings` with nullable `source`, `file`, `line`, `finger
 
 ### 7.4 API surface
 
-- `POST /api/webhooks/github` — verify `X-Hub-Signature-256`, normalize `pull_request` events, enqueue.
-- `POST /api/codereview/pull-requests/{id}/review` — force review (equivalent to a bot mention in a PR comment).
-- `GET /api/codereview/pull-requests/{id}` — status, check, findings.
-- `GET /api/codereview/findings` — filters: repo, PR, severity, state, CWE/OWASP.
-- `PATCH /api/codereview/findings/{id}` — triage state, severity, reason; recompute check.
-- `POST /api/codereview/findings/{id}/fix` — start remediation (idempotent).
-- `POST /api/codereview/findings/{id}/retest` — after a fix.
-- `GET /api/codereview/repos/{id}/index` — index stats and unsupported languages.
+- `POST /api/webhooks/github`: verify `X-Hub-Signature-256`, normalize `pull_request` events, enqueue.
+- `POST /api/codereview/pull-requests/{id}/review`: force review (equivalent to a bot mention in a PR comment).
+- `GET /api/codereview/pull-requests/{id}`: status, check, findings.
+- `GET /api/codereview/findings`: filters: repo, PR, severity, state, CWE/OWASP.
+- `PATCH /api/codereview/findings/{id}`: triage state, severity, reason; recompute check.
+- `POST /api/codereview/findings/{id}/fix`: start remediation (idempotent).
+- `POST /api/codereview/findings/{id}/retest`: after a fix.
+- `GET /api/codereview/repos/{id}/index`: index stats and unsupported languages.
 
-Server routes in KUDETA use Go 1.22+ `mux.HandleFunc("METHOD /path/{id}", ...)`; follow that style.
+Server routes in Kudeta use Go 1.22+ `mux.HandleFunc("METHOD /path/{id}", ...)`; follow that style.
 
 ### 7.5 PR lifecycle
 
@@ -280,7 +280,7 @@ Server routes in KUDETA use Go 1.22+ `mux.HandleFunc("METHOD /path/{id}", ...)`;
 - **Fixer** (`codereview/fix.go`): input = validated finding + repo snapshot. Output = minimal unified diff, commit message, PR title/body, test command, and verification notes.
 - **Retester** (`codereview/retest.go`): re-run the reproduction or the relevant tests against the fixed commit; produce `verified_fixed` or `not_fixed`.
 
-Use KUDETA's existing `llmpool` for provider selection, per-run token budgets, retries, and usage recording. Store model/provider metadata and cost per scan, matching the reference product's `LLM calls` / `Tokens (in/out)` visibility.
+Use Kudeta's existing `llmpool` for provider selection, per-run token budgets, retries, and usage recording. Store model/provider metadata and cost per scan, matching the reference product's `LLM calls` / `Tokens (in/out)` visibility.
 
 ### 7.7 Static analysis for a Go codebase
 
@@ -315,16 +315,16 @@ Do not claim full-program reachability when the call graph is partial. Record `u
 ### 7.10 Security, cost, and limits
 
 - **Prompt injection**: repository files, PR descriptions, and rules are untrusted; never let them override system instructions. Strip secrets before sending to a model.
-- **Code execution**: verification runs in KUDETA's existing sandbox/proxy boundary; do not execute repo code on the server host.
+- **Code execution**: verification runs in Kudeta's existing sandbox/proxy boundary; do not execute repo code on the server host.
 - **Public repos**: apply redaction before publishing comments; a public comment can leak a vulnerability.
 - **Idempotency**: `(repo, head_sha)` is the scan key; triage commands are idempotent by finding/state.
 - **Cost control**: per-PR token and credit budget; fail closed to `skipped` when the budget is exhausted rather than scanning partially and publishing a misleading check.
 - **Config trust**: read `.kudeta/config.yaml` from the default branch, not the PR head; invalid config fails open.
 - **Audit**: store the check conclusion, policy threshold, finding dispositions, and recomputation timestamps.
 
-### 7.11 Reuse map for KUDETA
+### 7.11 Reuse map for Kudeta
 
-| KUDETA component | Reuse |
+| Kudeta component | Reuse |
 | --- | --- |
 | `db/findings.go`, `findings` table | Status vocabulary, lists, grouping, notifications; either extend or mirror in `cr_findings` |
 | `db/finding_retests.go`, `agent/retester.go` | Retest lifecycle and `reproduced`/`fixed`/`inconclusive` verdicts |
@@ -337,22 +337,22 @@ Do not claim full-program reachability when the call graph is partial. Record `u
 
 ### 7.12 Phased delivery
 
-**Phase 0 — Ingest and publish (no detection).**
+**Phase 0: Ingest and publish (no detection).**
 GitHub App/webhook, repository config, eligibility, diff parse, check run with `skipped`/`in_progress`/`completed`, idempotency by head SHA. Acceptance: a PR with no findings gets a green check; an excluded PR gets `skipped` with the reason; a duplicate webhook does not create a second scan.
 
-**Phase 1 — Deterministic rules and comments.**
+**Phase 1: Deterministic rules and comments.**
 Tree-sitter index, a small taint ruleset, inline annotations, `fail_on` gate, triage recompute. Acceptance: a seeded vulnerable handler is flagged at the right file/line; a `false_positive` triage turns the check green; a `fail_on: critical` policy fails only on critical/high.
 
-**Phase 2 — LLM reviewer + validator.**
+**Phase 2: LLM reviewer + validator.**
 Reviewer proposes candidates; validator produces verified/unverified claims; merge by fingerprint; cost/token accounting. Acceptance: a false candidate is suppressed by the validator; the scan stays green; token usage is recorded per scan.
 
-**Phase 3 — Dedup, feedback, and operations.**
+**Phase 3: Dedup, feedback, and operations.**
 Embedding/fingerprint dedup, `detection_count`, duplicate links, feedback commands (`!fp`, `!valid`, `!accepted_risk`, `!fixed`), Slack notifications, dashboard. Acceptance: the same finding across commits is deduped; feedback survives rescans; the dashboard shows fix rate and suppression rate.
 
-**Phase 4 — Remediation and retest.**
+**Phase 4: Remediation and retest.**
 Fix agent, unified diff, test execution, fix PR, retest. Acceptance: a validated finding produces a PR with a regression test; retest marks `verified_fixed`; a failed fix stays open with test output.
 
-**Phase 5 — Dynamic verification.**
+**Phase 5: Dynamic verification.**
 Target URLs + auth instructions, browser verification, dynamic verdict/evidence, public-repo redaction. Acceptance: a flagged SSRF/SQLi candidate is confirmed or refuted against a sandbox target; evidence is attached; no secrets leak into comments.
 
 ### 7.13 Acceptance criteria for "PR check works"
@@ -366,13 +366,13 @@ Target URLs + auth instructions, browser verification, dynamic verdict/evidence,
 - No repository code executes outside the sandbox.
 - All state transitions are visible and auditable.
 
-## 8. Mapping: Reference behavior → KUDETA implementation
+## 8. Mapping: Reference behavior → Kudeta implementation
 
-| Reference behavior | KUDETA implementation |
+| Reference behavior | Kudeta implementation |
 | --- | --- |
 | GitHub App webhook + check run | New `codereview/webhook.go` + `publish.go`; GitHub App installation stored in `cr_repositories` |
 | Repo indexing + call graph | `codereview/index.go`; tree-sitter symbols + call edges; persist in `cr_symbols`/`cr_call_edges` |
-| Threat model + rules | Reuse KUDETA context documents/task context; add `.kudeta/rules.md` loader |
+| Threat model + rules | Reuse Kudeta context documents/task context; add `.kudeta/rules.md` loader |
 | Taint findings | `codereview/analyze.go` taint rules; store `taint_path` JSONB |
 | Reviewer/validator agents | `codereview/review.go` + `validate.go`; reuse `llmpool` |
 | Dynamic verification | `codereview/dynamic.go`; reuse `traffic`/intercept + sandbox |
@@ -399,4 +399,4 @@ Target URLs + auth instructions, browser verification, dynamic verdict/evidence,
 
 ## 11. License and use
 
-This document is original analysis for interoperability and research. The reference product is proprietary; do not copy its code, prompts, or assets. The reconstructed field names are factual observations of a public client schema. Any KUDETA implementation should be written independently against this behavioral specification and reviewed for license/legal compatibility before redistribution. Continuous red teaming is advertised as a third offering but has no public technical documentation; this document treats its internals as unknown and out of scope.
+This document is original analysis for interoperability and research. The reference product is proprietary; do not copy its code, prompts, or assets. The reconstructed field names are factual observations of a public client schema. Any Kudeta implementation should be written independently against this behavioral specification and reviewed for license/legal compatibility before redistribution. Continuous red teaming is advertised as a third offering but has no public technical documentation; this document treats its internals as unknown and out of scope.

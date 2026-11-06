@@ -221,7 +221,7 @@ function PoolSheet({
                 </div>
                 {inChain.length < 2 && (
                   <p className="text-muted-foreground text-xs">
-                    Only {inChain.length} usable profile(s) right now, so the pool has no effect — at least 2 usable
+                    Only {inChain.length} usable profile(s) right now, so the pool has no effect; at least 2 usable
                     profiles (API Key set, or Ollama) with pool participation are required.
                   </p>
                 )}
@@ -241,7 +241,7 @@ function PoolSheet({
                     >
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                         <span className="text-muted-foreground w-5 shrink-0 text-center font-mono text-xs">
-                          {order ?? "—"}
+                          {order ?? "-"}
                         </span>
                         <span className="font-medium">{member.name}</span>
                         {member.active && (
@@ -472,7 +472,7 @@ function ProfileSheet({
   }
 
   let keyPlaceholder = "sk-…";
-  if (format === "ollama") keyPlaceholder = "optional — a local Ollama server runs keyless";
+  if (format === "ollama") keyPlaceholder = "optional; a local Ollama server runs keyless";
   else if (keyHint) keyPlaceholder = `Set (${keyHint}); leave empty to keep it`;
 
   return (
@@ -592,7 +592,7 @@ function ProfileSheet({
             />
             <p className="text-muted-foreground text-xs">
               Only outbound LLM requests go through this proxy; http/https/socks5 are supported, optionally with
-              credentials (e.g. socks5://user:pass@host:port — URL-encode the password if it contains special
+              credentials (e.g. socks5://user:pass@host:port; URL-encode the password if it contains special
               characters). Leave empty for no proxy (direct connection).
             </p>
           </div>
@@ -687,7 +687,7 @@ function ProfileSheet({
                 <Label className="text-sm">Streaming output</Label>
                 <p className="text-muted-foreground text-xs">
                   On (default) streams over SSE, with live in-flight progress and real-time token counting. Off uses
-                  true non-streaming (stream:false, returning the full response in one shot) — a way around gateways
+                  true non-streaming (stream:false, returning the full response in one shot), a way around gateways
                   with broken SSE implementations (empty frames / dropped thinking-field frames), at the cost of losing
                   live in-flight progress.
                 </p>
@@ -1006,7 +1006,7 @@ export default function LLMPage() {
             })}
             {profiles.length === 0 && (
               <div className="text-muted-foreground col-span-full rounded-lg border border-dashed p-10 text-center text-sm">
-                No model profiles yet — click &quot;Create&quot; in the top right to add the first one.
+                No model profiles yet. Click &quot;Create&quot; in the top right to add the first one.
               </div>
             )}
           </div>

@@ -36,7 +36,7 @@ export function TwoFactorCard() {
       setSecret(setup.secret);
       setOtpauth(setup.otpauth_url);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Setup failed");
+      toast.error(error instanceof Error ? error.message : "Couldn't start setup");
     } finally {
       setBusy(false);
     }
@@ -68,7 +68,7 @@ export function TwoFactorCard() {
       setRecovery([]);
       toast.success("Two-factor authentication is off");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Password rejected");
+      toast.error(error instanceof Error ? error.message : "Wrong password");
     } finally {
       setBusy(false);
     }
@@ -92,7 +92,7 @@ export function TwoFactorCard() {
       <CardContent className="flex flex-col gap-3">
         {enabled === false && !secret && (
           <Button size="sm" className="self-start" disabled={busy} onClick={() => void begin()}>
-            Start setup
+            Set up
           </Button>
         )}
 
@@ -125,7 +125,7 @@ export function TwoFactorCard() {
 
         {recovery.length > 0 && (
           <div className="rounded border p-2">
-            <p className="mb-1 text-xs font-medium">Recovery codes — store them now, shown once</p>
+            <p className="mb-1 text-xs font-medium">Recovery codes, shown once. Store them now.</p>
             <div className="grid grid-cols-2 gap-1 font-mono text-xs">
               {recovery.map((entry) => (
                 <span key={entry}>{entry}</span>

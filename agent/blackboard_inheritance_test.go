@@ -31,7 +31,7 @@ func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
 // visible in the agent overview/backlog/queries, and keeps its provenance even
 // when coverage metrics are disabled.
 func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
-	t.Skip("known failure with a fresh database, pre-existing on unmodified upstream; tracked in BaaRai/KUDETA#9")
+	t.Skip("known failure with a fresh database; skipped until the graph inheritance path is fixed")
 	d := testDB(t)
 	defer d.Close()
 

@@ -1,4 +1,4 @@
-# Recursive self-improvement in KUDETA
+# Recursive self-improvement in Kudeta
 
 Status: measurement and shadow memory only. There is no harness search, no
 automatic adoption, and no self-modifying code in this repository.
@@ -110,5 +110,5 @@ Specific ideas referenced above:
 - A Safety in Self-Evolving Agents survey, arXiv:2610.00093 (why properties
   must survive accumulation and cross-context reuse, not just entry screening).
 
-Only ideas are borrowed. KUDETA code is independent Go and Python; no source
+Only ideas are borrowed. Kudeta's implementation is Go and Python; no source
 from harness2 or the referenced projects is copied.
