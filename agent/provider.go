@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package agent drives LLM planner, worker, main-agent and chat sessions over
+// the graph and tool layers, including provider configuration and event
+// capture.
+//
+// The model endpoint is configured from the environment (cloud formats need a
+// key; local Ollama does not) or from UI-supplied profile strings. When no
+// usable configuration exists FromEnv reports false and the exploration engine
+// stays idle.
+package agent
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/compaction"
+	"github.com/Autumn-27/norma/llm"
+	acperm "github.com/Autumn-27/norma/permission"
+	"github.com/Autumn-27/norma/transcript"
+	"github.com/itskaism/kudeta/llmrec"
+)
+
+// Config describes one LLM backend.
+type Config struct {
+	Format  llm.Format
+	BaseURL string
+	APIKey  string
+	Model   string
+	// Proxy carries http/https/socks5 requests, optionally with userinfo. Empty
+	// means direct and deliberately does not read the *_PROXY environment.
+	Proxy string
+	// RatePerSecond/RatePerMinute bound the shared provider instance; 0 leaves
+	// that window unlimited.
+	RatePerSecond float64
+	RatePerMinute float64
+	// ContextWindowK is the model's window in K tokens. Local only: it sizes
+	// compaction and is never sent.
+	ContextWindowK int
+	// ThinkingType controls thinking.type on the wire: "" omits the field,
+	// "disabled" or "enabled" sends it. Independent of ReasoningEffort.
+	ThinkingType string
+	// ReasoningEffort controls the effort field: "" omits it; low/medium/high/
+	// xhigh/max send the level (top-level for OpenAI, output_config for
+	// Anthropic).
+	ReasoningEffort string
+	// Stream selects SSE (true, default) or one-shot Complete (false). Maps to
+	// NonStreaming = !Stream.
+	Stream bool
+	// MaxTokens caps one reply; 0 omits the field. It travels per round, unlike
+	// the local ContextWindowK.
+	MaxTokens int
+	// MaxTokensField names the wire key for MaxTokens on openai profiles: ""
+	// means max_tokens, "max_completion_tokens" the newer key. Fixed per
+	// endpoint because gateways accept only one.
+	MaxTokensField string
+	// SessionHeaderKey, when set, makes each request carry this header with the
+	// current transcript session id (stable per session, distinct across them).
+	// Used by gateways keying sticky routing or prompt caches on such a header.
+	SessionHeaderKey string
+	// Retry carries the resolved per-layer retry policy.
+	Retry RetryConfig
+}
+
+// RetryConfig holds retry parameters for every layer. Attempts: 0 keeps the
+// built-in default, negative disables the layer, positive overrides the count.
+// Interval: 0 keeps the original exponential ladder, positive fixes it.
+type RetryConfig struct {
+	// ConnectAttempts/ConnectInterval cover connection failures before a stream
+	// opens (llm.Config.MaxRetries / RetryInterval). Default 3, exponential from
+	// 0.5s capped at 8s.
+	ConnectAttempts int
+	ConnectInterval time.Duration
+	// EmptyAttempts/EmptyInterval cover completed-but-empty openai responses
+	// (EmptyResponseRetries / EmptyResponseInterval). Default 2, same ladder.
+	EmptyAttempts int
+	EmptyInterval time.Duration
+	// StreamAttempts/StreamInterval cover this project's own safe-window replay
+	// of a broken or throttled stream while nothing has reached the caller yet.
+	// Consumed by server/task_llm.go. Default 2, exponential from 0.5s capped at
+	// 4s.
+	StreamAttempts int
+	StreamInterval time.Duration
+}
+
+// Compaction-window resolution bounds in K tokens. The floor keeps the
+// threshold math positive; the cap keeps it reachable.
+const (
+	defaultWindowK = 200
+	minWindowK     = 32
+	maxWindowK     = 1000
+)
+
+// FormatOllama marks a keyless local Ollama profile. It speaks OpenAI's wire
+// format, but the sentinel keeps every keyless special case explicit.
+const FormatOllama llm.Format = "ollama"
+
+// DefaultOllamaBaseURL is the required non-empty default: an empty base URL
+// would let the SDK choose OpenAI's public endpoint.
+const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
+
+// ollamaPlaceholderKey keeps the SDK from inheriting OPENAI_API_KEY, so a cloud
+// key is never shipped to a local server merely by omission.
+const ollamaPlaceholderKey = "ollama"
+
+// NeedsAPIKey reports whether this format cannot run without a credential.
+func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
+
+// CompactionWindow resolves the context window in tokens: unset assumes 200K,
+// the result is clamped to [32K, 1M] so compaction neither storms nor stalls.
+func (c Config) CompactionWindow() int {
+	k := c.ContextWindowK
+	switch {
+	case k <= 0:
+		k = defaultWindowK
+	case k < minWindowK:
+		k = minWindowK
+	case k > maxWindowK:
+		k = maxWindowK
+	}
+	return k * 1000
+}
+
+// compactionConfig wraps a window for agentcore's summarizer; non-positive
+// windows take the default.
+func compactionConfig(windowTokens int) *compaction.Config {
+	if windowTokens <= 0 {
+		windowTokens = defaultWindowK * 1000
+	}
+	return &compaction.Config{ContextWindow: windowTokens}
+}
+
+// FromEnv resolves a provider config from KUDETA_LLM_PROVIDER, KUDETA_LLM_MODEL,
+// KUDETA_LLM_BASE_URL, KUDETA_LLM_PROXY and KUDETA_LLM_STREAM plus the usual API
+// key variables. Without an explicit provider it infers one from whichever key
+// exists. Ollama is usable without a key; cloud formats are not.
+func FromEnv() (Config, bool) {
+	provider := os.Getenv("KUDETA_LLM_PROVIDER")
+	anthropicKey := os.Getenv("ANTHROPIC_API_KEY")
+	openaiKey := os.Getenv("OPENAI_API_KEY")
+	if provider == "" {
+		switch {
+		case anthropicKey != "":
+			provider = "anthropic"
+		case openaiKey != "":
+			provider = "openai"
+		default:
+			return Config{}, false
+		}
+	}
+
+	c := Config{
+		BaseURL: os.Getenv("KUDETA_LLM_BASE_URL"),
+		Model:   os.Getenv("KUDETA_LLM_MODEL"),
+		Proxy:   strings.TrimSpace(os.Getenv("KUDETA_LLM_PROXY")),
+		Stream:  !isFalsy(os.Getenv("KUDETA_LLM_STREAM")),
+	}
+	switch provider {
+	case "openai":
+		c.Format, c.APIKey = llm.FormatOpenAI, openaiKey
+		c.defaultModel("gpt-4o")
+	case "openai-responses":
+		c.Format, c.APIKey = llm.FormatOpenAIResponses, openaiKey
+		c.defaultModel("gpt-5")
+	case "ollama":
+		c.Format = FormatOllama
+		// No key inheritance: Ollama ignores it and a cloud key would otherwise
+		// travel to a local or LAN endpoint.
+		c.defaultModel("llama3.2")
+		if c.BaseURL == "" {
+			c.BaseURL = DefaultOllamaBaseURL
+		}
+	default:
+		c.Format, c.APIKey = llm.FormatAnthropic, anthropicKey
+		c.defaultModel("claude-opus-4-8")
+	}
+	if c.APIKey == "" && c.NeedsAPIKey() {
+		return Config{}, false
+	}
+	return c, true
+}
+
+// defaultModel fills an unset model id.
+func (c *Config) defaultModel(model string) {
+	if c.Model == "" {
+		c.Model = model
+	}
+}
+
+// ConfigFrom builds a Config from UI strings. Provider defaults to anthropic;
+// inputs are trimmed and a full endpoint URL is reduced to the API base the
+// provider appends its own path to.
+func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
+	c := Config{
+		Model:   strings.TrimSpace(model),
+		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		APIKey:  strings.TrimSpace(apiKey),
+		Proxy:   strings.TrimSpace(proxy),
+		Stream:  true,
+	}
+	switch strings.TrimSpace(provider) {
+	case "openai":
+		c.Format = llm.FormatOpenAI
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/chat/completions"), "/")
+		c.defaultModel("gpt-4o")
+	case "openai-responses":
+		c.Format = llm.FormatOpenAIResponses
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
+		c.defaultModel("gpt-5")
+	case "ollama":
+		c.Format = FormatOllama
+		// Tolerate a full endpoint or the natural URL without /v1; an empty base
+		// would fall through to public OpenAI.
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/chat/completions"), "/")
+		switch {
+		case c.BaseURL == "":
+			c.BaseURL = DefaultOllamaBaseURL
+		case !strings.HasSuffix(c.BaseURL, "/v1"):
+			c.BaseURL += "/v1"
+		}
+		c.defaultModel("llama3.2")
+	default:
+		c.Format = llm.FormatAnthropic
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/v1/messages"), "/")
+		c.defaultModel("claude-opus-4-8")
+	}
+	return c
+}
+
+// isFalsy matches the explicit off words; unknown text keeps the default.
+func isFalsy(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "0", "false", "off", "no":
+		return true
+	}
+	return false
+}
+
+// Provider returns the short profile name of the format.
+func (c Config) Provider() string {
+	switch c.Format {
+	case llm.FormatOpenAI:
+		return "openai"
+	case llm.FormatOpenAIResponses:
+		return "openai-responses"
+	case FormatOllama:
+		return "ollama"
+	}
+	return "anthropic"
+}
+
+// NewProvider constructs the SDK provider. The rate limiter, when configured,
+// is attached to this one instance so all agents sharing it share the bound.
+func (c Config) NewProvider() (llm.Provider, error) {
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	if err != nil {
+		return nil, err
+	}
+	wireFormat, baseURL, apiKey := c.Format, c.BaseURL, c.APIKey
+	if wireFormat == FormatOllama {
+		// Speak OpenAI on the wire while pinning both keyless defaults, so none
+		// of the SDK's environment fallbacks can apply.
+		wireFormat = llm.FormatOpenAI
+		if strings.TrimSpace(baseURL) == "" {
+			baseURL = DefaultOllamaBaseURL
+		}
+		if strings.TrimSpace(apiKey) == "" {
+			apiKey = ollamaPlaceholderKey
+		}
+	}
+	lc := llm.Config{
+		Format:                wireFormat,
+		BaseURL:               baseURL,
+		APIKey:                apiKey,
+		Model:                 c.Model,
+		HTTPClient:            client,
+		ThinkingType:          c.ThinkingType,
+		ReasoningEffort:       c.ReasoningEffort,
+		MaxTokensField:        c.MaxTokensField,
+		MaxRetries:            c.Retry.ConnectAttempts,
+		RetryInterval:         c.Retry.ConnectInterval,
+		EmptyResponseRetries:  c.Retry.EmptyAttempts,
+		EmptyResponseInterval: c.Retry.EmptyInterval,
+	}
+	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
+		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
+	}
+	return llm.NewProvider(lc)
+}
+
+// nonFailoverStatus names an auth or server failure, which never rotates even
+// when the body echoes quota-looking text.
+var nonFailoverStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
+
+// rateLimitHints names ordinary throttling, which recovers on the same
+// provider and must not rotate.
+var rateLimitHints = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+
+// quotaMarkers are the explicit account-level exhaustion phrases.
+var quotaMarkers = []string{
+	"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
+	"exceeded your current quota", "billing_hard_limit_reached",
+	"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
+	"insufficient balance", "balance is too low", "payment required", "status 402",
+	"insufficient funds", "out of credit", "credit used up", "in arrears",
+}
+
+// IsQuotaExhaustedMessage recognizes only explicit balance, billing, credit or
+// quota exhaustion. Auth, network, server errors and plain rate limits stay on
+// the current provider.
+func IsQuotaExhaustedMessage(message string) bool {
+	message = strings.ToLower(message)
+	if nonFailoverStatus.MatchString(message) || rateLimitHints.MatchString(message) {
+		return false
+	}
+	for _, marker := range quotaMarkers {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	// gRPC overloads RESOURCE_EXHAUSTED for both meanings; it counts only when
+	// no transient wording accompanies it.
+	return strings.Contains(message, "resource_exhausted") &&
+		!strings.Contains(message, "rate limit") &&
+		!strings.Contains(message, "too many requests")
+}
+
+// quotaAwareTransport keeps the SDK's retry behavior except for an explicit
+// quota 429, which it relabels 402 so routing fails over at once. The body is
+// preserved for classification and audit.
+type quotaAwareTransport struct {
+	base http.RoundTripper
+	// sessionHeaderKey names the per-session header; empty disables it.
+	sessionHeaderKey string
+}
+
+func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.sessionHeaderKey != "" {
+		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
+			req.Header.Set(t.sessionHeaderKey, sid)
+		}
+	}
+	// The transport is the last layer that still sees wire bodies; norma builds
+	// and decodes them internally.
+	capt := llmrec.CaptureFrom(req.Context())
+	capt.SetRequest(requestBodySnapshot(req))
+
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	// Tee instead of reading: a 200 is an SSE stream that must keep flowing. The
+	// quota branch below reads through the tee, so its body is captured too.
+	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		return resp, nil
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	if readErr != nil {
+		return resp, nil
+	}
+	if IsQuotaExhaustedMessage(string(body)) {
+		resp.StatusCode = http.StatusPaymentRequired
+		resp.Status = "402 Payment Required"
+	}
+	return resp, nil
+}
+
+// requestBodySnapshot copies the outgoing body through GetBody, which net/http
+// populates for norma's bytes.Reader, leaving the real request untouched.
+func requestBodySnapshot(req *http.Request) string {
+	if req.GetBody == nil {
+		return ""
+	}
+	rc, err := req.GetBody()
+	if err != nil {
+		return ""
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// quotaAwareHTTPClient builds the transport. An empty proxy disables all
+// environment proxy lookup; a malformed or unsupported proxy is an error.
+func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" {
+		transport.Proxy = nil
+	} else {
+		proxyURL, err := url.Parse(proxy)
+		if err != nil {
+			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+		}
+		switch proxyURL.Scheme {
+		case "http", "https", "socks5":
+		case "":
+			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+		default:
+			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
+		}
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+	return &http.Client{Transport: quotaAwareTransport{
+		base:             transport,
+		sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
+	}}, nil
+}
+
+// logTestConnection leaves a diagnosable trace of a connection test: each raw
+// status and body, clipped.
+func logTestConnection(c Config, capt *llmrec.Capture) {
+	attempts := capt.Attempts()
+	if len(attempts) == 0 {
+		log.Printf("[llm-test] %s / %s @ %s — no HTTP request was ever sent (config resolution or connection setup failed)",
+			c.Provider(), c.Model, c.BaseURL)
+		return
+	}
+	for i, attempt := range attempts {
+		log.Printf("[llm-test] %s / %s @ %s — attempt %d/%d HTTP %d\nresponse body: %s",
+			c.Provider(), c.Model, c.BaseURL, i+1, len(attempts), attempt.Status, clipBody(attempt.Body))
+	}
+}
+
+// clipBody bounds a logged body at 4K, enough for an error JSON or an SSE head.
+func clipBody(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "(empty)"
+	}
+	const limit = 4096
+	if len(s) > limit {
+		return s[:limit] + fmt.Sprintf("…(truncated, %d bytes total)", len(s))
+	}
+	return s
+}
+
+// TestConnection performs one minimal real completion to prove that provider,
+// model, endpoint and key work. It returns latency and the reply, and treats an
+// empty reply as a failure even when the HTTP call succeeded.
+func TestConnection(ctx context.Context, c Config) (time.Duration, string, error) {
+	prov, err := c.NewProvider()
+	if err != nil {
+		return 0, "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ctx, capt := llmrec.NewCapture(ctx)
+	defer logTestConnection(c, capt)
+	// Connection tests bypass the session loop, so nobody supplies a session
+	// id. Attach a throwaway one for endpoints that mandate the session header,
+	// matching real conversation behavior.
+	ctx = transcript.WithSessionID(ctx, "conntest-"+transcript.NewSessionID())
+	start := time.Now()
+	// 8192 tokens: reasoning models can spend thousands before printing "OK".
+	// No token escalation, so a truncated test does not loop.
+	reply, err := agentcore.Run(ctx, sealedSessionOptions(agentcore.Options{
+		Provider:       prov,
+		SystemPrompt:   []string{"You are a connection test. Just output the two characters OK — no thinking, no explanation, nothing else."},
+		PermissionMode: acperm.ModeBypass,
+		MaxTurns:       1,
+		MaxTokens:      8192,
+		NonStreaming:   !c.Stream,
+	}), "ping")
+	lat := time.Since(start)
+	if err != nil {
+		return lat, "", err
+	}
+	reply = strings.TrimSpace(reply)
+	if reply == "" {
+		return lat, "", fmt.Errorf("the model returned no content (the request went through, but no text was returned)")
+	}
+	return lat, reply, nil
+}

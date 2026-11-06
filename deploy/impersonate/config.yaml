@@ -1,0 +1,104 @@
+# impersonate-proxy config: one job — make every proxied tool look like Chrome.
+#
+# preset "chrome" is uTLS HelloChrome_133 (HelloChrome_Auto in uTLS v1.8.2).
+# That hello carries X25519MLKEM768 in supported_groups and as the first
+# key share, so the post-quantum marker in a JA4/peet.ws check is present.
+# Do not "downgrade to something safer": Kyber-draft00 is what older stacks
+# accept, MLKEM768 is what a current Chrome actually sends.
+
+listen: "0.0.0.0:8080"        # in-container bind; the compose network reaches it as http://impersonate:8080
+mgmt_listen: "0.0.0.0:8081"   # unauthenticated preset/upstream API; never published by the snippet
+ca_cert: "/data/ca.crt"       # persisted CA: clients set SSL_CERT_FILE to the exported copy
+ca_key: "/data/ca.key"        # signing key for per-host leafs; keep the /data volume
+
+tls:
+  # chrome | firefox | safari | edge | ios | random | golang | custom
+  # chrome is the only preset with a PQ group in this uTLS release.
+  preset: "chrome"
+
+  # preset "custom" is unused here; kept commented so the knobs are discoverable.
+  # Leaving it out means preset wins and the custom_hello block is ignored.
+  # custom_hello:
+  #   cipher_suites: [0x0a0a, 0x1301, 0x1302, 0x1303]
+  #   curves: ["X25519Kyber768", "X25519", "P256"]
+  #   versions: ["1.3", "1.2"]
+
+http:
+  # Fixed Chrome 133 UA. "auto" also works but resolves to Chrome/131 (the UA
+  # table is older than the TLS preset), which contradicts the hello.
+  user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+
+  # Send-side order, Chrome 133's real one. Anything the caller sent that is
+  # not listed is appended afterwards by the rewriter; Host first because h1
+  # requires it. This order also drives the h2 HEADERS field order.
+  header_order:
+    - "Host"
+    - "sec-ch-ua"
+    - "sec-ch-ua-mobile"
+    - "sec-ch-ua-platform"
+    - "Upgrade-Insecure-Requests"
+    - "User-Agent"
+    - "Accept"
+    - "Sec-Fetch-Site"
+    - "Sec-Fetch-Mode"
+    - "Sec-Fetch-User"
+    - "Sec-Fetch-Dest"
+    - "Accept-Encoding"
+    - "Accept-Language"
+    - "Priority"
+
+  # Fields a browser always sends and nuclei/httpx/ffuf do not. The Accept
+  # value is Chrome's document-navigation one (scanners default to */*),
+  # and sec-ch-ua must match the UA string above (major version 133).
+  add_headers:
+    sec-ch-ua: "\"Chromium\";v=\"133\", \"Not(A:Brand\";v=\"24\", \"Google Chrome\";v=\"133\""
+    sec-ch-ua-mobile: "?0"
+    sec-ch-ua-platform: "\"macOS\""
+    Upgrade-Insecure-Requests: "1"
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+    Accept-Language: "en-US,en;q=0.9"
+    Priority: "u=0, i"
+    # Tool tells that do not exist in a browser request.
+  remove_headers:
+    - "X-Requested-With"
+
+http2:
+  # Required: without it a negotiated h2 origin downgrades to h1 and the whole
+  # h2 fingerprint (SETTINGS order, WINDOW_UPDATE, pseudo-header order) is lost.
+  enabled: true
+
+  # Chrome's SETTINGS, in Chrome's emission order. Order is part of the
+  # fingerprint, so keep it: 1 HEADER_TABLE_SIZE, 2 ENABLE_PUSH,
+  # 4 INITIAL_WINDOW_SIZE, 6 MAX_HEADER_LIST_SIZE.
+  settings:
+    - { id: 1, val: 65536 }
+    - { id: 2, val: 0 }
+    - { id: 4, val: 6291456 }
+    - { id: 6, val: 262144 }
+
+  # Chrome's connection-level WINDOW_UPDATE increment, sent just after SETTINGS.
+  window_update: 15663105
+
+  # h2 pseudo-header order Chrome uses; wrong order is visible in the akamai
+  # fingerprint even when everything else matches.
+  pseudo_header_order:
+    - method
+    - authority
+    - scheme
+    - path
+
+# Egress goes direct from the compose network. Enable an upstream socks5/http
+# CONNECT here only if the exit IP also has to change; a TLS-terminating
+# upstream would flatten the uTLS hello and defeat the proxy.
+# Chain through the in-stack socks hop so the exit IP is not the app container's.
+# CONNECT-only: it does not touch the uTLS hello, unlike a TLS-terminating hop.
+# Replace socks:1080 with the production pool (or point at a per-engagement pool
+# sidecar) when the local proof hop is not the real egress.
+upstream:
+  enabled: true
+  select: "local_socks"  # proxy name below; "rotate"/"random"/"" also valid
+  dial_timeout_ms: 15000
+  suppress_ip_headers_when_active: true
+  proxies:
+    - name: local_socks
+      url: "socks5://socks:1080"   # SOCKS5h behavior: DNS resolves at the hop

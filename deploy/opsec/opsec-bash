@@ -1,0 +1,231 @@
+#!/bin/bash
+# opsec-bash — the agent shell, boxed into a private mount and network namespace.
+#
+# Every Bash tool call is spawned through this file (it is `bash` on PATH). The
+# outer half builds a bwrap sandbox; the inner half (`--init`, same file bind
+# mounted read-only) starts the per-run egress relay and execs the real bash.
+#
+# Sandbox properties:
+#   * private net namespace, no host interface and no route: egress exists only
+#     through the loopback HTTP proxy on 127.0.0.1:18181, whose upstream is the
+#     broker's Unix socket outside the workspace
+#   * private /proc, /tmp, /run, /home, /root, /app; a small read-only runtime
+#     and tool allowlist; only the current engagement workspace is writable
+#   * /app/data secrets (secret.key, jwt.key, .env), other tasks, transcripts
+#     and control-plane files are not mounted at all
+#   * cleared environment rebuilt from an explicit allowlist, all proxy vars
+#     rewritten to the relay, capabilities dropped
+#
+# Failure is closed: no bwrap, or a missing/!socket broker endpoint without
+# KUDETA_EXECUTOR_OFFLINE=1, exits non-zero instead of running on the host net.
+#
+# Contract (set by the parent per run):
+#   KUDETA_EGRESS_SOCKET  existing Unix socket of the broker
+#   KUDETA_EGRESS_RELAY   executable relay, invoked
+#                         `--socket SOCK --listen 127.0.0.1:18181`
+#   KUDETA_EGRESS_CA      optional PEM the relay MITMs with
+#   HOME OPSEC_HOME TMPDIR per-run writable state (normally under the workspace)
+#   KUDETA_EXECUTOR_OFFLINE=1  private net, no relay (offline tests)
+set -u
+real=/bin/bash
+[ -x "$real" ] || real=/usr/bin/bash
+if [ ! -x "$real" ]; then
+  echo "opsec-bash: no bash binary" >&2
+  exit 70
+fi
+
+# A nested shell is already inside the sandbox: a second bwrap would only add
+# teardown cost and requires nested user namespaces.
+if [ "${KUDETA_EXECUTOR_ACTIVE:-0}" = 1 ] && [ "${1:-}" != "--init" ]; then
+  exec "$real" "$@"
+fi
+
+if [ "${1:-}" = "--init" ]; then
+  shift
+  mkdir -p -- "$HOME" "$OPSEC_HOME" "$TMPDIR" || {
+    echo "opsec-bash: cannot prepare private runtime state" >&2
+    exit 70
+  }
+  offline="${KUDETA_EXECUTOR_OFFLINE:-0}"
+  if [ "$offline" != 1 ]; then
+    log="${TMPDIR:-/tmp}/.kudeta-relay.log"
+    "$KUDETA_EGRESS_RELAY" --socket "$KUDETA_EGRESS_SOCKET" --listen 127.0.0.1:18181 >>"$log" 2>&1 &
+    relay_pid=$!
+    ready=0
+    for _ in $(seq 1 50); do
+      # Probe in a subshell: both the fd and the stderr redirect unwind with
+      # it, so the init shell keeps a usable stderr for the tool call.
+      if (exec 3<>/dev/tcp/127.0.0.1/18181) 2>/dev/null; then
+        ready=1
+        break
+      fi
+      kill -0 "$relay_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if [ "$ready" != 1 ]; then
+      echo "opsec-bash: egress relay did not become ready on 127.0.0.1:18181" >&2
+      [ -s "$log" ] && tail -n 20 "$log" >&2
+      kill "$relay_pid" 2>/dev/null || true
+      exit 70
+    fi
+  fi
+  exec "$real" "$@"
+fi
+
+command -v bwrap >/dev/null 2>&1 || {
+  echo "opsec-bash: bubblewrap missing; refusing unsandboxed execution" >&2
+  exit 70
+}
+
+wd=$(pwd -P) || { echo "opsec-bash: cannot resolve working directory" >&2; exit 70; }
+[ -d "$wd" ] || { echo "opsec-bash: working directory $wd missing" >&2; exit 70; }
+if [ "$wd" = / ]; then
+  echo "opsec-bash: root working directory would expose the control plane" >&2
+  exit 70
+fi
+
+offline="${KUDETA_EXECUTOR_OFFLINE:-0}"
+helper=""
+if [ "${KUDETA_FILES_HELPER_REQUIRED:-0}" = 1 ]; then
+  helper="${KUDETA_FILES_HELPER:-/usr/local/bin/kudeta-files}"
+  [ -x "$helper" ] || { echo "opsec-bash: file helper $helper is missing" >&2; exit 70; }
+  helper=$(readlink -f "$helper") || exit 70
+  offline=1
+fi
+sock=""
+if [ "$offline" = 1 ]; then
+  :
+else
+  [ -n "${KUDETA_EGRESS_SOCKET:-}" ] || {
+    echo "opsec-bash: KUDETA_EGRESS_SOCKET unset (or set KUDETA_EXECUTOR_OFFLINE=1)" >&2
+    exit 70
+  }
+  [ -S "$KUDETA_EGRESS_SOCKET" ] || {
+    echo "opsec-bash: egress broker socket $KUDETA_EGRESS_SOCKET is not a socket" >&2
+    exit 70
+  }
+  sock=$(readlink -f "$KUDETA_EGRESS_SOCKET") || exit 70
+  [ -n "${KUDETA_EGRESS_RELAY:-}" ] && [ -x "${KUDETA_EGRESS_RELAY:-}" ] || {
+    echo "opsec-bash: KUDETA_EGRESS_RELAY unset or not executable" >&2
+    exit 70
+  }
+fi
+
+self=$(readlink -f "$0") || exit 70
+[ -r "$self" ] || { echo "opsec-bash: cannot re-bind $0" >&2; exit 70; }
+
+ca=""
+if [ -n "${KUDETA_EGRESS_CA:-}" ]; then
+  [ -r "$KUDETA_EGRESS_CA" ] && [ -f "$KUDETA_EGRESS_CA" ] || {
+    echo "opsec-bash: KUDETA_EGRESS_CA $KUDETA_EGRESS_CA is not a readable file" >&2
+    exit 70
+  }
+  ca=$(readlink -f "$KUDETA_EGRESS_CA") || exit 70
+fi
+
+# A host HOME would drag in ~/.ssh and unrelated state; only a home already
+# inside the per-run workspace is reused. Otherwise the run gets a private one
+# (the parent normally injects its own random state dir).
+home="${HOME:-$wd/.executor/home}"
+opdir="${OPSEC_HOME:-$home/.opsec}"
+# Shared .opsec state may carry pool files; only a per-run one inside the
+# workspace is trusted to line up with the relay.
+case "$opdir" in
+  "$wd"|"$wd"/*) ;;
+  *) opdir="$home/.opsec" ;;
+esac
+tmp="${TMPDIR:-$home/.tmp}"
+case "$tmp" in "$wd"|"$wd"/*) ;; *) tmp="$home/.tmp" ;; esac
+
+args=(
+  --clearenv
+  --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --unshare-net
+  --cap-drop ALL
+  --die-with-parent
+  --hostname kudeta
+  --tmpfs /home
+)
+# Read-only runtime and tool surface. /opt carries the tool trees installed by
+# the image; absolute-path binaries still work. /app itself gets a tmpfs so only
+# the tool/skill trees and the workspace are visible, never /app/data.
+for d in /usr /bin /sbin /lib /lib32 /lib64 /opt; do
+  [ -e "$d" ] && args+=(--ro-bind "$d" "$d")
+done
+args+=(--dir /etc --dir /var --dir /sys)
+for p in /etc/ssl/certs /etc/pki/tls/certs /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d /etc/alternatives /etc/passwd /etc/group /etc/nsswitch.conf /etc/hosts /etc/resolv.conf /etc/localtime /etc/timezone /etc/os-release /etc/protocols /etc/services; do
+  [ -e "$p" ] && args+=(--ro-bind "$p" "$p")
+done
+for p in /etc/java-*-openjdk; do
+  [ -d "$p" ] && args+=(--ro-bind "$p" "$p")
+done
+args+=(--tmpfs /app --dir /app/data)
+[ -d /app/tools ] && args+=(--ro-bind /app/tools /app/tools)
+[ -d /app/skills ] && args+=(--ro-bind /app/skills /app/skills)
+if [ -d /root ]; then
+  args+=(--tmpfs /root)
+fi
+args+=(--tmpfs /tmp --tmpfs /run --dev /dev --proc /proc)
+
+# No host home, cache, /var or arbitrary TMPDIR is rebound. All writable
+# runtime state is created inside the private namespace under this workspace.
+args+=(--bind "$wd" "$wd")
+if [ -n "$sock" ]; then
+  case "$sock" in "$wd"/*) ;; *) args+=(--ro-bind "$sock" "$sock") ;; esac
+fi
+if [ -n "$ca" ]; then
+  case "$ca" in "$wd"/*) ;; *) args+=(--ro-bind "$ca" "$ca") ;; esac
+fi
+args+=(--ro-bind "$self" /run/kudeta-executor)
+[ "$offline" != 1 ] && args+=(--ro-bind "$KUDETA_EGRESS_RELAY" /run/kudeta-egress-relay)
+if [ -n "$helper" ]; then
+  case "$helper" in "$wd"/*) ;; *) args+=(--ro-bind "$helper" "$helper") ;; esac
+fi
+
+# Rebuilt environment. Kept: runtime basics, OPSEC cadence knobs, the sandbox
+# contract, and the per-run state paths. Proxies always point at the relay, so a
+# broker/credential file cannot route around it.
+envargs=()
+setenv() { [ -n "${2-}" ] && envargs+=(--setenv "$1" "$2"); }
+setenv PATH /usr/local/opsec/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+setenv HOME "$home"
+setenv OPSEC_HOME "$opdir"
+setenv TMPDIR "$tmp"
+# /app/data is not mounted; keep tool artifacts inside the engagement workspace
+# so they persist and the Read/Glob fence can see them.
+setenv KUDETA_DATA_DIR "$wd"
+setenv LANG "${LANG-}"
+setenv LC_ALL "${LC_ALL-}"
+setenv TZ "${TZ-}"
+setenv TERM "${TERM-}"
+setenv OPSEC "${OPSEC-}"
+setenv OPSEC_JITTER_MS "${OPSEC_JITTER_MS-}"
+setenv OPSEC_PAUSE_PCT "${OPSEC_PAUSE_PCT-}"
+setenv KUDETA_EXECUTOR_ACTIVE 1
+setenv KUDETA_EXECUTOR_OFFLINE "$offline"
+setenv KUDETA_EGRESS_STATE "${KUDETA_EGRESS_STATE-}"
+# Strict mode with no pool file would make the curl shim refuse instead of
+# letting the broker relay carry the request.
+setenv OPSEC_STRICT 0
+
+if [ "$offline" != 1 ]; then
+  proxy=http://127.0.0.1:18181
+  setenv HTTP_PROXY "$proxy"
+  setenv HTTPS_PROXY "$proxy"
+  setenv ALL_PROXY "$proxy"
+  setenv http_proxy "$proxy"
+  setenv https_proxy "$proxy"
+  setenv all_proxy "$proxy"
+  setenv NODE_USE_ENV_PROXY 1
+  setenv KUDETA_EGRESS_SOCKET "$sock"
+  setenv KUDETA_EGRESS_RELAY /run/kudeta-egress-relay
+  if [ -n "$ca" ]; then
+    setenv KUDETA_EGRESS_CA "$ca"
+    setenv SSL_CERT_FILE "$ca"
+    setenv CURL_CA_BUNDLE "$ca"
+    setenv REQUESTS_CA_BUNDLE "$ca"
+    setenv GIT_SSL_CAINFO "$ca"
+    setenv NODE_EXTRA_CA_CERTS "$ca"
+  fi
+fi
+
+exec bwrap "${args[@]}" "${envargs[@]}" --chdir "$wd" -- "$real" /run/kudeta-executor --init "$@"

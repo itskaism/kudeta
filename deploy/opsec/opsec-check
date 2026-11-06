@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# opsec-check — prove the proxy pool actually works and does not leak the box IP.
+# Usage: opsec-check [https://ip-endpoint]   (default https://ifconfig.me)
+set -u
+endpoint="${1:-https://ifconfig.me}"
+pool="${OPSEC_PROXY_FILE:-$HOME/.opsec/proxies.txt}"
+[ -r "$pool" ] || { echo "no pool file ($pool)" >&2; exit 2; }
+
+direct=$(/usr/bin/curl -sS --max-time 8 "$endpoint" 2>/dev/null || true)
+echo "direct: ${direct:-unreachable}"
+fail=0
+n=0
+while IFS= read -r proxy; do
+  case "$proxy" in ''|'#'*) continue ;; esac
+  n=$((n+1))
+  p="$proxy"; case "$p" in socks5://*) p="socks5h://${p#socks5://}" ;; esac
+  ip=$(/usr/bin/curl -sS --max-time 10 --proxy "$p" "$endpoint" 2>/dev/null || true)
+  if [ -z "$ip" ]; then
+    printf '%-40s FAIL\n' "$proxy"; fail=$((fail+1))
+  elif [ "$ip" = "$direct" ]; then
+    # A local hop (or a provider gateway on the same host) exits from the same
+    # address: it still routes, but changes no identity. Hard-fail only when asked.
+    printf '%-40s WARN same as direct\n' "$proxy"
+    [ "${OPSEC_REQUIRE_IP_CHANGE:-0}" = "1" ] && fail=$((fail+1))
+  else
+    printf '%-40s ok  %s\n' "$proxy" "$ip"
+  fi
+done < "$pool"
+ok=$((n-fail))
+echo "$ok/$n routed"
+# At least one usable hop is enough (free pools always carry dead members); only a
+# fully dead pool fails.
+[ "$ok" -gt 0 ]

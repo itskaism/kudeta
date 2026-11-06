@@ -1,0 +1,129 @@
+"use client";
+
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { useEffect, useRef } from "react";
+
+import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { Pagination, PaginationContent, PaginationEllipsis, PaginationItem } from "@/components/ui/pagination";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+
+interface TablePaginationProps {
+  page: number; // 1-based
+  pageSize: number;
+  total: number; // total after filtering
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (size: number) => void;
+  pageSizeOptions?: number[];
+}
+
+type PageWindow = number | "…";
+
+// pageWindows returns visible page numbers and separators around the cursor.
+function pageWindows(page: number, totalPages: number): PageWindow[] {
+  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, index) => index + 1);
+  const pages: PageWindow[] = [1];
+  if (page > 3) pages.push("…");
+  for (let current = Math.max(2, page - 1); current <= Math.min(totalPages - 1, page + 1); current += 1) {
+    pages.push(current);
+  }
+  if (page < totalPages - 2) pages.push("…");
+  pages.push(totalPages);
+  return pages;
+}
+
+export function TablePagination({
+  page,
+  pageSize,
+  total,
+  onPageChange,
+  onPageSizeChange,
+  pageSizeOptions = [10, 20, 50],
+}: TablePaginationProps) {
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const firstRow = total === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const lastRow = Math.min(safePage * pageSize, total);
+  const pageChangeRef = useRef(onPageChange);
+  pageChangeRef.current = onPageChange;
+
+  useEffect(() => {
+    if (page !== safePage) pageChangeRef.current(safePage);
+  }, [page, safePage]);
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 lg:px-6">
+      <div className="flex items-center gap-2 text-muted-foreground text-xs">
+        <Select value={String(pageSize)} onValueChange={(value) => onPageSizeChange(Number(value))}>
+          <SelectTrigger size="sm" className="h-7 w-16">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {pageSizeOptions.map((size) => (
+              <SelectItem key={size} value={String(size)}>
+                {size}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <span>per page</span>
+        {total > 0 ? (
+          <span className="tabular-nums">
+            {firstRow}–{lastRow} / {total} total
+          </span>
+        ) : (
+          <span>0 total</span>
+        )}
+      </div>
+
+      {totalPages > 1 && (
+        <Pagination className="mx-0 w-auto justify-end">
+          <PaginationContent>
+            <PaginationItem>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={safePage === 1}
+                onClick={() => onPageChange(safePage - 1)}
+                aria-label="Previous page"
+              >
+                <ChevronLeftIcon className="size-4" />
+              </Button>
+            </PaginationItem>
+            {pageWindows(safePage, totalPages).map((entry, index) =>
+              entry === "…" ? (
+                <PaginationItem key={`ellipsis-${index}`}>
+                  <PaginationEllipsis />
+                </PaginationItem>
+              ) : (
+                <PaginationItem key={entry}>
+                  <Button
+                    variant={entry === safePage ? "outline" : "ghost"}
+                    size="icon-sm"
+                    onClick={() => onPageChange(entry)}
+                    aria-current={entry === safePage ? "page" : undefined}
+                  >
+                    {entry}
+                  </Button>
+                </PaginationItem>
+              ),
+            )}
+            <PaginationItem>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={safePage === totalPages}
+                onClick={() => onPageChange(safePage + 1)}
+                aria-label="Next page"
+              >
+                <ChevronRightIcon className="size-4" />
+              </Button>
+            </PaginationItem>
+          </PaginationContent>
+        </Pagination>
+      )}
+    </div>
+  );
+}

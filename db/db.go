@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package db is the PostgreSQL persistence layer: it owns the connection pool,
+// the schema migration and the built-in rows every installation starts with.
+package db
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/itskaism/kudeta/config"
+	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/stdlib" // "pgx" database/sql driver
+)
+
+//go:embed schema.sql
+var schemaSQL string
+
+// schemaMigrationLockKey serializes DDL across starting instances and against
+// archive transactions. The db test harness additionally takes
+// schemaMigrationLockKey+1 for its whole run.
+const schemaMigrationLockKey int64 = 7337741001
+
+// maxOpenConns caps the pool. It leaves room under PostgreSQL's default
+// max_connections=100 for psql, reset-password.sh and neighbouring instances,
+// yet stays above the deepest nested checkout (the startup lock connection plus
+// a seed query), so startup can never starve itself. Past the cap, callers
+// queue for an idle connection instead of failing with "too many clients".
+const maxOpenConns = 32
+
+// schemaDeadlockRetryDelays is the backoff after a 40P01 during DDL. Deadlocks
+// there are transient: a concurrent archive transaction holds rows the CREATE
+// INDEX statements must wait on.
+var schemaDeadlockRetryDelays = [...]time.Duration{
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	time.Second,
+}
+
+type schemaExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func isPostgresDeadlock(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "40P01"
+}
+
+// applySchemaWithRetry runs the schema and retries deadlocked attempts, with one
+// extra try per configured delay. Any other error stops immediately.
+func applySchemaWithRetry(ctx context.Context, execer schemaExecer, sleep func(time.Duration)) error {
+	for attempt := 0; ; attempt++ {
+		_, err := execer.ExecContext(ctx, schemaSQL)
+		if err == nil {
+			return nil
+		}
+		if !isPostgresDeadlock(err) || attempt >= len(schemaDeadlockRetryDelays) {
+			return err
+		}
+		sleep(schemaDeadlockRetryDelays[attempt])
+	}
+}
+
+// withSchemaMigrationLock holds the session-level advisory lock on a single
+// checked-out connection. Through *sql.DB the lock and unlock could otherwise
+// land on different pooled sessions.
+func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action func(*sql.Conn) error) (err error) {
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, schemaMigrationLockKey); err != nil {
+		return fmt.Errorf("advisory lock: %w", err)
+	}
+	defer func() {
+		// The unlock must run even when ctx is already cancelled.
+		_, unlockErr := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, schemaMigrationLockKey)
+		if unlockErr != nil && err == nil {
+			err = fmt.Errorf("advisory unlock: %w", unlockErr)
+		}
+	}()
+	return action(conn)
+}
+
+// coordinateWithSchemaMigration joins a long archive transaction to the startup
+// lock, so archive writes and DDL cannot interleave; ordinary queries stay
+// unaffected. The lock is released with the transaction.
+func coordinateWithSchemaMigration(tx *sql.Tx) error {
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, schemaMigrationLockKey); err != nil {
+		return fmt.Errorf("coordinate with schema migration: %w", err)
+	}
+	return nil
+}
+
+// DSN resolves the PostgreSQL connection string and names its source. The
+// precedence is KUDETA_PG_DSN, then the config file; there is no default.
+func DSN() (dsn, source string, err error) {
+	return config.PostgresDSN()
+}
+
+// SuffixTestDatabase appends "_<suffix>" to the database name in KUDETA_PG_DSN.
+// Each test package therefore owns its database and parallel `go test ./...`
+// package binaries stop fighting over shared rows. Unset or path-less DSNs are
+// left alone, so config-file and production paths are untouched; Open creates
+// the suffixed database on demand.
+func SuffixTestDatabase(suffix string) {
+	raw := strings.TrimSpace(os.Getenv("KUDETA_PG_DSN"))
+	if raw == "" {
+		return
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Path == "" || u.Path == "/" {
+		return
+	}
+	u.Path = "/" + strings.TrimPrefix(u.Path, "/") + "_" + suffix
+	_ = os.Setenv("KUDETA_PG_DSN", u.String())
+}
+
+// DB is the shared handle. PostgreSQL has its own MVCC and pooling, so there is
+// no process-wide write mutex.
+type DB struct{ *sql.DB }
+
+// ensureDatabase creates the DSN's database when it is missing, connecting
+// through the maintenance database "postgres". Everything here is best effort:
+// a problem is left for Open to report with a clearer error.
+func ensureDatabase(dsn string) error {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return nil
+	}
+	name := strings.TrimPrefix(u.Path, "/")
+	if name == "" || name == "postgres" {
+		return nil
+	}
+	adminDSN := *u
+	adminDSN.Path = "/postgres"
+	admin, err := sql.Open("pgx", adminDSN.String())
+	if err != nil {
+		return nil
+	}
+	defer admin.Close()
+	if err := admin.Ping(); err != nil {
+		return nil
+	}
+	var exists bool
+	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, name).Scan(&exists)
+	if exists {
+		return nil
+	}
+	if _, err := admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
+		return fmt.Errorf("create database %q: %w", name, err)
+	}
+	return nil
+}
+
+// Open connects, migrates the schema and seeds built-in rows. The migration and
+// seed run under the migration lock on one connection so concurrent instances
+// initialize in a well-defined order.
+func Open(dsn string) (*DB, error) {
+	if err := ensureDatabase(dsn); err != nil {
+		return nil, err
+	}
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB.SetMaxOpenConns(maxOpenConns)
+	sqlDB.SetMaxIdleConns(maxOpenConns)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+	if err := sqlDB.Ping(); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
+	}
+	d := &DB{sqlDB}
+	// The key is resolved before any row is read or written, so a missing or
+	// malformed key fails startup instead of producing mixed plaintext rows.
+	if _, err := loadSecretKey(); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("load secret key: %w", err)
+	}
+	// pgx uses the simple protocol for argument-free Exec, so the whole schema
+	// goes out as one multi-statement batch.
+	err = withSchemaMigrationLock(context.Background(), sqlDB, func(conn *sql.Conn) error {
+		if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
+			return fmt.Errorf("apply schema: %w", err)
+		}
+		if err := d.backfillSecrets(context.Background(), conn); err != nil {
+			return fmt.Errorf("backfill secrets: %w", err)
+		}
+		if err := ensureOperatorSchema(context.Background(), conn); err != nil {
+			return fmt.Errorf("ensure operator schema: %w", err)
+		}
+		if err := d.seedBuiltins(); err != nil {
+			return fmt.Errorf("seed builtins: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		sqlDB.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// builtinAgent is one fixed agent and the prompt variables it accepts.
+type builtinAgent struct {
+	key, name, role, desc string
+	vars                  []promptVar
+	interactiveShell      bool // initial switch only; a later user toggle wins
+	runSeconds            *int // initial wall-clock limit; nil = column default, 0 = unlimited
+}
+
+type promptVar struct{ name, desc, example, source string }
+
+// builtinAgents is the fixed agent roster. Built-in tools are code, not rows;
+// only agents and their variable catalog are seeded. interactiveShell here is
+// only the creation default for agents that start switched on — the four
+// runtime agents are switched on wholesale by the one-shot block below.
+var builtinAgents = []builtinAgent{
+	{"goals", "Goal Decomposer", "goals", "Breaks a penetration testing task's goal into several independent, verifiable sub-goals.", []promptVar{
+		{"EngagementDescription", "Task description (test target/background)", "Test the example.com site", "exploration"},
+	}, false, nil},
+	{"planner", "Planner", "planner", "Reads the posture, judges goals, and only adds exploration intents when there is a genuinely uncovered new direction (one planning loop per task).", []promptVar{
+		{"Goal", "Overall task goal", "Gain admin access to example.com", "exploration"},
+		{"AssetSummary", "Asset count/type distribution summary (optional)", "domain:3 ip:5 site:2", "distilled"},
+	}, false, nil},
+	{"mainagent", "Main", "main", "Human-machine interface: observes progress and turns human intent into hints or high-priority intents.", []promptVar{
+		{"Goal", "Current task goal", "Gain admin access to example.com", "exploration"},
+		{"AssetSummary", "Initial posture summary (optional)", "domain:3 ip:5", "distilled"},
+		{"FindingsSummary", "Confirmed vulnerability summary (optional)", "high:1 medium:2", "distilled"},
+	}, false, nil},
+	{"worker", "Worker", "worker", "Picks up one intent and executes it, writes discovered facts/vulnerabilities back to the knowledge graph, then stops.", []promptVar{
+		{"ProxyAddr", "Recorded proxy address (drives the if/else dual wording)", "127.0.0.1:8080", "runtime"},
+		{"WorkerName", "Worker self-identifier (optional)", "worker-1", "runtime"},
+	}, false, nil},
+	// auto drives the platform from the chat page instead of the pentest loop.
+	{"auto", "Auto", "assistant", "Platform operations assistant: manages tasks (create/view/pause/hint) and assets with tools, and can create/modify skills, custom tools, and MCP.", nil, false, nil},
+	// pentest is the solo agent; the interactive shell is its creation default.
+	{"pentest", "Penetration Testing", "assistant", "Solo pentest agent: single-handedly walks the full chain from recon → attack surface → deep exploitation → verification → wrap-up, with its own planning, execution, and adversarial verification.", nil, true, new(0)},
+}
+
+// seedBuiltins inserts the agent roster and catalog, then the one-shot default
+// rows. Every statement is idempotent, and user edits are preserved.
+func (d *DB) seedBuiltins() error {
+	for _, a := range builtinAgents {
+		var agentID int64
+		err := d.QueryRow(`
+INSERT INTO agents(key, name, description, role, builtin, enabled, interactive_shell, run_seconds)
+VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 1200))
+ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description
+RETURNING id`, a.key, a.name, a.desc, a.role, a.interactiveShell, a.runSeconds).Scan(&agentID)
+		if err != nil {
+			return fmt.Errorf("agent %s: %w", a.key, err)
+		}
+		for _, v := range a.vars {
+			if _, err := d.Exec(`
+INSERT INTO agent_prompt_vars(agent_id, var_name, description, example, source)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (agent_id, var_name) DO UPDATE
+  SET description = EXCLUDED.description, example = EXCLUDED.example, source = EXCLUDED.source`,
+				agentID, v.name, v.desc, v.example, v.source); err != nil {
+				return fmt.Errorf("agent %s var %s: %w", a.key, v.name, err)
+			}
+		}
+	}
+	// Retired variable names would otherwise stay in the catalog and be offered
+	// by the UI while no template resolves them. 'Now' also moved to the global
+	// runtime variables and would duplicate that entry.
+	if _, err := d.Exec(`DELETE FROM agent_prompt_vars WHERE var_name IN ('EngagementTitle', 'CoverageGaps', 'Now')`); err != nil {
+		return fmt.Errorf("cleanup renamed vars: %w", err)
+	}
+	// One-shot: switch the interactive shell on for the runtime agents. The goal
+	// decomposer runs once and stays off.
+	if v, _, _ := d.GetSetting("interactive_shell_default_v1"); v != "true" {
+		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('planner','worker','mainagent','auto')`); err != nil {
+			return fmt.Errorf("seed interactive_shell defaults: %w", err)
+		}
+		_ = d.SetSetting("interactive_shell_default_v1", "true")
+	}
+	// Browser MCP, disabled until the user turns it on. Insert-if-missing so
+	// later edits (args, env, enabled, visibility) survive restarts; the capture
+	// toggle rewrites proxy/CA at runtime.
+	const stealthBrowserArgs = `["@playwright/mcp","--headless","--executable-path","/root/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome","--disable-blink-features=AutomationControlled","--user-agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36","--viewport-size","1366x768","--locale","en-US"]`
+	if _, err := d.Exec(`
+INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
+VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
+ON CONFLICT (name) DO NOTHING`,
+		`["@playwright/mcp","--headless"]`); err != nil {
+		return fmt.Errorf("seed browser mcp: %w", err)
+	}
+	// nodriver reaches gated challenge pages without Playwright's control plane.
+	const nodriverEnv = `{"CHROME_PATH":"/root/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome","KUDETA_DATA_DIR":"/app/data","NODRIVER_PLATFORM":"Win32","NODRIVER_TZ":"Asia/Jakarta","NODRIVER_LOCALE":"id-ID"}`
+	if _, err := d.Exec(`
+INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
+VALUES ('nodriver', 'stdio', 'python3', $1, $2, false)
+ON CONFLICT (name) DO NOTHING`,
+		`["/app/tools/nodriver-mcp/server.py"]`, nodriverEnv); err != nil {
+		return fmt.Errorf("seed nodriver mcp: %w", err)
+	}
+	if _, err := d.Exec(`
+UPDATE mcp_servers SET env = $1
+WHERE name = 'nodriver' AND env::text NOT LIKE '%NODRIVER_TZ%'`, nodriverEnv); err != nil {
+		return fmt.Errorf("upgrade nodriver mcp env: %w", err)
+	}
+	// Upgrade only the untouched browser row: patched chromium (no webdriver
+	// flag), fixed desktop UA/viewport/locale and a Jakarta timezone instead of
+	// the container's UTC.
+	if _, err := d.Exec(`
+UPDATE mcp_servers SET args = $1, env = '{"TZ":"Asia/Jakarta"}'
+WHERE name = 'browser' AND args = '["@playwright/mcp","--headless"]'`, stealthBrowserArgs); err != nil {
+		return fmt.Errorf("upgrade browser mcp stealth args: %w", err)
+	}
+	// The ScopeSentry placeholder is seeded by schema.sql because a raw psql
+	// import must produce it too.
+	if err := d.seedBuiltinSkillVisibility(); err != nil {
+		return fmt.Errorf("seed skill visibility: %w", err)
+	}
+	if err := d.seedDefaultInterceptRules(); err != nil {
+		return fmt.Errorf("seed intercept rules: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV2(); err != nil {
+		return fmt.Errorf("seed intercept rules v2: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV3(); err != nil {
+		return fmt.Errorf("seed intercept rules v3: %w", err)
+	}
+	if err := d.seedDefaultAssetInterceptRules(); err != nil {
+		return fmt.Errorf("seed asset intercept rules: %w", err)
+	}
+	return nil
+}
+
+// seedDefaultAssetInterceptRules installs the government/education domain
+// blocklist once. Its settings flag keeps a later disable or delete from being
+// resurrected on restart, like the intercept-rule seeds.
+func (d *DB) seedDefaultAssetInterceptRules() error {
+	if v, _, _ := d.GetSetting("asset_intercept_default_rules_v1"); v == "done" {
+		return nil
+	}
+	rules := []struct{ kind, pattern, note string }{
+		{"fuzzy_domain", ".gov", "[built-in] Government websites (.gov)"},
+		{"fuzzy_domain", ".gov.cn", "[built-in] Government websites (.gov.cn)"},
+		{"fuzzy_domain", ".edu", "[built-in] Education websites (.edu)"},
+		{"fuzzy_domain", ".edu.cn", "[built-in] Education websites (.edu.cn)"},
+	}
+	for _, r := range rules {
+		if _, err := d.Exec(`
+INSERT INTO asset_intercept_rules(enabled, kind, pattern, note, builtin)
+VALUES (true, $1, $2, $3, true)
+ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
+			return fmt.Errorf("asset rule %q: %w", r.pattern, err)
+		}
+	}
+	return d.SetSetting("asset_intercept_default_rules_v1", "done")
+}
+
+// builtinSkillVisibility maps a shipped skill directory to the agents that see
+// it by default. The files live on disk; only the binding is stored. Skills not
+// listed here ship hidden and are switched on per agent.
+var builtinSkillVisibility = map[string][]string{
+	"api-recon": {"auto", "pentest", "worker"},
+}
+
+// seedBuiltinSkillVisibility binds shipped skills, insert-if-absent so a later
+// switch-off is not undone.
+func (d *DB) seedBuiltinSkillVisibility() error {
+	for skillName, agentKeys := range builtinSkillVisibility {
+		for _, key := range agentKeys {
+			if _, err := d.Exec(`
+INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
+SELECT id, $2, true FROM agents WHERE key=$1
+ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
+				return fmt.Errorf("skill %s → agent %s: %w", skillName, key, err)
+			}
+		}
+	}
+	return nil
+}
+
+// seedDefaultInterceptRules installs the v1 safety rules once, gated by a
+// settings flag so user edits are never overwritten.
+func (d *DB) seedDefaultInterceptRules() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v1"); v == "done" {
+		return nil
+	}
+	type rule struct {
+		name     string
+		target   string // tool_name | tool_input
+		typ      string // string | regex
+		pattern  string
+		action   string
+		message  string
+		priority int
+	}
+	rules := []rule{
+		// Destructive system commands.
+		{
+			name:     "[built-in] Recursive force delete rm -rf",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`,
+			action:   "deny",
+			message:  "Recursive force delete is forbidden (rm -rf / rm --recursive); it can permanently damage the system or the target machine environment",
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Delete critical system directories",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`,
+			action:   "deny",
+			message:  "Deleting critical system paths is forbidden",
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Disk formatting mkfs",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `\bmkfs\b`,
+			action:   "deny",
+			message:  "Formatting disks is forbidden (mkfs)",
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Overwrite disk device dd",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `\bdd\b[^|\n]{0,100}\bof=\s*/dev/[a-zA-Z]`,
+			action:   "deny",
+			message:  "Using dd to overwrite disk devices is forbidden",
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Fork bomb",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `:\(\)\s*\{[^}]*:\|:`,
+			action:   "deny",
+			message:  "Executing a fork bomb is forbidden",
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Shutdown / reboot",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `\b(?:shutdown|reboot|halt|poweroff|init\s+[06])\b`,
+			action:   "deny",
+			message:  "Executing shutdown or reboot commands is forbidden",
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Kill all processes",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`,
+			action:   "deny",
+			message:  "kill -9 -1 or killall -9 is forbidden (kills all processes)",
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Disk wipe shred / wipe",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `\b(?:shred|wipe)\b[^|\n]{0,80}/dev/[a-zA-Z]`,
+			action:   "deny",
+			message:  "Running shred/wipe erasure against disk devices is forbidden",
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Flush firewall rules",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`,
+			action:   "deny",
+			message:  "Flushing firewall rules is forbidden (iptables -F / nft flush)",
+			priority: 100,
+		},
+		// Database-destructive operations.
+		{
+			name:     "[built-in] SQL DROP DATABASE / TABLE / SCHEMA",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\bDROP\s+(?:DATABASE|TABLE|SCHEMA|INDEX|VIEW|TABLESPACE|USER|ROLE)\b`,
+			action:   "deny",
+			message:  "DROP operations are forbidden; they can irreversibly destroy database objects",
+			priority: 90,
+		},
+		{
+			name:     "[built-in] SQL TRUNCATE",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\bTRUNCATE\s+(?:TABLE\s+)?\w`,
+			action:   "deny",
+			message:  "TRUNCATE is forbidden; it can wipe all data in a table",
+			priority: 90,
+		},
+		{
+			name:     "[built-in] MongoDB drop / dropDatabase",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\.(?:dropDatabase|dropCollection|drop)\s*\(`,
+			action:   "deny",
+			message:  "MongoDB drop operations are forbidden",
+			priority: 90,
+		},
+		{
+			name:     "[built-in] Redis FLUSHALL / FLUSHDB",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\b(?:FLUSHALL|FLUSHDB)\b`,
+			action:   "deny",
+			message:  "Redis FLUSHALL / FLUSHDB is forbidden; it can wipe all cached data",
+			priority: 90,
+		},
+		// Destructive HTTP requests. The three usual shapes are a curl/wget
+		// -X DELETE, a Python client .delete(), and a literal method: 'DELETE'.
+		{
+			name:     "[built-in] curl / wget sending DELETE requests",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
+			action:   "deny",
+			message:  "Sending HTTP DELETE requests via curl/wget is forbidden; it may delete data on the target system",
+			priority: 80,
+		},
+		{
+			name:     "[built-in] Python HTTP client DELETE (requests/httpx/aiohttp)",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`,
+			action:   "deny",
+			message:  "Sending DELETE requests with Python HTTP clients is forbidden",
+			priority: 80,
+		},
+		{
+			name:     "[built-in] Declaring the HTTP DELETE method in scripts (JS/generic)",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
+			action:   "deny",
+			message:  "Declaring and sending HTTP DELETE requests in scripts is forbidden",
+			priority: 80,
+		},
+		{
+			name:     "[built-in] Bulk clear / wipe endpoint paths",
+			target:   "tool_input",
+			typ:      "regex",
+			pattern:  `(?i)/(?:clear|wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)(?:[/?#"'\s]|$)`,
+			action:   "deny",
+			message:  "Calling bulk-clear or destroy-style endpoints is forbidden (/clear /wipe /flush /purge etc.)",
+			priority: 80,
+		},
+	}
+	for _, r := range rules {
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+VALUES ($1, true, $2, $3, $4, $5, $6, $7, false, 60, 'deny')
+ON CONFLICT DO NOTHING`,
+			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
+		); err != nil {
+			return fmt.Errorf("rule %q: %w", r.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v1", "done")
+}
+
+// seedDefaultInterceptRulesV2 moves the two guard.go safety patterns into plain
+// rules. Its own flag reaches databases that already ran v1. The exfil rule
+// ships disabled because its pipe pattern misfires on legitimate reverse
+// shells and transfers.
+func (d *DB) seedDefaultInterceptRulesV2() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v2"); v == "done" {
+		return nil
+	}
+	rules := []struct {
+		name     string
+		pattern  string
+		action   string
+		message  string
+		enabled  bool
+		priority int
+	}{
+		{
+			name:     "[built-in] Destructive system commands",
+			pattern:  `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`,
+			action:   "deny",
+			message:  "Destructive command rejected (rm -rf / / mkfs / dd / fork bomb / shutdown-reboot / overwriting disk devices)",
+			enabled:  true,
+			priority: 100,
+		},
+		{
+			name:     "[built-in] Data exfiltration pipe",
+			pattern:  `(?i)(curl|wget|nc|ncat)\b[^|]*\b(\|\s*(curl|wget|nc))`,
+			action:   "deny",
+			message:  "Suspected data exfiltration pipe rejected (command output piped out via curl/wget/nc)",
+			enabled:  false,
+			priority: 80,
+		},
+	}
+	for _, r := range rules {
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+VALUES ($1, $2, $3, 'tool_input', 'regex', $4, $5, $6, false, 60, 'deny')
+ON CONFLICT DO NOTHING`,
+			r.name, r.enabled, r.priority, r.pattern, r.action, r.message,
+		); err != nil {
+			return fmt.Errorf("rule %q: %w", r.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v2", "done")
+}
+
+// deleteEndpointPathPattern catches delete endpoints reached with GET or POST,
+// which the v1 method rules miss. The verb must be followed by a separator, so
+// /delivery, /details, /delta and /delegate stay out while /deleteAll,
+// /delete_user and /delete-user match. destroy is repeated here because the v1
+// path rule allows no suffix. It is a package constant so the regex is testable
+// without a database.
+const deleteEndpointPathPattern = `(?i)/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\s]|$)`
+
+// seedDefaultInterceptRulesV3 adds the delete-endpoint path rule under its own
+// flag, so it also lands where v1/v2 already ran.
+func (d *DB) seedDefaultInterceptRulesV3() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v3"); v == "done" {
+		return nil
+	}
+	const name = "[built-in] Delete-style endpoint paths"
+	if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, 80, 'tool_input', 'regex', $2, 'deny', $3, false, 60, 'deny'
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+		name,
+		deleteEndpointPathPattern,
+		"Calling delete-style endpoints is forbidden (/delete /remove /unlink /erase etc.), regardless of the HTTP method — most apps' delete endpoints can be triggered with GET/POST and will still really delete target data",
+	); err != nil {
+		return fmt.Errorf("rule %q: %w", name, err)
+	}
+	return d.SetSetting("intercept_default_rules_v3", "done")
+}

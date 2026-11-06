@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# opsec-curl — drop-in curl with a sticky, per-host browser identity and egress
+# discipline. Installed as `curl` ahead of the real binary on PATH.
+#
+# What it changes for a target request:
+#   * identity: User-Agent / Accept-Language / Sec-CH-UA derived from the host, so
+#     one host sees one browser for the whole engagement (not a rotating global UA)
+#   * transport: a curl-impersonate profile when available, so JA3/JA4 and header
+#     order match the claimed browser instead of Go/curl defaults
+#   * egress: proxy chosen by the same host hash, socks5 forced to socks5h so DNS
+#     goes through the proxy (no resolver leak)
+#   * cadence: a small sleep per call, with an occasional human-sized pause
+#   * continuity: per-host cookie jar
+#
+# Ops knobs (env):
+#   OPSEC=0                disable everything and exec the real curl
+#   OPSEC_PROXY_FILE       pool file, one proxy URL per line (empty = direct)
+#   OPSEC_STRICT=0         allow direct egress for public hosts when the pool is empty
+#   OPSEC_JITTER_MS        0..N ms uniform sleep per call (default 250)
+#   OPSEC_PAUSE_PCT        percent chance of a 2-6 s pause (default 4)
+set -u
+
+# First argument -q keeps the global curlrc out; this script owns the headers.
+QS=(-q)
+
+if [ "${OPSEC:-1}" = "0" ]; then
+  exec /usr/bin/curl "$@"
+fi
+
+url=""
+for a in "$@"; do
+  case "$a" in
+    http://*|https://*) url="$a" ; break ;;
+  esac
+done
+
+opsec_dir="${OPSEC_HOME:-${HOME:-/root}/.opsec}"
+mkdir -p "$opsec_dir/jars" 2>/dev/null || true
+
+host=""
+if [ -n "$url" ]; then
+  authority="${url#*://}"; authority="${authority%%/*}"; authority="${authority%%\?*}"; authority="${authority##*@}"
+  case "$authority" in
+    \[*\]*) host="${authority#\[}"; host="${host%%\]*}" ;;
+    *) host="${authority%%:*}" ;;
+  esac
+  host=$(printf '%s' "$host" | tr 'A-Z' 'a-z')
+fi
+# Task id from the work dir (.../tasks/<id>/iN): one engagement per proxy, so two
+# tasks do not share an exit address (and cannot be correlated by ASN alone).
+task=$(printf '%s' "$PWD" | sed -nE 's#.*/tasks/([0-9]+)(/.*)?$#\1#p'); task="${task:-0}"
+h=$(( $(printf '%s' "${host:-direct}:$task" | cksum | awk '{print $1}') % 5 ))
+
+real_curl=/usr/bin/curl
+profile=""
+# Chrome/Firefox impersonation binaries: their own TLS, HTTP/2 settings and header
+# order. Picked by the same host hash, so the transport is as sticky as the UA.
+# Profiles are indexed to match the identity below; a missing binary falls back to
+# the first available one. >=Chrome131 is the floor for a post-quantum key share.
+profiles=(/opt/curl-impersonate/curl_chrome150 /opt/curl-impersonate/curl_chrome146 \
+          /opt/curl-impersonate/curl_safari260 /opt/curl-impersonate/curl_chrome142 \
+          /opt/curl-impersonate/curl_chrome131)
+cand="${profiles[$h]}"
+if [ -x "$cand" ]; then real_curl="$cand"; profile="$cand"; else
+  for cand in "${profiles[@]}"; do
+    if [ -x "$cand" ]; then real_curl="$cand"; profile="$cand"; break; fi
+  done
+fi
+
+is_public() {
+  case "$1" in ""|localhost|127.*|10.*|192.168.*|*.internal|*.local|::1|fc*:*|fd*:*|fe80:*) return 1 ;; esac
+  case "$1" in 172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 1 ;; esac
+  return 0
+}
+
+proxy=""
+proxies=()
+burn="$opsec_dir/burn.tsv"
+bans="$opsec_dir/bans.tsv"
+strikes="$opsec_dir/strikes.tsv"
+# A per-engagement pool file wins over the global one: pools/task-<id>.txt.
+pool_file="${OPSEC_PROXY_FILE:-}"
+if [ -n "$task" ] && [ -r "$opsec_dir/pools/task-$task.txt" ]; then
+  pool_file="$opsec_dir/pools/task-$task.txt"
+fi
+# Lazily keep the free WARP hop alive. Started here (not at server boot) so it is
+# owned by a shell that exits only after the tunnel is up.
+if [ -x /usr/local/opsec/bin/opsec-warp ] && [ -f "$opsec_dir/warp/enabled" ] && is_public "${host:-}"; then
+  if ! /usr/bin/curl -sS -o /dev/null --max-time 2 --proxy socks5h://127.0.0.1:25344 https://ifconfig.me/ip 2>/dev/null; then
+    OPSEC_HOME="$opsec_dir" timeout 25 /usr/local/opsec/bin/opsec-warp start >/dev/null 2>&1 || true
+  fi
+fi
+if [ -n "$pool_file" ] && [ -r "$pool_file" ]; then
+  mapfile -t proxies < <(grep -vE '^\s*(#|$)' "$pool_file")
+fi
+# Provider session template: {session} is stable per host+task, {rand} per call.
+sid=$(printf '%s' "${host:-x}:$task" | cksum | awk '{print $1}')
+sid8=${sid:0:8}   # IPRoyal requires exactly 8 alphanumeric chars
+expand() {
+  printf '%s' "$1" | sed -e "s/{session}/$sid/g" -e "s/{sid8}/$sid8/g" -e "s/{task}/$task/g" \
+    -e "s/{host}/${host:-x}/g" -e "s/{rand}/$RANDOM$RANDOM/g"
+}
+
+if [ -n "$host" ] && is_public "$host"; then
+  if [ "${#proxies[@]}" -gt 0 ]; then
+    base=$(( $(printf '%s' "$host:$task" | cksum | awk '{print $1}') % ${#proxies[@]} ))
+    now=$(date +%s)
+    # A host banned after repeated challenges stays banned until the deadline; the
+    # caller sees why instead of burning the whole pool on a closed door.
+    ban_until=$(awk -F'\t' -v h="$host" '$1==h {print $2}' "$bans" 2>/dev/null | tail -1)
+    if [ -n "${ban_until:-}" ] && [ "$ban_until" -gt "$now" ]; then
+      printf 'opsec: %s is in cooldown for another %ss (edge kept challenging). Prefer the browser MCP or wait.\n' "$host" "$((ban_until - now))" >&2
+    fi
+    # Walk the pool from the deterministic slot, skipping addresses this host has
+    # already burned (edge challenge) in the last 30 minutes.
+    idx=$base
+    for _ in $(seq 1 "${#proxies[@]}"); do
+      cand="$(expand "${proxies[$idx]}")"
+      until=$(awk -F'\t' -v h="$host" -v p="$cand" '$1==h && $2==p {print $3}' "$burn" 2>/dev/null | tail -1)
+      if [ -z "${until:-}" ] || [ "${until:-0}" -le "$now" ]; then break; fi
+      idx=$(( (idx + 1) % ${#proxies[@]} ))
+    done
+    proxy="$cand"
+    case "$proxy" in
+      socks5://*) proxy="socks5h://${proxy#socks5://}" ;;  # remote DNS
+    esac
+  elif [ "${OPSEC_STRICT:-1}" = "1" ]; then
+    # Strict with an empty pool: refuse rather than leak the operator address.
+    printf 'opsec: strict egress, no proxy pool configured for %s\n' "$host" >&2
+    exit 7
+  fi
+fi
+
+# Sticky identity by host. With an impersonation binary the headers come from the
+# profile; the fallback keeps the same family for plain curl.
+case "$h" in
+  0) ua='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'; lang='en-US,en;q=0.9'; ch='";Not A Brand";v="99", "Chromium";v="150"'; plat='"Windows"' ;;
+  1) ua='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'; lang='en-GB,en;q=0.8'; ch='";Not A Brand";v="99", "Chromium";v="146"'; plat='"macOS"' ;;
+  2) ua='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'; lang='en-US,en;q=0.9'; ch=''; plat='' ;;
+  3) ua='Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36'; lang='en-US,en;q=0.9'; ch='";Not A Brand";v="99", "Chromium";v="142"'; plat='"Android"' ;;
+  4) ua='Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'; lang='en-US,en;q=0.9'; ch='";Not A Brand";v="99", "Chromium";v="131"'; plat='"Android"' ;;
+esac
+
+hdr=()
+if [ -z "$profile" ]; then
+  hdr=(-H "User-Agent: $ua" -H "Accept-Language: $lang" -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8" -H "Upgrade-Insecure-Requests: 1")
+  [ -n "$ch" ] && hdr+=(-H "Sec-CH-UA: $ch" -H "Sec-CH-UA-Mobile: $([ "$h" = 4 ] && echo '?1' || echo '?0')" -H "Sec-CH-UA-Platform: $plat")
+fi
+
+jar=""
+if [ -n "$host" ]; then
+  jar_dir="$opsec_dir/jars/task-$task"
+  mkdir -p "$jar_dir" || exit 1
+  jar="$jar_dir/$host.jar"
+fi
+
+# Cadence: tiny jitter every call; rare human pause.
+if [ "${OPSEC_JITTER_MS:-250}" -gt 0 ] 2>/dev/null; then
+  ms=$(( RANDOM % ${OPSEC_JITTER_MS:-250} ))
+  sleep "$(printf '0.%03d' "$ms")" 2>/dev/null || sleep 0.1
+fi
+if [ $(( RANDOM % 100 )) -lt "${OPSEC_PAUSE_PCT:-4}" ]; then
+  sleep "$(( 2 + RANDOM % 5 ))"
+fi
+
+if [ -n "$host" ]; then
+  ident="plain-$h"
+  [ -n "$profile" ] && ident="${profile##*/}"
+  printf '%s\t%s\t%s\t%s\ttask=%s\n' "$(date -u +%FT%TZ)" "$host" "$ident" "${proxy:-direct}" "$task" >> "$opsec_dir/egress.log" 2>/dev/null || true
+fi
+
+exec_args=("${QS[@]}" "${hdr[@]}")
+[ -n "$proxy" ] && exec_args+=(--proxy "$proxy")
+[ -n "$jar" ] && exec_args+=(--cookie "$jar" --cookie-jar "$jar")
+
+hdrfile=""
+if [ -n "$host" ]; then
+  hdrfile=$(mktemp)
+  exec_args+=(-D "$hdrfile")
+fi
+
+# A dead hop must not end the call: on a connect failure (7) burn it and try the
+# next pool slot, at most twice. Timeouts (28) stay single — they are ambiguous.
+tries=0
+while :; do
+  "$real_curl" "${exec_args[@]}" "$@"
+  code=$?
+  [ "$code" -eq 7 ] || break
+  [ "$tries" -lt 2 ] || break
+  [ "${#proxies[@]}" -gt 1 ] || break
+  [ -n "$proxy" ] && printf '%s\t%s\t%s\n' "$host" "$proxy" "$(( $(date +%s) + 1800 ))" >> "$burn" 2>/dev/null || true
+  idx=$(( (idx + 1) % ${#proxies[@]} ))
+  proxy="$(expand "${proxies[$idx]}")"
+  case "$proxy" in socks5://*) proxy="socks5h://${proxy#socks5://}" ;; esac
+  exec_args=("${QS[@]}" "${hdr[@]}")
+  exec_args+=(--proxy "$proxy")
+  [ -n "$jar" ] && exec_args+=(--cookie "$jar" --cookie-jar "$jar")
+  tries=$((tries + 1))
+  printf 'opsec: hop failed, retrying on the next pool slot (%s)\n' "$proxy" >&2
+done
+
+# Turn a silent challenge into a concrete next step instead of leaving the agent
+# to guess why a 200-less response arrived.
+if [ -n "$hdrfile" ] && [ -s "$hdrfile" ]; then
+  status=$(head -1 "$hdrfile" | awk '{print $2}')
+  case "$status" in
+    407|502)
+      # Provider-side refusal, not the target's: say so, burn the line, do not
+      # count it as a challenge strike.
+      if grep -qiE 'x-brd-err-code|x-error-message|x-error-description|proxy auth' "$hdrfile"; then
+        [ -n "$proxy" ] && printf '%s\t%s\t%s\n' "$host" "$proxy" "$(( $(date +%s) + 1800 ))" >> "$burn" 2>/dev/null || true
+        printf 'opsec: proxy %s failed with %s (provider error, not target) — line burned 30m\n' "${proxy:-?}" "$status" >&2
+        rm -f "$hdrfile"; exit 8
+      fi ;;
+  esac
+  case "$status" in
+    200|201|204|301|302|304)
+      if [ -s "$strikes" ] && [ -n "$host" ]; then
+        grep -v -P "^\Q$host\E\t\Q$task\E\t" "$strikes" > "$strikes.tmp" 2>/dev/null && mv "$strikes.tmp" "$strikes" || rm -f "$strikes.tmp"
+      fi ;;
+  esac
+  case "$status" in
+    403|429|503)
+      if grep -qiE 'cf-mitigated|cf-ray|incapsula|akamai|_abck|datadome|perimeterx' "$hdrfile"; then
+        # Burn this egress address for the host for 30 min; the next call lands on
+        # the next pool slot instead of the same IP again.
+        [ -n "$proxy" ] && printf '%s\t%s\t%s\n' "$host" "$proxy" "$(( $(date +%s) + 1800 ))" >> "$opsec_dir/burn.tsv" 2>/dev/null || true
+        n=$(awk -F'\t' -v h="$host" -v t="$task" '$1==h && $2==t {print $3}' "$strikes" 2>/dev/null | tail -1); n=$(( ${n:-0} + 1 ))
+        printf '%s\t%s\t%s\n' "$host" "$task" "$n" >> "$strikes" 2>/dev/null || true
+        if [ "$n" -ge 3 ]; then
+          printf '%s\t%s\n' "$host" "$(( $(date +%s) + 7200 ))" >> "$bans" 2>/dev/null || true
+          printf 'opsec: %s answered %s — %s challenges in this task; host in 2h cooldown. Browser MCP is the next move.\n' "$host" "$status" "$n" >&2
+        else
+          printf 'opsec: %s answered %s with an edge challenge — egress burned 30m, move to the next proxy or browser (strike %s/3)\n' "$host" "$status" "$n" >&2
+        fi
+      fi ;;
+  esac
+  rm -f "$hdrfile"
+fi
+exit "$code"

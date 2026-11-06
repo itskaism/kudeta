@@ -1,0 +1,91 @@
+#!/bin/sh
+# opsec-warp — free Cloudflare WARP egress without an account or subscription.
+#
+# Registers the free WARP device with wgcf (accepts ToS once), builds a userspace
+# WireGuard tunnel with wireproxy and exposes it as a local SOCKS5 hop. No TUN, no
+# root, no client app, no payment.
+#
+#   opsec-warp start [port]   # default 25344; prints the pool line
+#   opsec-warp status
+#   opsec-warp refresh        # re-register: new keys, new exit address
+#   opsec-warp stop
+set -u
+dir="${OPSEC_HOME:-$HOME/.opsec}/warp"
+mkdir -p "$dir"; chmod 700 "$dir"
+port="${2:-25344}"
+pidf="$dir/wireproxy.pid"; conf="$dir/wp.conf"
+
+# Liveness is proven through the tunnel, not a PID file: a recreated container
+# reuses PIDs and a stale pid is indistinguishable from a live one.
+active() { /usr/bin/curl -sS -o /dev/null --max-time 3 --proxy "socks5h://127.0.0.1:$port" https://ifconfig.me/ip 2>/dev/null; }
+stop_it() {
+  pkill -f "$dir/loop.sh" 2>/dev/null || true
+  pkill -f "wireproxy -c $conf" 2>/dev/null || true
+  sleep 0.3; rm -f "$pidf"
+}
+
+register() {
+  cd "$dir" || exit 1
+  if [ ! -f wgcf-account.toml ]; then
+    wgcf register --accept-tos >/dev/null 2>&1 || { echo "warp: register failed" >&2; exit 1; }
+  fi
+  wgcf generate >/dev/null 2>&1 || { echo "warp: generate failed" >&2; exit 1; }
+  local priv addr pub end
+  priv=$(sed -n 's/^PrivateKey *= *//p' wgcf-profile.conf)
+  addr=$(sed -n 's/^Address *= *//p' wgcf-profile.conf | cut -d, -f1)
+  pub=$(sed -n 's/^PublicKey *= *//p' wgcf-profile.conf)
+  end=$(sed -n 's/^Endpoint *= *//p' wgcf-profile.conf)
+  [ -n "$priv" ] && [ -n "$pub" ] && [ -n "$end" ] || { echo "warp: incomplete profile" >&2; exit 1; }
+  cat > "$conf" <<CFG
+[Interface]
+PrivateKey = $priv
+Address = $addr
+MTU = 1280
+
+[Peer]
+PublicKey = $pub
+Endpoint = $end
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+
+[Socks5]
+BindAddress = 127.0.0.1:$port
+CFG
+  chmod 600 "$conf"
+}
+
+case "${1:-status}" in
+  start)
+    if active; then echo "socks5://127.0.0.1:$port"; exit 0; fi
+    [ -s "$conf" ] || register
+  cat > "$dir/loop.sh" <<'LOOP'
+#!/bin/sh
+# Keep the tunnel up: it is killed with the supervisor by opsec-warp stop.
+while :; do
+  wireproxy -c "$1" >> "$2" 2>&1
+  sleep 2
+done
+LOOP
+  chmod 700 "$dir/loop.sh"
+    # One tunnel per config: clear a stale one so the bind cannot collide.
+    pkill -f "wireproxy -c $conf" 2>/dev/null || true; sleep 0.3
+    # setsid detaches the session: a plain background child or -d daemon still dies
+    # with the calling shell under exec.Command.
+    setsid --fork sh "$dir/loop.sh" "$conf" "$dir/wireproxy.log" >> "$dir/wireproxy.log" 2>&1 < /dev/null
+    for _ in $(seq 1 20); do active && break; sleep 0.5; done
+    pid=$(pgrep -f "$dir/loop.sh" | head -1 || true)
+    [ -n "$pid" ] && echo "$pid" > "$pidf"
+    if active; then
+      line="socks5://127.0.0.1:$port"
+      pool="${OPSEC_PROXY_FILE:-${OPSEC_HOME:-$HOME/.opsec}/proxies.txt}"
+      mkdir -p "$(dirname "$pool")"
+      grep -qxF "$line" "$pool" 2>/dev/null || echo "$line" >> "$pool"
+      echo "$line"; else
+      echo "warp: tunnel did not start (see $dir/wireproxy.log)" >&2; exit 1; fi ;;
+  status)
+    if active; then echo "running port $port"; else echo stopped; fi ;;
+  refresh)
+    stop_it; rm -f "$dir/wgcf-account.toml" "$conf"; exec "$0" start "$port" ;;
+  stop) stop_it; echo stopped ;;
+  *) sed -n '2,10p' "$0" ;;
+esac

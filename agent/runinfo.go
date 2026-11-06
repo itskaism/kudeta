@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Run attribution carried on the context into tool assembly.
+
+package agent
+
+import (
+	"context"
+
+	"github.com/itskaism/kudeta/db"
+)
+
+// RunInfo tells tool assembly which run a call belongs to. Assembly only sees
+// (ctx, agentKey) — task, exploration and intent ids ride in tool arguments, not
+// in ctx — so code wired at assembly time (the Skill ledger in
+// server/assembly.go is the current example) cannot attribute a call to a task
+// by itself. A run attaches its RunInfo before AugmentTools and the wiring
+// closure captures it, which keeps attribution per-run without threading extra
+// parameters through the tool layer. TaskClock follows the same pattern.
+//
+// The zero value means "unknown"; consumers must treat every field as optional.
+type RunInfo struct {
+	TaskID        int64  // task registry id; 0 for non-task runs such as chat
+	ExplorationID int64  // exploration id; 0 when unknown
+	IntentID      int64  // claimed intent of a worker; 0 for planner/mainagent/chat
+	SessionID     string // chat conversation id; empty for task runs
+	// AgentID/AgentGeneration identify the durable runtime agent that owns this
+	// run. They are set only by the engine after a successful claim and are the
+	// sole sender identity model tools trust.
+	AgentID         int64
+	AgentGeneration int64
+	// RetestID binds a retest conversation to the finding retest run. It is
+	// carried through nested run-info updates so worker/planner sub-runs keep it.
+	RetestID int64
+	// ToolNames is the executable tool restriction requested at spawn. Empty
+	// means the role's full permitted set.
+	ToolNames []string
+}
+
+// RuntimeActorFrom returns the model actor carried by the run. A non-positive
+// agent id or generation means model tools cannot act.
+func RuntimeActorFrom(ctx context.Context) (db.RuntimeActor, bool) {
+	ri := RunInfoFrom(ctx)
+	if ri.AgentID <= 0 || ri.AgentGeneration <= 0 {
+		return db.RuntimeActor{}, false
+	}
+	return db.RuntimeActor{AgentID: ri.AgentID, Generation: ri.AgentGeneration}, true
+}
+
+// explorationID is a nil-tolerant read of a store's exploration id; planner and
+// worker runs are driven without a store in tests.
+func explorationID(ts *db.ExplorationStore) int64 {
+	if ts == nil {
+		return 0
+	}
+	return ts.ID()
+}
+
+type runInfoKey struct{}
+
+// WithRunInfo attaches run attribution to ctx. Nested updates keep every base
+// field the new value leaves zero, so a child run cannot silently drop the
+// task, exploration, retest or agent identity of its parent.
+func WithRunInfo(ctx context.Context, ri RunInfo) context.Context {
+	base := RunInfoFrom(ctx)
+	if ri.TaskID == 0 {
+		ri.TaskID = base.TaskID
+	}
+	if ri.ExplorationID == 0 {
+		ri.ExplorationID = base.ExplorationID
+	}
+	if ri.IntentID == 0 {
+		ri.IntentID = base.IntentID
+	}
+	if ri.SessionID == "" {
+		ri.SessionID = base.SessionID
+	}
+	if ri.AgentID == 0 {
+		ri.AgentID = base.AgentID
+	}
+	if ri.AgentGeneration == 0 {
+		ri.AgentGeneration = base.AgentGeneration
+	}
+	if ri.RetestID == 0 {
+		ri.RetestID = base.RetestID
+	}
+	if len(ri.ToolNames) == 0 {
+		ri.ToolNames = base.ToolNames
+	}
+	return context.WithValue(ctx, runInfoKey{}, ri)
+}
+
+// RunInfoFrom reads the attribution; an unattached context yields the zero value.
+func RunInfoFrom(ctx context.Context) RunInfo {
+	if v, ok := ctx.Value(runInfoKey{}).(RunInfo); ok {
+		return v
+	}
+	return RunInfo{}
+}

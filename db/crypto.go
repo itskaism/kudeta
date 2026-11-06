@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package db
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/itskaism/kudeta/config"
+)
+
+// Stored secrets use AES-256-GCM with a key that never enters the database.
+// The prefix keeps legacy plaintext rows readable: anything without it is
+// passed through untouched, while a damaged prefixed value fails the read
+// instead of handing ciphertext to an API client.
+const (
+	secretEnvVar     = "KUDETA_SECRET_KEY"
+	secretPrefix     = "enc:v1:"
+	secretKeySize    = 32
+	secretNonceSize  = 12
+	secretKeyMode    = 0o600
+	secretDirMode    = 0o700
+	secretBackfillID = "secrets_backfill_v1"
+)
+
+var (
+	secretKeyMu     sync.Mutex
+	secretKeyPath   string
+	secretKey       []byte
+	secretKeyLoaded bool
+	secretKeyErr    error
+
+	errSecretKeyEmpty = errors.New("secret key file is empty")
+	secretConfigKey   = regexp.MustCompile(`(?i)token|secret|password|webhook|url|key|header`)
+)
+
+// SetSecretKeyPath selects the key file used when KUDETA_SECRET_KEY is unset.
+// It must run before Open; the key itself is read once on first use.
+func SetSecretKeyPath(path string) {
+	secretKeyMu.Lock()
+	defer secretKeyMu.Unlock()
+	secretKeyPath = path
+}
+
+// secretKeyDefaultPath is the data-volume location used by callers that did not
+// install an explicit path (tests and small embedders).
+func secretKeyDefaultPath() string {
+	return filepath.Join(config.BaseDir(), "data", "secret.key")
+}
+
+// loadSecretKey resolves the encryption key once. KUDETA_SECRET_KEY wins so
+// containers can inject it; otherwise the 0600 file on the data volume is
+// reused, or created with a fresh random key.
+func loadSecretKey() ([]byte, error) {
+	secretKeyMu.Lock()
+	defer secretKeyMu.Unlock()
+	if secretKeyLoaded {
+		return secretKey, secretKeyErr
+	}
+	secretKeyLoaded = true
+	secretKey, secretKeyErr = resolveSecretKey()
+	return secretKey, secretKeyErr
+}
+
+func resolveSecretKey() ([]byte, error) {
+	if raw := strings.TrimSpace(os.Getenv(secretEnvVar)); raw != "" {
+		key, err := decodeSecretKey([]byte(raw))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", secretEnvVar, err)
+		}
+		return key, nil
+	}
+	path := secretKeyPath
+	if path == "" {
+		path = secretKeyDefaultPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), secretDirMode); err != nil {
+		return nil, fmt.Errorf("secret key directory: %w", err)
+	}
+	fileKey, err := readSecretKeyFile(path)
+	empty := errors.Is(err, errSecretKeyEmpty)
+	if err == nil {
+		return decodeSecretKey(fileKey)
+	}
+	if !errors.Is(err, os.ErrNotExist) && !empty {
+		return nil, fmt.Errorf("read secret key %s: %w", path, err)
+	}
+	key := make([]byte, secretKeySize)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate secret key: %w", err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(key) + "\n"
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	if empty {
+		// A creator died between create and write; replace the empty husk.
+		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flags, secretKeyMode)
+	if empty && err == nil {
+		return key, writeSecretKey(f, path, encoded)
+	}
+	if errors.Is(err, os.ErrExist) {
+		// Another instance won the creation race; its key is authoritative.
+		fileKey, err = readSecretKeyFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read secret key %s: %w", path, err)
+		}
+		return decodeSecretKey(fileKey)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create secret key %s: %w", path, err)
+	}
+	return key, writeSecretKey(f, path, encoded)
+}
+
+func writeSecretKey(f *os.File, path, encoded string) error {
+	if _, err := f.WriteString(encoded); err != nil {
+		f.Close()
+		return fmt.Errorf("write secret key %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("write secret key %s: %w", path, err)
+	}
+	return nil
+}
+
+// readSecretKeyFile tolerates a creator that has not finished its write yet:
+// the file appears before its contents.
+func readSecretKeyFile(path string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	for attempt := 0; len(bytes.TrimSpace(raw)) == 0 && attempt < 20; attempt++ {
+		time.Sleep(5 * time.Millisecond)
+		raw, err = os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, errSecretKeyEmpty
+	}
+	return raw, nil
+}
+
+// decodeSecretKey accepts the canonical base64 file/env form and, for
+// hand-provisioned volumes, a raw 32-byte key.
+func decodeSecretKey(encoded []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(encoded)
+	if len(trimmed) == secretKeySize {
+		return bytes.Clone(trimmed), nil
+	}
+	key, err := base64.StdEncoding.DecodeString(string(trimmed))
+	if err != nil {
+		return nil, errors.New("key is not valid base64")
+	}
+	if len(key) != secretKeySize {
+		return nil, fmt.Errorf("key must decode to %d bytes, got %d", secretKeySize, len(key))
+	}
+	return key, nil
+}
+
+func secretAEAD() (cipher.AEAD, error) {
+	key, err := loadSecretKey()
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// encryptSecret seals plaintext as enc:v1:<base64(nonce|ciphertext)>. Empty
+// and already-prefixed values pass through, which makes every write path and
+// the backfill naturally idempotent.
+func encryptSecret(plain string) (string, error) {
+	if plain == "" || strings.HasPrefix(plain, secretPrefix) {
+		return plain, nil
+	}
+	aead, err := secretAEAD()
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, secretNonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("secret nonce: %w", err)
+	}
+	sealed := aead.Seal(nonce, nonce, []byte(plain), nil)
+	return secretPrefix + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// decryptSecret opens a stored value. A missing prefix is legacy plaintext and
+// passes through; damaged ciphertext is an error.
+func decryptSecret(stored string) (string, error) {
+	if !strings.HasPrefix(stored, secretPrefix) {
+		return stored, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, secretPrefix))
+	if err != nil {
+		return "", errors.New("secret payload is not valid base64")
+	}
+	if len(raw) <= secretNonceSize {
+		return "", errors.New("secret payload is truncated")
+	}
+	aead, err := secretAEAD()
+	if err != nil {
+		return "", err
+	}
+	plain, err := aead.Open(nil, raw[:secretNonceSize], raw[secretNonceSize:], nil)
+	if err != nil {
+		return "", errors.New("secret decrypt failed")
+	}
+	return string(plain), nil
+}
+
+// notificationConfigSecrets applies fn to every string value under a
+// secret-looking key, recursing through objects and arrays. Non-secret values,
+// including numbers and booleans, stay verbatim.
+func notificationConfigSecrets(raw json.RawMessage, fn func(string) (string, error)) (json.RawMessage, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return raw, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, fmt.Errorf("notification config: %w", err)
+	}
+	changed, err := walkNotificationConfig(value, false, fn)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return raw, nil
+	}
+	out, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("notification config: %w", err)
+	}
+	return out, nil
+}
+
+// secretContainer carries a matched ancestor key into nested objects (webhook
+// header maps, credential blocks) so their leaf strings are encrypted too.
+func walkNotificationConfig(value any, secretContainer bool, fn func(string) (string, error)) (bool, error) {
+	changed := false
+	switch v := value.(type) {
+	case map[string]any:
+		for key, child := range v {
+			secret := secretContainer || secretConfigKey.MatchString(key)
+			switch item := child.(type) {
+			case string:
+				if !secret {
+					continue
+				}
+				next, err := fn(item)
+				if err != nil {
+					return false, fmt.Errorf("notification config key %q: %w", key, err)
+				}
+				if next != item {
+					v[key] = next
+					changed = true
+				}
+			case map[string]any, []any:
+				sub, err := walkNotificationConfig(item, secret, fn)
+				if err != nil {
+					return false, err
+				}
+				changed = changed || sub
+			}
+		}
+	case []any:
+		for _, child := range v {
+			switch item := child.(type) {
+			case string:
+				if !secretContainer {
+					continue
+				}
+				next, err := fn(item)
+				if err != nil {
+					return false, fmt.Errorf("notification config: %w", err)
+				}
+				if next != item {
+					changed = true
+				}
+			case map[string]any, []any:
+				sub, err := walkNotificationConfig(item, secretContainer, fn)
+				if err != nil {
+					return false, err
+				}
+				changed = changed || sub
+			}
+		}
+	}
+	return changed, nil
+}
+
+func encryptNotificationConfig(raw json.RawMessage) (json.RawMessage, error) {
+	return notificationConfigSecrets(raw, encryptSecret)
+}
+
+func decryptNotificationConfig(raw json.RawMessage) (json.RawMessage, error) {
+	return notificationConfigSecrets(raw, decryptSecret)
+}
+
+type secretBackfillConn interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+type secretRow struct {
+	id    int64
+	value string
+}
+
+func collectSecrets(ctx context.Context, conn secretBackfillConn, query string, args ...any) ([]secretRow, error) {
+	rows, err := conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []secretRow
+	for rows.Next() {
+		var row secretRow
+		if err := rows.Scan(&row.id, &row.value); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// backfillSecrets encrypts legacy rows once. It runs under the startup
+// migration lock; the flag avoids rescanning, and the prefix checks keep a
+// concurrent or interrupted run harmless.
+func (d *DB) backfillSecrets(ctx context.Context, conn secretBackfillConn) error {
+	var flag string
+	rows, err := conn.QueryContext(ctx, `SELECT value FROM settings WHERE key=$1`, secretBackfillID)
+	if err != nil {
+		return err
+	}
+	if rows.Next() {
+		if err := rows.Scan(&flag); err != nil {
+			rows.Close()
+			return err
+		}
+	}
+	rows.Close()
+	if flag == "done" {
+		return nil
+	}
+
+	profiles, err := collectSecrets(ctx, conn,
+		`SELECT id, api_key FROM llm_profiles WHERE COALESCE(api_key,'') <> '' AND api_key NOT LIKE $1`,
+		secretPrefix+"%")
+	if err != nil {
+		return err
+	}
+	for _, row := range profiles {
+		sealed, err := encryptSecret(row.value)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE llm_profiles SET api_key=$2 WHERE id=$1`, row.id, sealed); err != nil {
+			return err
+		}
+	}
+
+	credentials, err := collectSecrets(ctx, conn,
+		`SELECT id, password FROM task_credentials WHERE COALESCE(password,'') <> '' AND password NOT LIKE $1`,
+		secretPrefix+"%")
+	if err != nil {
+		return err
+	}
+	for _, row := range credentials {
+		sealed, err := encryptSecret(row.value)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE task_credentials SET password=$2 WHERE id=$1`, row.id, sealed); err != nil {
+			return err
+		}
+	}
+
+	channels, err := collectSecrets(ctx, conn,
+		`SELECT id, config::text FROM notification_channels WHERE config IS NOT NULL`,
+	)
+	if err != nil {
+		return err
+	}
+	for _, row := range channels {
+		sealed, err := encryptNotificationConfig(json.RawMessage(row.value))
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(sealed, []byte(row.value)) {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE notification_channels SET config=$2 WHERE id=$1`, row.id, string(sealed)); err != nil {
+			return err
+		}
+	}
+
+	_, err = conn.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES($1,'done')
+ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, secretBackfillID)
+	return err
+}

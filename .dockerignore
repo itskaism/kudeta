@@ -1,0 +1,38 @@
+# Keep the build context to what the Dockerfile actually copies. Two rules trade off:
+# nothing secret may leak into a layer, and dist/<arch>/kudeta stays available for COPY.
+.git
+.github
+**/node_modules
+web/.next
+web/out
+server/webui/dist
+**/__pycache__
+**/*.pyc
+/kudeta
+data
+*.db
+transcripts
+bench/kv
+bench/debug
+bench/__pycache__
+bench/.env
+bench/scheduler.py
+bench/entrypoint_v2.sh
+bench/seed_v2.sh
+# Secrets and local deployment state (also the compose backup output).
+.env
+.env.*
+!.env.example
+jwt.key
+secret.key
+backup.pass
+deploy/*.pass
+deploy/backup.cron.log
+backups
+*.dump
+*.dump.enc
+*.tgz
+# Release packaging output: only the per-arch binaries are copied from dist.
+dist/**
+!dist/amd64/kudeta
+!dist/arm64/kudeta

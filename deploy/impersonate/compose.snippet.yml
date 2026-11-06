@@ -1,0 +1,56 @@
+# Compose fragment for the in-stack TLS-impersonation proxy.
+#
+# Merge it into the project compose file (it defines no port and joins the
+# internal app network, so nothing new is published to the host):
+#   docker compose -f docker-compose.yml -f deploy/impersonate/compose.snippet.yml up -d
+#
+# Consumers (kudeta, nuclei job runners, any ad-hoc sidecar) then set
+#   HTTPS_PROXY=http://impersonate:8080
+#   SSL_CERT_FILE=/etc/impersonate/ca.crt
+# and mount the shared CA volume read-only at /etc/impersonate.
+services:
+  impersonate:
+    build:
+      context: ./deploy/impersonate
+      dockerfile: Dockerfile
+    image: kudeta-impersonate:local
+    restart: unless-stopped
+    # No host port on purpose: only compose-network members may use it, so the
+    # unauthenticated proxy and mgmt API are never a public surface.
+    # For a one-off host check publish loopback explicitly:
+    #   ports: ["127.0.0.1:18080:8080"]
+    stop_grace_period: 5s
+    configs:
+      # Bind-mounted from the host, so the file must stay world-readable
+      # (0644): the process runs as uid 65532. Shell-created copies with a 600
+      # umask fail to load. The image also carries this config baked in, so
+      # dropping the mount falls back to that copy.
+      - source: impersonate_config
+        target: /config.yaml
+    volumes:
+      # CA cert + key. Named volume so the CA survives rebuilds and can be
+      # exported once per cluster; losing it invalidates every trusting client.
+      - impersonate-ca:/data
+    # Two networks: app-internal carries callers, default carries egress to the
+    # targets. A single `internal: true` network would leave the proxy unable
+    # to reach the internet.
+    networks: [app-internal, default]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+configs:
+  impersonate_config:
+    file: ./deploy/impersonate/config.yaml
+
+networks:
+  # Callers join this one. `internal: true` means no route off-host, so
+  # recon traffic cannot leak out except through `impersonate`.
+  app-internal:
+    internal: true
+
+volumes:
+  impersonate-ca:

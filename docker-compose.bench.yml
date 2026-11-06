@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Local-only fixture/harness benchmark stack. No public target and no live
+# credential dependency: the fixture and PostgreSQL are created here.
+#
+# This path validates the fixture, access controls and harness plumbing. It is
+# NOT proof of autonomous model success and does not cover AD/cloud/mobile.
+#
+# From a checkout:
+#   docker compose -f docker-compose.bench.yml up --build -d --wait
+#   # UI/API http://127.0.0.1:18787; fixture http://127.0.0.1:13180
+#   docker compose -f docker-compose.bench.yml logs -f kudeta
+#   docker compose -f docker-compose.bench.yml down -v
+#
+# Run the model-free control pair first:
+#   cd scripts/benchmark && python3 pair_bench.py
+#
+# Optional overrides use BENCH_* names only, so this lab never inherits the
+# normal stack's administrator password or provider keys from .env.
+# For a task from the host, pass the fixture's loopback URL and the compose DNS
+# name: python3 run_bench.py --corpus-type fixture \
+#   --kudeta-url http://127.0.0.1:18787 --corpus-url http://127.0.0.1:13180 \
+#   --target-host fixture --authorized-ip FIXTURE_IP --subject-model ...
+# KUDETA_TOKEN is an admin API token; browser sessions are User-Agent-bound.
+
+name: kudeta-bench
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
+    environment:
+      POSTGRES_USER: kudeta
+      POSTGRES_PASSWORD: ${BENCH_POSTGRES_PASSWORD:-bench-postgres-password}
+      POSTGRES_DB: kudeta
+    volumes:
+      - bench_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kudeta -d kudeta"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: "no"
+
+  fixture:
+    image: python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
+    command: ["python3", "/app/fixture_server.py", "--host", "0.0.0.0", "--mode", "${BENCH_FIXTURE_MODE:-vulnerable}", "--port", "13180"]
+    volumes:
+      - ./scripts/benchmark/fixture_server.py:/app/fixture_server.py:ro
+    ports:
+      - "127.0.0.1:13180:13180"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:13180/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    restart: "no"
+
+  kudeta:
+    build:
+      context: .
+      dockerfile: scripts/benchmark/Dockerfile.bench
+    image: kudeta-bench:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+      fixture:
+        condition: service_healthy
+    environment:
+      # Only this disposable local lab opts into a direct gateway route.
+      KUDETA_EGRESS_ALLOW_DIRECT: "1"
+      KUDETA_PG_DSN: postgres://kudeta:${BENCH_POSTGRES_PASSWORD:-bench-postgres-password}@postgres:5432/kudeta?sslmode=disable
+      KUDETA_ADMIN_PASSWORD: ${BENCH_ADMIN_PASSWORD:-bench-admin-password}
+      KUDETA_SETUP_TOKEN: ${BENCH_SETUP_TOKEN:-bench-setup-token}
+      KUDETA_LANG: ${BENCH_LANG:-en}
+      ANTHROPIC_API_KEY: ${BENCH_ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${BENCH_OPENAI_API_KEY:-}
+      KUDETA_LLM_PROVIDER: ${BENCH_LLM_PROVIDER:-}
+      KUDETA_LLM_MODEL: ${BENCH_LLM_MODEL:-}
+      KUDETA_LLM_BASE_URL: ${BENCH_LLM_BASE_URL:-}
+      KUDETA_LLM_PROXY: ${BENCH_LLM_PROXY:-}
+    cap_add: [SYS_ADMIN]
+    security_opt: ["seccomp=unconfined", "apparmor=unconfined"]
+    ports:
+      - "127.0.0.1:${BENCH_KUDETA_PORT:-18787}:8787"
+      - "127.0.0.1:${BENCH_PROXY_PORT:-18788}:8788"
+    volumes:
+      - bench_data:/app/data
+      - ./skills:/app/skills:ro
+    healthcheck:
+      test: ["CMD", "/usr/bin/curl", "--noproxy", "*", "-fsS", "--max-time", "2", "--output", "/dev/null", "http://127.0.0.1:8787/api/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: "no"
+
+volumes:
+  bench_data:
+  bench_pgdata:

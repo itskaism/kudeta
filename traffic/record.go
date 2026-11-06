@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package traffic
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/itskaism/kudeta/db"
+	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
+)
+
+// storedBody is one body after the storage decision: inline goes into the
+// SQLite column (whole body or preview), hash names the blob when it spilled,
+// and index is the text handed to the full-text index (empty for binary).
+type storedBody struct {
+	inline []byte
+	hash   string
+	sha    string
+	index  string
+}
+
+// record persists one intercepted exchange under the write lock.
+func (t *Traffic) record(f *mproxy.Flow) {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+
+	url := f.Request.URL
+	contentType := f.Response.Header.Get("Content-Type")
+	requestHead := fmt.Sprintf("%s %s %s\n%s", f.Request.Method, url.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
+	responseHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	// Spilling is filesystem work, so it happens before the transaction opens.
+	requestBody := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
+	responseBody := t.spill(f.Response.Body, contentType)
+
+	now := time.Now()
+	id := t.nextID(now)
+	if err := t.insertExchange(
+		id, now.Unix(), url.Hostname(), f.Request.Method, db.TemplatePath(url.EscapedPath()), url.String(),
+		f.Response.StatusCode, contentType, len(f.Request.Body), len(f.Response.Body),
+		requestHead, requestBody, responseHead, responseBody, nil,
+	); err != nil {
+		log.Printf("[traffic] failed to record %s: %v", url, err)
+	}
+}
+
+// nextID builds the recording identity: capture second plus a sequence number
+// that wraps at four digits.
+func (t *Traffic) nextID(now time.Time) string {
+	return fmt.Sprintf("%d-%04d", now.Unix(), t.seq.Add(1)%10000)
+}
+
+// insertExchange writes the index row, body row, blob references and full-text
+// entry in one transaction. Both capture paths share it so their storage layout
+// cannot diverge.
+func (t *Traffic) insertExchange(id string, ts int64, host, method, urlTemplate, rawURL string, status int, contentType string, reqLen, respLen int, reqHead string, reqBody storedBody, respHead string, respBody storedBody, meta *exchangeSource) error {
+	tx, err := t.db.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+
+	result, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
+		id, ts, host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen)
+	if err != nil {
+		return fmt.Errorf("writing index: %w", err)
+	}
+	rowid, err := result.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("fetching rowid: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES(?,?,?,?,?,?,?)`,
+		id, reqHead, reqBody.inline, nullIfEmpty(reqBody.hash), respHead, respBody.inline, nullIfEmpty(respBody.hash)); err != nil {
+		return fmt.Errorf("writing body: %w", err)
+	}
+	if meta != nil {
+		if _, err := tx.Exec(`INSERT INTO exchange_meta(exchange_id,task_id,intent_id,retest_id,captured_at,req_hash,resp_hash,req_len,resp_len,req_truncated,resp_truncated)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			id, meta.TaskID, meta.IntentID, meta.RetestID, meta.CapturedAt.UnixNano(),
+			reqBody.sha, respBody.sha, reqLen, respLen, meta.RequestTruncated, meta.ResponseTruncated); err != nil {
+			return fmt.Errorf("writing capture attribution: %w", err)
+		}
+	}
+	for _, hash := range []string{reqBody.hash, respBody.hash} {
+		if hash == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, id); err != nil {
+			return fmt.Errorf("registering blob reference: %w", err)
+		}
+	}
+	if t.fts {
+		// Fed from memory, so a body that spilled is still indexed in full.
+		indexText := strings.Join([]string{rawURL, reqHead, reqBody.index, respHead, respBody.index}, "\n")
+		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, indexText); err != nil {
+			return fmt.Errorf("writing full-text index: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("committing: %w", err)
+	}
+	return nil
+}
+
+// spill decides where one body lives. Only bodies above maxInlineBody reach the
+// blob store, and they keep a preview inline; text is indexed in full either
+// way.
+func (t *Traffic) spill(body []byte, contentType string) storedBody {
+	if len(body) == 0 {
+		return storedBody{}
+	}
+	sum := sha256.Sum256(body)
+	sha := hex.EncodeToString(sum[:])
+	text := !isBinaryBody(contentType, body)
+	index := func() string {
+		if !text {
+			return ""
+		}
+		return string(clipBytes(body, maxIndexBody))
+	}
+	if len(body) <= maxInlineBody {
+		return storedBody{inline: body, sha: sha, index: index()}
+	}
+
+	hash := sha
+	blobDir := filepath.Join(t.dir, "_blobs", "sha256", hash[:2])
+	if err := os.MkdirAll(blobDir, 0o755); err != nil {
+		log.Printf("[traffic] failed to create blob directory: %v", err)
+		return storedBody{inline: clipBytes(body, blobPreview), sha: sha, index: index()}
+	}
+	blobPath := filepath.Join(blobDir, hash+".bin")
+	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
+		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
+			log.Printf("[traffic] failed to write blob %s: %v", hash, err)
+			return storedBody{inline: clipBytes(body, blobPreview), sha: sha, index: index()}
+		}
+	}
+	stored := storedBody{hash: hash, sha: sha, index: index()}
+	if text {
+		stored.inline = []byte(truncateUTF8(body, blobPreview))
+	} else {
+		stored.inline = []byte(binaryTag(contentType, body))
+	}
+	return stored
+}
+
+// binaryTypes are prefixes that never enter the full-text index or a text
+// preview. Anything unlisted is treated as text (with the NUL check as
+// backstop), so unusual-but-searchable types are not dropped.
+var binaryTypes = []string{
+	"image/", "audio/", "video/", "font/",
+	"application/octet-stream", "application/zip", "application/gzip",
+	"application/x-gzip", "application/x-tar", "application/x-7z-compressed",
+	"application/x-rar", "application/pdf", "application/x-msdownload",
+	"application/vnd.android.package-archive", "application/java-archive",
+	"application/wasm", "application/x-shockwave-flash",
+}
+
+func isBinaryBody(contentType string, body []byte) bool {
+	mediaType := strings.ToLower(strings.TrimSpace(contentType))
+	if i := strings.IndexByte(mediaType, ';'); i >= 0 {
+		mediaType = strings.TrimSpace(mediaType[:i])
+	}
+	for _, prefix := range binaryTypes {
+		if strings.HasPrefix(mediaType, prefix) {
+			return true
+		}
+	}
+	// Real text does not carry NUL bytes, so one in the head means binary even
+	// when the content type is missing or wrong.
+	return bytes.IndexByte(clipBytes(body, 512), 0) >= 0
+}
+
+// binaryTag describes a spilled binary body, including its magic bytes.
+func binaryTag(contentType string, body []byte) string {
+	mediaType := strings.TrimSpace(contentType)
+	if mediaType == "" {
+		mediaType = "application/octet-stream"
+	}
+	return fmt.Sprintf("[binary %s, %d bytes, magic=%s]", mediaType, len(body), hex.EncodeToString(clipBytes(body, 4)))
+}
+
+func clipBytes(b []byte, n int) []byte {
+	if len(b) <= n {
+		return b
+	}
+	return b[:n]
+}
+
+// truncateUTF8 cuts at most n bytes without splitting a rune, so a preview never
+// ends in half a character.
+func truncateUTF8(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
+	}
+	b = b[:n]
+	// A rune is at most 4 bytes, so backing off 3 bytes always finds a boundary.
+	// Invalid trailing UTF-8 keeps the cut.
+	for i := 0; i < utf8.UTFMax-1 && len(b) > 0; i++ {
+		if r, size := utf8.DecodeLastRune(b); r != utf8.RuneError || size != 1 {
+			break
+		}
+		b = b[:len(b)-1]
+	}
+	return string(b)
+}
+
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func headerLines(header map[string][]string) string {
+	var b strings.Builder
+	for key, values := range header {
+		for _, value := range values {
+			b.WriteString(key)
+			b.WriteString(": ")
+			b.WriteString(value)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// requestHeaderLines restores the Host header, which net/http keeps on
+// Request.Host rather than in Header.
+func requestHeaderLines(req *mproxy.Request) string {
+	headers := req.Header.Clone()
+	headers.Del("Host")
+	host := req.URL.Host
+	if raw := req.Raw(); raw != nil && strings.TrimSpace(raw.Host) != "" {
+		host = raw.Host
+	}
+	var b strings.Builder
+	if host = strings.TrimSpace(host); host != "" {
+		b.WriteString("Host: ")
+		b.WriteString(host)
+		b.WriteByte('\n')
+	}
+	b.WriteString(headerLines(headers))
+	return b.String()
+}

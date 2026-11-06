@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"runtime/debug"
+
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+// DeferredInfo describes the deferred MCP layer for one assembled agent: every
+// MCP name whose schema is withheld, the non-skill-gated subset listed in the
+// system prompt, the shared unlock gate, and the replay hook used to rebuild
+// the gate after a resume. FindingGuidance is derived from the final permitted
+// tools, after catalog overrides.
+type DeferredInfo struct {
+	FindingGuidance string
+	Deferred        []string
+	GlobalNames     []string
+	Unlock          *actool.UnlockSet
+	UnlockSkill     func(skillName string)
+}
+
+// ToolAugment is installed by the server. It returns the extra skill/MCP tools
+// for an agent together with their deferral wiring. A nil hook means built-in
+// tools only.
+var ToolAugment func(ctx context.Context, agentKey string) (extra []actool.CoreTool, def DeferredInfo, cleanup func())
+
+// AugmentTools produces the final tool list for one run. The order matters:
+// augmentation first, then the DB resolver (the tools table has final say over
+// built-ins), then finding guidance, aliases, and finally the safety fences so
+// they cover every reachable tool. Built-in base tools are never removed here.
+func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, func()) {
+	base = executionBaseTools(base)
+	var (
+		def     DeferredInfo
+		cleanup = func() {}
+		out     = base
+	)
+	if ToolAugment != nil {
+		extra, augmentDef, augmentCleanup := ToolAugment(ctx, agentKey)
+		def = augmentDef
+		if augmentCleanup != nil {
+			cleanup = augmentCleanup
+		}
+		if len(extra) > 0 {
+			combined := make([]actool.CoreTool, 0, len(base)+len(extra))
+			combined = append(combined, base...)
+			out = append(combined, extra...)
+		}
+	}
+	if ToolResolve != nil {
+		out = ToolResolve(ctx, agentKey, out)
+	}
+	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	// Aliases are deferred, so the model sees the canonical spelling while a
+	// drifted call still dispatches.
+	out, def.Deferred = addToolAliases(out, def.Deferred)
+	// A spawned child may request a subset; intersect here, after the catalog,
+	// augmentation and aliases, so only executable names can survive.
+	out = restrictRuntimeTools(ctx, agentKey, out)
+	def.Deferred, def.GlobalNames = restrictDeferredInfo(out, def.Deferred, def.GlobalNames)
+	// The execution boundary opens one per-run egress broker and wraps the
+	// network tools; it must cover aliases too. Its session lives until run
+	// cleanup so background commands keep a live relay.
+	out, boundaryCleanup := applyExecutionBoundary(ctx, out)
+	if boundaryCleanup != nil {
+		inner := cleanup
+		cleanup = func() {
+			inner()
+			boundaryCleanup()
+		}
+	}
+	// Fences cover every reachable tool, including aliases, augmentations and
+	// the boundary wrappers. The workspace fence sits outside the handler so a
+	// path is canonicalized before any tool reads or writes it.
+	for i, tool := range out {
+		out[i] = guardPanic(fenceUntrusted(guardWorkspace(tool)))
+	}
+	return out, def, cleanup
+}
+
+// restrictDeferredInfo drops deferred/global names whose tool was removed by
+// the executable allowlist, so the prompt never advertises a blocked MCP.
+func restrictDeferredInfo(out []actool.CoreTool, deferred, global []string) ([]string, []string) {
+	keep := make(map[string]bool, len(out))
+	for _, tool := range out {
+		keep[tool.Name()] = true
+	}
+	filter := func(names []string) []string {
+		if len(names) == 0 {
+			return names
+		}
+		filtered := make([]string, 0, len(names))
+		for _, name := range names {
+			if keep[name] {
+				filtered = append(filtered, name)
+			}
+		}
+		return filtered
+	}
+	return filter(deferred), filter(global)
+}
+
+// guardPanic turns a handler panic into an ordinary tool error. Tool calls run
+// on harness goroutines outside the caller's recover scope, so without this a
+// single bad handler takes down the process (and the replay repeats it).
+func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreTool: t} }
+
+type guardedTool struct{ actool.CoreTool }
+
+func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (res actool.Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[tools] %s panic: %v\n%s", g.Name(), r, debug.Stack())
+			res = actool.Errorf(fmt.Sprintf("internal error in tool %s: %v (this call has failed; try different arguments or another tool)", g.Name(), r))
+			err = nil
+		}
+	}()
+	return g.CoreTool.Call(ctx, in, tc)
+}

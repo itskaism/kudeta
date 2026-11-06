@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# opsec-preflight — gate an engagement on the egress actually being stealthy.
+# Fails closed: no pool, dead proxies, or an incoherent fingerprint block the start.
+set -u
+fail=0
+pool="${OPSEC_PROXY_FILE:-${OPSEC_HOME:-$HOME/.opsec}/proxies.txt}"
+[ -r "$pool" ] || { echo "FAIL no proxy pool ($pool)"; exit 1; }
+grep -qE '^[^#[:space:]]' "$pool" || { echo "FAIL pool is empty"; exit 1; }
+
+if ! opsec-check >/dev/null 2>&1; then
+  echo "FAIL pool unusable — run opsec-check for the per-proxy verdict"
+  fail=1
+fi
+if command -v arsenal >/dev/null 2>&1; then
+  out="$(dirname "$pool")/preflight-canary.json"
+  if KUDETA_DATA_DIR="${KUDETA_DATA_DIR:-$HOME}" arsenal canary >"$out" 2>&1; then
+    echo "PASS fingerprint coherent"
+  else
+    echo "FAIL fingerprint incoherent:"; grep -o 'incoherent[^"]*' "$out" | head -1
+    fail=1
+  fi
+fi
+[ "$fail" -eq 0 ] && echo "PASS preflight" || echo "PREFLIGHT FAILED"
+exit "$fail"

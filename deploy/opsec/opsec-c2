@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# opsec-c2 — tiny listener/session ledger for the two shipped tunnels.
+#
+# Not a C2 framework: it starts the operator side, records what is listening under
+# a name, and lets you list/stop/log it. The agent side runs on the target exactly
+# as before (chisel client / ligolo agent), so nothing new has to be delivered.
+#
+# Usage: opsec-c2 start chisel <port> [socks] | start ligolo <port>
+#        opsec-c2 list | log <name> | stop <name|all>
+set -u
+dir="${OPSEC_HOME:-$HOME/.opsec}/c2"
+mkdir -p "$dir"
+
+case "${1:-list}" in
+  start)
+    kind="${2:-}"; port="${3:-}"; mode="${4:-}"
+    [ -n "$kind" ] && [ -n "$port" ] || { echo "usage: opsec-c2 start <chisel|ligolo> <port> [socks]" >&2; exit 2; }
+    name="$kind-$port"
+    if [ -f "$dir/$name.pid" ] && kill -0 "$(cat "$dir/$name.pid")" 2>/dev/null; then
+      echo "$name already running"; exit 0
+    fi
+    case "$kind" in
+      chisel)
+        args=(server --port "$port" --reverse)
+        [ "$mode" = socks ] && args+=(--socks5)
+        nohup chisel "${args[@]}" > "$dir/$name.log" 2>&1 & ;;
+      ligolo)
+        nohup proxy -selfcert -laddr 0.0.0.0:"$port" > "$dir/$name.log" 2>&1 & ;;
+      *) echo "unknown kind $kind" >&2; exit 2 ;;
+    esac
+    echo $! > "$dir/$name.pid"
+    sleep 0.5
+    echo "$name listening on :$port (log $dir/$name.log)" ;;
+  list)
+    for f in "$dir"/*.pid; do
+      [ -e "$f" ] || continue
+      n=$(basename "$f" .pid)
+      if kill -0 "$(cat "$f")" 2>/dev/null; then echo "$n running pid=$(cat "$f")"; else echo "$n dead"; fi
+    done ;;
+  log) tail -n 60 "$dir/${2:?name}.log" 2>/dev/null ;;
+  stop)
+    t="${2:?name|all}"
+    if [ "$t" = all ]; then set -- all "$dir"/*.pid; else set -- stop "$dir/$t.pid"; fi
+    for f in "$@"; do
+      [ -e "$f" ] || continue
+      kill "$(cat "$f")" 2>/dev/null; rm -f "$f"
+    done
+    echo stopped ;;
+  *) sed -n '2,9p' "$0" ;;
+esac

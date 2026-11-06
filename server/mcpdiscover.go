@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package server
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/Autumn-27/norma/mcp"
+	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/mcphttp"
+)
+
+// mcpClient is the shared surface of a connected MCP server, so listing tools
+// and cleanup work the same for every transport.
+type mcpClient interface {
+	Tools(context.Context) ([]actool.CoreTool, error)
+	Close() error
+}
+
+// connectMCP dials one server. Callers own Close.
+func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
+	switch m.Transport {
+	case "stdio":
+		if m.Command == "" {
+			return nil, fmt.Errorf("%s", errMCPStdioNoCommand)
+		}
+		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+	case "http":
+		if m.URL == "" {
+			return nil, fmt.Errorf("%s", errMCPHTTPNoURL)
+		}
+		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds)
+	case "sse":
+		if m.URL == "" {
+			return nil, fmt.Errorf("%s", errMCPSSENoURL)
+		}
+		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+	default:
+		return nil, fmt.Errorf(errMCPUnknownTransportFmt, m.Transport)
+	}
+}
+
+// discoverAndCacheMCP lists one server's tools and persists the names, so the
+// UI can render them without a live connection. Health is recorded on both
+// outcomes.
+func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
+	cl, err := connectMCP(ctx, m)
+	if err != nil {
+		_ = s.m.pg.UpdateMCPHealth(m.ID, false, err.Error())
+		return err
+	}
+	defer cl.Close()
+	ts, err := cl.Tools(ctx)
+	if err != nil {
+		_ = s.m.pg.UpdateMCPHealth(m.ID, false, err.Error())
+		return err
+	}
+	_ = s.m.pg.UpdateMCPHealth(m.ID, true, "")
+	tools := make([]db.MCPTool, 0, len(ts))
+	for _, t := range ts {
+		tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})
+	}
+	if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
+		return err
+	}
+	log.Printf("[mcp] %s discovered %d tools and cached them", m.Name, len(tools))
+	return nil
+}
+
+// discoverEmptyMCPsOnStartup fills the cache for enabled servers that have none
+// yet. Sequential on purpose: spawning many stdio servers at once is expensive.
+// Best effort, never blocks startup.
+func (s *Server) discoverEmptyMCPsOnStartup() {
+	servers, err := s.m.pg.ListMCP()
+	if err != nil {
+		log.Printf("[mcp] startup auto-discovery: failed to read the list: %v", err)
+		return
+	}
+	for _, m := range servers {
+		if !m.Enabled || len(m.Tools) > 0 {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
+		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
+			log.Printf("[mcp] startup auto-discovery of %s failed: %v", m.Name, err)
+		}
+		cancel()
+	}
+}

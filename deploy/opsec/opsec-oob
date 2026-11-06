@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# opsec-oob — managed interactsh listener for blind callbacks (SSRF, XXE, RCE,
+# blind SQLi, log4shell). One listener per engagement, artifacts under .opsec/oob.
+# Usage: opsec-oob start | url | poll | stop
+set -u
+dir="${OPSEC_HOME:-$HOME/.opsec}/oob"
+mkdir -p "$dir"
+case "${1:-start}" in
+  start)
+    if [ -f "$dir/pid" ] && kill -0 "$(cat "$dir/pid")" 2>/dev/null; then
+      cat "$dir/url"; exit 0
+    fi
+    : > "$dir/events.jsonl"
+    extra=()
+    # Self-hosted listener: export OPSEC_OOB_SERVER=oob.example.com[:port] and
+    # OPSEC_OOB_TOKEN to leave public interactsh behind.
+    [ -n "${OPSEC_OOB_SERVER:-}" ] && extra+=(-server "$OPSEC_OOB_SERVER")
+    [ -n "${OPSEC_OOB_TOKEN:-}" ] && extra+=(-token "$OPSEC_OOB_TOKEN")
+    nohup interactsh-client "${extra[@]}" -json -o "$dir/events.jsonl" -v > "$dir/client.log" 2>&1 &
+    echo $! > "$dir/pid"
+    for _ in $(seq 1 20); do
+      u=$(grep -oE '[a-z0-9]{20}\.(oast|interactsh)\.[a-z.]+' "$dir/client.log" 2>/dev/null | head -1)
+      [ -n "$u" ] && { printf '%s\n' "$u" > "$dir/url"; echo "$u"; exit 0; }
+      sleep 0.5
+    done
+    echo "listener did not produce a URL" >&2; exit 1 ;;
+  url) cat "$dir/url" 2>/dev/null ;;
+  poll)
+    wc -l < "$dir/events.jsonl" 2>/dev/null > "$dir/.seen"
+    cat "$dir/events.jsonl" 2>/dev/null | tail -n 50 ;;
+  stop)
+    [ -f "$dir/pid" ] && kill "$(cat "$dir/pid")" 2>/dev/null
+    rm -f "$dir/pid"; echo stopped ;;
+esac

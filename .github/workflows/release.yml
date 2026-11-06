@@ -1,0 +1,259 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # required to create the Release
+
+jobs:
+  # ① Frontend static export (once), reused by the cross-compiled platform builds
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npm run build:static
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/out
+
+  # ② Cross-compile for five platforms (with embedded frontend) + zip packaging
+  binaries:
+    needs: frontend
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: server/webui/dist
+      - name: Build and package with build.sh
+        env:
+          KUDETA_TARGET_OS: ${{ matrix.goos }}
+          KUDETA_TARGET_ARCH: ${{ matrix.goarch }}
+          KUDETA_BUILD_VERSION: ${{ github.ref_name }}
+          KUDETA_SKIP_FRONTEND: "1"
+          KUDETA_SKIP_NPM_CI: "1"
+          # UPX self-extracting ELF binaries crash on some Linux kernels, virtualization
+          # setups, and security policies. Releases use Go linker trimming and zip
+          # compression, prioritizing portability.
+          KUDETA_COMPRESS: "0"
+          KUDETA_PACKAGE: "1"
+          KUDETA_PACKAGE_DIR: dist
+        run: |
+          ./build.sh --target "${KUDETA_TARGET_OS}/${KUDETA_TARGET_ARCH}"
+      - name: Smoke test Linux amd64 binary
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: dist/kudeta-linux-amd64/kudeta -h
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: "dist/*.zip"
+      # Upload raw Linux binaries separately for reuse by the docker job (avoids rebuilding the frontend + Go inside the image)
+      - if: matrix.goos == 'linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-linux-${{ matrix.goarch }}
+          path: dist/kudeta-linux-${{ matrix.goarch }}/kudeta
+
+  # ③ Collect all zips → create the GitHub Release
+  release:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: dist
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum *.zip > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS
+          generate_release_notes: false
+          body: "See CHANGELOG.md for the list of changes in this release."
+
+  # ④ Multi-arch image → push to Docker Hub (reuses the Linux binaries built by the
+  #    binaries job; the image only installs tools + ships the binary; arm64 only needs
+  #    to emulate the apt layer, so builds are much faster)
+  # Publishing the image needs Docker Hub credentials and a namespace we own, so the
+  # job stays skipped unless the repository defines DOCKERHUB_ENABLED (set it to true
+  # and provide DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets plus DOCKERHUB_IMAGE).
+  docker:
+    needs: binaries
+    if: ${{ vars.DOCKERHUB_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4 # fetch the Dockerfile and skills/
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-amd64
+          path: dist/amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-arm64
+          path: dist/arm64
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+        with:
+          # buildx >= 0.11 is required for the provenance/SBOM attestations emitted
+          # by build-push-action below.
+          version: v0.38.1
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ vars.DOCKERHUB_IMAGE }}
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # SLSA-style build provenance + SPDX SBOM attestations, attached to the
+          # image in the registry (max keeps all build steps, not just the last).
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ⑤ Public image on GHCR (free, private-repo friendly). Uses the same artifacts.
+  #    This is the reference image: the SBOM and signature jobs below target its digest.
+  ghcr:
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-amd64
+          path: dist/amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-arm64
+          path: dist/arm64
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+        with:
+          # buildx >= 0.11 is required for the provenance/SBOM attestations emitted
+          # by build-push-action below.
+          version: v0.38.1
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/itskaism/kudeta
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ⑥ SBOM + keyless signing + verification, all against the immutable image digest
+  #    and the checksums file. Keyless (OIDC) means no long-lived key to leak: the
+  #    signature is bound to this workflow via the Fulcio certificate identity, which
+  #    the verify step re-checks.
+  provenance:
+    needs: [release, ghcr]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # upload SBOM/signature assets to the Release
+      packages: read # pull the image for the SBOM generator / verification
+      id-token: write # keyless cosign (Fulcio/Rekor OIDC)
+    env:
+      IMAGE: ghcr.io/itskaism/kudeta@${{ needs.ghcr.outputs.digest }}
+      IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+      OIDC_ISSUER: https://token.actions.githubusercontent.com
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --dir dist
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: anchore/sbom-action@v0.24.3
+        with:
+          image: ${{ env.IMAGE }}
+          format: cyclonedx-json
+          output-file: dist/kudeta-${{ github.ref_name }}.cdx.json
+          artifact-name: sbom-cyclonedx
+      - uses: sigstore/cosign-installer@v4.1.2
+        with:
+          cosign-release: v3.1.4
+      - name: Sign image digest and checksums (keyless)
+        run: |
+          cosign sign --yes "$IMAGE"
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.bundle dist/SHA256SUMS
+      - name: Verify signatures
+        run: |
+          cosign verify "$IMAGE" \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer "$OIDC_ISSUER"
+          cosign verify-blob dist/SHA256SUMS \
+            --bundle dist/SHA256SUMS.bundle \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer "$OIDC_ISSUER"
+      - name: Attach SBOM and signature bundle to the Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload --clobber "$GITHUB_REF_NAME" \
+            "dist/kudeta-$GITHUB_REF_NAME.cdx.json" \
+            dist/SHA256SUMS.bundle

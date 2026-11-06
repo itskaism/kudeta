@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+"use client";
+
+import * as React from "react";
+
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  ArrowUpToLineIcon,
+  BugIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  CompassIcon,
+  FlagIcon,
+  FlaskConicalIcon,
+  LayersIcon,
+  LightbulbIcon,
+  type LucideIcon,
+  PauseIcon,
+  PlayIcon,
+  SearchIcon,
+  TargetIcon,
+} from "lucide-react";
+
+import { StatusBadge } from "@/components/status-badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardFooter } from "@/components/ui/card";
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { api } from "@/lib/api";
+import { type Tone, toneClasses, toneDot } from "@/lib/status";
+import { taskAssetTypeLabel } from "@/lib/task-assets";
+import type { Edge, ExploreKind, FindingAsset, NewAssetType, TaskNode } from "@/lib/types";
+import { cn } from "@/lib/utils";
+
+const PAGE_SIZES = [20, 50, 100];
+const POLL_MS = 8000;
+const SEARCH_DEBOUNCE_MS = 300;
+const CLOCK_REFRESH_MS = 30_000;
+
+type KindMeta = { label: string; icon: LucideIcon; dot: string; chip: string };
+
+// The broadcast board keeps its own display metadata: this is a stream view,
+// while the exploration graph is a topology view with different density.
+const KIND_META: Record<string, KindMeta> = {
+  begin: {
+    label: "Start",
+    icon: FlagIcon,
+    dot: "bg-slate-500",
+    chip: "bg-slate-500/15 text-slate-600 dark:text-slate-300",
+  },
+  task: {
+    label: "Root task",
+    icon: FlagIcon,
+    dot: "bg-slate-500",
+    chip: "bg-slate-500/15 text-slate-600 dark:text-slate-300",
+  },
+  goal: {
+    label: "Goal",
+    icon: TargetIcon,
+    dot: "bg-emerald-500",
+    chip: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+  },
+  intent: {
+    label: "Intent",
+    icon: CompassIcon,
+    dot: "bg-blue-500",
+    chip: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
+  },
+  fact: {
+    label: "Fact",
+    icon: FlaskConicalIcon,
+    dot: "bg-amber-500",
+    chip: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+  },
+  finding: {
+    label: "Vulnerability",
+    icon: BugIcon,
+    dot: "bg-rose-500",
+    chip: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
+  },
+  hint: {
+    label: "Hint",
+    icon: LightbulbIcon,
+    dot: "bg-violet-500",
+    chip: "bg-violet-500/15 text-violet-600 dark:text-violet-400",
+  },
+  digest: {
+    label: "Digest",
+    icon: LayersIcon,
+    dot: "bg-teal-500",
+    chip: "bg-teal-500/15 text-teal-600 dark:text-teal-400",
+  },
+};
+
+const FILTER_KINDS: ExploreKind[] = ["goal", "intent", "fact", "finding", "hint", "digest"];
+
+const REL_LABEL: Record<string, string> = {
+  spawns: "Spawns",
+  derived_from: "Intent chain",
+  yields: "Yields",
+  proves: "Proves",
+  covers: "Compresses",
+};
+
+const STATE_META: Record<string, Record<string, { label: string; tone: Tone }>> = {
+  fact: {
+    origin: { label: "Start", tone: "slate" },
+    confirmed: { label: "Confirmed", tone: "green" },
+    dismissed: { label: "Dismissed", tone: "slate" },
+  },
+  finding: {
+    confirmed: { label: "Confirmed", tone: "red" },
+    dismissed: { label: "Excluded", tone: "slate" },
+  },
+  hint: {
+    active: { label: "Pending adoption", tone: "violet" },
+    consumed: { label: "Adopted", tone: "slate" },
+  },
+  digest: {
+    active: { label: "Active", tone: "green" },
+    superseded: { label: "Superseded", tone: "slate" },
+  },
+};
+
+const SUMMARY_FIELDS: Record<string, string[]> = {
+  begin: ["summary", "description"],
+  task: ["summary", "description"],
+  goal: ["text"],
+  intent: ["summary"],
+  fact: ["summary"],
+  finding: ["name", "summary"],
+  hint: ["text", "summary"],
+  digest: ["body", "summary"],
+};
+
+function viewKind(node: TaskNode): string {
+  return node.type === "fact" && node.state === "origin" ? "begin" : node.type;
+}
+
+function summaryOf(node: TaskNode): string {
+  const raw = node.payload ?? "";
+  if (!raw.trim()) return "";
+  for (const field of SUMMARY_FIELDS[viewKind(node)] ?? []) {
+    try {
+      const object: unknown = JSON.parse(raw);
+      if (object && typeof object === "object") {
+        const value = (object as Record<string, unknown>)[field];
+        if (typeof value === "string" && value.trim()) return value;
+      }
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function prettyPayload(raw?: string): string {
+  if (!raw?.trim()) return "(no payload)";
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function relTime(ts: number, now: number): string {
+  if (!now || !ts) return "";
+  const seconds = Math.max(0, (now - ts) / 1000);
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} minutes ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} hours ago`;
+  return `${Math.floor(seconds / 86400)} days ago`;
+}
+
+const dayFmt = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "short" });
+const clockFmt = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+function NodeStateBadge({ node }: { node: TaskNode }) {
+  if (node.type === "goal") return <StatusBadge domain="goal" value={node.state} dot />;
+  if (node.type === "intent") return <StatusBadge domain="intent" value={node.state} dot />;
+  const meta = STATE_META[node.type]?.[node.state];
+  if (!meta) return null;
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap",
+        toneClasses[meta.tone],
+      )}
+    >
+      <span className={cn("size-1.5 rounded-full", toneDot[meta.tone])} />
+      {meta.label}
+    </span>
+  );
+}
+
+function KindChip({ kind }: { kind: string }) {
+  const meta = KIND_META[kind] ?? KIND_META.fact;
+  return (
+    <span className={cn("rounded px-1.5 py-0.5 text-xs font-medium whitespace-nowrap", meta.chip)}>{meta.label}</span>
+  );
+}
+
+function AssetList({ assets, dense = false }: { assets: FindingAsset[]; dense?: boolean }) {
+  if (assets.length === 0) return null;
+  return (
+    <div>
+      <div className="mb-1.5 text-xs font-medium text-muted-foreground">Assets involved · {assets.length}</div>
+      <ul className="flex flex-wrap gap-1.5">
+        {assets.map((asset) => {
+          const typeLabel =
+            (taskAssetTypeLabel as (type: NewAssetType) => string | undefined)(asset.type as NewAssetType) ||
+            asset.type;
+          return (
+            <li
+              key={asset.id}
+              className={cn(
+                "inline-flex max-w-full items-center gap-1.5 rounded-md border bg-background px-2 py-0.5",
+                dense && "text-xs",
+              )}
+              title={`${typeLabel} · ${asset.label}`}
+            >
+              <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">{typeLabel}</span>
+              <code className="truncate font-mono text-xs">{asset.label}</code>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function RelatedNodeCard({ node, assets }: { node: TaskNode; assets: FindingAsset[] }) {
+  const kind = viewKind(node);
+  const meta = KIND_META[kind] ?? KIND_META.fact;
+  const ts = Date.parse(node.ts);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <KindChip kind={kind} />
+        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">#{node.id}</code>
+        <NodeStateBadge node={node} />
+        {node.priority > 0 && (kind === "goal" || kind === "intent") && (
+          <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">P{node.priority}</span>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+        <span>Type {meta.label}</span>
+        <span>Source {node.origin || "system"}</span>
+        <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("zh-CN")}</span>
+      </div>
+      <p className="line-clamp-4 text-xs break-words">{summaryOf(node) || "(no summary)"}</p>
+      <AssetList assets={assets} dense />
+      <pre className="max-h-40 overflow-auto rounded border bg-muted/40 p-2 font-mono text-[11px] whitespace-pre-wrap">
+        {prettyPayload(node.payload)}
+      </pre>
+    </div>
+  );
+}
+
+function RelatedList({
+  title,
+  rows,
+  refs,
+  assets,
+}: {
+  title: string;
+  rows: Array<{ rel: string; id: string }>;
+  refs: Record<string, TaskNode>;
+  assets: Record<string, FindingAsset[]>;
+}) {
+  if (rows.length === 0) return null;
+  return (
+    <div className="min-w-0 flex-1">
+      <div className="mb-1.5 text-xs font-medium text-muted-foreground">{title}</div>
+      <ul className="flex flex-col gap-1.5">
+        {rows.map((row) => {
+          const node = refs[row.id];
+          return (
+            <li key={`${row.rel}-${row.id}`} className="flex min-w-0 items-center gap-2 text-xs">
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                {REL_LABEL[row.rel] ?? row.rel}
+              </span>
+              {node ? (
+                <HoverCard openDelay={150} closeDelay={100}>
+                  <HoverCardTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex min-w-0 cursor-help items-center gap-2 text-left hover:underline"
+                    >
+                      <KindChip kind={viewKind(node)} />
+                      <span className="truncate">{summaryOf(node) || `Node #${node.id}`}</span>
+                    </button>
+                  </HoverCardTrigger>
+                  <HoverCardContent align="start" className="w-96">
+                    <RelatedNodeCard node={node} assets={assets[node.id] ?? []} />
+                  </HoverCardContent>
+                </HoverCard>
+              ) : (
+                <span className="text-muted-foreground">Node #{row.id}</span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function BroadcastRow({
+  node,
+  edges,
+  refs,
+  assets,
+  now,
+  fresh,
+}: {
+  node: TaskNode;
+  edges: Edge[];
+  refs: Record<string, TaskNode>;
+  assets: Record<string, FindingAsset[]>;
+  now: number;
+  fresh: boolean;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const kind = viewKind(node);
+  const meta = KIND_META[kind] ?? KIND_META.fact;
+  const Icon = meta.icon;
+  const ts = Date.parse(node.ts);
+  const upstream = edges.filter((edge) => edge.dst === node.id).map((edge) => ({ rel: edge.rel, id: edge.src }));
+  const downstream = edges.filter((edge) => edge.src === node.id).map((edge) => ({ rel: edge.rel, id: edge.dst }));
+
+  return (
+    <div className={cn("relative grid grid-cols-[4.5rem_1.75rem_1fr] gap-x-2", fresh && "bg-primary/5")}>
+      <div className="py-3 text-right text-xs text-muted-foreground tabular-nums">
+        <div>{Number.isNaN(ts) ? "--:--:--" : clockFmt.format(ts)}</div>
+        <div className="text-[11px] opacity-70">{relTime(ts, now)}</div>
+      </div>
+
+      <div className="relative flex justify-center">
+        <span className="absolute inset-y-0 w-px bg-border" />
+        <span
+          className={cn(
+            "relative mt-3.5 flex size-6 items-center justify-center rounded-full text-white ring-4 ring-background",
+            meta.dot,
+          )}
+        >
+          <Icon className="size-3.5" />
+        </span>
+      </div>
+
+      <div className="min-w-0 border-b py-3 pr-1 last:border-b-0">
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          className="flex w-full min-w-0 items-start gap-2 text-left"
+        >
+          <ChevronRightIcon
+            className={cn("mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")}
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <KindChip kind={kind} />
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">#{node.id}</code>
+              <NodeStateBadge node={node} />
+              {node.priority > 0 && (kind === "goal" || kind === "intent") && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">P{node.priority}</span>
+              )}
+              {fresh && (
+                <span className="rounded bg-primary px-1.5 py-0.5 text-[10px] font-semibold text-primary-foreground">
+                  New
+                </span>
+              )}
+              <span className="ml-auto shrink-0 text-xs text-muted-foreground">{node.origin || "system"}</span>
+            </div>
+            <p className={cn("mt-1 text-sm", !open && "line-clamp-2")}>{summaryOf(node) || `Node #${node.id}`}</p>
+          </div>
+        </button>
+
+        {open && (
+          <div className="mt-2 ml-5 flex flex-col gap-3 rounded-md border bg-muted/30 p-3">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              <span>
+                Node <code className="font-mono">#{node.id}</code>
+              </span>
+              <span>Type {meta.label}</span>
+              <span>Source {node.origin || "system"}</span>
+              <span>{Number.isNaN(ts) ? node.ts : new Date(ts).toLocaleString("zh-CN")}</span>
+            </div>
+            {node.state === "deleted" && node.delete_reason && (
+              <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs">
+                <span className="font-medium text-destructive">Deletion reason</span>
+                <span className="ml-2 break-words text-muted-foreground">{node.delete_reason}</span>
+              </div>
+            )}
+            <AssetList assets={assets[node.id] ?? []} />
+            {(upstream.length > 0 || downstream.length > 0) && (
+              <div className="flex flex-col gap-3 sm:flex-row">
+                <RelatedList title="Upstream · comes from these" rows={upstream} refs={refs} assets={assets} />
+                <RelatedList title="Downstream · produced by this" rows={downstream} refs={refs} assets={assets} />
+              </div>
+            )}
+            <div>
+              <div className="mb-1.5 text-xs font-medium text-muted-foreground">payload</div>
+              <pre className="max-h-64 overflow-auto rounded-md border bg-background p-3 font-mono text-xs whitespace-pre-wrap">
+                {prettyPayload(node.payload)}
+              </pre>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function BroadcastTab({ taskId }: { taskId: string }) {
+  const [kinds, setKinds] = React.useState<ExploreKind[]>([]);
+  const [queryInput, setQueryInput] = React.useState("");
+  const [query, setQuery] = React.useState("");
+  const [order, setOrder] = React.useState<"asc" | "desc">("desc");
+  const [page, setPage] = React.useState(1);
+  const [size, setSize] = React.useState(20);
+  const [live, setLive] = React.useState(true);
+
+  const [items, setItems] = React.useState<TaskNode[]>([]);
+  const [edges, setEdges] = React.useState<Edge[]>([]);
+  const [refs, setRefs] = React.useState<Record<string, TaskNode>>({});
+  const [assets, setAssets] = React.useState<Record<string, FindingAsset[]>>({});
+  const [total, setTotal] = React.useState(0);
+  const [loaded, setLoaded] = React.useState(false);
+  const [freshIDs, setFreshIDs] = React.useState<Set<string>>(() => new Set());
+  const [pending, setPending] = React.useState(0);
+  const [now, setNow] = React.useState(0);
+
+  const seenRef = React.useRef<Set<string>>(new Set());
+  const baselineRef = React.useRef<number | null>(null);
+  const streamRef = React.useRef("");
+  // Only the newest-first first page is the live seat; other positions only
+  // update the unread count so content does not shift under the user.
+  const atLive = page === 1 && order === "desc";
+
+  React.useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), CLOCK_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  React.useEffect(() => {
+    const timer = setTimeout(() => {
+      setQuery(queryInput);
+      setPage(1);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [queryInput]);
+
+  React.useEffect(() => {
+    let alive = true;
+    let rendered = false;
+    const stream = `${taskId}|${kinds.join(",")}|${query}|${order}`;
+    if (streamRef.current !== stream) {
+      streamRef.current = stream;
+      seenRef.current = new Set();
+      baselineRef.current = null;
+      setPending(0);
+    }
+
+    const load = () =>
+      api
+        .explorationNodes(taskId, { page, size, kinds, q: query, order })
+        .then((result) => {
+          if (!alive) return;
+          if (atLive || !rendered) {
+            rendered = true;
+            setItems(result.items);
+            setEdges(result.edges);
+            setRefs(result.refs);
+            setAssets(result.assets);
+          }
+          setTotal(result.total);
+          if (atLive) {
+            const seen = seenRef.current;
+            setFreshIDs(
+              seen.size === 0
+                ? new Set()
+                : new Set(result.items.filter((node) => !seen.has(node.id)).map((node) => node.id)),
+            );
+            seenRef.current = new Set(result.items.map((node) => node.id));
+            baselineRef.current = result.total;
+            setPending(0);
+          } else {
+            const base = baselineRef.current;
+            setPending(base === null ? 0 : Math.max(0, result.total - base));
+          }
+          setLoaded(true);
+        })
+        .catch(() => {
+          // Keep the last successful content; the next poll retries.
+        });
+
+    void load();
+    if (!live) {
+      return () => {
+        alive = false;
+      };
+    }
+    const timer = setInterval(load, POLL_MS);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [taskId, page, size, kinds, query, order, live, atLive]);
+
+  const toggleKind = (kind: ExploreKind) => {
+    setKinds((current) => (current.includes(kind) ? current.filter((entry) => entry !== kind) : [...current, kind]));
+    setPage(1);
+  };
+
+  const backToLive = () => {
+    setPage(1);
+    setOrder("desc");
+    setPending(0);
+  };
+
+  // Same-page neighbors must resolve from items, not only server refs.
+  const nodeIndex = React.useMemo(() => {
+    const index: Record<string, TaskNode> = { ...refs };
+    for (const node of items) index[node.id] = node;
+    return index;
+  }, [refs, items]);
+
+  const pageCount = Math.max(1, Math.ceil(total / size));
+  const start = total === 0 ? 0 : (page - 1) * size + 1;
+  const end = (page - 1) * size + items.length;
+
+  React.useEffect(() => {
+    if (page > pageCount) setPage(pageCount);
+  }, [page, pageCount]);
+
+  const groups: Array<{ day: string; rows: TaskNode[] }> = [];
+  for (const node of items) {
+    const ts = Date.parse(node.ts);
+    const day = Number.isNaN(ts) ? "Unknown date" : dayFmt.format(ts);
+    const last = groups[groups.length - 1];
+    if (last && last.day === day) last.rows.push(node);
+    else groups.push({ day, rows: [node] });
+  }
+
+  return (
+    <Card className="overflow-hidden py-0">
+      <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2.5">
+        <div className="relative w-full sm:w-64">
+          <SearchIcon className="absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={queryInput}
+            onChange={(event) => setQueryInput(event.target.value)}
+            placeholder="Search content / source / node id"
+            className="h-8 pl-8"
+            aria-label="Search broadcasts"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          {FILTER_KINDS.map((kind) => {
+            const meta = KIND_META[kind];
+            const active = kinds.includes(kind);
+            return (
+              <button
+                key={kind}
+                type="button"
+                onClick={() => toggleKind(kind)}
+                aria-pressed={active}
+                className={cn(
+                  "rounded-md border px-2 py-0.5 text-xs font-medium transition-colors",
+                  active ? meta.chip : "border-transparent text-muted-foreground hover:bg-accent",
+                )}
+              >
+                {meta.label}
+              </button>
+            );
+          })}
+          {kinds.length > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() => {
+                setKinds([]);
+                setPage(1);
+              }}
+            >
+              Clear
+            </Button>
+          )}
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8"
+            onClick={() => {
+              setOrder((value) => (value === "desc" ? "asc" : "desc"));
+              setPage(1);
+            }}
+            aria-label={
+              order === "desc"
+                ? "Currently newest first; click to switch to oldest first"
+                : "Currently oldest first; click to switch to newest first"
+            }
+          >
+            {order === "desc" ? <ArrowDownIcon /> : <ArrowUpIcon />}
+            {order === "desc" ? "Newest first" : "Oldest first"}
+          </Button>
+          <Button
+            variant={live ? "outline" : "secondary"}
+            size="sm"
+            className="h-8"
+            onClick={() => setLive((value) => !value)}
+            aria-label={live ? "Pause auto-refresh" : "Resume auto-refresh"}
+          >
+            {live ? <PauseIcon /> : <PlayIcon />}
+            {live ? "Auto-refresh" : "Paused"}
+          </Button>
+        </div>
+      </div>
+
+      {!atLive && pending > 0 && (
+        <button
+          type="button"
+          onClick={backToLive}
+          className="flex w-full items-center justify-center gap-1.5 border-b bg-primary/10 py-1.5 text-xs font-medium text-primary hover:bg-primary/15"
+        >
+          <ArrowUpToLineIcon className="size-3.5" />
+          {pending > 99 ? "99+" : pending} new broadcasts · Back to latest
+        </button>
+      )}
+
+      <CardContent className="px-4 py-0">
+        {!loaded ? (
+          <div className="flex flex-col gap-3 py-4">
+            {[0, 1, 2, 3].map((key) => (
+              <Skeleton key={key} className="h-12 w-full" />
+            ))}
+          </div>
+        ) : items.length === 0 ? (
+          <p className="py-10 text-center text-sm text-muted-foreground">
+            {query || kinds.length > 0
+              ? "No broadcasts match the filters."
+              : "This task has not produced any exploration nodes yet."}
+          </p>
+        ) : (
+          groups.map((group) => (
+            <div key={group.day}>
+              <div className="py-2 pl-[6.25rem] text-xs font-medium text-muted-foreground">{group.day}</div>
+              {group.rows.map((node) => (
+                <BroadcastRow
+                  key={node.id}
+                  node={node}
+                  edges={edges}
+                  refs={nodeIndex}
+                  assets={assets}
+                  now={now}
+                  fresh={freshIDs.has(node.id)}
+                />
+              ))}
+            </div>
+          ))
+        )}
+      </CardContent>
+
+      <CardFooter className="flex flex-wrap items-center gap-2 border-t px-4 py-2.5 text-xs text-muted-foreground">
+        <Select
+          value={String(size)}
+          onValueChange={(value) => {
+            setSize(Number(value));
+            setPage(1);
+          }}
+        >
+          <SelectTrigger size="sm" className="h-7 w-24">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              {PAGE_SIZES.map((value) => (
+                <SelectItem key={value} value={String(value)}>
+                  {value} / page
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+        <span className="tabular-nums">
+          {start}–{end} / {total}
+        </span>
+        <div className="ml-auto flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="icon-sm"
+            disabled={page <= 1}
+            onClick={() => setPage((value) => Math.max(1, value - 1))}
+            aria-label="Previous page"
+          >
+            <ChevronLeftIcon />
+          </Button>
+          <span className="tabular-nums">
+            {page} / {pageCount}
+          </span>
+          <Button
+            variant="outline"
+            size="icon-sm"
+            disabled={page >= pageCount}
+            onClick={() => setPage((value) => Math.min(pageCount, value + 1))}
+            aria-label="Next page"
+          >
+            <ChevronRightIcon />
+          </Button>
+        </div>
+      </CardFooter>
+    </Card>
+  );
+}

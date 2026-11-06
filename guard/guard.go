@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package guard is the pre-execution safety boundary for agent tool calls.
+//
+// One guard owns two hooks: PreToolUse enforces a pinned engagement scope,
+// writes the audit log and consults the optional intercept rule system;
+// PostToolUse attributes Bash failures. No destructive-command heuristics live
+// here — those are database intercept rules, so a guard built with New never
+// blocks.
+package guard
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Autumn-27/norma/hook"
+	"github.com/itskaism/kudeta/intercept"
+	"github.com/itskaism/kudeta/scope"
+)
+
+// AuditEntry records one gated tool call.
+type AuditEntry struct {
+	TS      int64  `json:"ts"`
+	Tool    string `json:"tool"`
+	Action  string `json:"action"` // allow|block
+	Reason  string `json:"reason,omitempty"`
+	Command string `json:"command,omitempty"`
+}
+
+// Guard enforces the side-effect policy via agent hooks.
+type Guard struct {
+	mu       sync.Mutex
+	audit    []AuditEntry
+	attrib   map[string]int // failure attribution counts (Observer / G5)
+	reg      *hook.Registry
+	ic       *intercept.Interceptor // nil disables rule evaluation
+	scopeFor func(ctx context.Context) (*scope.Policy, bool)
+
+	resolver ResolverFunc
+	dnsMu    sync.Mutex
+	dns      map[string]dnsEntry
+	now      func() time.Time
+	limiter  *TargetLimiter // nil falls back to the process-wide limiter
+}
+
+// ResolverFunc resolves one hostname for scope pinning. Injecting it keeps the
+// pre-hook off the network in tests.
+type ResolverFunc func(ctx context.Context, host string) ([]net.IP, error)
+
+type dnsEntry struct {
+	ips []net.IP
+	err error
+	at  time.Time
+}
+
+const (
+	dnsTTL      = 60 * time.Second
+	dnsCacheMax = 1024
+)
+
+// New creates a Guard without user-configured intercept rules, for callers
+// that have no interceptor yet.
+func New() *Guard { return newGuard(nil) }
+
+// NewWithInterceptor creates a Guard that evaluates user-configured rules.
+func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
+
+// WithScope installs the task-scope resolver. A nil resolver, or one reporting
+// false, leaves the call untouched.
+func (g *Guard) WithScope(fn func(ctx context.Context) (*scope.Policy, bool)) { g.scopeFor = fn }
+
+// WithResolver replaces the resolver used to pin hostnames to addresses. A nil
+// resolver restores the system resolver.
+func (g *Guard) WithResolver(fn ResolverFunc) { g.resolver = fn }
+
+// DefaultScopeProvider is the process-wide fallback used by guards built
+// outside the server. Set once at startup.
+var DefaultScopeProvider func(ctx context.Context) (*scope.Policy, bool)
+
+func newGuard(ic *intercept.Interceptor) *Guard {
+	g := &Guard{attrib: make(map[string]int), ic: ic, dns: make(map[string]dnsEntry), now: time.Now}
+	g.reg = hook.NewRegistry().
+		On(hook.PreToolUse, g.preToolUse).
+		On(hook.PostToolUse, g.postToolUse)
+	return g
+}
+
+// Hooks returns the hook registry to attach to an agent session.
+func (g *Guard) Hooks() *hook.Registry { return g.reg }
+
+func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	cmd := commandSurface(ev)
+	if res, blocked := g.applyScope(ctx, ev); blocked {
+		return res
+	}
+	// Every call that passed the scope gate is audited before any rule runs, so
+	// a rule denial leaves both the allow and the block entry.
+	g.record(ev.ToolName, "allow", "", cmd)
+	if res, blocked := g.applyTargetLimit(ctx, ev); blocked {
+		return res
+	}
+	return g.applyIntercept(ctx, ev)
+}
+
+// commandSurface extracts the shell-command surface for the audit row.
+func commandSurface(ev hook.Event) string {
+	switch ev.ToolName {
+	case "Bash", "shell_open":
+		var in struct {
+			Command string `json:"command"`
+		}
+		_ = json.Unmarshal(ev.Input, &in)
+		return in.Command
+	case "shell_send":
+		var in struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(ev.Input, &in)
+		return in.Text
+	}
+	return ""
+}
+
+// applyScope blocks a call whose targets leave the pinned scope. A resolved
+// policy that cannot be obtained leaves the call alone.
+//
+// A hostname allowed by a host rule is additionally pinned: at least one of its
+// resolved addresses must pass the IP rules, otherwise a takeover or rebinding
+// points an authorized name at an unauthorized neighbour. Resolution failure
+// (NXDOMAIN, timeout) keeps the hostname verdict.
+func (g *Guard) applyScope(ctx context.Context, ev hook.Event) (hook.Result, bool) {
+	// Evidence persistence may describe targets and proxies without contacting them.
+	switch ev.ToolName {
+	case "record_fact", "report_finding":
+		return hook.Result{}, false
+	}
+	resolve := g.scopeFor
+	if resolve == nil {
+		resolve = DefaultScopeProvider
+	}
+	if resolve == nil {
+		return hook.Result{}, false
+	}
+	policy, ok := resolve(ctx)
+	if !ok || policy == nil {
+		return hook.Result{}, false
+	}
+	var resolved map[string]dnsEntry
+	if policy.HasIPRules() {
+		resolved = make(map[string]dnsEntry)
+	}
+	for _, t := range scope.ExtractTargets(ev.Input) {
+		verdict, why := policy.Check(t.Host, t.Port, t.Path)
+		if verdict == scope.Allow {
+			if resolved == nil || !resolvableHost(t.Host) {
+				continue
+			}
+			host := strings.TrimSuffix(strings.ToLower(t.Host), ".")
+			r, seen := resolved[host]
+			if !seen {
+				ips, err := g.lookup(ctx, host)
+				r = dnsEntry{ips: ips, err: err}
+				resolved[host] = r
+			}
+			if r.err != nil || len(r.ips) == 0 {
+				continue
+			}
+			if anyIPAllowed(policy, r.ips, t.Port) {
+				continue
+			}
+			reason := "target " + targetLabel(t) + " resolves to " + ipList(r.ips) +
+				" outside the authorized scope (scope " + policy.Digest()[:12] + ")"
+			return g.block(ev.ToolName, systemBlockMessage(reason), ""), true
+		}
+		reason := "target " + targetLabel(t) + " " + why + " (scope " + policy.Digest()[:12] + ")"
+		return g.block(ev.ToolName, systemBlockMessage(reason), ""), true
+	}
+	return hook.Result{}, false
+}
+
+func resolvableHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	return h != "localhost" && net.ParseIP(h) == nil
+}
+
+func anyIPAllowed(p *scope.Policy, ips []net.IP, port int) bool {
+	for _, ip := range ips {
+		if v, _ := p.CheckIP(ip.String(), port); v == scope.Allow {
+			return true
+		}
+	}
+	return false
+}
+
+func targetLabel(t scope.Target) string {
+	if t.Port != 0 {
+		return t.Host + ":" + strconv.Itoa(t.Port)
+	}
+	return t.Host
+}
+
+func ipList(ips []net.IP) string {
+	const max = 8
+	parts := make([]string, 0, min(len(ips), max+1))
+	for i, ip := range ips {
+		if i == max {
+			parts = append(parts, "+"+strconv.Itoa(len(ips)-max)+" more")
+			break
+		}
+		parts = append(parts, ip.String())
+	}
+	return strings.Join(parts, ", ")
+}
+
+// lookup resolves through the 60s cache, bounded and evicting expired entries
+// first so a long engagement cannot grow it without limit.
+func (g *Guard) lookup(ctx context.Context, host string) ([]net.IP, error) {
+	g.dnsMu.Lock()
+	if e, ok := g.dns[host]; ok {
+		if g.now().Sub(e.at) < dnsTTL {
+			g.dnsMu.Unlock()
+			return e.ips, e.err
+		}
+		delete(g.dns, host)
+	}
+	g.dnsMu.Unlock()
+
+	resolver := g.resolver
+	if resolver == nil {
+		resolver = defaultResolver
+	}
+	ips, err := resolver(ctx, host)
+	now := g.now()
+
+	g.dnsMu.Lock()
+	if len(g.dns) >= dnsCacheMax {
+		g.evictLocked(now)
+	}
+	g.dns[host] = dnsEntry{ips: ips, err: err, at: now}
+	g.dnsMu.Unlock()
+	return ips, err
+}
+
+func (g *Guard) evictLocked(now time.Time) {
+	for host, e := range g.dns {
+		if now.Sub(e.at) >= dnsTTL {
+			delete(g.dns, host)
+		}
+	}
+	for len(g.dns) >= dnsCacheMax {
+		oldest := ""
+		var oldestAt time.Time
+		for host, e := range g.dns {
+			if oldest == "" || e.at.Before(oldestAt) {
+				oldest, oldestAt = host, e.at
+			}
+		}
+		delete(g.dns, oldest)
+	}
+}
+
+func defaultResolver(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+// applyIntercept evaluates intercept rules and, on a miss, the LLM fallback.
+// Rules and the judge both receive the complete tool input.
+func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
+	if g.ic == nil || !g.ic.IsToolEnabled(ev.ToolName) {
+		return hook.Result{}
+	}
+	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
+	dec, matched := g.ic.Match(ev.ToolName, ev.Input)
+	if !matched {
+		d, judged := g.ic.Judge(ctx, ev.ToolName, ev.Input)
+		if !judged {
+			return hook.Result{}
+		}
+		dec = d
+	}
+	switch dec.Action {
+	case "deny":
+		// A deny is logged as already decided, then blocked.
+		g.ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
+		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+	case "allow":
+		// Explicit rule and model approvals stay reviewable in the rows.
+		g.ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+		return hook.Result{}
+	case "ask":
+		// Cancelled work must not leave a pending row behind; blocking directly
+		// also lets the caller finish without waiting for a drain.
+		if ctx.Err() != nil {
+			return g.block(ev.ToolName, systemBlockMessage("work cancelled; platform safety controls blocked execution"), "")
+		}
+		convID := intercept.ConvIDFromContext(ctx)
+		if !g.ic.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
+			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), "")
+		}
+	}
+	return hook.Result{}
+}
+
+// systemBlockMessage frames a block as a platform-governance decision.
+//
+// A bare "forbidden"/"user rejected" reads like a target-side WAF, so a pentest
+// agent tries to evade it. The framing states that the platform — not the
+// target — blocked the class of action, so the agent pivots. Only the
+// model-facing tool_result carries it; audit rows keep the raw reason.
+func systemBlockMessage(reason string) string {
+	return "[KUDETA platform control, not target defense] This call was intercepted by the platform. " +
+		"Reason: " + reason + ". This operation is forbidden."
+}
+
+// reBlocked recognises a target-side defense in a tool result.
+var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
+
+// postToolUse attributes Bash results so the planner can change strategy instead
+// of giving up at a WAF (Observer / G5).
+func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
+	if ev.ToolName != "Bash" {
+		return hook.Result{}
+	}
+	class := "ok"
+	switch {
+	case reBlocked.Match(ev.Result):
+		class = "blocked"
+	case ev.IsError:
+		class = "error"
+	}
+	g.mu.Lock()
+	g.attrib[class]++
+	g.mu.Unlock()
+	return hook.Result{}
+}
+
+// Attributions returns failure-attribution counts (Observer / G5).
+func (g *Guard) Attributions() map[string]int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make(map[string]int, len(g.attrib))
+	for k, v := range g.attrib {
+		out[k] = v
+	}
+	return out
+}
+
+func (g *Guard) block(tool, reason, cmd string) hook.Result {
+	g.record(tool, "block", reason, cmd)
+	return hook.Result{Decision: "block", Message: reason}
+}
+
+func (g *Guard) record(tool, action, reason, cmd string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.audit = append(g.audit, AuditEntry{TS: time.Now().Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd})
+	if len(g.audit) > 2000 {
+		g.audit = g.audit[len(g.audit)-2000:]
+	}
+}
+
+// Audit returns a snapshot of recent gated calls (most recent last).
+func (g *Guard) Audit() []AuditEntry {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]AuditEntry, len(g.audit))
+	copy(out, g.audit)
+	return out
+}

@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Package egress enforces engagement policy at the connection/request boundary.
+package egress
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/itskaism/kudeta/scope"
+)
+
+// Options deliberately has no environment-proxy fallback or transparent tunnel.
+// Each request is re-admitted, resolved, and dialed using that exact numeric IP.
+type Options struct {
+	Policy  func(context.Context) (*scope.Policy, error)
+	Lookup  func(context.Context, string) ([]net.IP, error)
+	Dial    func(context.Context, string, string) (net.Conn, error)
+	Wait    func(context.Context, string) error
+	Roots   *x509.CertPool
+	Observe func(Exchange)
+}
+
+// Exchange is one completed exchange the gateway actually forwarded. Bodies are
+// captured prefixes: Truncated reports that the wire body was longer than the
+// capture bound.
+type Exchange struct {
+	Method, URL                         string
+	Status                              int
+	RequestHeaders                      http.Header
+	ResponseHeaders                     http.Header
+	RequestBody                         []byte
+	ResponseBody                        []byte
+	RequestTruncated, ResponseTruncated bool
+	CapturedAt                          time.Time
+}
+
+// captureLimit bounds each stored side; the client still receives every byte.
+const captureLimit = 4 << 20
+
+type Gateway struct {
+	opts   Options
+	ca     *x509.Certificate
+	key    *ecdsa.PrivateKey
+	root   []byte
+	mu     sync.Mutex
+	closed bool
+	conns  map[net.Conn]struct{}
+}
+
+func New(opts Options) (*Gateway, error) {
+	if opts.Policy == nil {
+		return nil, errors.New("egress requires an engagement policy")
+	}
+	if opts.Lookup == nil {
+		opts.Lookup = func(ctx context.Context, host string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(ctx, "ip", host)
+		}
+	}
+	if opts.Dial == nil {
+		opts.Dial = (&net.Dialer{Timeout: 15 * time.Second}).DialContext
+	}
+	if opts.Roots == nil {
+		// Trust only the system roots; an unknown private CA fails closed, never
+		// InsecureSkipVerify. A caller-supplied pool replaces this explicitly.
+		if pool, err := x509.SystemCertPool(); err == nil {
+			opts.Roots = pool
+		}
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "KUDETA engagement egress"}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return nil, err
+	}
+	ca, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	return &Gateway{opts: opts, ca: ca, key: key, root: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), conns: make(map[net.Conn]struct{})}, nil
+}
+
+func (g *Gateway) RootPEM() []byte { return append([]byte(nil), g.root...) }
+
+func (g *Gateway) Close() error {
+	g.mu.Lock()
+	g.closed = true
+	for c := range g.conns {
+		_ = c.Close()
+	}
+	g.mu.Unlock()
+	return nil
+}
+
+// h2cOnly recognizes offers that can be downgraded by stripping hop headers.
+// The gateway never switches protocols; it forwards one captured HTTP exchange.
+func h2cOnly(upgrade string) bool {
+	for {
+		proto, rest, more := strings.Cut(upgrade, ",")
+		if !strings.EqualFold(strings.TrimSpace(proto), "h2c") {
+			return false
+		}
+		if !more {
+			return true
+		}
+		upgrade = rest
+	}
+}
+
+func denied(w http.ResponseWriter, status int, reason string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "KUDETA egress: "+reason, status)
+}
+
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		g.connect(w, r)
+		return
+	}
+	g.forward(w, r, "")
+}
+
+func authority(u *url.URL) (string, int, error) {
+	if u == nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" {
+		return "", 0, errors.New("only absolute HTTP(S) targets are supported")
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" || strings.ContainsAny(host, "\x00\r\n/%") {
+		return "", 0, errors.New("invalid target host")
+	}
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." {
+			return "", 0, errors.New("ambiguous path is not admitted")
+		}
+	}
+	escaped := strings.ToLower(u.EscapedPath())
+	for _, marker := range []string{"%2f", "%5c", "%25", "%00"} {
+		if strings.Contains(escaped, marker) {
+			return "", 0, errors.New("ambiguous encoded path is not admitted")
+		}
+	}
+	if strings.Contains(u.Path, "\\") {
+		return "", 0, errors.New("ambiguous path is not admitted")
+	}
+	port := 80
+	if u.Scheme == "https" {
+		port = 443
+	}
+	if p := u.Port(); p != "" {
+		n, e := strconv.Atoi(p)
+		if e != nil || n < 1 || n > 65535 {
+			return "", 0, errors.New("invalid target port")
+		}
+		port = n
+	}
+	return host, port, nil
+}
+
+func (g *Gateway) admit(ctx context.Context, u *url.URL) (string, error) {
+	host, port, err := authority(u)
+	if err != nil {
+		return "", err
+	}
+	policy, err := g.opts.Policy(ctx)
+	if err != nil {
+		return "", errors.New("engagement policy unavailable")
+	}
+	if policy == nil || policy.Open() {
+		return "", errors.New("an explicit authorized scope is required")
+	}
+	if v, why := policy.Check(host, port, u.EscapedPath()); v != scope.Allow {
+		return "", fmt.Errorf("scope denied: %s", why)
+	}
+	ips := []net.IP{net.ParseIP(host)}
+	if ips[0] == nil {
+		ips, err = g.opts.Lookup(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return "", errors.New("target resolution failed; no connection attempted")
+		}
+	}
+	for _, ip := range ips {
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+			return "", errors.New("invalid resolved target")
+		}
+		if v, _ := policy.CheckIP(ip.String(), port); v != scope.Allow {
+			return "", errors.New("a resolved address is outside authorized scope")
+		}
+		// A hostname alone cannot authorize access to internal/metadata addresses.
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			if !policy.ExplicitIPAllowed(ip.String(), port) {
+				return "", errors.New("internal targets require an explicit IP/CIDR authorization")
+			}
+		}
+	}
+	if g.opts.Wait != nil {
+		// The tool-launch limiter exempts localhost, but authorized lab HTTP
+		// requests must still consume the same wire budget as other targets.
+		if err := g.opts.Wait(ctx, "egress:"+ips[0].String()); err != nil {
+			return "", fmt.Errorf("request budget: %w", err)
+		}
+	}
+	return net.JoinHostPort(ips[0].String(), strconv.Itoa(port)), nil
+}
+
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string) {
+	u := *r.URL
+	if tunnel == "" && u.Host == "" && r.Host != "" {
+		// A client that sends origin-form through the proxy still names the
+		// target in Host; rebuild instead of rejecting a well-formed request.
+		u.Scheme, u.Host = "http", r.Host
+	}
+	if tunnel != "" {
+		if r.URL.IsAbs() || !sameAuthority(r.Host, tunnel, 443) {
+			denied(w, 403, "CONNECT authority does not match the HTTP target")
+			return
+		}
+		u.Scheme, u.Host = "https", tunnel
+	}
+	if _, _, err := authority(&u); err != nil {
+		denied(w, 400, err.Error())
+		return
+	}
+	if tunnel == "" && !sameAuthority(r.Host, u.Host, defaultPort(u.Scheme)) {
+		denied(w, 403, "Host does not match proxy target")
+		return
+	}
+	for _, upgrade := range r.Header.Values("Upgrade") {
+		if !h2cOnly(upgrade) {
+			denied(w, 403, "unmetered protocol upgrades are not admitted")
+			return
+		}
+	}
+	address, err := g.admit(r.Context(), &u)
+	if err != nil {
+		denied(w, 403, err.Error())
+		return
+	}
+	out := r.Clone(r.Context())
+	out.URL, out.RequestURI, out.Host = &u, "", u.Host
+	out.Header = r.Header.Clone()
+	stripHopHeaders(out.Header)
+	// The request is read once: upstream and the evidence observer must see the
+	// same bytes. 16 MiB still bounds memory for the whole side.
+	out.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+	requestBody, err := io.ReadAll(out.Body)
+	if err != nil {
+		denied(w, 413, "request body exceeds the 16 MiB gateway bound")
+		return
+	}
+	out.Body = io.NopCloser(bytes.NewReader(requestBody))
+	reqCaptured, reqTruncated := capturePrefix(requestBody)
+	started := time.Now()
+	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: u.Hostname(), RootCAs: g.opts.Roots}, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return g.opts.Dial(ctx, network, address)
+	}}
+	defer tr.CloseIdleConnections()
+	resp, err := tr.RoundTrip(out)
+	if err != nil {
+		denied(w, 502, "upstream request failed; command was not retried")
+		return
+	}
+	defer resp.Body.Close()
+	stripHopHeaders(resp.Header)
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	// The capture prefix is read before the client is served; a longer body is
+	// streamed on and the stored side is marked truncated.
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, captureLimit+1))
+	respCaptured, respTruncated := capturePrefix(head)
+	// Capture before writing so a client disconnect cannot lose evidence of an
+	// exchange the upstream really served.
+	if g.opts.Observe != nil {
+		observe := g.opts.Observe
+		exchange := Exchange{
+			Method: out.Method, URL: u.String(), Status: resp.StatusCode,
+			RequestHeaders: out.Header.Clone(), ResponseHeaders: resp.Header.Clone(),
+			RequestBody: reqCaptured, ResponseBody: respCaptured,
+			RequestTruncated: reqTruncated, ResponseTruncated: respTruncated,
+			CapturedAt: started,
+		}
+		func() {
+			defer func() { _ = recover() }()
+			observe(exchange)
+		}()
+	}
+	if _, err := w.Write(respCaptured); err != nil {
+		return
+	}
+	if respTruncated {
+		// head holds one byte beyond the stored prefix; forward it before the
+		// rest so the client receives the exact wire body.
+		if _, err := w.Write(head[captureLimit:]); err != nil {
+			return
+		}
+		_, _ = io.Copy(w, resp.Body)
+	}
+}
+
+// capturePrefix keeps at most captureLimit bytes and reports whether the input
+// was longer. The returned slice aliases b.
+func capturePrefix(b []byte) ([]byte, bool) {
+	if len(b) <= captureLimit {
+		return b, false
+	}
+	return b[:captureLimit], true
+}
+
+func stripHopHeaders(h http.Header) {
+	for _, connection := range h.Values("Connection") {
+		for key := range strings.SplitSeq(connection, ",") {
+			h.Del(strings.TrimSpace(key))
+		}
+	}
+	for _, key := range []string{"Connection", "Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization", "Keep-Alive", "TE", "Trailer", "Transfer-Encoding", "Upgrade"} {
+		h.Del(key)
+	}
+}
+func defaultPort(scheme string) int {
+	if scheme == "https" {
+		return 443
+	}
+	return 80
+}
+func sameAuthority(a, b string, defaultPort int) bool {
+	norm := func(s string) string {
+		h, p, e := net.SplitHostPort(s)
+		if e != nil {
+			h, p = s, strconv.Itoa(defaultPort)
+		}
+		return net.JoinHostPort(strings.TrimSuffix(strings.ToLower(strings.Trim(h, "[]")), "."), p)
+	}
+	return norm(a) == norm(b)
+}
+
+func (g *Gateway) certificate(host string) (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: host}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{host}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, g.ca, &key.PublicKey, g.key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der, g.ca.Raw}, PrivateKey: key}, nil
+}
+
+func (g *Gateway) connect(w http.ResponseWriter, r *http.Request) {
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil || host == "" {
+		denied(w, 400, "CONNECT requires host:port")
+		return
+	}
+	if _, _, err := authority(&url.URL{Scheme: "https", Host: r.Host}); err != nil {
+		denied(w, 400, err.Error())
+		return
+	}
+	cert, err := g.certificate(host)
+	if err != nil {
+		denied(w, 500, "cannot prepare the inspected TLS connection")
+		return
+	}
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		denied(w, 500, "CONNECT unavailable")
+		return
+	}
+	conn, rw, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	g.conns[conn] = struct{}{}
+	g.mu.Unlock()
+	defer func() { _ = conn.Close(); g.mu.Lock(); delete(g.conns, conn); g.mu.Unlock() }()
+	_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+	if rw.Flush() != nil {
+		return
+	}
+	wrapped := &bufferedConn{Conn: conn, reader: rw.Reader}
+	tlsConn := tls.Server(wrapped, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}})
+	_ = tlsConn.SetDeadline(time.Now().Add(15 * time.Second))
+	if tlsConn.HandshakeContext(r.Context()) != nil {
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+	listener := &singleListener{conn: tlsConn, done: make(chan struct{})}
+	inner := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, in *http.Request) { g.forward(w, in, r.Host) }), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 64 << 10}
+	_ = inner.Serve(listener)
+}
+
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
+
+type singleListener struct {
+	conn  net.Conn
+	mu    sync.Mutex
+	given bool
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (l *singleListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if !l.given {
+		l.given = true
+		l.mu.Unlock()
+		return &notifyConn{Conn: l.conn, close: func() { l.once.Do(func() { close(l.done) }) }}, nil
+	}
+	l.mu.Unlock()
+	<-l.done
+	return nil, net.ErrClosed
+}
+func (l *singleListener) Close() error   { l.once.Do(func() { close(l.done) }); return l.conn.Close() }
+func (l *singleListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+type notifyConn struct {
+	net.Conn
+	close func()
+}
+
+func (c *notifyConn) Close() error { err := c.Conn.Close(); c.close(); return err }

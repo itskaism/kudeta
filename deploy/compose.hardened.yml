@@ -1,0 +1,122 @@
+# Production overlay: only the edge is published; the app and its database stay
+# on the internal network. Use with the upstream compose file:
+#   docker compose -f docker-compose.yml -f deploy/compose.hardened.yml up -d
+services:
+  postgres:
+    restart: unless-stopped
+    # No host port: psql access goes through `docker compose exec postgres psql`.
+    ports: !reset []
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=60"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kudeta} -d ${POSTGRES_DB:-kudeta}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  kudeta:
+    restart: unless-stopped
+    # bwrap requires namespace/pivot_root syscalls. Missing permission now
+    # refuses execution; it never falls back to a plain host-network shell.
+    cap_add: [SYS_ADMIN]
+    networks: [app-internal, default]
+    volumes:
+      - impersonate-ca:/etc/impersonate:ro
+    depends_on: [socks, impersonate]
+    security_opt: ["seccomp=unconfined"]
+    # Bind the app to loopback only; Caddy is the sole public surface.
+    ports: !override
+      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:8788:8788"
+    environment:
+      KUDETA_ADMIN_PASSWORD: ${KUDETA_ADMIN_PASSWORD:?set a strong admin password in .env}
+      KUDETA_SETUP_TOKEN: ${KUDETA_SETUP_TOKEN:-}
+      KUDETA_CORS_ORIGINS: ${KUDETA_CORS_ORIGINS:-}
+      KUDETA_LANG: ${KUDETA_LANG:-en}
+      KUDETA_SECRET_KEY: ${KUDETA_SECRET_KEY:-}
+    deploy:
+      resources:
+        limits:
+          memory: 6g
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  # Minimal SOCKS5 egress for the pool. Swap for a residential/mobile provider by
+  # changing the pool text; this service is only the local proof path.
+  socks:
+    image: serjs/go-socks5-proxy:latest@sha256:0af522996f402c03ecd985a87997158eabeb28935365e3a384df37eafcf740ea
+    restart: unless-stopped
+    environment:
+      REQUIRE_AUTH: "false"
+    networks: [default]
+
+  edge:
+    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    restart: unless-stopped
+    depends_on: [kudeta]
+    environment:
+      KUDETA_DOMAIN: ${KUDETA_DOMAIN:-kudeta.localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/edge/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [app-internal, default]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # Self-hosted OOB listener (profile "oob"): start with --profile oob and set
+  # OOB_DOMAIN + OOB_TOKEN. Public interactsh stays the fallback when unset.
+  oob:
+    image: kudeta:local
+    profiles: ["oob"]
+    entrypoint: ["/usr/local/bin/interactsh-server"]
+    command: ["-domain", "${OOB_DOMAIN:-oob.localhost}", "-auth", "${OOB_TOKEN:-change-me}", "-listen", "0.0.0.0:8443", "-json"]
+    restart: unless-stopped
+    ports:
+      - "${OOB_DNS_PORT:-53}:53/udp"
+      - "${OOB_HTTP_PORT:-8088}:80"
+      - "8443:8443"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # TLS-impersonation proxy: tools that are not curl get a Chrome ClientHello and
+  # HTTP/2 framing instead of their own. CONNECT-only, no caching, never published.
+  impersonate:
+    build:
+      context: ./deploy/impersonate
+      dockerfile: Dockerfile
+    image: kudeta-impersonate:local
+    restart: unless-stopped
+    stop_grace_period: 5s
+    configs:
+      - source: impersonate_config
+        target: /config.yaml
+    volumes:
+      - impersonate-ca:/data
+    networks: [app-internal, default]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+
+volumes:
+  caddy-data:
+  caddy-config:
+  impersonate-ca:
+
+configs:
+  impersonate_config:
+    file: ./deploy/impersonate/config.yaml
+
+networks:
+  app-internal:
+    internal: true
+
