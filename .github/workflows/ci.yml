@@ -36,8 +36,19 @@ jobs:
       - name: Install sandbox dependency
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev -- true
+          sudo apt-get install -y --no-install-recommends bubblewrap apparmor
+          # Grant namespaces to bwrap only; keep the runner's global restrictions.
+          sudo tee /etc/apparmor.d/bwrap >/dev/null <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          sudo apparmor_parser --replace /etc/apparmor.d/bwrap
+          host_net="$(readlink /proc/self/ns/net)"
+          sandbox_net="$(bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev -- readlink /proc/self/ns/net)"
+          test -n "$sandbox_net" && test "$sandbox_net" != "$host_net"
       - run: go build ./...
       - run: go vet ./...
       # Skipped tests, tracked in issue #9:
