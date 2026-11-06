@@ -10,6 +10,10 @@ history at 1.0.0.
 - Replace README images with captures from the running English console.
 - Keep mobile navigation usable: close the sidebar on navigation and omit the secondary version label on narrow screens.
 - Retain required third-party attribution and Unicode input coverage.
+- Install the sandbox dependency in CI and verify the downloaded gitleaks archive under its original filename.
+- Require Go 1.26.10 and update compression and network dependencies to address vulnerability-scan findings.
+- Make skill and MCP controls keyboard-accessible, focus terms for keyboard reading, and show resource-load failures.
+- Stack skill navigation above the editor on narrow screens.
 
 ## [1.0.0] - 2026-11-06
 

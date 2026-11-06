@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import { EyeIcon, GitCompareIcon, PencilIcon, RotateCcwIcon, SaveIcon, Trash2Icon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -79,19 +80,19 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     api
       .mcpServers()
       .then(setMcpServers)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load MCP servers: ${error.message}`));
     api
       .skills()
       .then(setSkills)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load skills: ${error.message}`));
     api
       .tools()
       .then(setTools)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load tools: ${error.message}`));
     api
       .settings()
       .then(setSettings)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load settings: ${error.message}`));
   }, []);
 
   const captureOn = !!settings?.traffic_capture;
@@ -282,7 +283,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       api
         .tools()
         .then(setTools)
-        .catch(() => {});
+        .catch((error: Error) => toast.error(`Failed to reload tools: ${error.message}`));
     }
   }
 
@@ -1086,7 +1087,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
               onValueChange={(value) => {
                 const mode = value as "serial" | "parallel";
                 setRunMode(mode);
-                saveBehavior({ trigger_run_mode: mode });
+                void saveBehavior({ trigger_run_mode: mode });
               }}
             >
               <SelectTrigger size="sm" className="h-8 w-40">
@@ -1107,7 +1108,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
               onValueChange={(value) => {
                 const mode = value as "by_task" | "all" | "none";
                 setMergeMode(mode);
-                saveBehavior({ trigger_merge_mode: mode });
+                void saveBehavior({ trigger_merge_mode: mode });
               }}
             >
               <SelectTrigger size="sm" className="h-8 w-44">
@@ -1136,7 +1137,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                 onBlur={() => {
                   const value = Math.max(0, Math.floor(Number(maxParallel) || 0));
                   setMaxParallel(String(value));
-                  saveBehavior({ trigger_max_parallel: value });
+                  void saveBehavior({ trigger_max_parallel: value });
                 }}
               />
             </div>

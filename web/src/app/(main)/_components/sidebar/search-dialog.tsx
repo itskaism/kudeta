@@ -90,8 +90,7 @@ export function SearchDialog() {
     currentUser.role === "admin" ? entries : entries.filter((entry) => !entry.adminOnly);
   const t = useTranslations("search");
   const tNav = useTranslations("nav");
-  const labelOf = (entry: SearchEntry) =>
-    tNav.has(entry.labelKey) ? tNav(entry.labelKey) : entry.fallbackLabel;
+  const labelOf = (entry: SearchEntry) => (tNav.has(entry.labelKey) ? tNav(entry.labelKey) : entry.fallbackLabel);
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

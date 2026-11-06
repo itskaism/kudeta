@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import {
   Loader2Icon,
   PlugZapIcon,
@@ -687,9 +688,9 @@ function ProfileSheet({
                 <Label className="text-sm">Streaming output</Label>
                 <p className="text-muted-foreground text-xs">
                   On (default) streams over SSE, with live in-flight progress and real-time token counting. Off uses
-                  true non-streaming (stream:false, returning the full response in one shot), a way around gateways
-                  with broken SSE implementations (empty frames / dropped thinking-field frames), at the cost of losing
-                  live in-flight progress.
+                  true non-streaming (stream:false, returning the full response in one shot), a way around gateways with
+                  broken SSE implementations (empty frames / dropped thinking-field frames), at the cost of losing live
+                  in-flight progress.
                 </p>
               </div>
               <Switch checked={streaming} onCheckedChange={setStreaming} aria-label="Streaming output" />

@@ -71,7 +71,7 @@ export default function OperatorsPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   async function handleCreate() {
@@ -85,7 +85,7 @@ export default function OperatorsPage() {
       toast.success("Operator created");
       setCreateOpen(false);
       setForm({ username: "", password: "", role: "operator" });
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     } finally {
@@ -97,7 +97,7 @@ export default function OperatorsPage() {
     try {
       await api.updateOperator(operator.id, { role });
       toast.success("Role updated");
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     }
@@ -106,7 +106,7 @@ export default function OperatorsPage() {
   async function handleDisabled(operator: Operator, disabled: boolean) {
     try {
       await api.updateOperator(operator.id, { disabled });
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     }
@@ -117,7 +117,7 @@ export default function OperatorsPage() {
     try {
       await api.deleteOperator(operator.id);
       toast.success("Operator deleted");
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     }

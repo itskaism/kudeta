@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -197,11 +198,11 @@ function JudgeCard() {
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   React.useEffect(() => {
-    if (config.enabled) loadUsage();
+    if (config.enabled) void loadUsage();
   }, [config.enabled, loadUsage]);
 
   function patch(next: Partial<JudgeConfig>) {
@@ -454,8 +455,8 @@ export default function InterceptPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
-    loadScope();
+    void load();
+    void loadScope();
   }, [load, loadScope]);
 
   React.useEffect(() => {
@@ -528,7 +529,7 @@ export default function InterceptPage() {
         toast.success("Rule created");
       }
       setOpen(false);
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     } finally {
@@ -540,7 +541,7 @@ export default function InterceptPage() {
     try {
       await api.deleteInterceptRule(id);
       toast.success("Rule deleted");
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     }
@@ -549,7 +550,7 @@ export default function InterceptPage() {
   async function handleToggle(rule: InterceptRule) {
     try {
       await api.toggleInterceptRule(rule.id, !rule.enabled);
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     }

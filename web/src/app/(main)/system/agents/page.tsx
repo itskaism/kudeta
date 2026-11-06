@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import { Bot, PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -65,7 +66,9 @@ function AgentTile({ agent, onOpen, onChanged }: { agent: Agent; onOpen: () => v
             </Badge>
           )}
         </div>
-        <p className="text-muted-foreground line-clamp-2 min-h-8 text-xs">{agent.description || "(no description)"}</p>
+        <p className="text-muted-foreground line-clamp-2 min-h-8 text-xs">
+          {agent.description ? agent.description : "(no description)"}
+        </p>
         <div className="text-muted-foreground flex flex-wrap gap-1.5 text-[10px]">
           <span className="rounded border px-1.5 py-0.5">MCP {agent.mcp_count ?? 0}</span>
           <span className="rounded border px-1.5 py-0.5">Skill {agent.skill_count ?? 0}</span>

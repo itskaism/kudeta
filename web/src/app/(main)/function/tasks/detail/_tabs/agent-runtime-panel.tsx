@@ -387,7 +387,10 @@ export function AgentRuntimePanel({
                         dateTime={message.created_at}
                         title={new Date(message.created_at).toLocaleString("en-US")}
                       >
-                        {new Date(message.created_at).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })}
+                        {new Date(message.created_at).toLocaleTimeString("en-US", {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
                       </time>
                       <Button
                         type="button"

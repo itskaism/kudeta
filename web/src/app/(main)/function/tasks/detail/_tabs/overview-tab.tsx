@@ -407,7 +407,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       const response = await api.putTaskAuthorizedScope(taskId, authText, authScope.digest);
       setAuthScope(response);
-      setAuthText((current) => current === authText ? response.source : current);
+      setAuthText((current) => (current === authText ? response.source : current));
     } catch (reason) {
       setAuthError(reason instanceof Error ? reason.message : "Failed to save");
     } finally {
@@ -692,14 +692,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldCheckIcon className="size-4 shrink-0 text-emerald-500" /> Authorized scope
             <span className="text-muted-foreground text-xs font-normal">
-              (program-enforced; deny wins, digest {authScope ? authScope.digest.slice(0, 12) || "unsaved" : authError ? "unavailable" : "loading"}
+              (program-enforced; deny wins, digest{" "}
+              {authScope ? authScope.digest.slice(0, 12) || "unsaved" : authError ? "unavailable" : "loading"}
               {authScope?.open ? ", network execution blocked until an allow rule is saved" : ""})
             </span>
           </CardTitle>
           <CardDescription id={authHelpId}>
             One rule per line: <code>allow example.com</code>, <code>allow *.example.com:8443</code>,{" "}
-            <code>allow 10.0.0.0/16</code>, <code>deny admin.example.com</code>. An explicit allow rule is required
-            for network execution. DNS results, redirects and HTTP requests are checked by the engagement gateway.
+            <code>allow 10.0.0.0/16</code>, <code>deny admin.example.com</code>. An explicit allow rule is required for
+            network execution. DNS results, redirects and HTTP requests are checked by the engagement gateway.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2" aria-busy={authBusy || (!authScope && !authError)}>
@@ -714,10 +715,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             spellCheck={false}
           />
           <div className="flex items-center gap-2">
-            <Button size="sm" aria-disabled={authBusy || !authScope} className="focus-visible:ring-foreground" onClick={() => void saveAuthScope()}>
+            <Button
+              size="sm"
+              aria-disabled={authBusy || !authScope}
+              className="focus-visible:ring-foreground"
+              onClick={() => void saveAuthScope()}
+            >
               {authBusy ? "Saving…" : authScope ? "Save scope" : authError ? "Scope unavailable" : "Loading scope…"}
             </Button>
-            {authError ? <span id={`${authHelpId}-error`} role="alert" className="text-destructive min-w-0 break-words text-xs">{authError}</span> : null}
+            {authError ? (
+              <span id={`${authHelpId}-error`} role="alert" className="text-destructive min-w-0 break-words text-xs">
+                {authError}
+              </span>
+            ) : null}
           </div>
         </CardContent>
       </Card>

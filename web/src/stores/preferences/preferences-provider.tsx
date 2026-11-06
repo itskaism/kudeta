@@ -38,10 +38,7 @@ function readDomPreferences(): Partial<PreferencesState> {
     contentLayout: allowedValue(root.getAttribute("data-content-layout"), CONTENT_LAYOUT_VALUES),
     navbarStyle: allowedValue(root.getAttribute("data-navbar-style"), NAVBAR_STYLE_VALUES),
     sidebarVariant: allowedValue(root.getAttribute("data-sidebar-variant"), SIDEBAR_VARIANT_VALUES),
-    sidebarCollapsible: allowedValue(
-      root.getAttribute("data-sidebar-collapsible"),
-      SIDEBAR_COLLAPSIBLE_VALUES,
-    ),
+    sidebarCollapsible: allowedValue(root.getAttribute("data-sidebar-collapsible"), SIDEBAR_COLLAPSIBLE_VALUES),
   };
 }
 

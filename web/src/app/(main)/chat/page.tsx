@@ -562,7 +562,13 @@ function ChatView({
     hasMoreRef.current = page.hasMore;
     setHasMore(page.hasMore);
   }, []);
-  const focusHistory = useApprovalHistory(approvalFocus.state?.source, historyLoaded, messages, loadFocusPage, mergeFocusPage);
+  const focusHistory = useApprovalHistory(
+    approvalFocus.state?.source,
+    historyLoaded,
+    messages,
+    loadFocusPage,
+    mergeFocusPage,
+  );
 
   const contentRef = React.useRef<HTMLDivElement | null>(null);
   const atBottomRef = React.useRef(true);
@@ -603,8 +609,7 @@ function ChatView({
     if (!scrollViewport) return;
     const onScroll = () => {
       if (approvalFocus.state && !focusHistory.ready) return;
-      atBottomRef.current =
-        scrollViewport.scrollTop + scrollViewport.clientHeight >= scrollViewport.scrollHeight - 60;
+      atBottomRef.current = scrollViewport.scrollTop + scrollViewport.clientHeight >= scrollViewport.scrollHeight - 60;
       if (scrollViewport.scrollTop <= 80) void loadEarlier();
     };
     scrollViewport.addEventListener("scroll", onScroll, { passive: true });
@@ -716,7 +721,9 @@ function ChatView({
             Custom
           </Badge>
         )}
-        {agent?.description && <span className="text-muted-foreground min-w-0 truncate text-xs">{agent.description}</span>}
+        {agent?.description && (
+          <span className="text-muted-foreground min-w-0 truncate text-xs">{agent.description}</span>
+        )}
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
         <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
@@ -767,7 +774,11 @@ function ChatView({
         onSend={send}
         disabled={running || sending}
         allowBtw
-        placeholder={running ? "Agent is replying; type /btw to ask a side question…" : "Type a message, @ to reference records, Enter to send"}
+        placeholder={
+          running
+            ? "Agent is replying; type /btw to ask a side question…"
+            : "Type a message, @ to reference records, Enter to send"
+        }
         running={running}
         onStop={stop}
         stopDisabled={stopping}
@@ -1111,7 +1122,10 @@ export default function ChatPage() {
     window.history.replaceState(null, "", url);
   }, [selectedId]);
 
-  const selected = React.useMemo(() => convs.find((conversation) => conversation.id === selectedId) ?? null, [convs, selectedId]);
+  const selected = React.useMemo(
+    () => convs.find((conversation) => conversation.id === selectedId) ?? null,
+    [convs, selectedId],
+  );
   const agentByKey = React.useMemo(() => new Map(agents.map((agent) => [agent.key, agent])), [agents]);
   const filteredConversations = React.useMemo(
     () => (agentFilter === null ? convs : convs.filter((conversation) => conversation.agent_key === agentFilter)),
@@ -1126,12 +1140,19 @@ export default function ChatPage() {
     [visibleConversations],
   );
   const agentGroups = React.useMemo(
-    () => groupByAgent(visibleConversations.filter((conversation) => !conversationIsPinned(conversation)), agentByKey),
+    () =>
+      groupByAgent(
+        visibleConversations.filter((conversation) => !conversationIsPinned(conversation)),
+        agentByKey,
+      ),
     [visibleConversations, agentByKey],
   );
   // Only custom agents and conversational built-ins belong in chat; the
   // orchestration built-ins are task-specific.
-  const chatAgents = React.useMemo(() => agents.filter((agent) => !agent.builtin || agent.role === "assistant"), [agents]);
+  const chatAgents = React.useMemo(
+    () => agents.filter((agent) => !agent.builtin || agent.role === "assistant"),
+    [agents],
+  );
   const agentFilterOptions = React.useMemo(() => {
     const counts = new Map<string, number>();
     for (const conversation of convs) counts.set(conversation.agent_key, (counts.get(conversation.agent_key) ?? 0) + 1);

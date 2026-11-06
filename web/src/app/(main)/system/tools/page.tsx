@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import { PlayIcon, PlusIcon, RotateCcwIcon, SaveIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -365,11 +366,11 @@ export default function ToolsPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load agents: ${error.message}`));
     api
       .settings()
       .then((settings) => setCaptureOn(!!settings.traffic_capture))
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load settings: ${error.message}`));
   }, [reload]);
 
   const selected = tools.find((tool) => tool.key === selectedKey) ?? null;

@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -73,19 +74,19 @@ export default function MCPPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load agents: ${error.message}`));
     api
       .mcpServers()
       .then((list) => {
         setServers(list);
-        list.forEach((server) =>
+        for (const server of list) {
           api
             .resourceVisibility("mcp", server.id)
             .then((ids) => setVisibility((current) => ({ ...current, [server.id]: ids })))
-            .catch(() => {}),
-        );
+            .catch((error: Error) => toast.error(`Failed to load visibility for ${server.name}: ${error.message}`));
+        }
       })
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load MCP servers: ${error.message}`));
   }, []);
 
   React.useEffect(() => {
@@ -369,15 +370,19 @@ export default function MCPPage() {
         </button>
 
         {servers.map((server) => (
-          <Card
-            key={server.id}
-            onClick={() => openEdit(server)}
-            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
-          >
+          <Card key={server.id} className="gap-3">
             <CardHeader>
               <div className="flex items-center gap-2">
                 <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="truncate text-base">{server.name}</CardTitle>
+                <CardTitle className="min-w-0 text-base">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(server)}
+                    className="max-w-full truncate rounded text-left underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                  >
+                    {server.name}
+                  </button>
+                </CardTitle>
                 <Badge variant="outline" className="uppercase">
                   {server.transport}
                 </Badge>
@@ -398,7 +403,7 @@ export default function MCPPage() {
                     not connected yet
                   </Badge>
                 )}
-                <div className="ml-auto flex items-center gap-2" onClick={(event) => event.stopPropagation()}>
+                <div className="ml-auto flex items-center gap-2">
                   <Switch checked={server.enabled} onCheckedChange={() => toggleEnabled(server)} aria-label="Enable" />
                   <Button size="icon" variant="outline" aria-label="Delete" onClick={() => removeServer(server)}>
                     <Trash2Icon className="text-destructive" />
@@ -410,7 +415,7 @@ export default function MCPPage() {
               <p className="text-muted-foreground text-sm">
                 {server.tools && server.tools.length > 0 ? `${server.tools.length} tools` : "No tools discovered yet"}
               </p>
-              <div className="grid gap-2" onClick={(event) => event.stopPropagation()}>
+              <div className="grid gap-2">
                 <span className="text-muted-foreground text-xs">Visibility (granted per agent)</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
                   {agents.map((agent) => (

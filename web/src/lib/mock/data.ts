@@ -2240,8 +2240,7 @@ export const activity: Activity[] = [
     tool: "bash",
     tool_use_id: "t7c",
     summary: "uid=33(www-data) gid=33 groups=33\n10.0.20.15 10.10.10.15",
-    detail:
-      "www-data@dmz-web01, with a second NIC on 10.10.10.x: inside the DMZ and adjacent to the internal network.",
+    detail: "www-data@dmz-web01, with a second NIC on 10.10.10.x: inside the DMZ and adjacent to the internal network.",
   },
   {
     seq: 337,

@@ -254,8 +254,7 @@ export default function DashboardPage() {
       [...tasks]
         .sort(
           (left, right) =>
-            (right.last_activity_unix ?? right.created_unix ?? 0) -
-            (left.last_activity_unix ?? left.created_unix ?? 0),
+            (right.last_activity_unix ?? right.created_unix ?? 0) - (left.last_activity_unix ?? left.created_unix ?? 0),
         )
         .slice(0, 5),
     [tasks],
@@ -322,7 +321,14 @@ export default function DashboardPage() {
   // "Old" buckets task/activity token totals by profile.
   const tokenByProfileOld = React.useMemo<Map<number | null, Bucket>>(() => {
     const map = new Map<number | null, Bucket>();
-    const fold = (key: number | null, input: number, output: number, cacheRead: number, cacheWrite: number, task: boolean) => {
+    const fold = (
+      key: number | null,
+      input: number,
+      output: number,
+      cacheRead: number,
+      cacheWrite: number,
+      task: boolean,
+    ) => {
       const previous = map.get(key) ?? EMPTY_BUCKET;
       map.set(key, {
         input: previous.input + input,
@@ -462,7 +468,8 @@ export default function DashboardPage() {
   const tokenTotal = fmtTokens(displayedTokens.input + displayedTokens.output);
   const uncachedInput = displayedTokens.input - displayedTokens.cacheRead;
   const barTotal = displayedTokens.input + displayedTokens.output;
-  const cacheHitRate = displayedTokens.input > 0 ? Math.round((displayedTokens.cacheRead / displayedTokens.input) * 100) : 0;
+  const cacheHitRate =
+    displayedTokens.input > 0 ? Math.round((displayedTokens.cacheRead / displayedTokens.input) * 100) : 0;
 
   return (
     <div className="flex flex-1 flex-col gap-4 pb-6">
@@ -483,7 +490,9 @@ export default function DashboardPage() {
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
-            {(tasksByStatus.running ?? 0) > 0 && <span className="text-blue-400">Exploring {tasksByStatus.running}</span>}
+            {(tasksByStatus.running ?? 0) > 0 && (
+              <span className="text-blue-400">Exploring {tasksByStatus.running}</span>
+            )}
             {(tasksByStatus.paused ?? 0) > 0 && <span className="text-amber-400">Paused {tasksByStatus.paused}</span>}
             {(tasksByStatus.done ?? 0) > 0 && <span className="text-emerald-400">Completed {tasksByStatus.done}</span>}
             {tasks.length === 0 && <span className="text-muted-foreground">No tasks</span>}
@@ -644,9 +653,24 @@ export default function DashboardPage() {
             <div className="space-y-3">
               {/* Input includes cache; the segments are non-overlapping and sum to the total. */}
               {[
-                { label: "Input (uncached)", value: uncachedInput, barColor: dailyTrendConfig.input.color, text: "text-blue-400" },
-                { label: "Cache hits", value: displayedTokens.cacheRead, barColor: dailyTrendConfig.cacheRead.color, text: "text-emerald-400" },
-                { label: "Output", value: displayedTokens.output, barColor: dailyTrendConfig.output.color, text: "text-violet-400" },
+                {
+                  label: "Input (uncached)",
+                  value: uncachedInput,
+                  barColor: dailyTrendConfig.input.color,
+                  text: "text-blue-400",
+                },
+                {
+                  label: "Cache hits",
+                  value: displayedTokens.cacheRead,
+                  barColor: dailyTrendConfig.cacheRead.color,
+                  text: "text-emerald-400",
+                },
+                {
+                  label: "Output",
+                  value: displayedTokens.output,
+                  barColor: dailyTrendConfig.output.color,
+                  text: "text-violet-400",
+                },
               ].map(({ label, value, barColor, text }) => {
                 const percent = barTotal > 0 ? (value / barTotal) * 100 : 0;
                 return (
@@ -668,7 +692,9 @@ export default function DashboardPage() {
 
             <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2 text-[10px]">
               <span className="text-muted-foreground">Cache hit rate</span>
-              <span className={cn("font-semibold tabular-nums", cacheHitRate > 50 ? "text-emerald-400" : "text-amber-400")}>
+              <span
+                className={cn("font-semibold tabular-nums", cacheHitRate > 50 ? "text-emerald-400" : "text-amber-400")}
+              >
                 {cacheHitRate}%
               </span>
             </div>
@@ -679,7 +705,10 @@ export default function DashboardPage() {
               <div className="flex gap-3 text-[9px] text-muted-foreground">
                 {(["input", "output", "cacheRead"] as const).map((key) => (
                   <span key={key} className="flex items-center gap-1">
-                    <span className="inline-block size-2 rounded-sm" style={{ background: dailyTrendConfig[key].color }} />
+                    <span
+                      className="inline-block size-2 rounded-sm"
+                      style={{ background: dailyTrendConfig[key].color }}
+                    />
                     {dailyTrendConfig[key].label}
                   </span>
                 ))}
@@ -802,7 +831,12 @@ export default function DashboardPage() {
             ) : (
               recentActivity.map((entry) => (
                 <div key={entry.seq} className="flex gap-2.5 py-2">
-                  <span className={cn("shrink-0 self-start rounded border px-1.5 py-0.5 font-mono text-[9px]", workerBg(entry.worker))}>
+                  <span
+                    className={cn(
+                      "shrink-0 self-start rounded border px-1.5 py-0.5 font-mono text-[9px]",
+                      workerBg(entry.worker),
+                    )}
+                  >
                     {entry.worker}
                   </span>
                   <div className="min-w-0 flex-1">

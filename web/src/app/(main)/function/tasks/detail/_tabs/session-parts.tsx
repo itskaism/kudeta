@@ -2,6 +2,7 @@
 "use client";
 
 import type * as React from "react";
+
 import { Loader2Icon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -87,15 +88,10 @@ export function SessionItem({
           </Badge>
         )}
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span
-            className={cn(
-              "min-w-0 truncate text-sm font-medium",
-              deleted && "text-muted-foreground line-through",
-            )}
-          >
+          <span className={cn("min-w-0 truncate text-sm font-medium", deleted && "text-muted-foreground line-through")}>
             {displayTitle}
           </span>
-          {(session.runtime || session.runtime_missing) && (
+          {(Boolean(session.runtime) || session.runtime_missing) && (
             <span className="text-muted-foreground flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] leading-tight">
               {session.runtime_missing ? (
                 <span className="text-amber-700 dark:text-amber-400">No agent record</span>
@@ -107,8 +103,7 @@ export function SessionItem({
                   <span className="font-mono tabular-nums">g{session.runtime.generation}</span>
                   <span className="font-mono tabular-nums">d{session.runtime.depth}</span>
                   {parentName && <span className="min-w-0 truncate">under {parentName}</span>}
-                  {(session.runtime.message_summary.queued > 0 ||
-                    session.runtime.message_summary.delivered > 0) && (
+                  {(session.runtime.message_summary.queued > 0 || session.runtime.message_summary.delivered > 0) && (
                     <span
                       className="inline-flex items-center gap-0.5 font-medium text-blue-700 dark:text-blue-300"
                       title={`${session.runtime.message_summary.queued} waiting for delivery, ${session.runtime.message_summary.delivered} delivered but not acknowledged`}
@@ -118,7 +113,9 @@ export function SessionItem({
                     </span>
                   )}
                   {session.runtime.message_summary.acknowledged > 0 && (
-                    <span title={`${session.runtime.message_summary.acknowledged} acknowledged after durable consumption`}>
+                    <span
+                      title={`${session.runtime.message_summary.acknowledged} acknowledged after durable consumption`}
+                    >
                       {session.runtime.message_summary.acknowledged} acked
                     </span>
                   )}

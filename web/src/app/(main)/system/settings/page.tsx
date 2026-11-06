@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -11,13 +12,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { api } from "@/lib/api";
+import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
+import type { Settings } from "@/lib/types";
 
 import { OpsecCard } from "./_components/opsec-card";
 import { TwoFactorCard } from "./_components/two-factor-card";
 import { UpdateCard } from "./_components/update-card";
-import { api } from "@/lib/api";
-import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
@@ -173,11 +174,7 @@ export default function SystemSettingsPage() {
       .setSettings({ noa_compaction: value })
       .then((settings) => {
         apply(settings);
-        toast.success(
-          value
-            ? "noa compaction on for later runs"
-            : "noa compaction off; built-in compaction restored",
-        );
+        toast.success(value ? "noa compaction on for later runs" : "noa compaction off; built-in compaction restored");
       })
       .catch((error) => {
         setNoaCompaction(!value);
@@ -333,8 +330,8 @@ export default function SystemSettingsPage() {
               Automatic agent traffic binding
             </CardTitle>
             <CardDescription id="agent-traffic-binding-description">
-              Off by default. When on, the report agent triggered by a new vulnerability reviews captured HTTP and
-              links matching traffic before writing the report. Reading traffic adds token cost.
+              Off by default. When on, the report agent triggered by a new vulnerability reviews captured HTTP and links
+              matching traffic before writing the report. Reading traffic adds token cost.
               <br />
               Reports still work for TCP, uncaptured traffic, or when nothing matches. This switch does not affect
               capture, manual binding, or saved evidence. It applies to the next agent round; once off, new automatic
@@ -362,8 +359,8 @@ export default function SystemSettingsPage() {
               Global proxy
             </CardTitle>
             <CardDescription>
-              All target traffic from agents leaves through this proxy, to hide the source IP or use a jump host. Supports
-              http, https, and socks5, with optional <code>user:pass</code>. Empty means direct.
+              All target traffic from agents leaves through this proxy, to hide the source IP or use a jump host.
+              Supports http, https, and socks5, with optional <code>user:pass</code>. Empty means direct.
               <br />
               With capture on, this is the recording proxy&apos;s upstream and traffic is still stored. With capture
               off, it is injected into agent bash and WebFetch. It is separate from the search and LLM proxies.
@@ -405,8 +402,8 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               When on, a task&apos;s operation constraints (the allow and deny entries in the task overview) are added
-              to the matching agent prompt to bound scope, for example &quot;only test this port&quot; or &quot;no
-              brute forcing&quot;.
+              to the matching agent prompt to bound scope, for example &quot;only test this port&quot; or &quot;no brute
+              forcing&quot;.
               <br />
               Planner and worker are separate, and both default on. Changes apply on the next turn without rebuilding
               agents. When off, the agent stops seeing the constraints.
@@ -484,9 +481,7 @@ export default function SystemSettingsPage() {
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="web-search" className="text-muted-foreground text-sm font-normal">
-                {webSearch
-                  ? "On, agents may enable search"
-                  : "Off, agents cannot enable search"}
+                {webSearch ? "On, agents may enable search" : "Off, agents cannot enable search"}
               </Label>
               <Switch
                 id="web-search"
@@ -501,7 +496,9 @@ export default function SystemSettingsPage() {
 
             {webSearch && (
               <div className="flex items-center justify-between gap-4">
-                <Label htmlFor="search-source" className="text-muted-foreground text-sm font-normal">Search source</Label>
+                <Label htmlFor="search-source" className="text-muted-foreground text-sm font-normal">
+                  Search source
+                </Label>
                 <Select
                   value={backend}
                   disabled={!loaded || saving}
@@ -527,14 +524,14 @@ export default function SystemSettingsPage() {
               <div className="border-border/60 bg-muted/30 flex flex-col gap-2 rounded-md border p-3">
                 <p className="text-sm font-medium">DeepSeek official search</p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
-                  This source reuses the <b>active LLM config</b>, so it supports official DeepSeek models only and
-                  that config must use the <b>anthropic protocol</b>; the OpenAI-protocol endpoint has no server-side
-                  search. It can stop working after an LLM switch.
+                  This source reuses the <b>active LLM config</b>, so it supports official DeepSeek models only and that
+                  config must use the <b>anthropic protocol</b>; the OpenAI-protocol endpoint has no server-side search.
+                  It can stop working after an LLM switch.
                 </p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
                   Search runs on DeepSeek&apos;s side: each query is an extra model call with token cost. Requests
-                  bypass the proxy above and are not recorded as traffic. Results contain titles and links, no
-                  snippets; use WebFetch for page bodies.
+                  bypass the proxy above and are not recorded as traffic. Results contain titles and links, no snippets;
+                  use WebFetch for page bodies.
                 </p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
                   The system does not enforce these conditions. Use <b>Test search</b> to check a real query.
@@ -661,8 +658,8 @@ export default function SystemSettingsPage() {
               Python interpreter
             </CardTitle>
             <CardDescription>
-              Custom script tools run Python with this interpreter. It is detected at startup (python3 first). Enter
-              an absolute venv or version path, or leave empty to detect at runtime.
+              Custom script tools run Python with this interpreter. It is detected at startup (python3 first). Enter an
+              absolute venv or version path, or leave empty to detect at runtime.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">

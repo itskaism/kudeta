@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from "vitest";
 
-import { parseIDs, parseKV, parseKeywords } from "./channel-fields";
+import { parseIDs, parseKeywords, parseKV } from "./channel-fields";
 
 describe("parseKV", () => {
   it("reads one KEY=VALUE per line and trims both sides", () => {

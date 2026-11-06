@@ -96,13 +96,17 @@ import {
 
 type DeleteMode = "soft" | "hard";
 
+const workerLabel = (session: Session) =>
+  session.runtime?.name ? `${session.runtime.name} (#${session.intent_id})` : `Worker #${session.intent_id}`;
+
+const sessionMetaKey = (session: Session) => session.intent_id ?? session.id;
+
 // Controlled dialogs have no Radix trigger. A removed or hidden opener falls
 // back to the visible session navigation control.
 function restoreOpenerFocus(opener: HTMLButtonElement | null, event: Event) {
-  const target = [
-    opener,
-    document.querySelector<HTMLButtonElement>('[aria-controls="session-list-panel"]'),
-  ].find((element) => element?.isConnected && element.getClientRects().length > 0);
+  const target = [opener, document.querySelector<HTMLButtonElement>('[aria-controls="session-list-panel"]')].find(
+    (element) => element?.isConnected && element.getClientRects().length > 0,
+  );
   if (!target) return;
   event.preventDefault();
   target.focus();
@@ -156,16 +160,14 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const isLg = useIsLg();
   const listVisible = isLg ? desktopListOpen : listOpen;
   const selectionOpenerRef = React.useRef<Element | null>(null);
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     const opener = selectionOpenerRef.current;
     if (!opener) return;
     selectionOpenerRef.current = null;
     if (document.activeElement === document.body || document.activeElement === opener) {
-      document
-        .querySelector<HTMLButtonElement>('[aria-controls^="agent-mailbox-"]')
-        ?.focus({ preventScroll: true });
+      document.querySelector<HTMLButtonElement>('[aria-controls^="agent-mailbox-"]')?.focus({ preventScroll: true });
     }
-  }, [activeId, listOpen]);
+  });
   const [store, setStore] = React.useState<SessionStore>({});
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [intentAssets, setIntentAssets] = React.useState<IntentAsset[]>([]);
@@ -381,9 +383,6 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     setIntents(patch);
     setOlderIntents(patch);
   }, []);
-
-  const workerLabel = (session: Session) =>
-    session.runtime?.name ? `${session.runtime.name} (#${session.intent_id})` : `Worker #${session.intent_id}`;
 
   const controlWorker = React.useCallback(
     async (session: Session, action: "pause" | "resume" | "cancel", reason?: string, mode?: DeleteMode) => {
@@ -1012,8 +1011,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     if (
       located &&
       !items.some(
-        (session) =>
-          session.id === located.id || (located.intent_id ? session.intent_id === located.intent_id : false),
+        (session) => session.id === located.id || (located.intent_id ? session.intent_id === located.intent_id : false),
       )
     ) {
       items.push(located);
@@ -1051,7 +1049,6 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const activeSettled =
     Boolean(activeLast) && (activeLast.kind === "result" || (activeLast.kind === "text" && activeLast.is_error));
   const mainBusy = isMain && (sending || (!activeSettled && (mainChatRunning ?? recentLive(activeKey))));
-  const sessionMetaKey = (session: Session) => session.intent_id ?? session.id;
   const activeDisplayTitle =
     (active.role === "worker" ? (active.runtime?.name ?? sessionMeta.get(sessionMetaKey(active))?.title) : "") ||
     active.title;
@@ -1112,19 +1109,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       inherited: active.inherited,
     };
     return [intentMessage, ...items];
-  }, [
-    isMain,
-    isPlanner,
-    isSystem,
-    activeState,
-    active.id,
-    active.title,
-    active.last_activity,
-    active.source_task_id,
-    active.inherited,
-    active.runtime?.brief,
-    sessionMeta,
-  ]);
+  }, [isMain, isPlanner, isSystem, activeState, active, sessionMeta]);
 
   const latestTodoSeq = React.useMemo(() => {
     for (let index = activity.length - 1; index >= 0; index--) {
@@ -1260,10 +1245,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       .finally(() => setSending(false));
   }
 
-  const handleAgentCommand = React.useCallback(
-    (text: string) => side.handleCommand(text, () => {}),
-    [side],
-  );
+  const handleAgentCommand = React.useCallback((text: string) => side.handleCommand(text, () => undefined), [side]);
 
   const sendMode = useChatSendMode();
   const showLoader = !activeState || (activeState.loading && !activeState.loaded);
@@ -1359,8 +1341,9 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                   </div>
                 </TooltipTrigger>
                 <TooltipContent>
-                  Input {taskTokens.input_tokens.toLocaleString("en-US")} · Output {taskTokens.output_tokens.toLocaleString("en-US")}{" "}
-                  · Cache read {taskTokens.cache_read_tokens.toLocaleString("en-US")} · Cache write{" "}
+                  Input {taskTokens.input_tokens.toLocaleString("en-US")} · Output{" "}
+                  {taskTokens.output_tokens.toLocaleString("en-US")} · Cache read{" "}
+                  {taskTokens.cache_read_tokens.toLocaleString("en-US")} · Cache write{" "}
                   {taskTokens.cache_write_tokens.toLocaleString("en-US")}
                 </TooltipContent>
               </Tooltip>
@@ -1432,7 +1415,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                       </div>
                     )}
                     {role === "worker" && rosterError && (
-                      <div className="flex items-start gap-1.5 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-400" role="alert">
+                      <div
+                        className="flex items-start gap-1.5 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-400"
+                        role="alert"
+                      >
                         <span className="min-w-0 [overflow-wrap:anywhere]">Agent registry: {rosterError}</span>
                         <button
                           type="button"
@@ -1451,9 +1437,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                           session={session}
                           active={session.id === activeId}
                           displayTitle={session.runtime?.name ?? meta?.title ?? session.title}
-                          parentName={
-                            session.runtime?.parent_id ? agentNameOf(session.runtime.parent_id) : undefined
-                          }
+                          parentName={session.runtime?.parent_id ? agentNameOf(session.runtime.parent_id) : undefined}
                           hasPending={hasPendingForSession(session)}
                           unread={store[keyForSession(session)]?.unread}
                           onClick={() => {
@@ -1808,9 +1792,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                 }
                 pausing={controllingIntent === active.intent_id}
                 onCommand={
-                  active.role === "worker" && !active.inherited && active.intent_id
-                    ? handleAgentCommand
-                    : undefined
+                  active.role === "worker" && !active.inherited && active.intent_id ? handleAgentCommand : undefined
                 }
               />
             ) : active.role === "worker" && !active.inherited ? (

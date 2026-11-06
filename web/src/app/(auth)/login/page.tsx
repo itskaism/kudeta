@@ -28,7 +28,7 @@ export default function LoginPage() {
   const [agreed, setAgreed] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [readToEnd, setReadToEnd] = useState(false);
-  const termsBodyRef = useRef<HTMLDivElement>(null);
+  const termsBodyRef = useRef<HTMLElement>(null);
 
   // The agree button unlocks only after the reader reaches the bottom, with an
   // 8px tolerance for sub-pixel scroll heights.
@@ -183,7 +183,13 @@ export default function LoginPage() {
       </div>
 
       <Dialog open={termsOpen} onOpenChange={setTermsOpen}>
-        <DialogContent className="gap-0 p-0 sm:max-w-2xl">
+        <DialogContent
+          className="gap-0 p-0 sm:max-w-2xl"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            termsBodyRef.current?.focus();
+          }}
+        >
           <DialogHeader className="flex-row items-center gap-3 border-b px-6 py-4">
             <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <ShieldCheck className="size-5" />
@@ -196,10 +202,10 @@ export default function LoginPage() {
             </div>
           </DialogHeader>
 
-          <div
+          <section
             ref={termsBodyRef}
             onScroll={onTermsScroll}
-            tabIndex={0}
+            tabIndex={-1}
             aria-label="Terms of use"
             className="max-h-[60vh] space-y-5 overflow-y-auto px-6 py-5 text-sm leading-relaxed text-muted-foreground"
           >
@@ -222,9 +228,9 @@ export default function LoginPage() {
               </h4>
               <p className="pl-7">
                 {APP_CONFIG.name} is licensed under the GNU Affero General Public License v3.0 or later
-                (AGPL-3.0-or-later). You may use, copy, modify, and distribute it under that license. If you
-                modify the software and let users interact with it over a network, offer those users the
-                corresponding source as the license requires. The LICENSE file contains the full terms.
+                (AGPL-3.0-or-later). You may use, copy, modify, and distribute it under that license. If you modify the
+                software and let users interact with it over a network, offer those users the corresponding source as
+                the license requires. The LICENSE file contains the full terms.
               </p>
             </section>
 
@@ -290,8 +296,8 @@ export default function LoginPage() {
               </h4>
               <p className="pl-7">
                 {APP_CONFIG.name} is self-hosted. Configured model providers, notification services, and other
-                integrations may receive data when used. Review those services before sending sensitive
-                information. You are responsible for the data you process and the services you configure.
+                integrations may receive data when used. Review those services before sending sensitive information. You
+                are responsible for the data you process and the services you configure.
               </p>
             </section>
 
@@ -323,9 +329,9 @@ export default function LoginPage() {
               <p className="pl-7">
                 The software comes "AS IS" and "AS AVAILABLE", with no express or implied warranty, including
                 merchantability, fitness for a purpose, accuracy, and non-infringement. To the extent the law allows,
-                the authors and contributors are not liable for direct, indirect, incidental, special, or
-                consequential loss from using the software or being unable to use it, including data loss, system
-                damage, business interruption, lost profit, or legal disputes.
+                the authors and contributors are not liable for direct, indirect, incidental, special, or consequential
+                loss from using the software or being unable to use it, including data loss, system damage, business
+                interruption, lost profit, or legal disputes.
               </p>
             </section>
 
@@ -339,11 +345,11 @@ export default function LoginPage() {
               <p className="pl-7">
                 The authors may update this notice as laws or the project require. The new version ships with the
                 project and applies from its publication date. Continued use accepts the revised terms. To the extent
-                the law allows, the authors have the final say on interpretation. If one provision is invalid, the
-                rest stays in force.
+                the law allows, the authors have the final say on interpretation. If one provision is invalid, the rest
+                stays in force.
               </p>
             </section>
-          </div>
+          </section>
 
           <DialogFooter className="mx-0 mb-0 flex-col items-stretch gap-2 rounded-b-xl px-6 sm:flex-row sm:items-center sm:justify-between">
             <p role="status" className="text-xs text-muted-foreground">

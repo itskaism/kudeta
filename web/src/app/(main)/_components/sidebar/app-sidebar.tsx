@@ -26,12 +26,13 @@ import { NavUser } from "./nav-user";
 // has run; before that the props supplied by the layout are authoritative.
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const currentUser = useCurrentUser();
-  const visibleItems = currentUser.role === "admin"
-    ? sidebarItems
-    : sidebarItems.map((group) => ({
-        ...group,
-        items: group.items.filter((item) => !item.adminOnly),
-      }));
+  const visibleItems =
+    currentUser.role === "admin"
+      ? sidebarItems
+      : sidebarItems.map((group) => ({
+          ...group,
+          items: group.items.filter((item) => !item.adminOnly),
+        }));
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((state) => ({
       sidebarVariant: state.sidebarVariant,
@@ -56,7 +57,10 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                 aria-label={APP_CONFIG.name}
                 className="flex items-center gap-2"
               >
-                <span aria-hidden className="hidden font-heading font-semibold text-lg group-data-[collapsible=icon]:inline">
+                <span
+                  aria-hidden
+                  className="hidden font-heading font-semibold text-lg group-data-[collapsible=icon]:inline"
+                >
                   K
                 </span>
                 <span className="font-heading font-semibold text-lg tracking-tight group-data-[collapsible=icon]:hidden">

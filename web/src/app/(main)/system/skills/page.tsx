@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import {
   AlertTriangleIcon,
   ChevronRightIcon,
@@ -318,27 +319,27 @@ export default function SkillsPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load agents: ${error.message}`));
     api
       .mcpServers()
       .then(setMcpOptions)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load MCP servers: ${error.message}`));
     api
       .missingSkills()
       .then(setMissing)
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load missing skills: ${error.message}`));
     api
       .skills()
       .then((list) => {
         setSkills(list);
-        list.forEach((skill) =>
+        for (const skill of list) {
           api
             .skillVisibility(skill.name)
             .then((ids) => setVisibility((current) => ({ ...current, [skill.name]: ids })))
-            .catch(() => {}),
-        );
+            .catch((error: Error) => toast.error(`Failed to load visibility for ${skill.name}: ${error.message}`));
+        }
       })
-      .catch(() => {});
+      .catch((error: Error) => toast.error(`Failed to load skills: ${error.message}`));
   }, []);
 
   React.useEffect(() => {
@@ -639,20 +640,26 @@ export default function SkillsPage() {
         return (
           <div key={node.path}>
             <div
-              className="group hover:bg-muted relative flex cursor-pointer items-center gap-1 rounded py-0.5 pr-1 text-sm select-none"
+              className="group hover:bg-muted relative flex items-center gap-1 rounded py-0.5 pr-1 text-sm select-none"
               style={{ paddingLeft: indent }}
-              onClick={() => toggleExpanded(key)}
             >
-              <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
-              {open ? (
-                <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
-              ) : (
-                <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
-              )}
-              <span className="min-w-0 flex-1 truncate" title={node.path}>
-                {node.name}
-              </span>
-              <span className="bg-muted absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex">
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 items-center gap-1 rounded text-left focus-visible:outline-2 focus-visible:outline-ring"
+                aria-expanded={open}
+                onClick={() => toggleExpanded(key)}
+              >
+                <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+                {open ? (
+                  <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
+                ) : (
+                  <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
+                )}
+                <span className="min-w-0 flex-1 truncate" title={node.path}>
+                  {node.name}
+                </span>
+              </button>
+              <span className="bg-muted absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex group-focus-within:flex">
                 <Button
                   size="icon"
                   variant="ghost"
@@ -706,19 +713,25 @@ export default function SkillsPage() {
         <div
           key={node.path}
           className={cn(
-            "group relative flex cursor-pointer items-center gap-1 rounded py-0.5 pr-1 text-sm select-none",
+            "group relative flex items-center gap-1 rounded py-0.5 pr-1 text-sm select-none",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
           )}
           style={{ paddingLeft: indent + 16 }}
-          onClick={() => setSelected({ skill, path: node.path })}
         >
-          <FileTextIcon className="text-muted-foreground size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
-            {node.name}
-          </span>
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 items-center gap-1 rounded text-left focus-visible:outline-2 focus-visible:outline-ring"
+            aria-pressed={isSelected}
+            onClick={() => setSelected({ skill, path: node.path })}
+          >
+            <FileTextIcon className="text-muted-foreground size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
+              {node.name}
+            </span>
+          </button>
           <span
             className={cn(
-              "absolute inset-y-0 right-1 hidden items-center rounded pl-1 group-hover:flex",
+              "absolute inset-y-0 right-1 hidden items-center rounded pl-1 group-hover:flex group-focus-within:flex",
               isSelected ? "bg-accent" : "bg-muted",
             )}
           >
@@ -779,8 +792,8 @@ export default function SkillsPage() {
         )}
       </div>
 
-      <div className="flex flex-1 overflow-hidden">
-        <div className="flex w-64 shrink-0 flex-col border-r">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+        <div className="flex h-56 w-full shrink-0 flex-col border-b md:h-auto md:w-64 md:border-r md:border-b-0">
           <div className="flex flex-col gap-2 border-b p-2">
             <Button size="sm" variant="outline" className="w-full" onClick={() => setNewOpen(true)}>
               <PlusIcon className="size-3.5" />
@@ -810,36 +823,42 @@ export default function SkillsPage() {
                   <div key={skill.name}>
                     <div
                       className={cn(
-                        "group relative flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-sm select-none",
+                        "group relative flex items-center gap-1 rounded px-2 py-1 text-sm select-none",
                         isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
                       )}
-                      onClick={() => {
-                        toggleExpanded(skill.name);
-                        setSelected({ skill: skill.name, path: null });
-                      }}
                     >
-                      <ChevronRightIcon
-                        className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
-                      />
-                      {isOpen ? (
-                        <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
-                      ) : (
-                        <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
-                      )}
-                      <span className="min-w-0 flex-1 truncate font-semibold" title={skill.name}>
-                        {skill.name}
-                      </span>
-                      {skill.calls > 0 && (
-                        <span
-                          className="bg-muted text-muted-foreground shrink-0 rounded px-1 text-[10px] tabular-nums"
-                          title={`Called ${skill.calls} times · last ${formatTime(skill.last_used)}`}
-                        >
-                          {skill.calls}
+                      <button
+                        type="button"
+                        className="flex min-w-0 flex-1 items-center gap-1 rounded text-left focus-visible:outline-2 focus-visible:outline-ring"
+                        aria-expanded={isOpen}
+                        onClick={() => {
+                          toggleExpanded(skill.name);
+                          setSelected({ skill: skill.name, path: null });
+                        }}
+                      >
+                        <ChevronRightIcon
+                          className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
+                        />
+                        {isOpen ? (
+                          <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
+                        ) : (
+                          <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
+                        )}
+                        <span className="min-w-0 flex-1 truncate font-semibold" title={skill.name}>
+                          {skill.name}
                         </span>
-                      )}
+                        {skill.calls > 0 && (
+                          <span
+                            className="bg-muted text-muted-foreground shrink-0 rounded px-1 text-[10px] tabular-nums"
+                            title={`Called ${skill.calls} times · last ${formatTime(skill.last_used)}`}
+                          >
+                            {skill.calls}
+                          </span>
+                        )}
+                      </button>
                       <span
                         className={cn(
-                          "bg-muted absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex",
+                          "bg-muted absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex group-focus-within:flex",
                           isSkillSelected && "bg-accent",
                         )}
                       >
@@ -894,14 +913,14 @@ export default function SkillsPage() {
 
               {skills.length === 0 && (
                 <p className="text-muted-foreground p-3 text-xs">
-                  No skills yet. Click &quot;Create&quot; to get started
+                  No skills yet. Create a skill or upload a ZIP archive.
                 </p>
               )}
             </div>
           </ScrollArea>
         </div>
 
-        <div className="flex flex-1 flex-col overflow-auto p-4">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto p-4">
           {!selected && (
             <SkillsOverview
               skills={skills}

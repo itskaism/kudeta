@@ -347,7 +347,10 @@ function runtimeRoster(): {
   };
 }
 
-function spawnMockRuntimeAgent(_taskID: string, body: Record<string, unknown>): { agent: RuntimeAgent; created: boolean } {
+function spawnMockRuntimeAgent(
+  _taskID: string,
+  body: Record<string, unknown>,
+): { agent: RuntimeAgent; created: boolean } {
   const clientID = String(body.client_id ?? "").trim();
   if (!clientID) throw new Error("client_id is required");
   const signature = JSON.stringify({ ...body, client_id: undefined });

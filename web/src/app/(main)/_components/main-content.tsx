@@ -61,7 +61,9 @@ export function MainContent({ children }: { children: ReactNode }) {
           </div>
           <div className="flex items-center gap-2">
             {version && (
-              <span className="hidden whitespace-nowrap font-medium text-muted-foreground text-xs tabular-nums sm:inline">Version {version}</span>
+              <span className="hidden whitespace-nowrap font-medium text-muted-foreground text-xs tabular-nums sm:inline">
+                Version {version}
+              </span>
             )}
             <LayoutControls />
             <ThemeSwitcher />

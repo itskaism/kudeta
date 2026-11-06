@@ -13,11 +13,7 @@ const TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 export function IntlRuntimeProvider({ children }: Readonly<{ children: ReactNode }>) {
   return (
-    <NextIntlClientProvider
-      locale="en"
-      messages={messages as Record<string, unknown>}
-      timeZone={TIME_ZONE}
-    >
+    <NextIntlClientProvider locale="en" messages={messages as Record<string, unknown>} timeZone={TIME_ZONE}>
       {children}
     </NextIntlClientProvider>
   );

@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+
 import { BanIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -100,7 +101,7 @@ export default function AssetInterceptPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   function setField(patch: Partial<RuleForm>) {
@@ -136,7 +137,7 @@ export default function AssetInterceptPage() {
         toast.success("Rule created");
       }
       setOpen(false);
-      load();
+      await load();
     } catch (caught) {
       toast.error((caught as Error).message);
     } finally {
@@ -149,7 +150,7 @@ export default function AssetInterceptPage() {
     try {
       await api.deleteAssetInterceptRule(rule.id);
       toast.success("Rule deleted");
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     }
@@ -158,7 +159,7 @@ export default function AssetInterceptPage() {
   async function handleToggle(rule: AssetInterceptRule) {
     try {
       await api.toggleAssetInterceptRule(rule.id, !rule.enabled);
-      load();
+      await load();
     } catch (error) {
       toast.error((error as Error).message);
     }

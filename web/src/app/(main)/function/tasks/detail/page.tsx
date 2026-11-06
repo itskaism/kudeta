@@ -381,8 +381,8 @@ function TaskDetailInner() {
                     <AlertDialogTitle>Archive task #{task.id}?</AlertDialogTitle>
                     <AlertDialogDescription>
                       The task graph, related records, exclusive assets and traffic, working files, and LLM history will
-                      be compressed into cold storage. Once archiving completes, restore it from the "Archived" tab of the
-                      task list.
+                      be compressed into cold storage. Once archiving completes, restore it from the "Archived" tab of
+                      the task list.
                     </AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>
