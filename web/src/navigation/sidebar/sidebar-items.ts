@@ -54,8 +54,15 @@ export interface NavMainLinkItem extends NavItemBase {
   subItems?: never;
 }
 
+export interface NavSubSection {
+  id: string;
+  label: string;
+  items: NavSubItem[];
+}
+
 export interface NavMainParentItem extends NavItemBase {
   subItems: NavSubItem[];
+  subSections?: NavSubSection[];
 }
 
 export type NavMainItem = NavMainLinkItem | NavMainParentItem;
@@ -66,9 +73,7 @@ export interface NavGroup {
   items: NavMainItem[];
 }
 
-// Complete 22-destination registry; search palette, records hub, and settings
-// hub all project from this single source so roles and URLs never drift.
-// Titles are the fallback; components resolve `nav.item.<id>`.
+// Search and the sidebar share destination URLs and role restrictions.
 export const sidebarItems: NavGroup[] = [
   {
     id: 1,
@@ -114,92 +119,73 @@ const registryById = new Map<string, NavMainLinkItem>(
   ),
 );
 
-function pickNavItems(ids: readonly string[]): NavMainLinkItem[] {
-  const result: NavMainLinkItem[] = [];
-  for (const id of ids) {
-    const entry = registryById.get(id);
-    if (entry) result.push(entry);
+function destination(id: string): NavMainLinkItem {
+  const item = registryById.get(id);
+  if (!item) throw new Error(`Unknown sidebar destination: ${id}`);
+  return item;
+}
+
+export function buildLeftSidebarGroups(role?: string): NavGroup[] {
+  function visible(...ids: string[]) {
+    return ids.map(destination).filter((item) => role === "admin" || !item.adminOnly);
   }
-  return result;
+
+  function row(item: NavMainParentItem): NavMainItem[] {
+    if (!item.subItems.length) return [];
+    return item.subItems.length === 1 ? [item.subItems[0]] : [item];
+  }
+
+  const subSections = [
+    { id: "operations", label: "Operations", items: visible("tasks", "findings", "commands") },
+    {
+      id: "telemetry",
+      label: "Telemetry & files",
+      items: visible("traffic", "llm-records", "assets", "sync", "workspace"),
+    },
+  ].filter((section) => section.items.length > 0);
+
+  return [
+    {
+      id: 1,
+      label: "Workspace",
+      items: [
+        { ...destination("chat"), id: "sessions" },
+        destination("dashboard"),
+        ...row({
+          id: "records",
+          title: "Records",
+          icon: Layers,
+          subItems: subSections.flatMap((section) => section.items),
+          subSections,
+        }),
+      ],
+    },
+    {
+      id: 2,
+      items: [
+        ...row({
+          id: "models-agents",
+          title: "Models & agents",
+          icon: Brain,
+          subItems: visible("llm", "agents", "skills"),
+        }),
+        ...row({ id: "integrations", title: "Integrations", icon: Plug, subItems: visible("mcp", "tools", "notify") }),
+        ...row({
+          id: "policy-review",
+          title: "Policy & review",
+          icon: ShieldAlert,
+          subItems: visible("intercept", "asset-intercept", "approvals"),
+        }),
+        ...row({
+          id: "administration",
+          title: "Administration",
+          icon: Settings2,
+          subItems: visible("settings", "logs", "operators"),
+        }),
+      ],
+    },
+  ];
 }
-
-export interface PrimaryNavItem {
-  id: "sessions" | "settings-hub";
-  title: string;
-  url: string;
-  nonAdminUrl?: string;
-  icon: LucideIcon;
-}
-
-// Only two fixed top-level destinations in the primary rail.
-export const primaryNavItems: readonly PrimaryNavItem[] = [
-  { id: "sessions", title: "Sessions", url: "/chat", icon: MessageSquare },
-  {
-    id: "settings-hub",
-    title: "Settings",
-    url: "/system/settings",
-    nonAdminUrl: "/system/skills",
-    icon: Settings2,
-  },
-];
-
-export const recordsHubLinkItem: NavMainLinkItem = {
-  id: "records",
-  title: "All records",
-  url: "/function/tasks",
-  icon: Layers,
-};
-
-export function resolvePrimaryNavItems(role?: string): NavMainLinkItem[] {
-  const isAdmin = role === "admin";
-  return primaryNavItems.map((item) => ({
-    id: item.id,
-    title: item.title,
-    url: !isAdmin && item.nonAdminUrl ? item.nonAdminUrl : item.url,
-    icon: item.icon,
-  }));
-}
-
-export const recordsNavItems: NavMainLinkItem[] = pickNavItems([
-  "tasks",
-  "dashboard",
-  "findings",
-  "traffic",
-  "commands",
-  "llm-records",
-  "assets",
-  "sync",
-  "workspace",
-]);
-
-export interface SettingsNavGroup {
-  id: "models-agents" | "integrations" | "policy-review" | "administration";
-  label: string;
-  items: NavMainLinkItem[];
-}
-
-export const settingsNavGroups: SettingsNavGroup[] = [
-  {
-    id: "models-agents",
-    label: "Models & agents",
-    items: pickNavItems(["llm", "agents", "skills"]),
-  },
-  {
-    id: "integrations",
-    label: "Integrations",
-    items: pickNavItems(["mcp", "tools", "notify"]),
-  },
-  {
-    id: "policy-review",
-    label: "Policy & review",
-    items: pickNavItems(["intercept", "asset-intercept", "approvals"]),
-  },
-  {
-    id: "administration",
-    label: "Administration",
-    items: pickNavItems(["logs", "settings", "operators"]),
-  },
-];
 
 // Explicit detail-to-parent mapping avoids naive prefix collisions such as
 // `/system/intercept/approvals` matching `/system/intercept`.
@@ -223,12 +209,6 @@ export function isNavLinkActive(item: Pick<NavMainLinkItem, "id" | "url">, rawPa
   const path = normalizePathname(rawPath);
   if (item.id === "sessions") {
     return path === "/chat" || path === "/function/tasks/detail";
-  }
-  if (item.id === "records") {
-    return path === "/dashboard" || (path.startsWith("/function/") && path !== "/function/tasks/detail");
-  }
-  if (item.id === "settings-hub") {
-    return path.startsWith("/system/");
   }
   const canonical = DETAIL_PARENT_ROUTE[path] ?? path;
   return canonical === item.url;

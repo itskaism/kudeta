@@ -1,14 +1,14 @@
 {
   "nav": {
     "group": {
-      "administration": "Administration",
       "function": "Function",
-      "integrations": "Integrations",
-      "models-agents": "Models & agents",
-      "policy-review": "Policy & review",
-      "system": "System"
+      "operations": "Operations",
+      "system": "System",
+      "telemetry": "Telemetry & files",
+      "workspace": "Workspace"
     },
     "item": {
+      "administration": "Administration",
       "agents": "Agent definitions",
       "approvals": "Approvals",
       "asset-intercept": "Asset blocking",
@@ -17,17 +17,19 @@
       "commands": "Tool runs",
       "dashboard": "Dashboard",
       "findings": "Findings",
+      "integrations": "Integrations",
       "intercept": "Interception rules",
       "llm": "LLM",
       "llm-records": "LLM records",
       "logs": "Logs",
       "mcp": "MCP",
+      "models-agents": "Models & agents",
       "notify": "Notifications",
       "operators": "Operators",
-      "records": "All records",
+      "policy-review": "Policy & review",
+      "records": "Records",
       "sessions": "Sessions",
       "settings": "System settings",
-      "settings-hub": "Settings",
       "skills": "Skills",
       "sync": "Asset sync",
       "tasks": "Tasks",

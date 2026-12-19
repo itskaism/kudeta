@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 "use client";
 
+import { useMemo } from "react";
+
 import Link from "next/link";
 
 import { useShallow } from "zustand/react/shallow";
@@ -16,32 +18,23 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
+  SidebarRail,
 } from "@/components/ui/sidebar";
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { type NavGroup, recordsHubLinkItem, resolvePrimaryNavItems } from "@/navigation/sidebar/sidebar-items";
+import { buildLeftSidebarGroups } from "@/navigation/sidebar/sidebar-items";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 import { NavMain } from "./nav-main";
 import { NavUser } from "./nav-user";
 import { SearchTrigger } from "./search-dialog";
+import { onSidebarKeyDown } from "./sidebar-keys";
 
 // Variant and collapse mode follow the preference store once its DOM hydration
 // has run; before that the props supplied by the layout are authoritative.
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const currentUser = useCurrentUser();
-  const primaryGroups: NavGroup[] = [
-    {
-      id: 1,
-      items: resolvePrimaryNavItems(currentUser.role),
-    },
-  ];
-  const secondaryGroups: NavGroup[] = [
-    {
-      id: 2,
-      items: [recordsHubLinkItem],
-    },
-  ];
+  const groups = useMemo(() => buildLeftSidebarGroups(currentUser.role), [currentUser.role]);
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((state) => ({
       sidebarVariant: state.sidebarVariant,
@@ -73,10 +66,9 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
-      <SidebarContent className="justify-between">
-        <NavMain items={primaryGroups} />
+      <SidebarContent className="justify-between" onKeyDown={onSidebarKeyDown}>
+        <NavMain items={groups} userKey={currentUser.username} />
         <div className="mt-auto border-t pt-1">
-          <NavMain items={secondaryGroups} />
           <SidebarGroup className="pt-0">
             <SidebarGroupContent>
               <SidebarMenu>
@@ -91,6 +83,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       <SidebarFooter className="border-t">
         <NavUser user={currentUser} />
       </SidebarFooter>
+      <SidebarRail />
     </Sidebar>
   );
 }

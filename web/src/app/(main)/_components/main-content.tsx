@@ -11,8 +11,6 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { normalizePathname } from "@/navigation/sidebar/sidebar-items";
 
-import { RecordsHubNav } from "./records-hub-nav";
-import { SettingsHubNav } from "./settings-hub-nav";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog, SearchTrigger } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
@@ -25,19 +23,11 @@ function isTaskDetail(pathname: string) {
 
 export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  return (
-    <SearchDialog>
-      {isTaskDetail(pathname) ? children : <MainChrome pathname={pathname}>{children}</MainChrome>}
-    </SearchDialog>
-  );
+  return <SearchDialog>{isTaskDetail(pathname) ? children : <MainChrome>{children}</MainChrome>}</SearchDialog>;
 }
 
-function MainChrome({ children, pathname }: { children: ReactNode; pathname: string }) {
+function MainChrome({ children }: { children: ReactNode }) {
   const [version, setVersion] = useState("");
-  const normalizedPath = normalizePathname(pathname);
-  const showSettingsHub = normalizedPath.startsWith("/system/");
-  const showRecordsHub =
-    normalizedPath === "/dashboard" || (normalizedPath.startsWith("/function/") && !isTaskDetail(pathname));
 
   useEffect(() => {
     api
@@ -77,8 +67,6 @@ function MainChrome({ children, pathname }: { children: ReactNode; pathname: str
           </div>
         </div>
       </header>
-      {showSettingsHub && <SettingsHubNav />}
-      {showRecordsHub && <RecordsHubNav />}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
         {children}
       </div>

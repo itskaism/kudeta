@@ -15,6 +15,8 @@ import {
   DropdownMenuContent,
   DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -35,24 +37,27 @@ import {
   isNavLinkActive,
   type NavBadge,
   type NavGroup,
-  type NavMainItem,
   type NavMainLinkItem,
   type NavMainParentItem,
+  type NavSubItem,
 } from "@/navigation/sidebar/sidebar-items";
+
+import { useNavRowOpen } from "./use-nav-row-open";
 
 interface NavMainProps {
   readonly items: readonly NavGroup[];
+  readonly userKey?: string;
 }
 
-interface NavItemProps {
-  readonly item: NavMainItem;
-  readonly isItemActive: (item: NavMainItem) => boolean;
-  readonly isSubItemActive: (url: string) => boolean;
-  readonly isSubmenuOpen: (item: NavMainParentItem) => boolean;
+interface ParentProps {
+  item: NavMainParentItem;
+  activeId?: string;
 }
 
-// Group id → message key. Unmapped groups keep their data label.
-const GROUP_MESSAGE_KEY: Record<number, string> = { 1: "function", 2: "system" };
+function useNavLabel() {
+  const t = useTranslations("nav");
+  return (key: string, fallback: string) => (t.has(key) ? t(key) : fallback);
+}
 
 function CollapsedIconFallback({ title }: { title: string }) {
   return (
@@ -62,76 +67,57 @@ function CollapsedIconFallback({ title }: { title: string }) {
   );
 }
 
-function hasSubItems(item: NavMainItem): item is NavMainParentItem {
-  return Boolean(item.subItems?.length);
-}
-
-export function NavMain({ items }: NavMainProps) {
-  const t = useTranslations("nav");
-  const rawPath = usePathname();
-  const { setOpenMobile } = useSidebar();
-  const previousPath = React.useRef(rawPath);
+export function NavMain({ items, userKey }: NavMainProps) {
+  const label = useNavLabel();
+  const pathname = usePathname();
+  const { state, isMobile, setOpenMobile } = useSidebar();
+  const collapsedDesktop = state === "collapsed" && !isMobile;
+  const previousPath = React.useRef(pathname);
 
   React.useEffect(() => {
-    if (previousPath.current !== rawPath) {
-      previousPath.current = rawPath;
+    if (previousPath.current !== pathname) {
+      previousPath.current = pathname;
       setOpenMobile(false);
     }
-  }, [rawPath, setOpenMobile]);
-
-  const isItemActive = (item: NavMainItem) =>
-    hasSubItems(item)
-      ? item.subItems.some((sub) => isNavLinkActive({ id: sub.id, url: sub.url }, rawPath))
-      : isNavLinkActive(item, rawPath);
-  const isSubItemActive = (url: string) => isNavLinkActive({ id: "", url }, rawPath);
-  const isSubmenuOpen = (item: NavMainParentItem) =>
-    item.subItems.some((sub) => isNavLinkActive({ id: sub.id, url: sub.url }, rawPath));
+  }, [pathname, setOpenMobile]);
 
   return (
-    <>
+    <nav aria-label="Main">
       {items.map((group) => (
-        <SidebarGroup key={group.id}>
+        <SidebarGroup
+          key={group.id}
+          className={group.label ? undefined : "border-sidebar-border mx-2 mt-1 w-auto border-t px-0 pt-2"}
+        >
           {group.label && (
-            <SidebarGroupLabel className="group-data-[collapsible=icon]:pointer-events-none">
-              {GROUP_MESSAGE_KEY[group.id] ? t(`group.${GROUP_MESSAGE_KEY[group.id]}`) : group.label}
+            <SidebarGroupLabel className="text-muted-foreground px-2 text-xs font-medium group-data-[collapsible=icon]:pointer-events-none">
+              {label(`group.${group.label.toLowerCase()}`, group.label)}
             </SidebarGroupLabel>
           )}
           <SidebarGroupContent>
             <SidebarMenu>
-              {group.items.map((item) => (
-                <NavItem
-                  key={item.id}
-                  item={item}
-                  isItemActive={isItemActive}
-                  isSubItemActive={isSubItemActive}
-                  isSubmenuOpen={isSubmenuOpen}
-                />
-              ))}
+              {group.items.map((item) => {
+                if (!item.subItems) {
+                  return (
+                    <NavLinkItem
+                      key={item.id}
+                      item={item}
+                      isActive={isNavLinkActive(item, pathname)}
+                      showIconFallback={collapsedDesktop}
+                    />
+                  );
+                }
+                const activeId = item.subItems.find((sub) => isNavLinkActive(sub, pathname))?.id;
+                return collapsedDesktop ? (
+                  <NavDropdownItem key={item.id} item={item} activeId={activeId} />
+                ) : (
+                  <NavCollapsibleItem key={`${userKey}:${item.id}`} item={item} activeId={activeId} userKey={userKey} />
+                );
+              })}
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
       ))}
-    </>
-  );
-}
-
-function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItemProps) {
-  const { state, isMobile } = useSidebar();
-  const collapsedDesktop = state === "collapsed" && !isMobile;
-
-  if (!hasSubItems(item)) {
-    return <NavLinkItem item={item} isActive={isItemActive(item)} showIconFallback={collapsedDesktop} />;
-  }
-  if (collapsedDesktop) {
-    return <NavDropdownItem item={item} isActive={isItemActive(item)} isSubItemActive={isSubItemActive} />;
-  }
-  return (
-    <NavCollapsibleItem
-      item={item}
-      isActive={isItemActive(item)}
-      defaultOpen={isSubmenuOpen(item)}
-      isSubItemActive={isSubItemActive}
-    />
+    </nav>
   );
 }
 
@@ -144,8 +130,8 @@ function NavLinkItem({
   isActive: boolean;
   showIconFallback: boolean;
 }) {
-  const t = useTranslations("nav");
-  const title = t.has(`item.${item.id}`) ? t(`item.${item.id}`) : item.title;
+  const label = useNavLabel();
+  const title = label(`item.${item.id}`, item.title);
   const Icon = item.icon;
 
   return (
@@ -167,107 +153,115 @@ function NavLinkItem({
   );
 }
 
-function NavDropdownItem({
-  item,
-  isActive,
-  isSubItemActive,
-}: {
-  item: NavMainParentItem;
-  isActive: boolean;
-  isSubItemActive: (url: string) => boolean;
-}) {
-  const t = useTranslations("nav");
-  const title = t(`item.${item.id}`);
-  const subTitle = (id: string, fallback: string) => (t.has(`item.${id}`) ? t(`item.${id}`) : fallback);
+function NavDropdownItem({ item, activeId }: ParentProps) {
+  const label = useNavLabel();
+  const title = label(`item.${item.id}`, item.title);
   const Icon = item.icon;
+
+  function renderLink(subItem: NavSubItem) {
+    const active = activeId === subItem.id;
+    const SubIcon = subItem.icon;
+    return (
+      <DropdownMenuItem
+        key={subItem.id}
+        asChild
+        disabled={subItem.disabled}
+        className={cn(active && "bg-accent font-medium")}
+      >
+        <Link
+          prefetch={false}
+          href={subItem.url}
+          target={subItem.newTab ? "_blank" : undefined}
+          rel={subItem.newTab ? "noreferrer" : undefined}
+          aria-current={active ? "page" : undefined}
+        >
+          {SubIcon && <SubIcon />}
+          <span>{label(`item.${subItem.id}`, subItem.title)}</span>
+        </Link>
+      </DropdownMenuItem>
+    );
+  }
 
   return (
     <SidebarMenuItem>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <SidebarMenuButton tooltip={title} isActive={isActive} disabled={item.disabled}>
+          <SidebarMenuButton tooltip={title} isActive={!!activeId} disabled={item.disabled}>
             {Icon ? <Icon /> : <CollapsedIconFallback title={title} />}
             <span>{title}</span>
           </SidebarMenuButton>
         </DropdownMenuTrigger>
-        <DropdownMenuContent side="right" align="start" sideOffset={12} className="w-48">
-          <DropdownMenuGroup>
-            {item.subItems.map((subItem) => {
-              const SubIcon = subItem.icon;
-              return (
-                <DropdownMenuItem key={subItem.id} asChild disabled={subItem.disabled}>
-                  <Link
-                    prefetch={false}
-                    href={subItem.url}
-                    target={subItem.newTab ? "_blank" : undefined}
-                    rel={subItem.newTab ? "noreferrer" : undefined}
-                    aria-current={isSubItemActive(subItem.url) ? "page" : undefined}
-                    className="flex items-center gap-2"
-                  >
-                    {SubIcon && <SubIcon />}
-                    <span>{subTitle(subItem.id, subItem.title)}</span>
-                  </Link>
-                </DropdownMenuItem>
-              );
-            })}
-          </DropdownMenuGroup>
+        <DropdownMenuContent side="right" align="start" sideOffset={8} className="w-56">
+          <DropdownMenuLabel>{title}</DropdownMenuLabel>
+          {item.subSections && item.subSections.length > 1 ? (
+            item.subSections.map((section) => (
+              <DropdownMenuGroup key={section.id}>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel className="text-muted-foreground text-xs font-medium">
+                  {label(`group.${section.id}`, section.label)}
+                </DropdownMenuLabel>
+                {section.items.map(renderLink)}
+              </DropdownMenuGroup>
+            ))
+          ) : (
+            <DropdownMenuGroup>{item.subItems.map(renderLink)}</DropdownMenuGroup>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </SidebarMenuItem>
   );
 }
 
-function NavCollapsibleItem({
-  item,
-  isActive,
-  defaultOpen,
-  isSubItemActive,
-}: {
-  item: NavMainParentItem;
-  isActive: boolean;
-  defaultOpen: boolean;
-  isSubItemActive: (url: string) => boolean;
-}) {
-  const t = useTranslations("nav");
-  const title = t(`item.${item.id}`);
-  const subTitle = (id: string, fallback: string) => (t.has(`item.${id}`) ? t(`item.${id}`) : fallback);
+function NavCollapsibleItem({ item, activeId, userKey }: ParentProps & { userKey?: string }) {
+  const label = useNavLabel();
+  const title = label(`item.${item.id}`, item.title);
   const Icon = item.icon;
+  const [open, setOpen] = useNavRowOpen(item.id, !!activeId, userKey);
+
+  function renderLink(subItem: NavSubItem) {
+    const active = activeId === subItem.id;
+    const SubIcon = subItem.icon;
+    return (
+      <SidebarMenuSubItem key={subItem.id}>
+        <SidebarMenuSubButton asChild aria-disabled={subItem.disabled} isActive={active}>
+          <Link
+            prefetch={false}
+            href={subItem.url}
+            target={subItem.newTab ? "_blank" : undefined}
+            rel={subItem.newTab ? "noreferrer" : undefined}
+            aria-current={active ? "page" : undefined}
+          >
+            {SubIcon && <SubIcon />}
+            <span>{label(`item.${subItem.id}`, subItem.title)}</span>
+          </Link>
+        </SidebarMenuSubButton>
+      </SidebarMenuSubItem>
+    );
+  }
 
   return (
-    <Collapsible asChild defaultOpen={defaultOpen} className="group/collapsible">
+    <Collapsible asChild open={open} onOpenChange={setOpen} className="group/collapsible">
       <SidebarMenuItem>
         <CollapsibleTrigger asChild>
-          <SidebarMenuButton tooltip={title} isActive={isActive} disabled={item.disabled}>
+          <SidebarMenuButton tooltip={title} isActive={!!activeId && !open} disabled={item.disabled}>
             {Icon && <Icon />}
-            <span>{title}</span>
-            <ChevronRight className="ml-auto transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90" />
+            <span className="min-w-0 flex-1 truncate">{title}</span>
+            <ChevronRight className="ml-auto size-4 shrink-0 group-data-[state=open]/collapsible:rotate-90" />
           </SidebarMenuButton>
         </CollapsibleTrigger>
         <NavItemBadge badge={item.badge} />
         <CollapsibleContent>
-          <SidebarMenuSub>
-            {item.subItems.map((subItem) => {
-              const SubIcon = subItem.icon;
-              return (
-                <SidebarMenuSubItem key={subItem.id}>
-                  <SidebarMenuSubButton
-                    asChild
-                    aria-disabled={subItem.disabled}
-                    isActive={isSubItemActive(subItem.url)}
-                  >
-                    <Link
-                      prefetch={false}
-                      href={subItem.url}
-                      target={subItem.newTab ? "_blank" : undefined}
-                      rel={subItem.newTab ? "noreferrer" : undefined}
-                    >
-                      {SubIcon && <SubIcon />}
-                      <span>{subTitle(subItem.id, subItem.title)}</span>
-                    </Link>
-                  </SidebarMenuSubButton>
-                </SidebarMenuSubItem>
-              );
-            })}
+          <SidebarMenuSub className="me-0 pe-0">
+            {item.subSections && item.subSections.length > 1
+              ? item.subSections.map((section) => (
+                  <React.Fragment key={section.id}>
+                    <li className="text-muted-foreground px-2 pt-2 first:pt-1 text-xs font-medium">
+                      {label(`group.${section.id}`, section.label)}
+                    </li>
+                    {section.items.map(renderLink)}
+                  </React.Fragment>
+                ))
+              : item.subItems.map(renderLink)}
           </SidebarMenuSub>
         </CollapsibleContent>
       </SidebarMenuItem>
@@ -282,7 +276,7 @@ function NavItemBadge({ badge }: { badge?: NavBadge }) {
       className={cn(
         "rounded-sm border capitalize",
         badge === "new" &&
-          "border-green-600 text-green-600 peer-hover/menu-button:text-green-600 peer-data-active/menu-button:text-green-600",
+          "border-green-600 text-green-600 peer-hover/menu-button:text-green-600 peer-data-[active=true]/menu-button:text-green-600",
         badge === "soon" && "border-muted-foreground text-muted-foreground",
       )}
     >
