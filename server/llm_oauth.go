@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,9 +16,34 @@ import (
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/llmauth"
+	"github.com/itskaism/kudeta/selfupdate"
 )
 
 const maxPendingOAuthSessions = 64
+
+// oauthInDocker reports whether the backend is running inside a container.
+// Overridden in unit tests.
+var oauthInDocker = selfupdate.InDocker
+
+func oauthDockerLoopbackBlocked(r *http.Request, listenAddr string) bool {
+	if !oauthInDocker() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KUDETA_OAUTH_ALLOW_LOOPBACK"))) {
+	case "1", "true", "yes":
+		return false
+	}
+	_, cbPort, err := net.SplitHostPort(listenAddr)
+	if err != nil || cbPort == "" {
+		return true
+	}
+	if r != nil {
+		if _, reqPort, err := net.SplitHostPort(r.Host); err == nil && reqPort != "" && reqPort == cbPort {
+			return false
+		}
+	}
+	return true
+}
 
 type pendingOAuthTarget struct {
 	ProfileID   int64
@@ -281,23 +308,28 @@ func (s *Server) pgStartLLMOAuth(w http.ResponseWriter, r *http.Request) {
 		s.oauthSessionsStore().put(sess.SessionID, entry)
 
 		autoCallbackActive := false
+		autoCallbackReason := ""
 		callbackURL := ""
 		wantAuto := req.AutoCallback == nil || *req.AutoCallback
 		if wantAuto {
 			if listenAddr, cbPath, isLoopback := sess.LoopbackTarget(); isLoopback {
-				cbCtx, cbCancel := context.WithDeadline(s.oauthBaseContext(), sess.ExpiresAt)
-				cb, cbErr := llmauth.StartLoopbackCallback(cbCtx, listenAddr, cbPath, sess.State, func(res llmauth.LoopbackCallbackResult) {
-					s.completePKCEFromLoopback(pg, entry, res)
-				})
-				if cbErr == nil {
-					entry.mu.Lock()
-					entry.loopback = cb
-					entry.loopbackCancel = cbCancel
-					entry.mu.Unlock()
-					autoCallbackActive = true
-					callbackURL = cb.URL
+				if oauthDockerLoopbackBlocked(r, listenAddr) {
+					autoCallbackReason = "docker_loopback_unreachable"
 				} else {
-					cbCancel()
+					cbCtx, cbCancel := context.WithDeadline(s.oauthBaseContext(), sess.ExpiresAt)
+					cb, cbErr := llmauth.StartLoopbackCallback(cbCtx, listenAddr, cbPath, sess.State, func(res llmauth.LoopbackCallbackResult) {
+						s.completePKCEFromLoopback(pg, entry, res)
+					})
+					if cbErr == nil {
+						entry.mu.Lock()
+						entry.loopback = cb
+						entry.loopbackCancel = cbCancel
+						entry.mu.Unlock()
+						autoCallbackActive = true
+						callbackURL = cb.URL
+					} else {
+						cbCancel()
+					}
 				}
 			}
 		}
@@ -312,6 +344,9 @@ func (s *Server) pgStartLLMOAuth(w http.ResponseWriter, r *http.Request) {
 			"instructions":  sess.Instructions,
 			"expires_at":    sess.ExpiresAt.Format(time.RFC3339),
 			"auto_callback": autoCallbackActive,
+		}
+		if autoCallbackReason != "" {
+			resp["auto_callback_reason"] = autoCallbackReason
 		}
 		if callbackURL != "" {
 			resp["callback_url"] = callbackURL
@@ -618,6 +653,7 @@ func (s *Server) pgRefreshLLMOAuth(w http.ResponseWriter, r *http.Request) {
 		pool.ClearCooldown("primary")
 		_ = pool.Reload(r.Context())
 	}
+	ClearEffortProviderCache()
 	s.invalidateProfileAgents()
 	s.reapplyActiveProfile()
 	prof, err := pg.ProfileByID(profileID)
@@ -643,6 +679,7 @@ func (s *Server) pgDisconnectLLMOAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.oauthSessionsStore().dropPool(profileID)
+	ClearEffortProviderCache()
 	s.invalidateProfileAgents()
 	s.reapplyActiveProfile()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -731,6 +768,7 @@ func (s *Server) pgDeleteLLMOAuthPoolAccount(w http.ResponseWriter, r *http.Requ
 	if pool := s.oauthSessionsStore().existingPool(profileID); pool != nil {
 		_ = pool.Reload(r.Context())
 	}
+	ClearEffortProviderCache()
 	s.invalidateProfileAgents()
 	s.reapplyActiveProfile()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -783,6 +821,7 @@ func (s *Server) persistConnectedOAuthProfile(ctx context.Context, pg *db.DB, sp
 		if pool := s.oauthSessionsStore().existingPool(profileID); pool != nil {
 			_ = pool.Reload(ctx)
 		}
+		ClearEffortProviderCache()
 		s.invalidateProfileAgents()
 		s.reapplyActiveProfile()
 		prof, err := pg.ProfileByID(profileID)
@@ -857,6 +896,7 @@ func (s *Server) persistConnectedOAuthProfile(ctx context.Context, pg *db.DB, sp
 	if active, err := pg.ActiveProfile(); err == nil && active == nil {
 		_ = pg.SetActiveProfile(profileID)
 	}
+	ClearEffortProviderCache()
 	s.invalidateProfileAgents()
 	s.reapplyActiveProfile()
 
@@ -939,8 +979,9 @@ func (p *pgOAuthPoolStore) SaveAccount(ctx context.Context, accountID string, cr
 	return p.pg.UpdateLLMOAuthPoolAccount(ctx, acc)
 }
 
-// attachProfileOAuth wires a session-sticky CredentialPool AuthInjector onto
-// cfg when profileID has one or more linked OAuth/device-code accounts.
+// attachProfileOAuth wires a session-sticky CredentialPool AuthInjector and
+// TransportWrapper onto cfg when profileID has one or more linked OAuth/device
+// accounts, enabling automatic 429/402 multi-account failover.
 func (s *Server) attachProfileOAuth(ctx context.Context, profileID int64, cfg *agent.Config) bool {
 	if s.m == nil || s.m.pg == nil || profileID <= 0 {
 		return false
@@ -956,7 +997,9 @@ func (s *Server) attachProfileOAuth(ctx context.Context, profileID int64, cfg *a
 	}
 	pool := s.oauthSessionsStore().getOrCreatePool(profileID, first.ProviderID, store, s.oauthHTTPClient)
 	_ = pool.Reload(ctx)
+	cfg.ProfileID = profileID
 	cfg.AuthInjector = pool.AuthInjector()
+	cfg.TransportWrapper = pool.WrapTransport
 	return true
 }
 

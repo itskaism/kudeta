@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func newArtifactTestMux(t *testing.T, taskID string) (*http.ServeMux, string) {
@@ -230,6 +232,128 @@ func TestArtifactSecurityRejections(t *testing.T) {
 	}
 	if strings.Contains(recDirSym.Body.String(), "LEAKED") {
 		t.Fatal("symlink .kudeta-artifacts leaked outside content")
+	}
+}
+
+func TestReadTaskArtifactPaginationCachesSHA256(t *testing.T) {
+	artifactHashCache.reset()
+	t.Cleanup(func() { artifactHashCache.reset() })
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "0001-big-output.log")
+
+	// Build a multi-page payload with multi-byte UTF-8 runes crossing page boundaries.
+	var b strings.Builder
+	for range 6 {
+		b.WriteString(strings.Repeat("x", 1023))
+		b.WriteString("…") // 3-byte rune straddling 1024-byte boundary
+	}
+	b.WriteString("final-line\n")
+	raw := b.String()
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(raw))
+	wantSHA := hex.EncodeToString(sum[:])
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var reconstructed strings.Builder
+	var offset int64
+	pages := 0
+	for {
+		slice, err := readArtifactSlice(f, "0001-big-output.log", offset, 1024)
+		if err != nil {
+			t.Fatalf("page %d readArtifactSlice: %v", pages, err)
+		}
+		if slice.SHA256 != wantSHA {
+			t.Fatalf("page %d sha256=%q, want %q", pages, slice.SHA256, wantSHA)
+		}
+		if slice.SizeBytes != int64(len(raw)) {
+			t.Fatalf("page %d size=%d, want %d", pages, slice.SizeBytes, len(raw))
+		}
+		reconstructed.WriteString(slice.Content)
+		offset = slice.NextOffset
+		pages++
+		if !slice.HasMore {
+			break
+		}
+		if pages > 20 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	if pages < 5 {
+		t.Fatalf("expected multi-page read, got %d pages", pages)
+	}
+	if reconstructed.String() != raw {
+		t.Fatalf("reconstructed mismatch: got %d bytes, want %d", reconstructed.Len(), len(raw))
+	}
+	// First page hashed once; all subsequent pages must hit the SHA-256 cache.
+	if got := artifactHashCache.computes.Load(); got != 1 {
+		t.Fatalf("sha256 computes=%d across %d pages, want 1", got, pages)
+	}
+
+	// Concurrent reads across multiple goroutines must stay race-free and hit cache.
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(off int64) {
+			defer wg.Done()
+			sl, err := readArtifactSlice(f, "0001-big-output.log", off, 1024)
+			if err != nil {
+				t.Errorf("concurrent read offset %d: %v", off, err)
+				return
+			}
+			if sl.SHA256 != wantSHA {
+				t.Errorf("concurrent read sha256=%q, want %q", sl.SHA256, wantSHA)
+			}
+		}(int64(g * 512))
+	}
+	wg.Wait()
+	if got := artifactHashCache.computes.Load(); got != 1 {
+		t.Fatalf("sha256 computes after concurrent cached reads=%d, want 1", got)
+	}
+
+	// Mutating the file must invalidate the cache key and produce the new SHA-256.
+	updated := raw + "appended-bytes\n"
+	if err := os.WriteFile(path, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(path, future, future)
+
+	f2, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	sl2, err := readArtifactSlice(f2, "0001-big-output.log", 0, 1024)
+	if err != nil {
+		t.Fatalf("post-mutation readArtifactSlice: %v", err)
+	}
+	sum2 := sha256.Sum256([]byte(updated))
+	wantSHA2 := hex.EncodeToString(sum2[:])
+	if sl2.SHA256 != wantSHA2 {
+		t.Fatalf("post-mutation sha256=%q, want %q", sl2.SHA256, wantSHA2)
+	}
+	if got := artifactHashCache.computes.Load(); got != 2 {
+		t.Fatalf("sha256 computes after mutation=%d, want 2", got)
+	}
+
+	// Verify bounded cache eviction never exceeds maxArtifactSHA256CacheEntries.
+	for i := range maxArtifactSHA256CacheEntries + 40 {
+		artifactHashCache.put(artifactSHA256Key{
+			path:            "/tmp/evict-" + strconvFormatInt(int64(i)),
+			size:            10,
+			modTimeUnixNano: int64(i),
+		}, "deadbeef")
+	}
+	if got := artifactHashCache.size(); got > maxArtifactSHA256CacheEntries {
+		t.Fatalf("cache size=%d exceeds cap %d", got, maxArtifactSHA256CacheEntries)
 	}
 }
 

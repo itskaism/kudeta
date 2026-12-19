@@ -205,7 +205,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	selection := taskLLMSelection{task: t, revision: row.LLMChainRevision}
 	effort := agent.ReasoningEffortFrom(ctx)
 	if provider, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		selection.provider, selection.retry = applyEffortOverride(provider, cfg, effort), cfg.Retry
+		selection.provider, selection.retry = r.s.applyEffortOverride(provider, cfg, effort), cfg.Retry
 		return selection, nil
 	}
 	if len(row.LLMProfileIDs) > 0 {
@@ -225,21 +225,29 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 		if !ok {
 			return selection, fmt.Errorf("LLM profile #%d is missing or invalid", selection.profileID)
 		}
-		selection.provider, selection.retry = applyEffortOverride(provider, cfg, effort), cfg.Retry
+		if cfg.ProfileID == 0 {
+			cfg.ProfileID = selection.profileID
+		}
+		selection.provider, selection.retry = r.s.applyEffortOverride(provider, cfg, effort), cfg.Retry
 		return selection, nil
 	}
 	provider, cfg, ok := r.s.globalProvider()
 	if !ok {
 		return selection, fmt.Errorf("task %s has no available fallback LLM provider", r.taskID)
 	}
-	selection.provider, selection.retry = applyEffortOverride(provider, cfg, effort), cfg.Retry
+	if cfg.ProfileID == 0 && r.s.m != nil && r.s.m.pg != nil {
+		if active, err := r.s.m.pg.ActiveProfile(); err == nil && active != nil && active.Model == cfg.Model && active.Format == cfg.Provider() {
+			cfg.ProfileID = active.ID
+		}
+	}
+	selection.provider, selection.retry = r.s.applyEffortOverride(provider, cfg, effort), cfg.Retry
 	return selection, nil
 }
 
 // effortProviderCache memoizes derived providers when a spawned child requests
-// a different reasoning_effort than the profile's default. Keying on the full
-// immutable endpoint + credential digest ensures profile edits take effect
-// immediately without extra server locks.
+// a different reasoning_effort than the profile's default. Keying on ProfileID,
+// auth mode, retry config, recording wrapper presence, and the full endpoint +
+// API key digest prevents cross-profile OAuth collisions and stale retry settings.
 var effortProviderCache = struct {
 	sync.Mutex
 	m map[string]llm.Provider
@@ -247,26 +255,75 @@ var effortProviderCache = struct {
 
 const maxEffortProviderCacheEntries = 64
 
-func effortProviderKey(cfg agent.Config, effort string) string {
+// ClearEffortProviderCache drops all cached derived effort providers so
+// profile edits, credential rotations, or OAuth pool changes take effect
+// immediately.
+func ClearEffortProviderCache() {
+	effortProviderCache.Lock()
+	effortProviderCache.m = map[string]llm.Provider{}
+	effortProviderCache.Unlock()
+}
+
+func effortProviderKey(cfg agent.Config, effort string, recorded bool) string {
 	keyHash := sha256.Sum256([]byte(cfg.APIKey))
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%g|%g|%s",
-		cfg.Format, cfg.BaseURL, cfg.Model, cfg.Proxy, cfg.ThinkingType,
+	return fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%g\x00%g\x00%t\x00%t\x00%t\x00%d:%d:%d:%d:%d:%d\x00%s",
+		cfg.ProfileID, cfg.Format, cfg.BaseURL, cfg.Model, cfg.Proxy, cfg.ThinkingType,
 		cfg.MaxTokensField, cfg.SessionHeaderKey, effort,
-		cfg.RatePerSecond, cfg.RatePerMinute, hex.EncodeToString(keyHash[:8]))
+		cfg.RatePerSecond, cfg.RatePerMinute,
+		cfg.AuthInjector != nil, cfg.TransportWrapper != nil, recorded,
+		cfg.Retry.ConnectAttempts, cfg.Retry.ConnectInterval,
+		cfg.Retry.EmptyAttempts, cfg.Retry.EmptyInterval,
+		cfg.Retry.StreamAttempts, cfg.Retry.StreamInterval,
+		hex.EncodeToString(keyHash[:16]))
+}
+
+func (s *Server) effortProfileName(profileID int64) string {
+	if profileID > 0 && s.m != nil && s.m.pg != nil {
+		if p, err := s.m.pg.ProfileByID(profileID); err == nil && p != nil && p.Name != "" {
+			return p.Name
+		}
+		return fmt.Sprintf("profile #%d", profileID)
+	}
+	s.cfgMu.Lock()
+	name := s.llmProf
+	s.cfgMu.Unlock()
+	return name
+}
+
+func (s *Server) applyEffortOverride(base llm.Provider, cfg agent.Config, effort string) llm.Provider {
+	var wrap func(llm.Provider, agent.Config) llm.Provider
+	if s != nil && s.m != nil && s.m.PG() != nil {
+		wrap = func(p llm.Provider, derived agent.Config) llm.Provider {
+			profName := s.effortProfileName(derived.ProfileID)
+			p = llmrec.Wrap(p, s.m.PG(), derived.Model, profName, derived.ThinkingType, derived.ReasoningEffort, s.m.LLMRecordEnabled)
+			return bindSideProvider(p, derived, derived.ProfileID, profName)
+		}
+	}
+	return applyEffortOverrideWithWrap(base, cfg, effort, wrap)
 }
 
 func applyEffortOverride(base llm.Provider, cfg agent.Config, effort string) llm.Provider {
+	return applyEffortOverrideWithWrap(base, cfg, effort, nil)
+}
+
+func applyEffortOverrideWithWrap(base llm.Provider, cfg agent.Config, effort string, wrap func(llm.Provider, agent.Config) llm.Provider) llm.Provider {
 	norm, err := db.NormalizeRuntimeEffort(effort)
 	if err != nil || norm == "" || norm == cfg.ReasoningEffort || cfg.Model == "" {
 		return base
 	}
-	cacheKey := effortProviderKey(cfg, norm)
-	effortProviderCache.Lock()
-	if cached, ok := effortProviderCache.m[cacheKey]; ok {
+	// Ad-hoc OAuth configs without a ProfileID carry opaque closures that cannot
+	// be compared safely; build without sharing a cache entry.
+	cacheable := cfg.ProfileID != 0 || (cfg.AuthInjector == nil && cfg.TransportWrapper == nil)
+	var cacheKey string
+	if cacheable {
+		cacheKey = effortProviderKey(cfg, norm, wrap != nil)
+		effortProviderCache.Lock()
+		if cached, ok := effortProviderCache.m[cacheKey]; ok {
+			effortProviderCache.Unlock()
+			return cached
+		}
 		effortProviderCache.Unlock()
-		return cached
 	}
-	effortProviderCache.Unlock()
 
 	derived := cfg
 	derived.ReasoningEffort = norm
@@ -274,12 +331,17 @@ func applyEffortOverride(base llm.Provider, cfg agent.Config, effort string) llm
 	if err != nil {
 		return base
 	}
-	effortProviderCache.Lock()
-	if len(effortProviderCache.m) >= maxEffortProviderCacheEntries {
-		effortProviderCache.m = map[string]llm.Provider{}
+	if wrap != nil {
+		prov = wrap(prov, derived)
 	}
-	effortProviderCache.m[cacheKey] = prov
-	effortProviderCache.Unlock()
+	if cacheable {
+		effortProviderCache.Lock()
+		if len(effortProviderCache.m) >= maxEffortProviderCacheEntries {
+			effortProviderCache.m = map[string]llm.Provider{}
+		}
+		effortProviderCache.m[cacheKey] = prov
+		effortProviderCache.Unlock()
+	}
 	return prov
 }
 
@@ -642,6 +704,9 @@ func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Conf
 	if !ok {
 		return nil, agent.Config{}, false
 	}
+	if cfg.ProfileID == 0 {
+		cfg.ProfileID = *id
+	}
 	return s.poolForBinding(*id, provider, cfg), cfg, true
 }
 
@@ -686,9 +751,7 @@ func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
 	s.taskAgents = map[string]*taskAgentBundle{}
 	s.taskAgentMu.Unlock()
-	effortProviderCache.Lock()
-	effortProviderCache.m = map[string]llm.Provider{}
-	effortProviderCache.Unlock()
+	ClearEffortProviderCache()
 }
 
 // agentsForTask builds and caches the four task runtimes and their agents. The

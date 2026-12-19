@@ -326,3 +326,305 @@ func TestTaskEventsLiveStreamAndIncrementalMessages(t *testing.T) {
 		t.Fatal("streamTaskEvents did not exit after client cancel")
 	}
 }
+
+func TestTaskEventsSharedHubThreeClientsSingleProducer(t *testing.T) {
+	origPoll := taskEventPollInterval
+	origIdle := taskEventIdlePollInterval
+	origPing := taskEventHeartbeatInterval
+	// Use a long fallback interval so wakeup latency proves notifyTaskEvents works.
+	taskEventPollInterval = 10 * time.Second
+	taskEventIdlePollInterval = 10 * time.Second
+	taskEventHeartbeatInterval = 30 * time.Second
+	t.Cleanup(func() {
+		taskEventPollInterval = origPoll
+		taskEventIdlePollInterval = origIdle
+		taskEventHeartbeatInterval = origPing
+	})
+
+	s := &Server{
+		m: &Manager{
+			dir: t.TempDir(),
+			tasks: map[string]*Task{
+				"77": {ID: "77", ExpID: 77},
+			},
+		},
+	}
+
+	mux := http.NewServeMux()
+	s.registerTaskEventRoutes(mux)
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	const clientCount = 3
+	cancels := make([]context.CancelFunc, clientCount)
+	resps := make([]*http.Response, clientCount)
+	readers := make([]*bufio.Reader, clientCount)
+
+	for i := range clientCount {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cancels[i] = cancel
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/tasks/77/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resps[i] = resp
+		readers[i] = bufio.NewReader(resp.Body)
+
+		// Each subscriber must receive initial agents + messages hydration.
+		f1, err := readSSEFrame(ctx, readers[i])
+		if err != nil || f1.Event != "agents" {
+			t.Fatalf("client %d initial agents frame=%+v err=%v", i, f1, err)
+		}
+		f2, err := readSSEFrame(ctx, readers[i])
+		if err != nil || f2.Event != "messages" {
+			t.Fatalf("client %d initial messages frame=%+v err=%v", i, f2, err)
+		}
+	}
+
+	hub := s.getTaskEventHub()
+	if got := hub.producersStarted.Load(); got != 1 {
+		t.Fatalf("producersStarted=%d, want 1 across %d concurrent clients", got, clientCount)
+	}
+	if got := hub.activeChannels(); got != 1 {
+		t.Fatalf("activeChannels=%d, want 1", got)
+	}
+	if got := hub.subscriberCount("77"); got != clientCount {
+		t.Fatalf("subscriberCount=%d, want %d", got, clientCount)
+	}
+
+	// Trigger immediate wakeup via notifyTaskEvents and assert sub-200ms poll.
+	pollsBefore := hub.pollsExecuted.Load()
+	start := time.Now()
+	s.notifyTaskEvents("77")
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for hub.pollsExecuted.Load() <= pollsBefore {
+		if time.Now().After(deadline) {
+			t.Fatalf("notifyTaskEvents did not wake producer within 500ms (polls=%d)", hub.pollsExecuted.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("notifyTaskEvents wakeup took %v, expected < 250ms", elapsed)
+	}
+
+	// Disconnect first two clients: producer must stay alive for the third.
+	for i := range 2 {
+		cancels[i]()
+		_ = resps[i].Body.Close()
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for hub.subscriberCount("77") != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("subscriberCount=%d, want 1 after 2 disconnects", hub.subscriberCount("77"))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := hub.activeChannels(); got != 1 {
+		t.Fatalf("activeChannels=%d, want 1 while 1 subscriber remains", got)
+	}
+
+	// Disconnect final client: producer must shut down and remove channel automatically.
+	cancels[2]()
+	_ = resps[2].Body.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	for hub.activeChannels() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("activeChannels=%d, want 0 after last subscriber disconnected", hub.activeChannels())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTaskEventsSharedHubTaskDeletionShutdown(t *testing.T) {
+	origPoll := taskEventPollInterval
+	origIdle := taskEventIdlePollInterval
+	origPing := taskEventHeartbeatInterval
+	taskEventPollInterval = 10 * time.Second
+	taskEventIdlePollInterval = 10 * time.Second
+	taskEventHeartbeatInterval = 30 * time.Second
+	t.Cleanup(func() {
+		taskEventPollInterval = origPoll
+		taskEventIdlePollInterval = origIdle
+		taskEventHeartbeatInterval = origPing
+	})
+
+	m := &Manager{
+		dir: t.TempDir(),
+		tasks: map[string]*Task{
+			"88": {ID: "88", ExpID: 88},
+		},
+	}
+	s := &Server{m: m}
+
+	mux := http.NewServeMux()
+	s.registerTaskEventRoutes(mux)
+
+	doneCh := make(chan struct{}, 2)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { doneCh <- struct{}{} }()
+		mux.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var resps []*http.Response
+	for range 2 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/tasks/88/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resps = append(resps, resp)
+		reader := bufio.NewReader(resp.Body)
+		if f, err := readSSEFrame(ctx, reader); err != nil || f.Event != "agents" {
+			t.Fatalf("initial agents frame=%+v err=%v", f, err)
+		}
+		if f, err := readSSEFrame(ctx, reader); err != nil || f.Event != "messages" {
+			t.Fatalf("initial messages frame=%+v err=%v", f, err)
+		}
+	}
+	defer func() {
+		for _, resp := range resps {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	// Remove the task and notify the hub; both HTTP handlers must exit promptly.
+	m.mu.Lock()
+	delete(m.tasks, "88")
+	m.mu.Unlock()
+	s.notifyTaskEvents("88")
+
+	for i := range 2 {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("subscriber %d did not exit after task deletion", i)
+		}
+	}
+	if got := s.getTaskEventHub().activeChannels(); got != 0 {
+		t.Fatalf("activeChannels=%d after task deletion, want 0", got)
+	}
+}
+
+func TestTaskEventsSharedHubMultiClientLivePG(t *testing.T) {
+	m, s := newTestServer(t)
+	s.engine = NewEngine(m)
+
+	origPoll := taskEventPollInterval
+	origIdle := taskEventIdlePollInterval
+	origPing := taskEventHeartbeatInterval
+	// Long fallback poll proves spawn/message fan-out arrives immediately via notifyTaskEvents.
+	taskEventPollInterval = 10 * time.Second
+	taskEventIdlePollInterval = 10 * time.Second
+	taskEventHeartbeatInterval = 30 * time.Second
+	t.Cleanup(func() {
+		taskEventPollInterval = origPoll
+		taskEventIdlePollInterval = origIdle
+		taskEventHeartbeatInterval = origPing
+	})
+
+	task, err := m.CreateTask("SSE fanout test", "3 clients 1 producer", nil, 0, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	mux := http.NewServeMux()
+	s.registerTaskEventRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	const clientCount = 3
+	ctxs := make([]context.Context, clientCount)
+	cancels := make([]context.CancelFunc, clientCount)
+	resps := make([]*http.Response, clientCount)
+	readers := make([]*bufio.Reader, clientCount)
+
+	for i := range clientCount {
+		ctxs[i], cancels[i] = context.WithTimeout(context.Background(), 5*time.Second)
+		req, err := http.NewRequestWithContext(ctxs[i], http.MethodGet, ts.URL+"/api/tasks/"+task.ID+"/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resps[i] = resp
+		readers[i] = bufio.NewReader(resp.Body)
+
+		for _, want := range []string{"agents", "messages", "budget"} {
+			f, err := readSSEFrame(ctxs[i], readers[i])
+			if err != nil || f.Event != want {
+				t.Fatalf("client %d initial %s frame=%+v err=%v", i, want, f, err)
+			}
+		}
+	}
+
+	hub := s.getTaskEventHub()
+	if got := hub.producersStarted.Load(); got != 1 {
+		t.Fatalf("producersStarted=%d, want 1", got)
+	}
+
+	// Mutate via HTTP handlers (which call s.notifyTaskEvents) and assert all 3 tabs receive both updates.
+	spawnRec := runtimeCall(s, http.MethodPost, task.ID, "", `{"client_id":"fanout-spawn-1","name":"fanout-worker","brief":"shared hub check","tool_names":["Bash"]}`)
+	if spawnRec.Code != http.StatusCreated {
+		t.Fatalf("spawn status=%d body=%s", spawnRec.Code, spawnRec.Body.String())
+	}
+	var spawned struct {
+		Agent db.RuntimeAgent `json:"agent"`
+	}
+	if err := json.Unmarshal(spawnRec.Body.Bytes(), &spawned); err != nil {
+		t.Fatal(err)
+	}
+	sendRec := runtimeCall(s, http.MethodPost, task.ID, fmt.Sprint(spawned.Agent.ID), `{"client_id":"fanout-msg-1","body":"hello all 3 tabs"}`)
+	if sendRec.Code != http.StatusCreated {
+		t.Fatalf("send status=%d body=%s", sendRec.Code, sendRec.Body.String())
+	}
+
+	for i := range clientCount {
+		var gotAgents, gotMsg bool
+		for !(gotAgents && gotMsg) {
+			f, err := readSSEFrame(ctxs[i], readers[i])
+			if err != nil {
+				t.Fatalf("client %d waiting for fanout (agents=%v msg=%v): %v", i, gotAgents, gotMsg, err)
+			}
+			switch f.Event {
+			case "agents":
+				if strings.Contains(f.Data, "fanout-worker") {
+					gotAgents = true
+				}
+			case "messages":
+				if strings.Contains(f.Data, "hello all 3 tabs") && f.ID != "" {
+					gotMsg = true
+				}
+			}
+		}
+	}
+
+	for i := range clientCount {
+		cancels[i]()
+		_, _ = io.Copy(io.Discard, resps[i].Body)
+		_ = resps[i].Body.Close()
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.activeChannels() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("activeChannels=%d, want 0 after disconnect", hub.activeChannels())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+

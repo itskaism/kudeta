@@ -70,8 +70,9 @@ func (s *Server) authorizeTaskRequest(w http.ResponseWriter, r *http.Request, id
 		return true // every operator manages its own session and tokens
 	}
 	switch path {
-	case "/api/health", "/api/tasks":
+	case "/api/health", "/api/tasks", "/api/sessions":
 		return true
+
 	case "/api/tasks/category/batch", "/api/tasks/control/batch", "/api/tasks/archive/batch":
 		return s.authorizeTaskIDsBody(w, r, identity, "task_ids")
 	case "/api/task-archives":

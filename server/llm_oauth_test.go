@@ -530,8 +530,9 @@ func TestLLMOAuthMultiAccountPoolRoutesAndStickyFailover(t *testing.T) {
 
 	// 4. Injector pins session to primary and seamlessly fails over to secondary on 429 cooldown.
 	cfg, ok := s.loadProfileConfig(profID)
-	if !ok || cfg.AuthInjector == nil {
-		t.Fatal("expected OAuth pool AuthInjector on profile config")
+	if !ok || cfg.AuthInjector == nil || cfg.TransportWrapper == nil || cfg.ProfileID != profID {
+		t.Fatalf("expected OAuth pool AuthInjector, TransportWrapper, and ProfileID=%d on profile config (ok=%v id=%d inj=%v wrap=%v)",
+			profID, ok, cfg.ProfileID, cfg.AuthInjector != nil, cfg.TransportWrapper != nil)
 	}
 	reqCtx := transcript.WithSessionID(context.Background(), "exp42-worker-1")
 	req1, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
@@ -581,4 +582,77 @@ func TestLLMOAuthMultiAccountPoolRoutesAndStickyFailover(t *testing.T) {
 	if len(listed.Accounts) != 1 || !listed.Accounts[0].IsPrimary {
 		t.Fatalf("expected only primary remaining after delete, got %+v", listed.Accounts)
 	}
+}
+
+func TestLLMOAuthDockerLoopbackDetectionUnit(t *testing.T) {
+	orig := oauthInDocker
+	t.Cleanup(func() { oauthInDocker = orig })
+
+	req := httptest.NewRequest(http.MethodPost, "http://localhost:8787/api/llm/oauth/start", nil)
+	oauthInDocker = func() bool { return false }
+	if oauthDockerLoopbackBlocked(req, "127.0.0.1:1455") {
+		t.Fatal("expected loopback allowed outside Docker")
+	}
+
+	oauthInDocker = func() bool { return true }
+	t.Setenv("KUDETA_OAUTH_ALLOW_LOOPBACK", "")
+	if !oauthDockerLoopbackBlocked(req, "127.0.0.1:1455") {
+		t.Fatal("expected different loopback port blocked inside Docker")
+	}
+	if oauthDockerLoopbackBlocked(req, "127.0.0.1:8787") {
+		t.Fatal("expected matching published server port not blocked")
+	}
+
+	t.Setenv("KUDETA_OAUTH_ALLOW_LOOPBACK", "1")
+	if oauthDockerLoopbackBlocked(req, "127.0.0.1:1455") {
+		t.Fatal("expected KUDETA_OAUTH_ALLOW_LOOPBACK=1 override to allow loopback in Docker")
+	}
+}
+
+func TestLLMOAuthDockerLoopbackUnreachableRoute(t *testing.T) {
+	_, s := newTestServer(t)
+	orig := oauthInDocker
+	t.Cleanup(func() { oauthInDocker = orig })
+	oauthInDocker = func() bool { return true }
+	t.Setenv("KUDETA_OAUTH_ALLOW_LOOPBACK", "")
+
+	// Reserve a free port, release it, and verify Docker mode does NOT bind it.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeAddr := probe.Addr().String()
+	_ = probe.Close()
+
+	body := fmt.Sprintf(`{"provider_id":"openai-codex","profile_name":"Codex Docker","redirect_uri":"http://%s/auth/callback"}`, freeAddr)
+	req := httptest.NewRequest(http.MethodPost, "http://localhost:8787/api/llm/oauth/start", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.pgStartLLMOAuth(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start status=%d body=%s", rec.Code, rec.Body)
+	}
+	var started struct {
+		SessionID          string `json:"session_id"`
+		AutoCallback       bool   `json:"auto_callback"`
+		AutoCallbackReason string `json:"auto_callback_reason"`
+		CallbackURL        string `json:"callback_url"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil {
+		t.Fatal(err)
+	}
+	if started.AutoCallback {
+		t.Fatalf("expected auto_callback=false in Docker mode, got %+v", started)
+	}
+	if started.AutoCallbackReason != "docker_loopback_unreachable" {
+		t.Fatalf("expected auto_callback_reason=docker_loopback_unreachable, got %q", started.AutoCallbackReason)
+	}
+	if started.CallbackURL != "" {
+		t.Fatalf("expected empty callback_url when loopback skipped, got %q", started.CallbackURL)
+	}
+	// Confirm the loopback port was NOT bound by the container.
+	ln, err := net.Listen("tcp", freeAddr)
+	if err != nil {
+		t.Fatalf("expected loopback port %s to stay unbound in Docker mode, got bind error: %v", freeAddr, err)
+	}
+	_ = ln.Close()
 }

@@ -33,10 +33,13 @@ import (
 
 // Config describes one LLM backend.
 type Config struct {
-	Format  llm.Format
-	BaseURL string
-	APIKey  string
-	Model   string
+	// ProfileID identifies the persisted LLM profile when loaded from storage
+	// (0 for environment or ad-hoc configs).
+	ProfileID int64
+	Format    llm.Format
+	BaseURL   string
+	APIKey    string
+	Model     string
 	// Proxy carries http/https/socks5 requests, optionally with userinfo. Empty
 	// means direct and deliberately does not read the *_PROXY environment.
 	Proxy string
@@ -73,6 +76,10 @@ type Config struct {
 	// AuthInjector, when set (OAuth/device-code profiles), refreshes expiring
 	// tokens and attaches provider-specific auth headers on each wire request.
 	AuthInjector func(*http.Request) error
+	// TransportWrapper, when set (OAuth credential pools), wraps the outgoing
+	// HTTP transport to inject credentials and trigger automatic 429/402
+	// multi-account failover.
+	TransportWrapper func(http.RoundTripper) http.RoundTripper
 }
 
 // RetryConfig holds retry parameters for every layer. Attempts: 0 keeps the
@@ -117,12 +124,15 @@ const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
 const ollamaPlaceholderKey = "ollama"
 
 // NeedsAPIKey reports whether this format cannot run without a static API key.
-func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama && c.AuthInjector == nil }
+func (c Config) NeedsAPIKey() bool {
+	return c.Format != FormatOllama && c.AuthInjector == nil && c.TransportWrapper == nil
+}
 
 // SameEndpoint compares all value configuration fields of two Configs (excluding
-// the non-comparable AuthInjector closure, comparing only its presence).
+// non-comparable auth/transport closures, comparing only their presence).
 func (c Config) SameEndpoint(o Config) bool {
-	return c.Format == o.Format &&
+	return c.ProfileID == o.ProfileID &&
+		c.Format == o.Format &&
 		c.BaseURL == o.BaseURL &&
 		c.APIKey == o.APIKey &&
 		c.Model == o.Model &&
@@ -137,7 +147,8 @@ func (c Config) SameEndpoint(o Config) bool {
 		c.MaxTokensField == o.MaxTokensField &&
 		c.SessionHeaderKey == o.SessionHeaderKey &&
 		c.Retry == o.Retry &&
-		(c.AuthInjector != nil) == (o.AuthInjector != nil)
+		(c.AuthInjector != nil) == (o.AuthInjector != nil) &&
+		(c.TransportWrapper != nil) == (o.TransportWrapper != nil)
 }
 
 
@@ -287,7 +298,7 @@ func (c Config) Provider() string {
 // NewProvider constructs the SDK provider. The rate limiter, when configured,
 // is attached to this one instance so all agents sharing it share the bound.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.AuthInjector)
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.AuthInjector, c.TransportWrapper)
 	if err != nil {
 		return nil, err
 	}
@@ -302,9 +313,9 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		if strings.TrimSpace(apiKey) == "" {
 			apiKey = ollamaPlaceholderKey
 		}
-	} else if c.AuthInjector != nil && strings.TrimSpace(apiKey) == "" {
-		// Placeholder satisfies SDK non-empty key checks; AuthInjector replaces
-		// outgoing auth headers with the live OAuth bearer token per request.
+	} else if (c.AuthInjector != nil || c.TransportWrapper != nil) && strings.TrimSpace(apiKey) == "" {
+		// Placeholder satisfies SDK non-empty key checks; AuthInjector or
+		// TransportWrapper replaces outgoing auth headers with live OAuth tokens.
 		apiKey = "oauth-managed"
 	}
 	lc := llm.Config{
@@ -376,14 +387,19 @@ type quotaAwareTransport struct {
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := false
 	if t.authInjector != nil {
 		req = req.Clone(req.Context())
+		cloned = true
 		if err := t.authInjector(req); err != nil {
 			return nil, err
 		}
 	}
 	if t.sessionHeaderKey != "" {
 		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
+			if !cloned {
+				req = req.Clone(req.Context())
+			}
 			req.Header.Set(t.sessionHeaderKey, sid)
 		}
 	}
@@ -436,7 +452,11 @@ func requestBodySnapshot(req *http.Request) string {
 
 // quotaAwareHTTPClient builds the transport. An empty proxy disables all
 // environment proxy lookup; a malformed or unsupported proxy is an error.
-func quotaAwareHTTPClient(proxy, sessionHeaderKey string, authInjector func(*http.Request) error) (*http.Client, error) {
+// When a transportWrapper is supplied (e.g. llmauth.CredentialPool.WrapTransport),
+// it wraps quotaAwareTransport so llmrec tees and quota-429->402 relabeling
+// happen before the wrapper handles 429/402 account failover; quotaAwareTransport
+// skips authInjector in that mode so auth is injected once by the wrapper.
+func quotaAwareHTTPClient(proxy, sessionHeaderKey string, authInjector func(*http.Request) error, transportWrappers ...func(http.RoundTripper) http.RoundTripper) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
@@ -455,11 +475,24 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string, authInjector func(*htt
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{
+	var wrapper func(http.RoundTripper) http.RoundTripper
+	for _, w := range transportWrappers {
+		if w != nil {
+			wrapper = w
+			break
+		}
+	}
+	qt := quotaAwareTransport{
 		base:             transport,
 		sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
 		authInjector:     authInjector,
-	}}, nil
+	}
+	var rt http.RoundTripper = qt
+	if wrapper != nil {
+		qt.authInjector = nil
+		rt = wrapper(qt)
+	}
+	return &http.Client{Transport: rt}, nil
 }
 
 // logTestConnection leaves a diagnosable trace of a connection test: each raw

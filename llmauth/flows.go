@@ -45,18 +45,19 @@ func (c Credentials) NeedsRefresh(now time.Time) bool {
 
 // PendingPKCE holds server-side state for an in-progress PKCE authorization.
 type PendingPKCE struct {
-	SessionID    string
-	ProviderID   string
-	AuthorizeURL string
-	RedirectURI  string
-	Verifier     string
-	State        string
-	ClientID     string
-	ClientSecret string
-	Domain       string
-	Instructions string
-	CreatedAt    time.Time
-	ExpiresAt    time.Time
+	SessionID      string
+	ProviderID     string
+	AuthorizeURL   string
+	RedirectURI    string
+	Verifier       string
+	State          string
+	ClientID       string
+	CustomClientID string
+	ClientSecret   string
+	Domain         string
+	Instructions   string
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
 }
 
 // LoopbackTarget returns the loopback listen address and callback path when
@@ -78,6 +79,7 @@ type PendingDevice struct {
 	VerificationURIComplete string
 	IntervalSeconds         int
 	ClientID                string
+	CustomClientID          string
 	Domain                  string
 	TokenURL                string
 	Instructions            string
@@ -152,7 +154,8 @@ func StartPKCE(spec ProviderSpec, opts StartOptions) (*PendingPKCE, error) {
 		return nil, err
 	}
 
-	clientID := strings.TrimSpace(opts.ClientID)
+	customClientID := strings.TrimSpace(opts.ClientID)
+	clientID := customClientID
 	if clientID == "" {
 		clientID = resolveEnvOrDefault(pk.ClientID, pk.ClientIDEnv)
 	}
@@ -225,18 +228,19 @@ func StartPKCE(spec ProviderSpec, opts StartOptions) (*PendingPKCE, error) {
 
 	now := time.Now().UTC()
 	return &PendingPKCE{
-		SessionID:    sessionID,
-		ProviderID:   spec.ID,
-		AuthorizeURL: u.String(),
-		RedirectURI:  redirectURI,
-		Verifier:     verifier,
-		State:        state,
-		ClientID:     clientID,
-		ClientSecret: clientSecret,
-		Domain:       domain,
-		Instructions: pk.Instructions,
-		CreatedAt:    now,
-		ExpiresAt:    now.Add(10 * time.Minute),
+		SessionID:      sessionID,
+		ProviderID:     spec.ID,
+		AuthorizeURL:   u.String(),
+		RedirectURI:    redirectURI,
+		Verifier:       verifier,
+		State:          state,
+		ClientID:       clientID,
+		CustomClientID: customClientID,
+		ClientSecret:   clientSecret,
+		Domain:         domain,
+		Instructions:   pk.Instructions,
+		CreatedAt:      now,
+		ExpiresAt:      now.Add(10 * time.Minute),
 	}, nil
 }
 
@@ -318,6 +322,7 @@ func ExchangePKCE(ctx context.Context, httpClient *http.Client, spec ProviderSpe
 	if err != nil {
 		return nil, err
 	}
+	persistCustomClientID(creds, customPKCEClientID(pk, sess))
 	if pk.UserInfoURL != "" && (creds.Email == "" || creds.AccountID == "") {
 		enrichUserInfo(ctx, defaultClient(httpClient), pk.UserInfoURL, creds, allowTestHTTP)
 	}
@@ -337,7 +342,8 @@ func StartDeviceCode(ctx context.Context, httpClient *http.Client, spec Provider
 	client := defaultClient(httpClient)
 	allowTestHTTP := httpClient != nil
 
-	clientID := strings.TrimSpace(opts.ClientID)
+	customClientID := strings.TrimSpace(opts.ClientID)
+	clientID := customClientID
 	if clientID == "" {
 		clientID = dev.ClientID
 		if dev.CustomStyle == "github_copilot" && domain != "" && domain != "github.com" && dev.EnterpriseID != "" {
@@ -423,6 +429,7 @@ func StartDeviceCode(ctx context.Context, httpClient *http.Client, spec Provider
 		VerificationURIComplete: verifyComplete,
 		IntervalSeconds:         interval,
 		ClientID:                clientID,
+		CustomClientID:          customClientID,
 		Domain:                  domain,
 		TokenURL:                tokenURL,
 		Instructions:            dev.Instructions,
@@ -501,6 +508,7 @@ func PollDeviceCode(ctx context.Context, httpClient *http.Client, spec ProviderS
 	if err != nil {
 		return DevicePollResult{}, err
 	}
+	persistCustomClientID(creds, customDeviceClientID(dev, sess))
 	if dev.CustomStyle == "github_copilot" {
 		// Store long-lived GitHub OAuth token in RefreshToken, and exchange it for
 		// the short-lived Copilot bearer token in AccessToken.
@@ -557,6 +565,7 @@ func pollOpenAICodexDevice(ctx context.Context, client *http.Client, spec Provid
 	if err != nil {
 		return DevicePollResult{}, err
 	}
+	persistCustomClientID(creds, customDeviceClientID(spec.Device, sess))
 	return DevicePollResult{Status: "completed", Credentials: creds}, nil
 }
 
@@ -604,6 +613,9 @@ func RefreshToken(ctx context.Context, httpClient *http.Client, spec ProviderSpe
 		extraHeaders = spec.Device.ExtraHeaders
 	default:
 		return &current, nil
+	}
+	if customID := strings.TrimSpace(current.Extra["client_id"]); customID != "" {
+		clientID = customID
 	}
 
 	if err := validateHTTPSURL(tokenURL, allowTestHTTP); err != nil {
@@ -800,10 +812,63 @@ func extractCredentials(spec ProviderSpec, mode AuthMode, data map[string]any, d
 		Email:         strings.ToLower(strings.TrimSpace(email)),
 		EnterpriseURL: domain,
 	}
-	if prev != nil && prev.APIEndpoint != "" {
-		creds.APIEndpoint = prev.APIEndpoint
+	if prev != nil {
+		if prev.APIEndpoint != "" {
+			creds.APIEndpoint = prev.APIEndpoint
+		}
+		if len(prev.Extra) > 0 {
+			creds.Extra = make(map[string]string, len(prev.Extra))
+			for k, v := range prev.Extra {
+				creds.Extra[k] = v
+			}
+		}
 	}
 	return creds, nil
+}
+
+func persistCustomClientID(creds *Credentials, customID string) {
+	id := strings.TrimSpace(customID)
+	if creds == nil || id == "" {
+		return
+	}
+	if creds.Extra == nil {
+		creds.Extra = map[string]string{}
+	}
+	creds.Extra["client_id"] = id
+}
+
+func customPKCEClientID(pk *PKCESpec, sess *PendingPKCE) string {
+	if sess == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(sess.CustomClientID); id != "" {
+		return id
+	}
+	if pk == nil {
+		return ""
+	}
+	id := strings.TrimSpace(sess.ClientID)
+	if id != "" && id != resolveEnvOrDefault(pk.ClientID, pk.ClientIDEnv) {
+		return id
+	}
+	return ""
+}
+
+func customDeviceClientID(dev *DeviceSpec, sess *PendingDevice) string {
+	if sess == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(sess.CustomClientID); id != "" {
+		return id
+	}
+	if dev == nil {
+		return ""
+	}
+	id := strings.TrimSpace(sess.ClientID)
+	if id != "" && id != dev.ClientID && id != dev.EnterpriseID {
+		return id
+	}
+	return ""
 }
 
 func discoverOIDCTokenURL(ctx context.Context, client *http.Client, discoveryURL, allowedHostSuffix string, allowTestHTTP bool) (string, error) {

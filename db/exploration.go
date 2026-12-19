@@ -1278,7 +1278,54 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 	return out, rows.Err()
 }
 
+// TaskSessionMetric holds the lightweight per-exploration fields needed by the
+// unified session index.
+type TaskSessionMetric struct {
+	LastActivity time.Time
+	Findings     int
+}
+
+// TaskSessionMetricsAll returns latest activity and finding count for every
+// live task, skipping the token, goal, and running-intent subqueries used by
+// TaskListMetricsAll.
+func (d *DB) TaskSessionMetricsAll() (map[int64]TaskSessionMetric, error) {
+	rows, err := d.Query(`
+		SELECT task.exploration_id,
+		       latest_activity.created_at,
+		       COALESCE(finding_metrics.total, 0)
+		FROM tasks task
+		LEFT JOIN LATERAL (
+			SELECT created_at
+			FROM activity WHERE exploration_id=task.exploration_id
+			ORDER BY created_at DESC LIMIT 1
+		) latest_activity ON true
+		LEFT JOIN LATERAL (
+			SELECT COUNT(*) FILTER (WHERE severity IN ('critical','high','medium','low')) AS total
+			FROM findings WHERE task_id=task.id
+		) finding_metrics ON true
+		WHERE task.deleted_at IS NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]TaskSessionMetric{}
+	for rows.Next() {
+		var explorationID int64
+		var lastAct sql.NullTime
+		var metric TaskSessionMetric
+		if err := rows.Scan(&explorationID, &lastAct, &metric.Findings); err != nil {
+			return nil, err
+		}
+		if lastAct.Valid {
+			metric.LastActivity = lastAct.Time
+		}
+		out[explorationID] = metric
+	}
+	return out, rows.Err()
+}
+
 // GoalCountsAll returns goal totals per exploration.
+
 func (d *DB) GoalCountsAll() (map[int64]GoalCounts, error) {
 	rows, err := d.Query(`SELECT exploration_id, COUNT(*), COUNT(*) FILTER (WHERE state='met')
 FROM exploration_nodes WHERE kind='goal' GROUP BY exploration_id`)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -70,12 +71,14 @@ func NewAuthInjector(providerID string, store CredentialStore, httpClient *http.
 }
 
 // ApplyRequestHeaders rewrites outgoing authentication headers according to the
-// provider's OAuth wire contract.
+// provider's OAuth wire contract, and routes to the account's APIEndpoint when
+// one is recorded (e.g. regional/enterprise Copilot endpoints in a pool).
 func ApplyRequestHeaders(req *http.Request, style HeaderStyle, creds Credentials) {
 	token := strings.TrimSpace(creds.AccessToken)
 	if token == "" {
 		return
 	}
+	applyAPIEndpoint(req, creds.APIEndpoint)
 	switch style {
 	case HeaderAnthropicOAuth:
 		req.Header.Del("x-api-key")
@@ -114,4 +117,47 @@ func ApplyRequestHeaders(req *http.Request, style HeaderStyle, creds Credentials
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 	}
+}
+
+func applyAPIEndpoint(req *http.Request, rawEndpoint string) {
+	if req == nil || req.URL == nil {
+		return
+	}
+	raw := strings.TrimSpace(rawEndpoint)
+	if raw == "" {
+		return
+	}
+	ep, err := url.Parse(raw)
+	if err != nil || ep.Host == "" || (ep.Scheme != "https" && ep.Scheme != "http") {
+		return
+	}
+	req.URL.Scheme = ep.Scheme
+	req.URL.Host = ep.Host
+	req.Host = ep.Host
+
+	epPath := strings.TrimRight(ep.Path, "/")
+	if epPath == "" {
+		return
+	}
+	reqPath := req.URL.Path
+	if reqPath == "" {
+		req.URL.Path = epPath
+		req.URL.RawPath = ""
+		return
+	}
+	if !strings.HasPrefix(reqPath, "/") {
+		reqPath = "/" + reqPath
+	}
+	if reqPath == epPath || strings.HasPrefix(reqPath, epPath+"/") {
+		req.URL.Path = reqPath
+		req.URL.RawPath = ""
+		return
+	}
+	if strings.HasSuffix(epPath, "/v1") && (reqPath == "/v1" || strings.HasPrefix(reqPath, "/v1/")) {
+		req.URL.Path = epPath + strings.TrimPrefix(reqPath, "/v1")
+		req.URL.RawPath = ""
+		return
+	}
+	req.URL.Path = epPath + reqPath
+	req.URL.RawPath = ""
 }

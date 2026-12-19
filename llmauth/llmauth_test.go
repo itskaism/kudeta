@@ -355,3 +355,125 @@ func TestOIDCDiscoveryRejectsForeignHost(t *testing.T) {
 		t.Fatal("expected foreign OIDC token_endpoint host to be rejected")
 	}
 }
+
+func TestCustomClientIDPersistedAndUsedOnRefresh(t *testing.T) {
+	var mu sync.Mutex
+	var seenRefreshClientIDs []string
+	var refreshSeq atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			_ = r.ParseForm()
+			gt := r.FormValue("grant_type")
+			cid := r.FormValue("client_id")
+			switch gt {
+			case "authorization_code":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "pkce-acc-1",
+					"refresh_token": "pkce-ref-1",
+					"expires_in":    3600,
+				})
+			case "urn:ietf:params:oauth:grant-type:device_code":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "dev-acc-1",
+					"refresh_token": "dev-ref-1",
+					"expires_in":    3600,
+				})
+			case "refresh_token":
+				mu.Lock()
+				seenRefreshClientIDs = append(seenRefreshClientIDs, cid)
+				mu.Unlock()
+				n := refreshSeq.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "refreshed-acc-" + string(rune('0'+n)),
+					"refresh_token": "refreshed-ref-" + string(rune('0'+n)),
+					"expires_in":    3600,
+				})
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		case "/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dc-1",
+				"user_code":        "CODE-99",
+				"verification_uri": "https://example.com/device",
+				"interval":         5,
+				"expires_in":       600,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. PKCE with custom ClientID survives first and second RefreshToken.
+	pkceSpec, _ := Lookup("openai-codex")
+	pk := *pkceSpec.PKCE
+	pk.TokenURL = srv.URL + "/oauth/token"
+	pkceSpec.PKCE = &pk
+
+	sess, err := StartPKCE(pkceSpec, StartOptions{ClientID: "custom-pkce-client-99"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := ExchangePKCE(context.Background(), srv.Client(), pkceSpec, sess, "http://localhost:1455/auth/callback?code=c1&state="+sess.State)
+	if err != nil {
+		t.Fatalf("ExchangePKCE: %v", err)
+	}
+	if creds.Extra["client_id"] != "custom-pkce-client-99" {
+		t.Fatalf("expected custom client_id in Extra, got %+v", creds.Extra)
+	}
+	ref1, err := RefreshToken(context.Background(), srv.Client(), pkceSpec, *creds)
+	if err != nil {
+		t.Fatalf("first RefreshToken: %v", err)
+	}
+	if ref1.Extra["client_id"] != "custom-pkce-client-99" {
+		t.Fatalf("custom client_id lost after first refresh: %+v", ref1.Extra)
+	}
+	ref2, err := RefreshToken(context.Background(), srv.Client(), pkceSpec, *ref1)
+	if err != nil {
+		t.Fatalf("second RefreshToken: %v", err)
+	}
+	if ref2.Extra["client_id"] != "custom-pkce-client-99" {
+		t.Fatalf("custom client_id lost after second refresh: %+v", ref2.Extra)
+	}
+
+	// 2. Device-code with custom ClientID survives RefreshToken.
+	devSpec, _ := Lookup("kimi-code-global")
+	dev := *devSpec.Device
+	dev.DeviceCodeURL = srv.URL + "/device/code"
+	dev.TokenURL = srv.URL + "/oauth/token"
+	devSpec.Device = &dev
+
+	devSess, err := StartDeviceCode(context.Background(), srv.Client(), devSpec, StartOptions{ClientID: "custom-device-client-77"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollRes, err := PollDeviceCode(context.Background(), srv.Client(), devSpec, devSess)
+	if err != nil || pollRes.Status != "completed" || pollRes.Credentials == nil {
+		t.Fatalf("PollDeviceCode got %+v err=%v", pollRes, err)
+	}
+	if pollRes.Credentials.Extra["client_id"] != "custom-device-client-77" {
+		t.Fatalf("expected custom device client_id in Extra, got %+v", pollRes.Credentials.Extra)
+	}
+	devRef, err := RefreshToken(context.Background(), srv.Client(), devSpec, *pollRes.Credentials)
+	if err != nil {
+		t.Fatalf("device RefreshToken: %v", err)
+	}
+	if devRef.Extra["client_id"] != "custom-device-client-77" {
+		t.Fatalf("custom device client_id lost after refresh: %+v", devRef.Extra)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"custom-pkce-client-99", "custom-pkce-client-99", "custom-device-client-77"}
+	if len(seenRefreshClientIDs) != len(want) {
+		t.Fatalf("refresh client_ids = %v, want %v", seenRefreshClientIDs, want)
+	}
+	for i := range want {
+		if seenRefreshClientIDs[i] != want[i] {
+			t.Fatalf("refresh[%d] client_id = %q, want %q", i, seenRefreshClientIDs[i], want[i])
+		}
+	}
+}

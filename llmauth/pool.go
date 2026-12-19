@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -110,6 +111,28 @@ func (p *CredentialPool) nowLocked() time.Time {
 		return time.Now().UTC()
 	}
 	return p.now().UTC()
+}
+
+func (p *CredentialPool) nowSafe() time.Time {
+	p.mu.Lock()
+	now := p.nowLocked()
+	p.mu.Unlock()
+	return now
+}
+
+func (p *CredentialPool) hasHealthyAlternative(tried map[string]bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.nowLocked()
+	for _, acc := range p.accounts {
+		if tried[acc.ID] {
+			continue
+		}
+		if _, _, cooling := p.cooldownUntilLocked(acc.ID, now); !cooling {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *CredentialPool) accountRefreshLock(accountID string) *sync.Mutex {
@@ -500,20 +523,49 @@ type poolRoundTripper struct {
 }
 
 func (rt poolRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	cloned := req.Clone(req.Context())
-	accountID, err := rt.pool.injectRequest(cloned)
-	if err != nil {
-		return nil, err
+	tried := make(map[string]bool, 2)
+	for attempt := 0; ; attempt++ {
+		cloned := req.Clone(req.Context())
+		if attempt > 0 && req.Body != nil {
+			if req.GetBody == nil {
+				return nil, errors.New("cannot replay request body for OAuth pool failover")
+			}
+			freshBody, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			cloned.Body = freshBody
+		}
+		accountID, err := rt.pool.injectRequest(cloned)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := rt.base.RoundTrip(cloned)
+		if err != nil || resp == nil {
+			return resp, err
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusPaymentRequired {
+			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), rt.pool.nowSafe())
+			rt.pool.ReportRateLimitWithReason(accountID, retryAfter, fmt.Sprintf("HTTP %d from upstream", resp.StatusCode))
+			tried[accountID] = true
+
+			// SDK retries 429 automatically (picking the next healthy account on the
+			// next RoundTrip), but does not retry 402 (including quota-exhausted 429
+			// relabeled to 402 by quotaAwareTransport). Fail over immediately within
+			// the pool while another healthy account remains and the body is replayable.
+			if resp.StatusCode == http.StatusPaymentRequired &&
+				req.Context().Err() == nil &&
+				(req.Body == nil || req.GetBody != nil) &&
+				rt.pool.hasHealthyAlternative(tried) {
+				if resp.Body != nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+					_ = resp.Body.Close()
+				}
+				continue
+			}
+		}
+		return resp, nil
 	}
-	resp, err := rt.base.RoundTrip(cloned)
-	if err != nil || resp == nil {
-		return resp, err
-	}
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusPaymentRequired {
-		retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), rt.pool.now())
-		rt.pool.ReportRateLimitWithReason(accountID, retryAfter, fmt.Sprintf("HTTP %d from upstream", resp.StatusCode))
-	}
-	return resp, nil
 }
 
 // ParseRetryAfter parses an HTTP Retry-After header (delta seconds or HTTP date).

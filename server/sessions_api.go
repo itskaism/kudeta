@@ -51,10 +51,10 @@ func (s *Server) listUnifiedSessions(w http.ResponseWriter, r *http.Request) {
 	pendingQuestionsByConv := map[int64]int{}
 	activeAgentsByExp := map[int64]int{}
 	pinnedScopeByExp := map[int64]bool{}
-	metrics := map[int64]db.TaskListMetrics{}
+	metrics := map[int64]db.TaskSessionMetric{}
 
 	if pg != nil {
-		if m, err := pg.TaskListMetricsAll(); err != nil {
+		if m, err := pg.TaskSessionMetricsAll(); err != nil {
 			log.Printf("[sessions] task metrics query failed: %v", err)
 			degraded = append(degraded, "task_metrics")
 		} else {
@@ -131,9 +131,14 @@ func (s *Server) listUnifiedSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		status := s.resolvedTaskStatus(t)
 		metric := metrics[t.ExpID]
-		lastSec := metric.LastActivity
-		if live := s.engine.LastActivity(t.ID); live > lastSec {
-			lastSec = live
+		var lastSec int64
+		if !metric.LastActivity.IsZero() {
+			lastSec = metric.LastActivity.Unix()
+		}
+		if s.engine != nil {
+			if live := s.engine.LastActivity(t.ID); live > lastSec {
+				lastSec = live
+			}
 		}
 		if lastSec <= 0 {
 			lastSec = t.CreatedAt
@@ -149,7 +154,6 @@ func (s *Server) listUnifiedSessions(w http.ResponseWriter, r *http.Request) {
 			title = "Task #" + t.ID
 		}
 		tidNum, _ := strconv.ParseInt(t.ID, 10, 64)
-		findingsTotal := metric.Findings.Critical + metric.Findings.High + metric.Findings.Medium + metric.Findings.Low
 		hasScope := pinnedScopeByExp[t.ExpID]
 		items = append(items, UnifiedSessionItem{
 			Key:                       "task:" + t.ID,
@@ -163,15 +167,18 @@ func (s *Server) listUnifiedSessions(w http.ResponseWriter, r *http.Request) {
 			ActiveAgents:              activeAgentsByExp[t.ExpID],
 			PendingApprovals:          pendingApprovalsByTask[t.ID],
 			PendingQuestions:          pendingQuestionsByTask[tidNum],
-			FindingsCount:             findingsTotal,
+			FindingsCount:             metric.Findings,
 			AuthorizedScopeConfigured: &hasScope,
 			UpdatedAt:                 time.Unix(lastSec, 0).UTC().Format(time.RFC3339),
 			CreatedAt:                 time.Unix(t.CreatedAt, 0).UTC().Format(time.RFC3339),
 		})
 	}
 
-	// 3. Append standalone conversations (visible when PG is available).
-	if pg != nil {
+	// 3. Append standalone conversations for admins only. Standalone
+	// conversations have no per-operator ownership and stay admin-only across
+	// the HTTP surface.
+	if pg != nil && !scoped {
+
 		threads, err := pg.ListConversations()
 		if err != nil {
 			log.Printf("[sessions] conversations query failed: %v", err)

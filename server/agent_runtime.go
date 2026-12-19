@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	maxRuntimeSpawnBody   = 512 << 10
-	maxRuntimeMessageBody = 64 << 10
-	runtimeRosterPage     = 200
+	maxRuntimeSpawnBody     = 512 << 10
+	maxRuntimeMessageBody   = 64 << 10
+	runtimeRosterPage       = 200
+	runtimeToolCatalogueTTL = 15 * time.Second
 )
 
 // validWorkerMessageRequestID accepts a bounded, URL-safe correlation id.
@@ -108,17 +109,73 @@ func aerr(w http.ResponseWriter, err error) {
 	}
 }
 
+// invalidateToolCatalogueCache clears the cached runtime tool catalogue so the
+// next caller rebuilds it from PostgreSQL and skillDir immediately.
+func (s *Server) invalidateToolCatalogueCache() {
+	if s == nil {
+		return
+	}
+	s.toolCatMu.Lock()
+	s.toolCat = nil
+	s.toolCatExpires = time.Time{}
+	s.toolCatMu.Unlock()
+}
+
+func (s *Server) withToolCatalogueInvalidation(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h(w, r)
+		s.invalidateToolCatalogueCache()
+	}
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
 // runtimeToolCatalogue is the executable surface the caller may put in
 // tool_names: compiled worker tools plus enabled catalog rows bound to the
-// worker role.
+// worker role. Results are cached briefly on Server so periodic SSE ticks do
+// not recursively walk skills/ from disk.
 func (s *Server) runtimeToolCatalogue() map[string]bool {
+	if s == nil {
+		return map[string]bool{}
+	}
+	now := time.Now()
+	s.toolCatMu.Lock()
+	if s.toolCat != nil && now.Before(s.toolCatExpires) {
+		out := cloneBoolMap(s.toolCat)
+		s.toolCatMu.Unlock()
+		return out
+	}
+	s.toolCatMu.Unlock()
+
+	allowed, cacheable := s.computeRuntimeToolCatalogue()
+	if cacheable {
+		s.toolCatMu.Lock()
+		s.toolCat = allowed
+		s.toolCatExpires = time.Now().Add(runtimeToolCatalogueTTL)
+		out := cloneBoolMap(allowed)
+		s.toolCatMu.Unlock()
+		return out
+	}
+	return allowed
+}
+
+func (s *Server) computeRuntimeToolCatalogue() (map[string]bool, bool) {
 	allowed := map[string]bool{}
 	for _, name := range agent.WorkerAllowedToolNames() {
 		allowed[name] = true
 	}
+	if s.m == nil || s.m.pg == nil {
+		return allowed, false
+	}
 	rows, err := s.m.pg.ListTools()
 	if err != nil {
-		return allowed
+		return allowed, false
 	}
 	for _, row := range rows {
 		if !row.Enabled {
@@ -133,7 +190,7 @@ func (s *Server) runtimeToolCatalogue() map[string]bool {
 	}
 	worker, err := s.m.pg.GetAgentByKey("worker")
 	if err != nil || worker == nil {
-		return allowed
+		return allowed, err == nil
 	}
 	browserSkill := false
 	if reg := visibleSkills(s.m.pg, worker.ID, s.skillDir); reg != nil {
@@ -146,12 +203,12 @@ func (s *Server) runtimeToolCatalogue() map[string]bool {
 	}
 	ids, err := s.m.pg.AgentVisible(worker.ID, "mcp")
 	if err != nil {
-		return allowed
+		return allowed, false
 	}
 	visible := idSet(ids)
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
-		return allowed
+		return allowed, false
 	}
 	for _, m := range servers {
 		if m.Name == "browser" && m.Transport == "stdio" && m.Enabled && (visible[m.ID] || browserSkill) {
@@ -160,7 +217,7 @@ func (s *Server) runtimeToolCatalogue() map[string]bool {
 			}
 		}
 	}
-	return allowed
+	return allowed, true
 }
 
 type runtimeMessageSummary struct {
@@ -290,6 +347,7 @@ func (s *Server) spawnRuntimeAgent(w http.ResponseWriter, r *http.Request) {
 		} else {
 			t.Notify()
 		}
+		s.notifyTaskEvents(t.ID)
 	}
 	code := http.StatusOK
 	if created {
@@ -468,6 +526,7 @@ func (s *Server) sendRuntimeAgentMessage(w http.ResponseWriter, r *http.Request)
 	}
 	if created {
 		t.Notify()
+		s.notifyTaskEvents(t.ID)
 	}
 	if input.Resume {
 		s.reviveAfterMessage(t)

@@ -292,3 +292,125 @@ func TestCredentialPoolWrapTransportAutoFailoverOn429(t *testing.T) {
 		t.Fatalf("expected seamless failover from tok-1 to tok-2, got %v", seenAuth)
 	}
 }
+
+func TestCredentialPoolSecondaryAccountRewritesAPIEndpointAndRaceSafeClock(t *testing.T) {
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	store := &memPoolStore{
+		accounts: []PoolAccount{
+			{
+				ID:        "primary",
+				IsPrimary: true,
+				Credentials: Credentials{
+					ProviderID:  "github-copilot",
+					AuthMode:    AuthDeviceCode,
+					AccessToken: "tok-primary",
+					APIEndpoint: "https://api.individual.githubcopilot.com",
+					ExpiresAt:   now.Add(time.Hour),
+				},
+			},
+			{
+				ID:        "pool:2",
+				IsPrimary: false,
+				Credentials: Credentials{
+					ProviderID:  "github-copilot",
+					AuthMode:    AuthDeviceCode,
+					AccessToken: "tok-enterprise",
+					APIEndpoint: "https://copilot.corp.example.com/api/v1",
+					ExpiresAt:   now.Add(time.Hour),
+				},
+			},
+		},
+	}
+
+	pool := NewCredentialPool("github-copilot", store, nil)
+	pool.SetClock(func() time.Time { return now })
+
+	type seenReq struct {
+		auth   string
+		scheme string
+		host   string
+		reqHst string
+		path   string
+	}
+	var mu sync.Mutex
+	var seen []seenReq
+
+	rt := pool.WrapTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		auth := req.Header.Get("Authorization")
+		mu.Lock()
+		seen = append(seen, seenReq{
+			auth:   auth,
+			scheme: req.URL.Scheme,
+			host:   req.URL.Host,
+			reqHst: req.Host,
+			path:   req.URL.Path,
+		})
+		mu.Unlock()
+		rec := httptest.NewRecorder()
+		if auth == "Bearer tok-primary" {
+			rec.WriteHeader(http.StatusPaymentRequired)
+			_, _ = rec.WriteString(`{"error":"insufficient_quota"}`)
+		} else {
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.WriteString(`{"ok":true}`)
+		}
+		return rec.Result(), nil
+	}))
+
+	ctx := transcript.WithSessionID(context.Background(), "sess-copilot-ep")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.individual.githubcopilot.com/v1/chat/completions", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Single RoundTrip on 402 fails over immediately to pool:2 and rewrites scheme/host/path without duplicating /v1.
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("roundtrip failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after 402 failover, got %d", resp.StatusCode)
+	}
+	if !pool.IsCoolingDown("primary") {
+		t.Fatal("expected primary on cooldown after 402")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 upstream attempts, got %d (%+v)", len(seen), seen)
+	}
+	if seen[0].host != "api.individual.githubcopilot.com" || seen[0].path != "/v1/chat/completions" || seen[0].auth != "Bearer tok-primary" {
+		t.Fatalf("unexpected primary request: %+v", seen[0])
+	}
+	if seen[1].scheme != "https" || seen[1].host != "copilot.corp.example.com" || seen[1].reqHst != "copilot.corp.example.com" || seen[1].path != "/api/v1/chat/completions" || seen[1].auth != "Bearer tok-enterprise" {
+		t.Fatalf("unexpected secondary request rewrite: %+v", seen[1])
+	}
+
+	// Verify concurrent SetClock + 429 RoundTrip has no data race.
+	raceRT := pool.WrapTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Retry-After", "30")
+		rec.WriteHeader(http.StatusTooManyRequests)
+		return rec.Result(), nil
+	}))
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			ts := now.Add(time.Duration(i) * time.Second)
+			pool.SetClock(func() time.Time { return ts })
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			r, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.individual.githubcopilot.com/v1/chat/completions", nil)
+			if resp, err := raceRT.RoundTrip(r); err == nil && resp != nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}()
+	wg.Wait()
+}

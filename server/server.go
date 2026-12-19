@@ -143,6 +143,16 @@ type Server struct {
 	oauthMu         sync.Mutex
 	oauthSessions   *oauthSessionStore
 	oauthHTTPClient *http.Client // optional test client for OAuth token/device exchanges
+
+	// toolCatMu caches runtimeToolCatalogue() for a short TTL so SSE polls and
+	// agent roster reads do not recursively scan skills/ on every tick.
+	toolCatMu      sync.Mutex
+	toolCat        map[string]bool
+	toolCatExpires time.Time
+
+	// taskEventsMu guards lazy initialization of the shared per-task SSE hub.
+	taskEventsMu sync.Mutex
+	taskEvents   *taskEventHub
 }
 
 // provEntry pairs a cached provider with the config it was built from.
@@ -817,7 +827,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
 	s.registerLLMOAuthRoutes(mux)
-	s.registerBudgetRoutes(mux)
+	budgetMux := http.NewServeMux()
+	s.registerBudgetRoutes(budgetMux)
+	mux.Handle("GET /api/tasks/{id}/budget", budgetMux)
+	mux.HandleFunc("PUT /api/tasks/{id}/budget", func(w http.ResponseWriter, r *http.Request) {
+		budgetMux.ServeHTTP(w, r)
+		s.notifyTaskEvents(r.PathValue("id"))
+	})
 	s.registerTaskEventRoutes(mux)
 	s.registerArtifactRoutes(mux)
 	s.registerChatAttachmentRoutes(mux)
@@ -943,22 +959,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/agents/{key}/variables", s.pgPromptVars)
 	mux.HandleFunc("POST /api/agents/{key}/prompt/preview", s.pgPreviewPrompt)
 	mux.HandleFunc("GET /api/agents/{key}/visibility", s.pgGetAgentVisibility)
-	mux.HandleFunc("PUT /api/agents/{key}/visibility", s.pgSetAgentVisibility)
+	mux.HandleFunc("PUT /api/agents/{key}/visibility", s.withToolCatalogueInvalidation(s.pgSetAgentVisibility))
 	// built-in tool catalog (description/param defaults editable, bound per agent; key and handler live in code)
 	mux.HandleFunc("GET /api/tools", s.pgListTools)
-	mux.HandleFunc("PUT /api/tools/{key}", s.pgUpdateTool)
-	mux.HandleFunc("POST /api/tools/custom", s.pgCreateCustomTool)
+	mux.HandleFunc("PUT /api/tools/{key}", s.withToolCatalogueInvalidation(s.pgUpdateTool))
+	mux.HandleFunc("POST /api/tools/custom", s.withToolCatalogueInvalidation(s.pgCreateCustomTool))
 	mux.HandleFunc("POST /api/tools/custom/test", s.pgTestCustomTool)
-	mux.HandleFunc("PUT /api/tools/custom/{key}", s.pgUpdateCustomTool)
-	mux.HandleFunc("DELETE /api/tools/custom/{key}", s.pgDeleteCustomTool)
+	mux.HandleFunc("PUT /api/tools/custom/{key}", s.withToolCatalogueInvalidation(s.pgUpdateCustomTool))
+	mux.HandleFunc("DELETE /api/tools/custom/{key}", s.withToolCatalogueInvalidation(s.pgDeleteCustomTool))
 	mux.HandleFunc("POST /api/settings/python/detect", s.pgDetectPython)
-	mux.HandleFunc("POST /api/tools/{key}/reset", s.pgResetTool)
+	mux.HandleFunc("POST /api/tools/{key}/reset", s.withToolCatalogueInvalidation(s.pgResetTool))
 	// MCP CRUD
 	mux.HandleFunc("GET /api/mcp", s.pgListMCP)
-	mux.HandleFunc("POST /api/mcp", s.pgSaveMCP)
-	mux.HandleFunc("DELETE /api/mcp/{id}", s.pgDeleteMCP)
+	mux.HandleFunc("POST /api/mcp", s.withToolCatalogueInvalidation(s.pgSaveMCP))
+	mux.HandleFunc("DELETE /api/mcp/{id}", s.withToolCatalogueInvalidation(s.pgDeleteMCP))
 	mux.HandleFunc("GET /api/mcp/{id}/tools", s.pgMCPTools)
-	mux.HandleFunc("POST /api/mcp/{id}/refresh", s.pgRefreshMCP)
+	mux.HandleFunc("POST /api/mcp/{id}/refresh", s.withToolCatalogueInvalidation(s.pgRefreshMCP))
 	// asset sync — ScopeSentry data source
 	mux.HandleFunc("GET /api/sync/scopesentry/status", s.syncSSStatus)
 	mux.HandleFunc("POST /api/sync/scopesentry/datasource", s.syncSSDatasource)
@@ -967,24 +983,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sync/scopesentry/sync", s.syncSSRun)
 	// Skill CRUD (filesystem)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
-	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)
-	mux.HandleFunc("POST /api/skills/upload", s.fsUploadSkill)
-	mux.HandleFunc("DELETE /api/skills/{name}", s.fsDeleteSkill)
+	mux.HandleFunc("POST /api/skills", s.withToolCatalogueInvalidation(s.fsCreateSkill))
+	mux.HandleFunc("POST /api/skills/upload", s.withToolCatalogueInvalidation(s.fsUploadSkill))
+	mux.HandleFunc("DELETE /api/skills/{name}", s.withToolCatalogueInvalidation(s.fsDeleteSkill))
 	mux.HandleFunc("GET /api/skills/missing", s.fsMissingSkills)   // names of skills that were invoked but do not exist
 	mux.HandleFunc("GET /api/skills/{name}/usage", s.fsSkillUsage) // recent invocations of one skill
-	mux.HandleFunc("PUT /api/skills/{name}/meta", s.fsUpdateSkillMeta)
+	mux.HandleFunc("PUT /api/skills/{name}/meta", s.withToolCatalogueInvalidation(s.fsUpdateSkillMeta))
 	mux.HandleFunc("POST /api/skills/{name}/dirs", s.fsCreateDir)
 	mux.HandleFunc("GET /api/skills/{name}/files", s.fsListFiles)
 	// {file...} captures path segments including slashes (e.g. scripts/extract.py)
 	mux.HandleFunc("GET /api/skills/{name}/files/{file...}", s.fsReadFile)
-	mux.HandleFunc("PUT /api/skills/{name}/files/{file...}", s.fsWriteFile)
-	mux.HandleFunc("DELETE /api/skills/{name}/files/{file...}", s.fsDeletePath)
+	mux.HandleFunc("PUT /api/skills/{name}/files/{file...}", s.withToolCatalogueInvalidation(s.fsWriteFile))
+	mux.HandleFunc("DELETE /api/skills/{name}/files/{file...}", s.withToolCatalogueInvalidation(s.fsDeletePath))
 	// MCP resource-side visibility (more specific skill routes match first)
 	mux.HandleFunc("GET /api/visibility/{kind}/{id}", s.pgResourceVisibility)
-	mux.HandleFunc("POST /api/visibility/toggle", s.pgToggleVisibility)
+	mux.HandleFunc("POST /api/visibility/toggle", s.withToolCatalogueInvalidation(s.pgToggleVisibility))
 	// Skill visibility (by name, more specific, takes priority over the wildcard routes above)
 	mux.HandleFunc("GET /api/visibility/skill/{name}", s.pgSkillVisibility)
-	mux.HandleFunc("POST /api/visibility/skill/toggle", s.pgToggleSkillVisibility)
+	mux.HandleFunc("POST /api/visibility/skill/toggle", s.withToolCatalogueInvalidation(s.pgToggleSkillVisibility))
+
 	// LLM multi-profile
 	mux.HandleFunc("GET /api/llm/profiles", s.pgListProfiles)
 	mux.HandleFunc("POST /api/llm/profiles", s.pgSaveProfile)

@@ -87,6 +87,7 @@ func (s *Server) startRetentionWorker() {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
+	ctx := s.ctx
 	go func() {
 		if err := s.runRetention(time.Now()); err != nil {
 			log.Printf("[retention] sweep: %v", err)
@@ -95,7 +96,7 @@ func (s *Server) startRetentionWorker() {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-s.ctx.Done():
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				if err := s.runRetention(time.Now()); err != nil {

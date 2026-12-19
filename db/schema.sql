@@ -1386,6 +1386,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_runtime_agents_client
     ON runtime_agents(exploration_id, spawned_by, spawned_key, client_id) WHERE client_id <> '';
 CREATE INDEX IF NOT EXISTS idx_runtime_agents_state ON runtime_agents(exploration_id, state);
 CREATE INDEX IF NOT EXISTS idx_runtime_agents_parent ON runtime_agents(exploration_id, parent_id);
+CREATE INDEX IF NOT EXISTS idx_runtime_agents_active_workers ON runtime_agents(exploration_id) WHERE agent_key = 'worker' AND state IN ('running', 'queued');
 
 DROP TRIGGER IF EXISTS trg_runtime_agents_upd ON runtime_agents;
 CREATE TRIGGER trg_runtime_agents_upd BEFORE UPDATE ON runtime_agents
@@ -1510,6 +1511,8 @@ ALTER TABLE operator_questions ADD COLUMN IF NOT EXISTS workspace_key TEXT NOT N
 CREATE INDEX IF NOT EXISTS idx_operator_questions_workspace ON operator_questions(workspace_key, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_operator_questions_task ON operator_questions(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_operator_questions_conversation ON operator_questions(conversation_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_operator_questions_pending ON operator_questions(task_id, conversation_id) WHERE state = 'pending';
+
 
 -- U. Durable sandbox process receipts -----------------------------------
 CREATE TABLE IF NOT EXISTS execution_jobs (

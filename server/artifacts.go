@@ -16,18 +16,84 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf8"
 )
 
 const (
-	taskArtifactDirName       = ".kudeta-artifacts"
-	defaultArtifactSliceLimit = 16384
-	minArtifactSliceLimit     = 1024
-	maxArtifactSliceLimit     = 65536
-	maxArtifactFileBytes      = 50 << 20
-	artifactReadChunkBytes    = 32 << 10
+	taskArtifactDirName           = ".kudeta-artifacts"
+	defaultArtifactSliceLimit     = 16384
+	minArtifactSliceLimit         = 1024
+	maxArtifactSliceLimit         = 65536
+	maxArtifactFileBytes          = 50 << 20
+	artifactReadChunkBytes        = 32 << 10
+	maxArtifactSHA256CacheEntries = 256
 )
+
+type artifactSHA256Key struct {
+	path            string
+	size            int64
+	modTimeUnixNano int64
+}
+
+type artifactSHA256Cache struct {
+	mu       sync.Mutex
+	entries  map[artifactSHA256Key]string
+	ring     [maxArtifactSHA256CacheEntries]artifactSHA256Key
+	next     int
+	full     bool
+	computes atomic.Int64
+}
+
+func (c *artifactSHA256Cache) get(k artifactSHA256Key) (string, bool) {
+	c.mu.Lock()
+	v, ok := c.entries[k]
+	c.mu.Unlock()
+	return v, ok
+}
+
+func (c *artifactSHA256Cache) put(k artifactSHA256Key, v string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[artifactSHA256Key]string, 64)
+	}
+	if _, exists := c.entries[k]; exists {
+		c.entries[k] = v
+		return
+	}
+	if c.full {
+		delete(c.entries, c.ring[c.next])
+	}
+	c.ring[c.next] = k
+	c.entries[k] = v
+	c.next++
+	if c.next >= maxArtifactSHA256CacheEntries {
+		c.next = 0
+		c.full = true
+	}
+}
+
+func (c *artifactSHA256Cache) size() int {
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *artifactSHA256Cache) reset() {
+	c.mu.Lock()
+	c.entries = nil
+	c.ring = [maxArtifactSHA256CacheEntries]artifactSHA256Key{}
+	c.next = 0
+	c.full = false
+	c.mu.Unlock()
+	c.computes.Store(0)
+}
+
+var artifactHashCache artifactSHA256Cache
 
 var (
 	validArtifactName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}\.log$`)
@@ -107,7 +173,7 @@ func (s *Server) readTaskArtifact(w http.ResponseWriter, r *http.Request) {
 		limit = maxArtifactSliceLimit
 	}
 
-	f, err := openTaskArtifact(s.m.dir, t.ID, name)
+	f, fullPath, err := openTaskArtifact(s.m.dir, t.ID, name)
 	if err != nil {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
@@ -125,7 +191,7 @@ func (s *Server) readTaskArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
-	slice, err := readArtifactSlice(f, name, offset, limit)
+	slice, err := readArtifactSliceWithPath(f, fullPath, name, offset, limit)
 	if err != nil {
 		if errors.Is(err, errArtifactTooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, errArtifactTooLarge.Error())
@@ -142,30 +208,30 @@ func (s *Server) readTaskArtifact(w http.ResponseWriter, r *http.Request) {
 // <dataDir>/tasks/<taskID>/.kudeta-artifacts/<name> (main agent / planner) or
 // <dataDir>/tasks/<taskID>/i<intentID>/.kudeta-artifacts/<name> (workers),
 // refusing any symlink or non-regular file along the path.
-func openTaskArtifact(dataDir, taskID, name string) (*os.File, error) {
+func openTaskArtifact(dataDir, taskID, name string) (*os.File, string, error) {
 	tasksDir := filepath.Join(dataDir, "tasks")
 	if err := requireRealDir(tasksDir); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	taskDir := filepath.Join(tasksDir, taskID)
 	if err := requireRealDir(taskDir); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	root, err := os.OpenRoot(taskDir)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer root.Close()
 
 	f, err := openArtifactInRoot(root, "", name)
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
-		return f, err
+		return f, filepath.Join(taskDir, taskArtifactDirName, name), err
 	}
 
 	entries, err := os.ReadDir(taskDir)
 	if err != nil {
-		return nil, os.ErrNotExist
+		return nil, "", os.ErrNotExist
 	}
 	var intentDirs []string
 	for _, entry := range entries {
@@ -182,10 +248,10 @@ func openTaskArtifact(dataDir, taskID, name string) (*os.File, error) {
 	for _, sub := range intentDirs {
 		f, err := openArtifactInRoot(root, sub, name)
 		if err == nil || !errors.Is(err, os.ErrNotExist) {
-			return f, err
+			return f, filepath.Join(taskDir, sub, taskArtifactDirName, name), err
 		}
 	}
-	return nil, os.ErrNotExist
+	return nil, "", os.ErrNotExist
 }
 
 func requireRealDir(path string) error {
@@ -257,35 +323,84 @@ func openArtifactInRoot(root *os.Root, subDir, name string) (*os.File, error) {
 }
 
 func readArtifactSlice(f *os.File, name string, offset int64, limit int) (spilledArtifactSlice, error) {
-	hasher := sha256.New()
-	reader := io.LimitReader(f, maxArtifactFileBytes+1)
-	buf := make([]byte, artifactReadChunkBytes)
+	return readArtifactSliceWithPath(f, f.Name(), name, offset, limit)
+}
 
-	endTarget := offset + int64(limit)
-	sliceBuf := make([]byte, 0, limit)
-	var totalRead int64
+func readArtifactSliceWithPath(f *os.File, cachePath, name string, offset int64, limit int) (spilledArtifactSlice, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return spilledArtifactSlice{}, err
+	}
+	if !st.Mode().IsRegular() {
+		return spilledArtifactSlice{}, errArtifactNotRegular
+	}
+	size := st.Size()
+	if size > maxArtifactFileBytes {
+		return spilledArtifactSlice{}, errArtifactTooLarge
+	}
 
-	for {
-		n, readErr := reader.Read(buf)
-		if n > 0 {
-			chunkStart := totalRead
-			chunkEnd := totalRead + int64(n)
-			if chunkEnd > maxArtifactFileBytes {
-				return spilledArtifactSlice{}, errArtifactTooLarge
+	cacheKey := artifactSHA256Key{
+		path:            cachePath,
+		size:            size,
+		modTimeUnixNano: st.ModTime().UnixNano(),
+	}
+
+	var (
+		digest    string
+		totalRead int64
+		sliceBuf  []byte
+	)
+
+	if cached, ok := artifactHashCache.get(cacheKey); ok {
+		digest = cached
+		totalRead = size
+		if offset < size && limit > 0 {
+			readLen := min(int64(limit), size-offset)
+			sr := io.NewSectionReader(f, offset, readLen)
+			buf := make([]byte, readLen)
+			n, readErr := io.ReadFull(sr, buf)
+			if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return spilledArtifactSlice{}, readErr
 			}
-			_, _ = hasher.Write(buf[:n])
-			if chunkEnd > offset && chunkStart < endTarget {
-				lo := max(offset, chunkStart) - chunkStart
-				hi := min(endTarget, chunkEnd) - chunkStart
-				sliceBuf = append(sliceBuf, buf[lo:hi]...)
+			sliceBuf = buf[:n]
+		}
+	} else {
+		artifactHashCache.computes.Add(1)
+		hasher := sha256.New()
+		sr := io.NewSectionReader(f, 0, maxArtifactFileBytes+1)
+		buf := make([]byte, artifactReadChunkBytes)
+
+		endTarget := offset + int64(limit)
+		if offset < size && limit > 0 {
+			sliceBuf = make([]byte, 0, min(int64(limit), size-offset))
+		}
+
+		for {
+			n, readErr := sr.Read(buf)
+			if n > 0 {
+				chunkStart := totalRead
+				chunkEnd := totalRead + int64(n)
+				if chunkEnd > maxArtifactFileBytes {
+					return spilledArtifactSlice{}, errArtifactTooLarge
+				}
+				_, _ = hasher.Write(buf[:n])
+				if chunkEnd > offset && chunkStart < endTarget {
+					lo := max(offset, chunkStart) - chunkStart
+					hi := min(endTarget, chunkEnd) - chunkStart
+					sliceBuf = append(sliceBuf, buf[lo:hi]...)
+				}
+				totalRead = chunkEnd
 			}
-			totalRead = chunkEnd
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				return spilledArtifactSlice{}, readErr
+			}
 		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return spilledArtifactSlice{}, readErr
+		digest = hex.EncodeToString(hasher.Sum(nil))
+		if totalRead == size {
+			artifactHashCache.put(cacheKey, digest)
 		}
 	}
 
@@ -312,7 +427,7 @@ func readArtifactSlice(f *os.File, name string, offset int64, limit int) (spille
 		Name:       name,
 		Path:       taskArtifactDirName + "/" + name,
 		SizeBytes:  totalRead,
-		SHA256:     hex.EncodeToString(hasher.Sum(nil)),
+		SHA256:     digest,
 		Offset:     offset,
 		NextOffset: nextOffset,
 		HasMore:    hasMore,
