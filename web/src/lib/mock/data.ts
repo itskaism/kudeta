@@ -3348,6 +3348,7 @@ export const settings: Settings = {
   workers: 3,
   llm_pool_enabled: true,
   llm_pool_bind_fallback: false,
+  antislop_responses: true,
   noa_compaction: false,
 };
 

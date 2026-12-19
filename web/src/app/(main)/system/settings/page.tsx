@@ -3,7 +3,15 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  CpuIcon,
+  FlaskConicalIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  TextQuoteIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -42,6 +50,8 @@ export default function SystemSettingsPage() {
   const [savingWorkers, setSavingWorkers] = React.useState(false);
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
+  const [antiSlopResponses, setAntiSlopResponses] = React.useState(true);
+  const [savingAntiSlop, setSavingAntiSlop] = React.useState(false);
   const [noaCompaction, setNoaCompaction] = React.useState(false);
   const [opsec, setOpsec] = React.useState(true);
   const [opsecPool, setOpsecPool] = React.useState("");
@@ -62,6 +72,7 @@ export default function SystemSettingsPage() {
     setWorkers(String(settings.workers ?? 3));
     setInjectPlanner(settings.constraints_inject_planner !== false);
     setInjectWorker(settings.constraints_inject_worker !== false);
+    setAntiSlopResponses(settings.antislop_responses !== false);
     setNoaCompaction(!!settings.noa_compaction);
     setOpsec(settings.opsec_mode !== false);
     setOpsecPool(settings.opsec_proxy_pool ?? "");
@@ -185,6 +196,22 @@ export default function SystemSettingsPage() {
         setInjectWorker(!value);
         toast.error(`Could not save: ${(error as Error).message}`);
       });
+  }
+
+  async function toggleAntiSlopResponses(value: boolean) {
+    setAntiSlopResponses(value);
+    setSavingAntiSlop(true);
+    try {
+      const settings = await api.setSettings({ antislop_responses: value });
+      const enabled = settings.antislop_responses !== false;
+      setAntiSlopResponses(enabled);
+      toast.success(`Anti-slop responses ${enabled ? "on" : "off"} for future runs`);
+    } catch {
+      setAntiSlopResponses(antiSlopResponses);
+      toast.error("Could not save anti-slop responses. Try again.");
+    } finally {
+      setSavingAntiSlop(false);
+    }
   }
 
   function toggleNoaCompaction(value: boolean) {
@@ -467,6 +494,38 @@ export default function SystemSettingsPage() {
                     onCheckedChange={toggleInjectWorker}
                   />
                 </div>
+              </CardContent>
+            </Card>
+
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <TextQuoteIcon className="size-4" />
+                  Agent writing style
+                </CardTitle>
+                <CardDescription id="antislop-responses-description">
+                  When on, agents use Anti Slop v4.1.2 prose rules to remove AI filler and formulaic phrasing from chat
+                  replies, reports, findings, and answers to side questions. They leave commands, payloads, code, and
+                  verbatim evidence unchanged.
+                  <br />
+                  Changes apply on the next run. Use the built-in <code>antislop</code> skill for a deeper review.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex items-center justify-between gap-4">
+                <Label
+                  htmlFor="antislop-responses"
+                  className="text-muted-foreground min-h-11 flex-1 text-sm font-normal"
+                >
+                  Anti-slop responses
+                </Label>
+                <Switch
+                  id="antislop-responses"
+                  aria-describedby="antislop-responses-description"
+                  className="after:-inset-y-3.5"
+                  checked={antiSlopResponses}
+                  disabled={!loaded || savingAntiSlop}
+                  onCheckedChange={toggleAntiSlopResponses}
+                />
               </CardContent>
             </Card>
 

@@ -300,6 +300,9 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	if err := pg.SeedPromptIfEmpty(a.ID, agent.DefaultAssistantPrompt); err != nil {
 		log.Printf("[agents] failed to seed starter prompt for %s: %v", a.Key, err)
 	}
+	if err := pg.ToggleSkillVisibility(a.ID, "antislop", true); err != nil {
+		log.Printf("[agents] failed to bind antislop skill for %s: %v", a.Key, err)
+	}
 	writeJSON(w, 200, agentDTO(a))
 }
 

@@ -108,8 +108,9 @@ func (b *contextBuilder) summarize(ctx context.Context, prior, text string) (str
 			return "", errSideSummaryCallCap
 		}
 
+		sysPrompt := summaryInstruction + antiSlopTail()
 		overhead := EstimateInputTokens(llm.CompletionRequest{
-			System:   []string{summaryInstruction},
+			System:   []string{sysPrompt},
 			Messages: []llm.Message{llm.UserText("[Prior summary]\n" + prior + "\n[New material fragment]\n")},
 		})
 		chunkBytes := min(summaryChunkCeil, b.window-summaryMaxTokens-overhead-512) * 3
@@ -122,7 +123,7 @@ func (b *contextBuilder) summarize(ctx context.Context, prior, text string) (str
 		}
 
 		req := llm.CompletionRequest{
-			System:    []string{summaryInstruction},
+			System:    []string{sysPrompt},
 			Thinking:  "disabled",
 			MaxTokens: summaryMaxTokens,
 			Messages:  []llm.Message{llm.UserText("[Prior summary]\n" + prior + "\n[New material fragment]\n" + text[:end])},

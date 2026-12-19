@@ -316,6 +316,9 @@ const (
 	// compaction to noa instead of the built-in path. Read once per run, so a flip
 	// affects only runs started afterwards.
 	settingNoaCompaction = "noa_compaction"
+	// Runtime Anti Slop v4.1.2 prose filter for user-facing AI responses, on by
+	// default. Read per run so flipping it takes effect immediately on later runs.
+	settingAntiSlopResponses = "antislop_responses"
 	// settingOpsec is the offensive-first baseline: rotating HTTP identity, jitter
 	// and the noise-discipline prompt block. On unless disabled.
 	settingOpsec = "opsec_mode"
@@ -558,6 +561,21 @@ func (m *Manager) NoaCompactionEnabled() bool {
 // SetNoaCompaction stores the noa switch; the next run picks it up.
 func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
+}
+
+// AntiSlopResponsesEnabled reports whether the runtime Anti Slop prose contract
+// is active (on by default). Read per agent run so no rebuild is needed.
+func (m *Manager) AntiSlopResponsesEnabled() bool {
+	if m.pg == nil {
+		return true
+	}
+	return m.pg.GetBool(settingAntiSlopResponses, true)
+}
+
+// SetAntiSlopResponses stores the Anti Slop response-filter switch; later runs
+// pick it up immediately.
+func (m *Manager) SetAntiSlopResponses(on bool) error {
+	return m.pg.SetBool(settingAntiSlopResponses, on)
 }
 
 // LLMPoolEnabled reports whether LLM failover is on (off by default). The provider

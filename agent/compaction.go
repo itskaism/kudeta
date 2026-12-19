@@ -455,7 +455,7 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 // compress makes the body call on the agent's model with thinking disabled.
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
 	message, _, _, err := c.prov.Complete(ctx, llm.CompletionRequest{
-		System:    []string{compressionSystemPrompt},
+		System:    []string{compressionSystemPrompt + antiSlopCompactNote()},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
 		MaxTokens: 1500,
 		Thinking:  "disabled",

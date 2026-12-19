@@ -45,4 +45,7 @@ func TestShippedSkillsParseCleanly(t *testing.T) {
 	if _, ok := byDir["codeaudit"]; !ok {
 		t.Error("codeaudit skill missing")
 	}
+	if _, ok := byDir["antislop"]; !ok {
+		t.Error("antislop skill missing")
+	}
 }

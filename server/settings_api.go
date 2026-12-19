@@ -81,7 +81,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"constraints_inject_worker":  s.constraintInjectWorker(),
 		// Experimental noa context compaction (off by default): noa takes over
 		// compaction for the four agent kinds; read per run, so later runs only.
-		"noa_compaction":   s.m.NoaCompactionEnabled(),
+		"noa_compaction":     s.m.NoaCompactionEnabled(),
+		"antislop_responses": s.m.AntiSlopResponsesEnabled(),
 		"opsec_mode":       s.m.OpsecEnabled(),
 		"opsec_proxy_pool": s.opsecPool(),
 		"opsec_chain_len":  s.opsecChainLen(),
@@ -150,6 +151,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
 		// Experimental noa compaction, off by default: read per run, later runs only.
 		NoaCompaction *bool `json:"noa_compaction"`
+		// Runtime Anti Slop v4.1.2 prose filter, on by default: read per run.
+		AntiSlopResponses *bool `json:"antislop_responses"`
 		// Rotating HTTP identity and the noise doctrine.
 		Opsec          *bool   `json:"opsec_mode"`
 		OpsecProxyPool *string `json:"opsec_proxy_pool"`
@@ -251,6 +254,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.NoaCompaction != nil {
 		// Read per run: later runs pick it up without applyLLM.
 		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AntiSlopResponses != nil {
+		// Read per run: later runs pick it up without applyLLM.
+		if err := s.m.SetAntiSlopResponses(*req.AntiSlopResponses); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

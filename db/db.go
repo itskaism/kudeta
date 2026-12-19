@@ -385,6 +385,7 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // it by default. The files live on disk; only the binding is stored. Skills not
 // listed here ship hidden and are switched on per agent.
 var builtinSkillVisibility = map[string][]string{
+	"antislop":    {"goals", "planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"},
 	"api-recon":   {"auto", "pentest", "worker"},
 	"web-browser": {"goals", "planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"},
 }

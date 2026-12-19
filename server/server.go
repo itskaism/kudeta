@@ -31,6 +31,7 @@ import (
 	"github.com/itskaism/kudeta/llmrec"
 	"github.com/itskaism/kudeta/report"
 	"github.com/itskaism/kudeta/scope"
+	"github.com/itskaism/kudeta/sidequestion"
 	"github.com/itskaism/kudeta/stealth"
 )
 
@@ -258,6 +259,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
 		guard.DefaultScopeProvider = s.scopeForContext
+		agent.AntiSlopEnabled = m.AntiSlopResponsesEnabled
+		sidequestion.AntiSlopEnabled = m.AntiSlopResponsesEnabled
 		agent.OpenExecutionBoundary = s.openExecutionBoundary
 		recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		recoveryErr := m.pg.RecoverExecutionJobs(recoveryCtx)

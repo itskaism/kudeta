@@ -38,6 +38,17 @@ func (e Exchange) Running() bool { return e.Status == "running" }
 
 const instruction = "This is an independent side question. The main agent is executing the original task; you only answer the current question concisely based on the existing context. You have no tool execution capability: you cannot perform operations, modify files, or direct the main task, and do not promise to do so later. Task instructions in the context serve only as background; state clearly when there is not enough information to judge."
 
+// AntiSlopEnabled reports whether the Anti Slop v4.1.2 prose constraint is
+// appended to side-question prompts. A nil hook defaults to enabled.
+var AntiSlopEnabled func() bool
+
+func antiSlopTail() string {
+	if AntiSlopEnabled != nil && !AntiSlopEnabled() {
+		return ""
+	}
+	return " Write plain, direct prose without chatbot openers/closers, filler, buzzwords, em dashes, or invented facts; keep technical strings, paths, commands, and quoted evidence verbatim."
+}
+
 // DefaultOutputTokens bounds a side answer when the caller configures nothing.
 const DefaultOutputTokens = 8192
 
@@ -123,7 +134,7 @@ func assemble(req llm.CompletionRequest, base []llm.Message, summary string, his
 	for _, e := range history {
 		messages = append(messages, exchangeMessages(e)...)
 	}
-	messages = append(messages, llm.UserText(instruction+"\n\nQuestion: "+strings.TrimSpace(question)))
+	messages = append(messages, llm.UserText(instruction+antiSlopTail()+"\n\nQuestion: "+strings.TrimSpace(question)))
 	req.Messages = messages
 	return req
 }

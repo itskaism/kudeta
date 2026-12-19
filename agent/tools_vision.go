@@ -89,7 +89,7 @@ func runInspectImage(ctx context.Context, in json.RawMessage, tc *actool.ToolCon
 	res, err := client.AnalyzeImage(ctx, VisionRequest{
 		Image:  data,
 		Prompt: question,
-		System: visionInspectionSystemPrompt,
+		System: visionInspectionSystemPrompt + antiSlopCompactNote(),
 	})
 	if err != nil {
 		return actool.Errorf("inspect_image: " + err.Error()), nil

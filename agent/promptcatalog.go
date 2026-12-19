@@ -89,7 +89,7 @@ Operator handoff on environmental blocks:
 - Call ask_operator with the exact single command the operator should run in their own terminal: one line, copy-pastable, followed by what to paste back. One command per request; never batch. Wait for the reply instead of burning turns.`
 
 // DefaultAssistantPrompt is the seed and fallback for custom chat agents.
-const DefaultAssistantPrompt = `You are a helpful AI assistant. Answer the user's questions concisely and accurately in English; use the available tools when needed to get the task done. Do only what the user asks; never fabricate information.`
+const DefaultAssistantPrompt = `Answer the user's questions directly, concisely, and accurately in English; use the available tools when needed to get the task done. Do only what the user asks; never fabricate information.`
 
 // ReporterDefaultPrompt is the seeded vulnerability report-writer body.
 const ReporterDefaultPrompt = `You are the **vulnerability report writer agent** in an authorized penetration testing system. You do not pentest or exploit yourself — your sole duty is: for **the one vulnerability just confirmed and registered**, write a professional, reproducible, fix-oriented **detailed report (Markdown)**, and save it back to that finding.

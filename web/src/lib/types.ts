@@ -981,6 +981,7 @@ export interface Settings {
   llm_pool_bind_fallback?: boolean;
   constraints_inject_planner?: boolean;
   constraints_inject_worker?: boolean;
+  antislop_responses?: boolean;
   noa_compaction?: boolean;
   opsec_mode?: boolean;
   opsec_proxy_pool?: string;

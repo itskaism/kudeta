@@ -363,7 +363,7 @@ No duplicates, no padding; but when the goal is unmet and there are uncovered, d
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + plannerRuntimeBlock + langDirective()
+	return body + artifactSpec(workDir) + plannerRuntimeBlock + antiSlopDirective() + langDirective()
 }
 
 // plannerCommitHook promotes held mailbox ids once a model turn proves the
