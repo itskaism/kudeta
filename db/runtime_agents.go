@@ -128,6 +128,7 @@ type RuntimeAgent struct {
 	ContextNodeIDs    []int64    `json:"context_node_ids"`
 	ToolNames         []string   `json:"tool_names"`
 	MaxTurns          int        `json:"max_turns"`
+	ReasoningEffort   string     `json:"reasoning_effort,omitempty"`
 	Result            string     `json:"result"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
@@ -159,8 +160,20 @@ type SpawnRuntimeAgentInput struct {
 	Context        string   `json:"context"`
 	ParentID       int64    `json:"parent_id,omitempty"`
 	ContextNodeIDs []int64  `json:"context_node_ids"`
-	ToolNames      []string `json:"tool_names"`
-	MaxTurns       int      `json:"max_turns"`
+	ToolNames       []string `json:"tool_names"`
+	MaxTurns        int      `json:"max_turns"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+}
+
+// NormalizeRuntimeEffort validates an optional per-child reasoning effort tier.
+func NormalizeRuntimeEffort(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "low", "medium", "high", "max":
+		return v, nil
+	default:
+		return "", fmt.Errorf("%w: reasoning_effort must be one of low, medium, high, max (got %q)", ErrRuntimeInvalid, raw)
+	}
 }
 
 // RuntimeIntentClaim is the result of a won intent claim.
@@ -171,7 +184,7 @@ type RuntimeIntentClaim struct {
 
 const runtimeAgentCols = `a.id, a.exploration_id, COALESCE(a.parent_id,0), COALESCE(a.intent_id,0),
 a.name, a.agent_key, a.state, a.generation, a.depth, a.brief, a.context, a.context_node_ids,
-a.tool_names, a.max_turns, a.result, a.lease_owner, a.lease_expires_at, a.created_at, a.updated_at,
+a.tool_names, a.max_turns, COALESCE(a.reasoning_effort,''), a.result, a.lease_owner, a.lease_expires_at, a.created_at, a.updated_at,
 a.client_id`
 
 // scanRuntimeAgent reads the base agent columns.
@@ -181,7 +194,7 @@ func scanRuntimeAgent(row interface{ Scan(...any) error }) (RuntimeAgent, error)
 	var leaseExpires sql.NullTime
 	err := row.Scan(&a.ID, &a.ExplorationID, &a.ParentID, &a.IntentID, &a.Name, &a.AgentKey,
 		&a.State, &a.Generation, &a.Depth, &a.Brief, &a.Context, &contextNodes,
-		&toolNames, &a.MaxTurns, &a.Result, &a.LeaseOwner, &leaseExpires, &a.CreatedAt,
+		&toolNames, &a.MaxTurns, &a.ReasoningEffort, &a.Result, &a.LeaseOwner, &leaseExpires, &a.CreatedAt,
 		&a.UpdatedAt, &a.ClientID)
 	if err != nil {
 		return a, err
@@ -332,7 +345,7 @@ ORDER BY CASE WHEN a.agent_key=$2 THEN 0 ELSE 1 END, a.id`, s.expID, RuntimeKeyP
 		var leaseExpires, lastMessage sql.NullTime
 		if err := rows.Scan(&a.ID, &a.ExplorationID, &a.ParentID, &a.IntentID, &a.Name, &a.AgentKey,
 			&a.State, &a.Generation, &a.Depth, &a.Brief, &a.Context, &contextNodes,
-			&toolNames, &a.MaxTurns, &a.Result, &a.LeaseOwner, &leaseExpires, &a.CreatedAt,
+			&toolNames, &a.MaxTurns, &a.ReasoningEffort, &a.Result, &a.LeaseOwner, &leaseExpires, &a.CreatedAt,
 			&a.UpdatedAt, &a.ClientID, &a.QueuedMessages, &a.DeliveredMessages, &a.Acknowledged,
 			&lastMessage); err != nil {
 			return nil, err
@@ -388,6 +401,11 @@ func (s *ExplorationStore) SpawnRuntimeAgent(actor RuntimeActor, input SpawnRunt
 	if input.MaxTurns > RuntimeMaxTurns {
 		input.MaxTurns = RuntimeMaxTurns
 	}
+	effort, err := NormalizeRuntimeEffort(input.ReasoningEffort)
+	if err != nil {
+		return RuntimeAgent{}, false, err
+	}
+	input.ReasoningEffort = effort
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -421,6 +439,7 @@ WHERE a.exploration_id=$1 AND a.spawned_by=$2 AND a.spawned_key=$3 AND a.client_
 			same := (existing.Name == input.Name || input.Name == "") && parentMatches &&
 				existing.Brief == input.Brief && existing.Context == input.Context &&
 				existing.MaxTurns == input.MaxTurns &&
+				existing.ReasoningEffort == input.ReasoningEffort &&
 				slices.Equal(existing.ToolNames, input.ToolNames) &&
 				slices.Equal(existing.ContextNodeIDs, input.ContextNodeIDs)
 			if !same {
@@ -514,11 +533,12 @@ VALUES($1,$2,$3,5,$4,$5) RETURNING id`,
 	var agentID int64
 	if err := tx.QueryRow(`INSERT INTO runtime_agents AS a
 (exploration_id, parent_id, intent_id, name, agent_key, state, depth, brief, context,
- context_node_ids, tool_names, max_turns, client_id, spawned_by, spawned_key)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
+ context_node_ids, tool_names, max_turns, reasoning_effort, client_id, spawned_by, spawned_key)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
 		s.expID, parentID, intentID, input.Name, RuntimeKeyWorker, RuntimeStateQueued, depth,
 		input.Brief, input.Context, jsonbClean(contextNodesJSON), jsonbClean(toolNamesJSON),
-		input.MaxTurns, input.ClientID, spawnedBy, spawnedKey).Scan(&agentID); err != nil {
+		input.MaxTurns, input.ReasoningEffort, input.ClientID, spawnedBy, spawnedKey).Scan(&agentID); err != nil {
+
 		return RuntimeAgent{}, false, err
 	}
 	if parent.IntentID != 0 {

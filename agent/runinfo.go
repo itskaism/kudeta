@@ -40,6 +40,15 @@ type RunInfo struct {
 	// ToolNames is the executable tool restriction requested at spawn. Empty
 	// means the role's full permitted set.
 	ToolNames []string
+	// ReasoningEffort is an optional per-child reasoning effort override
+	// ("low"|"medium"|"high"|"max"); empty inherits the resolved LLM profile.
+	ReasoningEffort string
+}
+
+// ReasoningEffortFrom returns the per-run reasoning effort override attached
+// via RunInfo, or "" when inheriting the profile default.
+func ReasoningEffortFrom(ctx context.Context) string {
+	return RunInfoFrom(ctx).ReasoningEffort
 }
 
 // RuntimeActorFrom returns the model actor carried by the run. A non-positive
@@ -98,7 +107,11 @@ func WithRunInfo(ctx context.Context, ri RunInfo) context.Context {
 	if len(ri.ToolNames) == 0 {
 		ri.ToolNames = base.ToolNames
 	}
+	if ri.ReasoningEffort == "" {
+		ri.ReasoningEffort = base.ReasoningEffort
+	}
 	return context.WithValue(ctx, runInfoKey{}, ri)
+
 }
 
 // RunInfoFrom reads the attribution; an unattached context yields the zero value.

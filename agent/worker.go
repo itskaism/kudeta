@@ -461,7 +461,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if rt != nil && rt.Agent != nil {
 		ri.AgentID, ri.AgentGeneration = rt.Agent.ID, rt.Agent.Generation
 		ri.ToolNames = rt.Agent.ToolNames
+		ri.ReasoningEffort = rt.Agent.ReasoningEffort
 	}
+
 	ctx = WithRunInfo(ctx, ri)
 	base = appendWebSearch(base, w.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)

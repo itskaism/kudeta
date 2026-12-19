@@ -1339,6 +1339,11 @@ BEGIN
         ALTER TABLE runtime_agents ADD CONSTRAINT ck_runtime_agent_turns
             CHECK (max_turns BETWEEN 0 AND 12);
     END IF;
+    ALTER TABLE runtime_agents ADD COLUMN IF NOT EXISTS reasoning_effort TEXT NOT NULL DEFAULT '';
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='runtime_agents'::regclass AND conname='ck_runtime_agent_effort') THEN
+        ALTER TABLE runtime_agents ADD CONSTRAINT ck_runtime_agent_effort
+            CHECK (reasoning_effort IN ('','low','medium','high','max'));
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='runtime_agents'::regclass AND conname='ck_runtime_agent_context_bytes') THEN
         ALTER TABLE runtime_agents ADD CONSTRAINT ck_runtime_agent_context_bytes
             CHECK (octet_length(context) <= 16384 AND octet_length(brief) <= 16384
@@ -1538,3 +1543,11 @@ CREATE TABLE IF NOT EXISTS run_checkpoints (
 );
 CREATE INDEX IF NOT EXISTS idx_run_checkpoints_task ON run_checkpoints(task_id);
 CREATE INDEX IF NOT EXISTS idx_run_checkpoints_conversation ON run_checkpoints(conversation_id);
+
+-- W. Durable planner scratchpad (survives restarts across wake-ups) --------
+CREATE TABLE IF NOT EXISTS planner_todos (
+    exploration_id      BIGINT PRIMARY KEY REFERENCES explorations(id) ON DELETE CASCADE,
+    items               JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (jsonb_typeof(items) = 'array' AND octet_length(items::text) <= 65536)
+);

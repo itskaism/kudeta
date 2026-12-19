@@ -58,6 +58,7 @@ func runtimeResult(v any) (actool.Result, error) { return jsonResult(v) }
 func (t *ToolSet) SpawnAgentTool() actool.CoreTool       { return t.spawnAgent() }
 func (t *ToolSet) SendAgentMessageTool() actool.CoreTool { return t.sendAgentMessage() }
 func (t *ToolSet) AwaitAgentTool() actool.CoreTool       { return t.awaitAgent() }
+func (t *ToolSet) AwaitAgentsTool() actool.CoreTool      { return t.awaitAgents() }
 func (t *ToolSet) AckAgentMessagesTool() actool.CoreTool { return t.ackAgentMessages() }
 
 func (t *ToolSet) spawnAgent() actool.CoreTool {
@@ -70,6 +71,7 @@ func (t *ToolSet) spawnAgent() actool.CoreTool {
 			"context_node_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "existing local exploration/fact/finding node ids the child should read; their detail is rendered to the child"},
 			"tool_names":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional executable-tool subset; empty = the worker's full permitted set. Names are intersected after augmentation; runtime mailbox tools always stay."},
 			"max_turns":        intp("optional model turns for the child run, clamped to the engagement cap (12)"),
+			"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "max"}, "description": "optional reasoning effort tier for this child (low for fast recon/enumeration, medium for focused probing, high/max for complex chains); omit to inherit profile default"},
 			"client_id":        str("optional idempotency id; repeated identical calls return the same agent"),
 		}, "name", "brief"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -85,6 +87,7 @@ func (t *ToolSet) spawnAgent() actool.CoreTool {
 				ContextNodeIDs []int64  `json:"context_node_ids"`
 				ToolNames      []string `json:"tool_names"`
 				MaxTurns       int      `json:"max_turns"`
+				Effort         string   `json:"effort"`
 			}
 			_ = json.Unmarshal(in, &input)
 			name := strings.TrimSpace(input.Name)
@@ -109,15 +112,20 @@ func (t *ToolSet) spawnAgent() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("unknown or unbindable tool_names: %s", strings.Join(bad, ", "))), nil
 				}
 			}
+			effort, err := db.NormalizeRuntimeEffort(input.Effort)
+			if err != nil {
+				return actool.Errorf(runtimeToolError(err)), nil
+			}
 			ag, created, err := t.ts.SpawnRuntimeAgent(actor, db.SpawnRuntimeAgentInput{
-				ClientID:       clientID,
-				Name:           name,
-				Brief:          brief,
-				Context:        input.Context,
-				ParentID:       actor.AgentID, // model parent is always the caller
-				ContextNodeIDs: input.ContextNodeIDs,
-				ToolNames:      names,
-				MaxTurns:       input.MaxTurns,
+				ClientID:        clientID,
+				Name:            name,
+				Brief:           brief,
+				Context:         input.Context,
+				ParentID:        actor.AgentID, // model parent is always the caller
+				ContextNodeIDs:  input.ContextNodeIDs,
+				ToolNames:       names,
+				MaxTurns:        input.MaxTurns,
+				ReasoningEffort: effort,
 			})
 			if err != nil {
 				return actool.Errorf(runtimeToolError(err)), nil
@@ -144,11 +152,15 @@ func cleanToolNames(names []string) []string {
 }
 
 func runtimeAgentSummary(ag db.RuntimeAgent, created bool) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id": ag.ID, "intent_id": ag.IntentID, "name": ag.Name, "state": ag.State,
 		"generation": ag.Generation, "depth": ag.Depth, "parent_id": ag.ParentID,
 		"created": created, "tool_names": ag.ToolNames,
 	}
+	if ag.ReasoningEffort != "" {
+		out["effort"] = ag.ReasoningEffort
+	}
+	return out
 }
 
 // sendAgentMessage posts into the durable mailbox. The actor is the sender.
@@ -333,7 +345,11 @@ func (t *ToolSet) awaitAgent() actool.CoreTool {
 			defer tick.Stop()
 			after := input.After
 			for {
-				if msg := t.scanResults(actor, input.AgentID, &after); msg != nil {
+				msg, err := t.scanResults(actor, input.AgentID, &after)
+				if err != nil {
+					return actool.Errorf("mailbox read failed: " + runtimeToolError(err)), nil
+				}
+				if msg != nil {
 					return runtimeResult(map[string]any{"state": "done", "message": msg})
 				}
 				select {
@@ -343,34 +359,214 @@ func (t *ToolSet) awaitAgent() actool.CoreTool {
 					return runtimeResult(map[string]any{"state": "pending", "after": after})
 				case <-tick.C:
 				}
-				if ag, err := t.ts.RuntimeAgentByID(input.AgentID); err == nil {
-					switch ag.State {
-					case "stopped", "blocked", "paused", "idle":
-						// No receipt yet. Report the truthful agent state instead of
-						// pretending completion; a receipt may still arrive later.
-						if msg := t.scanResults(actor, input.AgentID, &after); msg != nil {
-							return runtimeResult(map[string]any{"state": "done", "message": msg})
-						}
-						return runtimeResult(map[string]any{"state": "pending", "agent_state": ag.State, "after": after})
+				ag, err := t.ts.RuntimeAgentByID(input.AgentID)
+				if err != nil {
+					return actool.Errorf("agent status read failed: " + runtimeToolError(err)), nil
+				}
+				switch ag.State {
+				case "stopped", "blocked", "paused", "idle":
+					// No receipt yet. Report the truthful agent state instead of
+					// pretending completion; a receipt may still arrive later.
+					msg, err := t.scanResults(actor, input.AgentID, &after)
+					if err != nil {
+						return actool.Errorf("mailbox read failed: " + runtimeToolError(err)), nil
 					}
+					if msg != nil {
+						return runtimeResult(map[string]any{"state": "done", "message": msg})
+					}
+					return runtimeResult(map[string]any{"state": "pending", "agent_state": ag.State, "after": after})
 				}
 			}
 		})
 }
 
+const runtimeAwaitBatchMaxIDs = 16
+
+// awaitAgents blocks a bounded time for completion receipts from multiple child
+// agents in one shared inbox scan (mode="any" wakes on the first receipt;
+// mode="all" waits until every child yields a receipt or reaches a resting state).
+func (t *ToolSet) awaitAgents() actool.CoreTool {
+	return t.readExpTool("await_agents",
+		"Wait a bounded time for completion receipts from multiple child agents in one call. mode='any' returns as soon as the first child delivers a receipt; mode='all' (default) waits until every requested child delivers a receipt or settles into a non-running state. Timeout/cancel returns partial receipts truthfully without pretending pending children finished.",
+		obj(map[string]any{
+			"agent_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "1 to 16 child runtime agent ids to wait on"},
+			"mode":            map[string]any{"type": "string", "enum": []string{"all", "any"}, "description": "barrier mode: 'all' (default) or 'any'"},
+			"after":           idp("only accept receipts with message id greater than this (0 = any unread)"),
+			"timeout_seconds": intp("wait budget, default 30, max 120"),
+		}, "agent_ids"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			actor, ok := runtimeActor(ctx)
+			if !ok {
+				return runtimeActorError()
+			}
+			var input struct {
+				AgentIDs       []int64 `json:"agent_ids"`
+				Mode           string  `json:"mode"`
+				After          int64   `json:"after"`
+				TimeoutSeconds int     `json:"timeout_seconds"`
+			}
+			if err := json.Unmarshal(in, &input); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			ids, err := cleanBatchAgentIDs(input.AgentIDs)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			mode := strings.ToLower(strings.TrimSpace(input.Mode))
+			if mode == "" {
+				mode = "all"
+			}
+			if mode != "all" && mode != "any" {
+				return actool.Errorf("mode must be 'all' or 'any'"), nil
+			}
+			for _, id := range ids {
+				if _, err := t.ts.RuntimeAgentByID(id); err != nil {
+					return actool.Errorf(fmt.Sprintf("agent_id %d: %s", id, runtimeToolError(err))), nil
+				}
+			}
+			wait := runtimeAwaitDefault
+			if input.TimeoutSeconds > 0 {
+				wait = time.Duration(input.TimeoutSeconds) * time.Second
+				if wait > runtimeAwaitMax {
+					wait = runtimeAwaitMax
+				}
+			}
+			deadline := time.NewTimer(wait)
+			defer deadline.Stop()
+			tick := time.NewTicker(500 * time.Millisecond)
+			defer tick.Stop()
+
+			want := make(map[int64]bool, len(ids))
+			for _, id := range ids {
+				want[id] = true
+			}
+			receipts := map[int64]*db.RuntimeMessage{}
+			states := map[int64]string{}
+			after := input.After
+
+			buildPayload := func(reason string) map[string]any {
+				completed := make([]int64, 0, len(receipts))
+				pending := make([]int64, 0, len(ids)-len(receipts))
+				results := make([]map[string]any, 0, len(ids))
+				for _, id := range ids {
+					if msg, ok := receipts[id]; ok {
+						completed = append(completed, id)
+						results = append(results, map[string]any{"agent_id": id, "state": "done", "message": msg})
+					} else {
+						pending = append(pending, id)
+						entry := map[string]any{"agent_id": id, "state": "pending"}
+						if st := states[id]; st != "" {
+							entry["agent_state"] = st
+						}
+						results = append(results, entry)
+					}
+				}
+				settled := (mode == "any" && len(completed) > 0) || len(pending) == 0
+				out := map[string]any{
+					"mode":      mode,
+					"settled":   settled,
+					"completed": completed,
+					"pending":   pending,
+					"results":   results,
+					"after":     after,
+				}
+				if reason != "" {
+					out["reason"] = reason
+				}
+				return out
+			}
+
+			for {
+				if err := t.scanResultsBatch(actor, want, receipts, &after); err != nil {
+					return actool.Errorf("mailbox read failed: " + runtimeToolError(err)), nil
+				}
+				if (mode == "any" && len(receipts) > 0) || len(receipts) == len(ids) {
+					return runtimeResult(buildPayload(""))
+				}
+				select {
+				case <-ctx.Done():
+					return runtimeResult(buildPayload(ctx.Err().Error()))
+				case <-deadline.C:
+					return runtimeResult(buildPayload("timeout"))
+				case <-tick.C:
+				}
+				allResting := true
+				for _, id := range ids {
+					if _, done := receipts[id]; done {
+						continue
+					}
+					ag, err := t.ts.RuntimeAgentByID(id)
+					if err != nil {
+						return actool.Errorf(fmt.Sprintf("agent_id %d status read failed: %s", id, runtimeToolError(err))), nil
+					}
+					states[id] = ag.State
+					switch ag.State {
+					case "stopped", "blocked", "paused", "idle":
+					default:
+						allResting = false
+					}
+				}
+				if allResting {
+					// Final inbox sweep so a receipt written right before state transition is not missed.
+					if err := t.scanResultsBatch(actor, want, receipts, &after); err != nil {
+						return actool.Errorf("mailbox read failed: " + runtimeToolError(err)), nil
+					}
+					return runtimeResult(buildPayload("children_resting"))
+				}
+			}
+		})
+}
+
+func cleanBatchAgentIDs(ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, errors.New("agent_ids must contain at least one positive agent id")
+	}
+	seen := map[int64]bool{}
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, errors.New("every agent_id must be a positive integer")
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+		if len(out) > runtimeAwaitBatchMaxIDs {
+			return nil, fmt.Errorf("agent_ids exceeds maximum batch size of %d", runtimeAwaitBatchMaxIDs)
+		}
+	}
+	return out, nil
+}
+
 // scanResults walks forward through the caller's inbox until it finds the
 // child's receipt or exhausts the pages. The cursor is monotonic, so more than
 // 200 preceding messages can never strand a later receipt.
-func (t *ToolSet) scanResults(actor db.RuntimeActor, childID int64, after *int64) *db.RuntimeMessage {
+func (t *ToolSet) scanResults(actor db.RuntimeActor, childID int64, after *int64) (*db.RuntimeMessage, error) {
+	want := map[int64]bool{childID: true}
+	found := map[int64]*db.RuntimeMessage{}
+	if err := t.scanResultsBatch(actor, want, found, after); err != nil {
+		return nil, err
+	}
+	return found[childID], nil
+}
+
+func (t *ToolSet) scanResultsBatch(actor db.RuntimeActor, want map[int64]bool, found map[int64]*db.RuntimeMessage, after *int64) error {
 	for {
 		msgs, err := t.ts.RuntimeMessages(actor, *after, 200)
-		if err != nil || len(msgs) == 0 {
+		if err != nil {
+			return err
+		}
+		if len(msgs) == 0 {
 			return nil
 		}
 		for i := range msgs {
-			m := &msgs[i]
-			if m.SenderID == childID && m.RecipientID == actor.AgentID && m.Kind == "result" {
-				return m
+			m := msgs[i]
+			if want[m.SenderID] && m.RecipientID == actor.AgentID && m.Kind == "result" {
+				if _, already := found[m.SenderID]; !already {
+					copyMsg := m
+					found[m.SenderID] = &copyMsg
+				}
 			}
 		}
 		last := msgs[len(msgs)-1].ID
@@ -414,17 +610,18 @@ func truncRuntimeText(s string, n int) string {
 // prompt edits cannot drop it.
 const workerRuntimeBlock = `
 
-**Durable agent mailbox**: you have a stable agent identity. ` + "`send_agent_message`" + ` posts to your parent, peers or children; ` + "`read_agent_messages`" + ` reads your own mailbox; ` + "`ack_agent_messages`" + ` confirms consumption. Messages can arrive as a mailbox turn between steps. ` + "`spawn_agent`" + ` delegates one separate direction to a new named child when depth and limits allow; ` + "`await_agent`" + ` waits briefly for a child receipt but may return pending. Reply to your parent before finishing when it asked a question, and include the intent id in conclusions as usual.`
+**Durable agent mailbox**: you have a stable agent identity. ` + "`send_agent_message`" + ` posts to your parent, peers or children; ` + "`read_agent_messages`" + ` reads your own mailbox; ` + "`ack_agent_messages`" + ` confirms consumption. Messages can arrive as a mailbox turn between steps. ` + "`spawn_agent`" + ` delegates one separate direction to a new named child (optionally setting ` + "`effort`" + ` to low/medium/high/max) when depth and limits allow; ` + "`await_agent`" + ` or batch ` + "`await_agents`" + ` waits briefly for child receipts without polling. Reply to your parent before finishing when it asked a question, and include the intent id in conclusions as usual.`
 
 const plannerRuntimeBlock = `
 
-**Durable delegation**: you are the Coordinator. Prefer ` + "`spawn_agent`" + ` for genuinely new parallel directions that need their own run; it creates the real intent + named instance atomically. Monitor with ` + "`read_agent_messages`" + ` / ` + "`await_agent`" + `, steer with ` + "`send_agent_message`" + `, and ack what you consumed. Completion receipts arrive in your mailbox and wake this planner. Depth two, four concurrent workers. add_intent still works for unnamed queue work.`
+**Durable delegation**: you are the Coordinator. Prefer ` + "`spawn_agent`" + ` for genuinely new parallel directions that need their own run (set ` + "`effort`" + ` low/medium/high/max to match slice complexity); it creates the real intent + named instance atomically. Monitor with ` + "`read_agent_messages`" + ` / ` + "`await_agent`" + ` / batch ` + "`await_agents`" + `, steer with ` + "`send_agent_message`" + `, and ack what you consumed. Completion receipts arrive in your mailbox and wake this planner. Depth two, four concurrent workers. add_intent still works for unnamed queue work.`
 
 // runtimeAlwaysTools stay callable even when spawn_agent requested a subset.
 var runtimeAlwaysTools = map[string]bool{
 	"spawn_agent": true, "send_agent_message": true, "read_agent_messages": true,
-	"ack_agent_messages": true, "await_agent": true,
+	"ack_agent_messages": true, "await_agent": true, "await_agents": true,
 }
+
 
 // WorkerAllowedToolNames lists the compiled executable surface a spawned child
 // may request. Host/catalog tools can add to it before execution; names are

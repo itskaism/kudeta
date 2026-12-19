@@ -108,16 +108,49 @@ func (p *Planner) SetNotify(fn func()) { p.notify = fn }
 // wantConstraints reports the injection default (yes).
 func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || p.injectConstraints() }
 
-// todoFor returns the task's persistent scratchpad, creating it once.
-func (p *Planner) todoFor(expID int64) *actool.TodoStore {
+// todoFor returns the task's persistent scratchpad, hydrating from PostgreSQL
+// on first access so serial chains survive control-plane restarts.
+func (p *Planner) todoFor(ts *db.ExplorationStore) *actool.TodoStore {
+	expID := explorationID(ts)
 	p.todoMu.Lock()
 	defer p.todoMu.Unlock()
 	s := p.todos[expID]
-	if s == nil {
-		s = actool.NewTodoStore()
-		p.todos[expID] = s
+	if s != nil {
+		return s
 	}
+	s = actool.NewTodoStore()
+	if ts != nil {
+		if saved, err := ts.LoadPlannerTodos(); err == nil && len(saved) > 0 {
+			hydrateTodoStore(s, saved)
+		}
+	}
+	p.todos[expID] = s
 	return s
+}
+
+func hydrateTodoStore(store *actool.TodoStore, items []db.PlannerTodo) {
+	if store == nil || len(items) == 0 {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{"todos": items})
+	if err != nil {
+		return
+	}
+	_, _ = store.Tool().Call(context.Background(), payload, nil)
+}
+
+func persistPlannerTodos(ts *db.ExplorationStore, store *actool.TodoStore) {
+	if ts == nil || store == nil {
+		return
+	}
+	list := store.List()
+	items := make([]db.PlannerTodo, 0, len(list))
+	for _, it := range list {
+		items = append(items, db.PlannerTodo{Content: it.Content, Status: string(it.Status)})
+	}
+	if err := ts.SavePlannerTodos(items); err != nil {
+		log.Printf("[planner] persist todos exp=%d: %v", ts.ID(), err)
+	}
 }
 
 // SetKillWork wires the engine callback behind the kill_work tool.
@@ -449,7 +482,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		MaxTurns:        p.maxTurns,
 		MaxDuration:     maxDur,
 		Compaction:      compactionConfig(p.compactionWindow()),
-		Todos:           p.todoFor(ts.ID()),
+		Todos:           p.todoFor(ts),
 		Settlement:      settle,
 		NonStreaming:    p.nonStreaming(),
 		MaxTokens:       p.maxTokens(),
@@ -474,6 +507,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	input := lead + situational + "\n\nJudge the goals from the situation above. When a goal is [truly met] (the goal's deliverable obtained / the goal's vulnerability confirmed), mark each with prove_goal. **Hard floor: as long as the goal is unmet and there are currently no open or running intents (frontier_open=0 and running_intents is empty), this round must produce at least one intent advancing toward the goal — at that point there is no running work to wait for and no queued direction, so producing 0 intents = the task stalls. Only when open/running intents are already advancing, or the goal is met, may this round produce no new intents.**" +
 		renderPlannerTodos(opts.Todos.List())
+	// Persist updated planning todos even if the round settles early or cancels.
+	defer persistPlannerTodos(ts, opts.Todos)
 	// MaxDuration interrupts an in-flight tool at the deadline and settles in
 	// place, so no external hard-ctx backstop is needed; ctx carries only
 	// pause/kill/shutdown.

@@ -4,6 +4,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -201,8 +203,9 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	r.s.syncTaskLLMState(row)
 	t, _ := r.s.m.Task(r.taskID)
 	selection := taskLLMSelection{task: t, revision: row.LLMChainRevision}
+	effort := agent.ReasoningEffortFrom(ctx)
 	if provider, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		selection.provider, selection.retry = provider, cfg.Retry
+		selection.provider, selection.retry = applyEffortOverride(provider, cfg, effort), cfg.Retry
 		return selection, nil
 	}
 	if len(row.LLMProfileIDs) > 0 {
@@ -222,15 +225,62 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 		if !ok {
 			return selection, fmt.Errorf("LLM profile #%d is missing or invalid", selection.profileID)
 		}
-		selection.provider, selection.retry = provider, cfg.Retry
+		selection.provider, selection.retry = applyEffortOverride(provider, cfg, effort), cfg.Retry
 		return selection, nil
 	}
 	provider, cfg, ok := r.s.globalProvider()
 	if !ok {
 		return selection, fmt.Errorf("task %s has no available fallback LLM provider", r.taskID)
 	}
-	selection.provider, selection.retry = provider, cfg.Retry
+	selection.provider, selection.retry = applyEffortOverride(provider, cfg, effort), cfg.Retry
 	return selection, nil
+}
+
+// effortProviderCache memoizes derived providers when a spawned child requests
+// a different reasoning_effort than the profile's default. Keying on the full
+// immutable endpoint + credential digest ensures profile edits take effect
+// immediately without extra server locks.
+var effortProviderCache = struct {
+	sync.Mutex
+	m map[string]llm.Provider
+}{m: map[string]llm.Provider{}}
+
+const maxEffortProviderCacheEntries = 64
+
+func effortProviderKey(cfg agent.Config, effort string) string {
+	keyHash := sha256.Sum256([]byte(cfg.APIKey))
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%g|%g|%s",
+		cfg.Format, cfg.BaseURL, cfg.Model, cfg.Proxy, cfg.ThinkingType,
+		cfg.MaxTokensField, cfg.SessionHeaderKey, effort,
+		cfg.RatePerSecond, cfg.RatePerMinute, hex.EncodeToString(keyHash[:8]))
+}
+
+func applyEffortOverride(base llm.Provider, cfg agent.Config, effort string) llm.Provider {
+	norm, err := db.NormalizeRuntimeEffort(effort)
+	if err != nil || norm == "" || norm == cfg.ReasoningEffort || cfg.Model == "" {
+		return base
+	}
+	cacheKey := effortProviderKey(cfg, norm)
+	effortProviderCache.Lock()
+	if cached, ok := effortProviderCache.m[cacheKey]; ok {
+		effortProviderCache.Unlock()
+		return cached
+	}
+	effortProviderCache.Unlock()
+
+	derived := cfg
+	derived.ReasoningEffort = norm
+	prov, err := derived.NewProvider()
+	if err != nil {
+		return base
+	}
+	effortProviderCache.Lock()
+	if len(effortProviderCache.m) >= maxEffortProviderCacheEntries {
+		effortProviderCache.m = map[string]llm.Provider{}
+	}
+	effortProviderCache.m[cacheKey] = prov
+	effortProviderCache.Unlock()
+	return prov
 }
 
 // activeCfg resolves the configuration the next run would use, following the
@@ -636,6 +686,9 @@ func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
 	s.taskAgents = map[string]*taskAgentBundle{}
 	s.taskAgentMu.Unlock()
+	effortProviderCache.Lock()
+	effortProviderCache.m = map[string]llm.Provider{}
+	effortProviderCache.Unlock()
 }
 
 // agentsForTask builds and caches the four task runtimes and their agents. The

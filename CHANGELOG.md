@@ -5,7 +5,14 @@ history at 1.0.0.
 
 ## Unreleased
 
+- Add automatic artifact spilling and head/signal/tail output shaping for oversized untrusted tool outputs under Norma's 30 KB limit; fence registered custom external tools uniformly.
+- Add batch `await_agents` (`all`/`any` barrier) over one shared mailbox scan, surface mailbox read errors truthfully, and persist planner `TodoStore` scratchpads in PostgreSQL across restarts.
+- Support per-subagent `effort` overrides (`low`/`medium`/`high`/`max`) on `spawn_agent` with cached derived providers in task LLM routing.
+- Always set positive Anthropic prompt-cache boundaries on static system prompts, bound per-turn execution-job queries to 10 rows, reject stale cold-graph digests when members change or revive, and extract settings handlers from `server/server.go`.
+- Isolate browser stdio MCP discovery inside the offline bubblewrap sandbox with stripped host environment, enforce host run deadlines on jobs and Stop waits, require validated HTTPS for keyed web search, and fix operator question CAS reconciliation and non-regular file handling.
+- Add required `setup_token` input and UTF-8 byte validation on `/setup`, trim 17 unused web dependencies and 6 dead wrappers, remove 4 discarded dashboard requests per cycle, and fix polling/SSE races in chat, tasks, transcript, operator questions, and update status.
 - Establish the operator-selected calm console direction in DESIGN.md; flatten shared panels, strengthen text contrast, and keep light/dark modes and saved appearance preferences.
+
 - Put recent tasks ahead of usage analysis, label task filters, pagination, agent selection and the message composer, and give narrow-screen chat a keyboard-accessible conversation drawer.
 - Distinguish loading and failed refreshes from empty task, dashboard, and conversation data; retain previously received records.
 - Restore current-page navigation markers on static-export URLs, name combobox icon controls, make the account menu a native button, and correct Recharts 3 axis-label and transcript-status contrast.

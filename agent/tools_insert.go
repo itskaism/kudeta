@@ -550,9 +550,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.saveTaskCredential(), t.listTaskCredentials(),
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		t.nodeDetail(),
-		t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(),
+		t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
 	}
 }
+
 
 // MainAgentTools is the human-interface set.
 func (t *ToolSet) MainAgentTools() []actool.CoreTool {

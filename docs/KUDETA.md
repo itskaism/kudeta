@@ -153,9 +153,13 @@ planner; worker intents write facts/findings back. The planner is a durable
 a reused `work#N` slot. `runtime_agents` and `runtime_agent_messages` are
 PostgreSQL-backed and bound to one engagement.
 
-`spawn_agent` creates a real child intent and identity atomically.
-`send_agent_message`, `read_agent_messages`, `ack_agent_messages` and
-`await_agent` exchange scoped messages and actual completion receipts. Sender
+`spawn_agent` creates a real child intent and identity atomically, with an
+optional `effort` override (`low`, `medium`, `high`, `max`) that selects a
+cached derived provider without changing profile ownership.
+`send_agent_message`, `read_agent_messages`, `ack_agent_messages`,
+`await_agent` and batch `await_agents` (`all`/`any` barrier) exchange scoped
+messages and actual completion receipts. Planner `TodoStore` scratchpads persist
+in PostgreSQL (`planner_todos`) across restarts. Sender
 identity comes from the running lease, never a model-supplied sender field.
 Identical `client_id` retries return the existing row; conflicting replays are
 rejected. Delivery is not acknowledgment: a failed pre-turn run must not

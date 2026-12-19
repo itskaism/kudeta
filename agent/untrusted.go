@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -42,11 +41,15 @@ var untrustedTools = map[string]bool{
 }
 
 func isUntrustedTool(name string) bool {
-	switch executionName(name) {
+	execName := executionName(name)
+	switch execName {
 	case "bash", "monitor", "taskoutput", "shellopen", "shellsend", "shellread":
 		return true
 	}
 	if untrustedTools[name] {
+		return true
+	}
+	if _, ok := externalToolKinds.Load(execName); ok {
 		return true
 	}
 	// MCP tools are namespaced `server__tool`; their replies come from the server.
@@ -71,7 +74,7 @@ func (f *fencedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.To
 		// hide the index fields the agent filters on.
 		return res, err
 	}
-	body := fenceBody(resultText(res))
+	body := shapeAndFenceUntrusted(f.CoreTool.Name(), resultText(res), tc)
 	for i := range res.Content {
 		if res.Content[i].Text != "" {
 			res.Content[i].Text = body
@@ -105,29 +108,9 @@ func fenceBody(s string) string {
 // sanitizeUntrusted drops NUL and most C0 controls (keeping tab/newline), repairs
 // invalid UTF-8 and truncates on a rune boundary.
 func sanitizeUntrusted(s string) string {
-	if !utf8.ValidString(s) {
-		s = strings.ToValidUTF8(s, "\uFFFD")
-	}
-	var sb strings.Builder
-	sb.Grow(len(s))
-	for _, r := range s {
-		switch {
-		case r == 0:
-		case r == '\n' || r == '\t' || r == '\r':
-			sb.WriteRune(r)
-		case r < 0x20 || r == 0x7f:
-			sb.WriteByte(' ')
-		default:
-			sb.WriteRune(r)
-		}
-	}
-	out := sb.String()
+	out := sanitizeControlAndUTF8(s)
 	if len(out) <= maxUntrustedBytes {
 		return out
 	}
-	cut := maxUntrustedBytes
-	for cut > 0 && !utf8.RuneStart(out[cut]) {
-		cut--
-	}
-	return out[:cut] + "\n…[truncated]"
+	return cutUTF8Bytes(out, maxUntrustedBytes) + "\n…[truncated]"
 }
