@@ -30,6 +30,7 @@ regexes = [
   '''^17e5f671-d194-4dfb-9706-5516cb48c098$''',
   # Synthetic secret-scrubber unit-test fixtures in agent/*_test.go.
   '''^AKIA1234567890ABCDEF$''',
+  '''^tok_fixture$''',
   '''^-----BEGIN (?:RSA )?PRIVATE KEY-----\\nfixture\\n-----END (?:RSA )?PRIVATE KEY----''',
 ]
 
