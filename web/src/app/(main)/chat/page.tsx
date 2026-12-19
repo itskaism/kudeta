@@ -83,6 +83,32 @@ function conversationIsPinned(conversation: Conversation): boolean {
   return conversation.pinned ?? Boolean(conversation.pinned_at);
 }
 
+function sameConversation(a: Conversation, b: Conversation) {
+  return (
+    a.id === b.id &&
+    a.running === b.running &&
+    a.agent_key === b.agent_key &&
+    a.title === b.title &&
+    a.llm_profile_id === b.llm_profile_id &&
+    a.pinned === b.pinned &&
+    a.pinned_at === b.pinned_at &&
+    a.created_at === b.created_at &&
+    a.updated_at === b.updated_at
+  );
+}
+
+function reconcileConversations(previous: Conversation[], incoming: Conversation[]) {
+  if (!previous.length) return incoming.length ? incoming : previous;
+  if (previous.length === incoming.length && incoming.every((item, i) => sameConversation(previous[i], item))) {
+    return previous;
+  }
+  const byId = new Map(previous.map((item) => [item.id, item]));
+  return incoming.map((item) => {
+    const existing = byId.get(item.id);
+    return existing && sameConversation(existing, item) ? existing : item;
+  });
+}
+
 interface AgentGroup {
   key: string;
   name: string;
@@ -465,14 +491,14 @@ function ChatView({
   agents,
   profiles,
   initial,
-  onTitleMaybeChanged,
+  onConsumeDraft,
   onConvUpdated,
 }: {
   conv: Conversation;
   agents: Agent[];
   profiles: LLMProfile[];
   initial?: { input?: string; attachments?: ChatAttachment[] };
-  onTitleMaybeChanged: () => void;
+  onConsumeDraft: (id: number, remaining?: ChatAttachment[], input?: string) => void;
   onConvUpdated: () => void;
 }) {
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
@@ -487,7 +513,11 @@ function ChatView({
   const earliestRef = React.useRef(0);
   const hasMoreRef = React.useRef(false);
   const loadingMoreRef = React.useRef(false);
-  const [historyLoaded, setHistoryLoaded] = React.useState(false);
+  const [history, setHistory] = React.useState<"loading" | "loaded" | "error">("loading");
+  const historyLoaded = history === "loaded";
+  const [earlierError, setEarlierError] = React.useState(false);
+  const [tailError, setTailError] = React.useState(false);
+  const retryTail = React.useRef<(() => void) | null>(null);
   const [hasMore, setHasMore] = React.useState(false);
   const agent = agents.find((entry) => entry.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
@@ -515,33 +545,27 @@ function ChatView({
   // Open on the newest page: the last answer is at the very end. Older pages
   // stream in from the scroll handler.
   React.useEffect(() => {
-    cursorRef.current = 0;
-    earliestRef.current = 0;
-    hasMoreRef.current = false;
-    setHasMore(false);
-    setMessages([]);
-    setHistoryLoaded(false);
-    setRunning(false);
+    if (history !== "loading") return;
     let live = true;
     api
       .conversationHistory(conv.id, 0, HISTORY_PAGE)
       .then((page) => {
         if (!live) return;
-        setMessages((current) => mergeActivities(page.items, current));
-        cursorRef.current = Math.max(cursorRef.current, page.cursor);
+        setMessages(page.items);
+        cursorRef.current = page.cursor;
         earliestRef.current = page.items.length ? page.items[0].seq : 0;
         hasMoreRef.current = page.hasMore;
         setHasMore(page.hasMore);
         setRunning((current) => current || page.running);
-        setHistoryLoaded(true);
+        setHistory("loaded");
       })
       .catch(() => {
-        if (live) setHistoryLoaded(true);
+        if (live) setHistory("error");
       });
     return () => {
       live = false;
     };
-  }, [conv.id]);
+  }, [conv.id, history]);
 
   React.useEffect(() => {
     if (conv.running) setRunning(true);
@@ -549,31 +573,42 @@ function ChatView({
 
   // Tail poll while running; chained timeouts prevent overlapping requests.
   React.useEffect(() => {
-    if (!running) return;
+    if (!running || !historyLoaded) return;
     let live = true;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: number;
+    let delay = 1000;
     const tick = async () => {
-      let keepPolling = true;
+      retryTail.current = null;
       try {
         const page = await api.conversationMessages(conv.id, cursorRef.current);
         if (!live) return;
         if (page.items.length) setMessages((previous) => mergeActivities(previous, page.items));
         cursorRef.current = Math.max(cursorRef.current, page.cursor);
-        keepPolling = page.running;
+        setTailError(false);
+        delay = 1000;
         setRunning(page.running);
-        if (!page.running) onTitleMaybeChanged();
+        if (!page.running) {
+          onConvUpdated();
+          return;
+        }
       } catch {
-        /* transient */
-      } finally {
-        if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
+        if (!live) return;
+        setTailError(true);
+        delay = Math.min(delay * 2, 30_000);
+        retryTail.current = () => {
+          clearTimeout(timer);
+          void tick();
+        };
       }
+      timer = window.setTimeout(() => void tick(), delay);
     };
     void tick();
     return () => {
       live = false;
+      retryTail.current = null;
       clearTimeout(timer);
     };
-  }, [running, conv.id, onTitleMaybeChanged]);
+  }, [running, historyLoaded, conv.id, onConvUpdated]);
 
   const loadFocusPage = React.useCallback(
     (before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE),
@@ -610,6 +645,7 @@ function ChatView({
     const previousTop = scrollViewport.scrollTop;
     try {
       const page = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
+      setEarlierError(false);
       if (page.items.length) {
         setMessages((previous) => mergeActivities(page.items, previous));
         earliestRef.current = page.items[0].seq;
@@ -621,7 +657,7 @@ function ChatView({
         if (nextViewport) nextViewport.scrollTop = previousTop + (nextViewport.scrollHeight - previousHeight);
       });
     } catch {
-      /* a later scroll retries */
+      setEarlierError(true);
     } finally {
       loadingMoreRef.current = false;
     }
@@ -633,11 +669,11 @@ function ChatView({
     const onScroll = () => {
       if (approvalFocus.state && !focusHistory.ready) return;
       atBottomRef.current = scrollViewport.scrollTop + scrollViewport.clientHeight >= scrollViewport.scrollHeight - 60;
-      if (scrollViewport.scrollTop <= 80) void loadEarlier();
+      if (!earlierError && scrollViewport.scrollTop <= 80) void loadEarlier();
     };
     scrollViewport.addEventListener("scroll", onScroll, { passive: true });
     return () => scrollViewport.removeEventListener("scroll", onScroll);
-  }, [viewport, loadEarlier, approvalFocus.state, focusHistory.ready]);
+  }, [viewport, loadEarlier, earlierError, approvalFocus.state, focusHistory.ready]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: a conversation switch resets the scroll.
   React.useLayoutEffect(() => {
@@ -704,8 +740,9 @@ function ChatView({
     const message = input.trim();
     const atts = attachments;
     if (side.handleCommand(message, () => setInput(""))) return;
-    if ((!message && atts.length === 0) || sending || running) return;
+    if (!historyLoaded || (!message && atts.length === 0) || sending || running) return;
     setSending(true);
+    if (initial) onConsumeDraft(conv.id);
     setInput("");
     setAttachments([]);
     try {
@@ -766,19 +803,46 @@ function ChatView({
 
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
+      {tailError && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-sm">
+          Message updates unavailable. Retrying automatically.
+          <Button variant="outline" size="sm" onClick={() => retryTail.current?.()}>
+            Retry
+          </Button>
+        </div>
+      )}
+
       <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
         <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
-          {messages.length === 0 && !running ? (
+          {history === "error" ? (
+            <div role="alert" className="flex flex-wrap items-center justify-center gap-3 py-10 text-sm">
+              Could not load conversation history.
+              <Button variant="outline" size="sm" onClick={() => setHistory("loading")}>
+                Retry
+              </Button>
+            </div>
+          ) : !historyLoaded ? (
+            <p role="status" className="py-10 text-center text-sm text-muted-foreground">
+              Loading conversation history…
+            </p>
+          ) : messages.length === 0 && !running ? (
             <div className="text-muted-foreground py-10 text-center text-sm">
               Start a conversation with "{agent?.name ?? conv.agent_key}"
             </div>
           ) : (
             <>
-              {hasMore && (
+              {earlierError ? (
+                <div role="alert" className="flex flex-wrap items-center justify-center gap-2 pb-2 text-sm">
+                  Could not load earlier messages.
+                  <Button variant="outline" size="sm" onClick={() => void loadEarlier()}>
+                    Retry
+                  </Button>
+                </div>
+              ) : hasMore ? (
                 <div className="text-muted-foreground pb-2 text-center text-xs">
                   Scroll up to load earlier messages…
                 </div>
-              )}
+              ) : null}
               <Transcript
                 activity={messages}
                 live={running}
@@ -796,7 +860,7 @@ function ChatView({
         value={input}
         onChange={setInput}
         onSend={send}
-        disabled={running || sending}
+        disabled={!historyLoaded || running || sending}
         allowBtw
         placeholder={
           running
@@ -808,7 +872,11 @@ function ChatView({
         stopDisabled={stopping}
         attachments={attachments}
         onPickFiles={pickFiles}
-        onRemoveAttachment={(path) => setAttachments((previous) => previous.filter((item) => item.path !== path))}
+        onRemoveAttachment={(path) => {
+          const remaining = attachments.filter((item) => item.path !== path);
+          setAttachments(remaining);
+          if (initial) onConsumeDraft(conv.id, remaining, input);
+        }}
         uploading={uploading}
       />
       <LLMProfileRow
@@ -887,6 +955,7 @@ const ConversationItem = React.memo(function ConversationItem({
       {renaming ? (
         <input
           ref={renameInput}
+          aria-label="Conversation title"
           value={renameText}
           onChange={(event) => onRenameText(event.target.value)}
           onBlur={() => {
@@ -1046,6 +1115,16 @@ export default function ChatPage() {
   >({});
   const conversationListSeq = React.useRef(0);
 
+  const consumeDraft = React.useCallback((id: number, remaining?: ChatAttachment[], input?: string) => {
+    setPendingByConv((previous) => {
+      if (!previous[id]) return previous;
+      const next = { ...previous };
+      if (remaining?.length) next[id] = { attachments: remaining, input };
+      else delete next[id];
+      return next;
+    });
+  }, []);
+
   React.useEffect(() => {
     const desktop = window.matchMedia("(min-width: 1024px)");
     const closeOnDesktop = () => {
@@ -1074,7 +1153,7 @@ export default function ChatPage() {
     try {
       const items = await api.conversations();
       if (seq === conversationListSeq.current) {
-        setConvs(items);
+        setConvs((previous) => reconcileConversations(previous, items));
         setConvsLoaded(true);
         setConvsLoadError(false);
       }
@@ -1534,7 +1613,7 @@ export default function ChatPage() {
                 agents={agents}
                 profiles={profiles}
                 initial={pendingByConv[selected.id]}
-                onTitleMaybeChanged={reloadConvs}
+                onConsumeDraft={consumeDraft}
                 onConvUpdated={reloadConvs}
               />
             ) : sourceRequested ? (

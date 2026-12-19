@@ -66,6 +66,7 @@ export default function TasksPage() {
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
   const [tasksLoaded, setTasksLoaded] = React.useState(false);
   const [loadError, setLoadError] = React.useState(false);
+  const [categoryError, setCategoryError] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
@@ -204,59 +205,78 @@ export default function TasksPage() {
   );
 
   const lastRef = React.useRef("");
+  const requests = React.useRef({ mounted: false, tasks: 0, categories: 0, loadingTasks: false });
 
-  const load = React.useCallback(() => {
-    api
-      .tasks()
-      .then((result) => {
-        setTasksLoaded(true);
-        setLoadError(false);
-        const next = result.tasks.map((task) => (task.id === result.active ? { ...task, active: true } : task));
-        const signature = JSON.stringify(next);
-        if (signature === lastRef.current) return;
-        lastRef.current = signature;
-        setTasks(next);
-      })
-      .catch(() => {
-        setLoadError(true);
-      });
+  const load = React.useCallback(async () => {
+    const state = requests.current;
+    if (!state.mounted) return;
+    const seq = ++state.tasks;
+    state.loadingTasks = true;
+    try {
+      const result = await api.tasks();
+      if (seq !== state.tasks) return;
+      setTasksLoaded(true);
+      setLoadError(false);
+      const next = result.tasks.map((task) => (task.id === result.active ? { ...task, active: true } : task));
+      const signature = JSON.stringify(next);
+      if (signature === lastRef.current) return;
+      lastRef.current = signature;
+      setTasks(next);
+    } catch {
+      if (seq === state.tasks) setLoadError(true);
+    } finally {
+      if (seq === state.tasks) state.loadingTasks = false;
+    }
   }, []);
 
-  const loadCategories = React.useCallback(() => {
-    api
-      .taskCategories()
-      .then((next) => {
-        setCategories(next);
-        setCategoriesLoaded(true);
-      })
-      .catch(() => {
-        // Category management remains retryable without blocking the task list.
-      });
+  const loadCategories = React.useCallback(async () => {
+    const state = requests.current;
+    if (!state.mounted) return;
+    const seq = ++state.categories;
+    try {
+      const next = await api.taskCategories();
+      if (seq !== state.categories) return;
+      setCategories(next);
+      setCategoriesLoaded(true);
+      setCategoryError(false);
+    } catch {
+      if (seq === state.categories) setCategoryError(true);
+    }
   }, []);
-
-  React.useEffect(() => {
-    load();
-    loadCategories();
-    const timer = setInterval(load, POLL_MS);
-    return () => clearInterval(timer);
-  }, [load, loadCategories]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
-    lastRef.current = "";
-    loadCategories();
-    load();
+    void loadCategories();
+    void load();
   }, [load, loadCategories]);
+
+  React.useEffect(() => {
+    const state = requests.current;
+    state.mounted = true;
+    refreshCategoriesAndTasks();
+    const timer = setInterval(() => {
+      if (!state.loadingTasks) void load();
+    }, POLL_MS);
+    return () => {
+      clearInterval(timer);
+      state.mounted = false;
+      state.tasks++;
+      state.categories++;
+    };
+  }, [load, refreshCategoriesAndTasks]);
 
   const applyTaskCategoryMove = React.useCallback(
     (taskID: string, category: TaskCategory | null) => {
-      setTasks((current) => {
-        const next = current.map((task) =>
+      const state = requests.current;
+      if (!state.mounted) return;
+      state.tasks++;
+      state.loadingTasks = false;
+      lastRef.current = "";
+      setTasks((current) =>
+        current.map((task) =>
           task.id === taskID ? { ...task, category_id: category?.id, category_name: category?.name } : task,
-        );
-        lastRef.current = JSON.stringify(next);
-        return next;
-      });
-      loadCategories();
+        ),
+      );
+      void loadCategories();
     },
     [loadCategories],
   );
@@ -267,14 +287,26 @@ export default function TasksPage() {
     if (!categories.some((category) => String(category.id) === categoryFilter)) setCategoryFilter("all");
   }, [categories, categoriesLoaded, categoryFilter]);
 
-  const hasRunning = React.useMemo(() => tasks.some((task) => task.status === "running"), [tasks]);
+  const timedTasks = sortField === "duration" ? filtered : paginated;
+  const needsClock = activeTab === "current" && timedTasks.some((task) => task.status === "running");
 
   React.useEffect(() => {
-    if (!hasRunning) return;
-    setNowSec(Math.floor(Date.now() / 1000));
-    const timer = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(timer);
-  }, [hasRunning]);
+    if (!needsClock) return;
+    let timer: number | undefined;
+    const tick = () => setNowSec(Math.floor(Date.now() / 1000));
+    const syncClock = () => {
+      window.clearInterval(timer);
+      if (document.hidden) return;
+      tick();
+      timer = window.setInterval(tick, 1000);
+    };
+    syncClock();
+    document.addEventListener("visibilitychange", syncClock);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", syncClock);
+    };
+  }, [needsClock]);
 
   const deleteTask = React.useCallback(
     async (id: string, options: DeleteTaskOptions) => {
@@ -287,7 +319,7 @@ export default function TasksPage() {
         } else {
           toast.success(deleteSummary(result));
         }
-        load();
+        void load();
       } catch (error) {
         toast.error("Delete failed: " + (error as Error).message);
         throw error;
@@ -306,8 +338,7 @@ export default function TasksPage() {
       } catch (error) {
         toast.error(`${action === "pause" ? "Pause" : "Resume"} failed: ${(error as Error).message}`);
       } finally {
-        lastRef.current = "";
-        load();
+        void load();
       }
     },
     [load],
@@ -318,8 +349,7 @@ export default function TasksPage() {
       try {
         await api.renameTask(task.id, name);
         toast.success(`Task #${task.id} renamed`);
-        lastRef.current = "";
-        load();
+        void load();
       } catch (error) {
         toast.error(`Rename failed: ${(error as Error).message}`);
         throw error;
@@ -334,8 +364,7 @@ export default function TasksPage() {
       try {
         await api.pinTask(task.id, !pinned);
         toast.success(pinned ? `Task #${task.id} unpinned` : `Task #${task.id} pinned`);
-        lastRef.current = "";
-        load();
+        void load();
       } catch (error) {
         toast.error(`${pinned ? "Unpin" : "Pin"} failed: ${(error as Error).message}`);
         throw error;
@@ -350,8 +379,7 @@ export default function TasksPage() {
         await api.archiveTask(task.id);
         toast.success(`Task #${task.id} queued for archiving`);
         setActiveTab("archived");
-        lastRef.current = "";
-        load();
+        void load();
       } catch (error) {
         toast.error(`Archive failed: ${(error as Error).message}`);
         throw error;
@@ -412,7 +440,7 @@ export default function TasksPage() {
           .join("; ");
         toast.error(`${failed.length} tasks failed to delete: ${head}${failed.length > 3 ? " and more" : ""}`);
       }
-      load();
+      void load();
     },
     [load],
   );
@@ -447,8 +475,7 @@ export default function TasksPage() {
     }
     setSelectedIds(new Set());
     setActiveTab("archived");
-    lastRef.current = "";
-    load();
+    void load();
   }, [archivableTaskIDs, load]);
 
   const controlSelectedTasks = React.useCallback(
@@ -477,8 +504,7 @@ export default function TasksPage() {
             .join("; ");
           toast.error(`${failed.length} tasks failed: ${details}${failed.length > 3 ? " and more" : ""}`);
         }
-        lastRef.current = "";
-        load();
+        void load();
       } catch (error) {
         toast.error(`${action === "pause" ? "Bulk pause" : "Bulk resume"} failed: ${(error as Error).message}`);
       } finally {
@@ -537,15 +563,26 @@ export default function TasksPage() {
           onCategoriesChanged={refreshCategoriesAndTasks}
         />
       </div>
-      {loadError && (
+      {(loadError || categoryError) && (
         <div
           role="status"
           className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive/40 bg-card px-4 py-3 text-sm"
         >
-          <span>
-            {tasksLoaded ? "Task updates unavailable. Showing the last received list." : "Could not load tasks."}
-          </span>
-          <Button variant="outline" size="sm" onClick={load}>
+          <div>
+            {loadError && (
+              <p>
+                {tasksLoaded ? "Task updates unavailable. Showing the last received list." : "Could not load tasks."}
+              </p>
+            )}
+            {categoryError && (
+              <p>
+                {categoriesLoaded
+                  ? "Category updates unavailable. Showing the last received categories."
+                  : "Could not load task categories."}
+              </p>
+            )}
+          </div>
+          <Button variant="outline" size="sm" onClick={refreshCategoriesAndTasks}>
             Retry
           </Button>
         </div>
@@ -806,7 +843,7 @@ export default function TasksPage() {
         </Card>
       </TabsContent>
       <TabsContent value="archived">
-        <TaskArchivesPanel onChanged={load} />
+        <TaskArchivesPanel onChanged={() => void load()} />
       </TabsContent>
     </Tabs>
   );

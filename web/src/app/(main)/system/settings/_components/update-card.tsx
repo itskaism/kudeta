@@ -47,17 +47,33 @@ export function UpdateCard() {
   const [progress, setProgress] = React.useState<UpdateProgress | null>(null);
   // Kept apart from progress: the process is gone once staged and SSE drops, so
   // the wait switches to polling /api/health.
-  const [restarting, setRestarting] = React.useState(false);
+  const [restartFrom, setRestartFrom] = React.useState<string | null>(null);
+  const restarting = restartFrom !== null;
   const [busy, setBusy] = React.useState(false);
+  const stream = React.useRef<EventSource | null>(null);
+  const mounted = React.useRef(false);
+  const checkSeq = React.useRef(0);
+
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      checkSeq.current++;
+      stream.current?.close();
+      stream.current = null;
+    };
+  }, []);
 
   // quiet also bypasses the backend cache; the entry check may use it, a manual
   // click must go to the origin or a fresh release stays invisible.
   const check = React.useCallback(
     (quiet = false) => {
+      const seq = ++checkSeq.current;
       setChecking(true);
       api
         .checkUpdate(!quiet)
         .then((result) => {
+          if (seq !== checkSeq.current) return;
           setInfo(result);
           if (!quiet) {
             if (result.error) toast.error(t("update.toast.checkFailed", { error: result.error }));
@@ -66,9 +82,12 @@ export function UpdateCard() {
           }
         })
         .catch((error) => {
-          if (!quiet) toast.error(t("update.toast.checkFailed", { error: (error as Error).message }));
+          if (seq === checkSeq.current && !quiet)
+            toast.error(t("update.toast.checkFailed", { error: (error as Error).message }));
         })
-        .finally(() => setChecking(false));
+        .finally(() => {
+          if (seq === checkSeq.current) setChecking(false);
+        });
     },
     [t],
   );
@@ -79,71 +98,90 @@ export function UpdateCard() {
 
   // The verdict must be a changed version, not reachability: the old process
   // briefly comes back during the swap and then exits again.
-  const waitForNewVersion = React.useCallback(
-    async (fromVersion: string) => {
-      setRestarting(true);
-      const deadline = Date.now() + RESTART_TIMEOUT_MS;
-      while (Date.now() < deadline) {
-        const pause = Promise.withResolvers<void>();
-        setTimeout(pause.resolve, 2000);
-        await pause.promise;
-        try {
-          const response = await fetch("/api/health", { cache: "no-store" });
-          if (response.ok) {
-            const body = (await response.json()) as { version?: string };
-            if (body.version && body.version !== fromVersion) {
-              toast.success(t("update.toast.updated", { version: body.version }));
-              const settle = Promise.withResolvers<void>();
-              setTimeout(settle.resolve, 800);
-              await settle.promise;
-              window.location.reload();
-              return;
-            }
-          }
-        } catch {
-          // Disconnected during restart is expected; keep polling.
-        }
-      }
-      setRestarting(false);
+  React.useEffect(() => {
+    if (restartFrom === null) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const deadline = window.setTimeout(() => {
+      controller.abort();
+      setRestartFrom(null);
+      setBusy(false);
+      setProgress(null);
       toast.error(t("update.toast.restartTimeout"));
-    },
-    [t],
-  );
+      check(true);
+    }, RESTART_TIMEOUT_MS);
+    let timer: number;
+    async function pollVersion() {
+      try {
+        const response = await fetch("/api/health", { cache: "no-store", signal });
+        if (response.ok) {
+          const body = (await response.json()) as { version?: string };
+          if (signal.aborted) return;
+          if (body.version && body.version !== restartFrom) {
+            window.clearTimeout(deadline);
+            toast.success(t("update.toast.updated", { version: body.version }));
+            timer = window.setTimeout(() => window.location.reload(), 800);
+            return;
+          }
+        }
+      } catch {
+        // Disconnected during restart is expected; keep polling.
+      }
+      if (!signal.aborted) timer = window.setTimeout(pollVersion, 2000);
+    }
+    timer = window.setTimeout(pollVersion, 2000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      window.clearTimeout(deadline);
+    };
+  }, [restartFrom, check, t]);
 
-  // Progress uses the SSE route directly because the Next rewrite buffers it.
-  const openStream = React.useCallback(
-    (fromVersion: string) => {
-      const source = new EventSource(sseUrl("/api/update/stream"));
-      source.onmessage = (event) => {
-        let update: UpdateProgress;
-        try {
-          update = JSON.parse(event.data) as UpdateProgress;
-        } catch {
-          return;
-        }
-        setProgress(update);
-        if (update.phase === "failed") {
-          source.close();
-          setBusy(false);
-          toast.error(t("update.toast.updateFailed", { error: update.error || update.message }));
-          return;
-        }
-        if (update.phase === "staged") {
-          source.close();
-          void waitForNewVersion(fromVersion);
-        }
-      };
-      source.onerror = () => {
-        // The process exits at the end; the health poll takes over.
-        source.close();
-      };
-      return source;
-    },
-    [waitForNewVersion, t],
-  );
+  function reconcileStreamError() {
+    setBusy(false);
+    setProgress(null);
+    toast.warning("Update progress disconnected. Check the installed version before trying again.");
+    check(true);
+  }
 
-  function doUpdate() {
-    if (!info) return;
+  function openStream(fromVersion: string) {
+    let source: EventSource;
+    try {
+      source = new EventSource(sseUrl("/api/update/stream"));
+    } catch {
+      reconcileStreamError();
+      return;
+    }
+    stream.current = source;
+    source.onmessage = (event) => {
+      if (stream.current !== source) return;
+      let update: UpdateProgress;
+      try {
+        update = JSON.parse(event.data) as UpdateProgress;
+      } catch {
+        return;
+      }
+      setProgress(update);
+      if (update.phase !== "failed" && update.phase !== "staged") return;
+      source.close();
+      stream.current = null;
+      if (update.phase === "staged") {
+        setRestartFrom(fromVersion);
+      } else {
+        setBusy(false);
+        toast.error(t("update.toast.updateFailed", { error: update.error || update.message }));
+      }
+    };
+    source.onerror = () => {
+      if (stream.current !== source) return;
+      source.close();
+      stream.current = null;
+      reconcileStreamError();
+    };
+  }
+
+  async function doUpdate() {
+    if (!info || checking || busy) return;
     const from = info.current;
     const confirmed = window.confirm(
       `${t("update.confirm.title", { latest: info.latest ?? "" })}\n\n` +
@@ -153,27 +191,32 @@ export function UpdateCard() {
     if (!confirmed) return;
     setBusy(true);
     setProgress({ phase: "downloading", percent: 0, message: t("update.toast.preparing") });
-    const source = openStream(from);
-    api.applyUpdate().catch((error) => {
-      source.close();
+    try {
+      await api.applyUpdate();
+    } catch (error) {
+      if (!mounted.current) return;
       setBusy(false);
       setProgress(null);
       toast.error(t("update.toast.startFailed", { error: (error as Error).message }));
-    });
+      return;
+    }
+    if (mounted.current) openStream(from);
   }
 
   function doRollback() {
-    if (!info) return;
+    if (!info || checking || busy) return;
     if (!window.confirm(t("update.confirm.rollback"))) return;
     const from = info.current;
     setBusy(true);
     api
       .rollbackUpdate()
       .then(() => {
+        if (!mounted.current) return;
         toast.success(t("update.toast.rollbackSwitched"));
-        void waitForNewVersion(from);
+        setRestartFrom(from);
       })
       .catch((error) => {
+        if (!mounted.current) return;
         setBusy(false);
         toast.error(t("update.toast.rollbackFailed", { error: (error as Error).message }));
       });
@@ -290,14 +333,14 @@ export function UpdateCard() {
           </Button>
           <Button
             size="sm"
-            onClick={doUpdate}
-            disabled={busy || restarting || !info?.has_update || info?.asset_available === false}
+            onClick={() => void doUpdate()}
+            disabled={checking || busy || restarting || !info?.has_update || info?.asset_available === false}
           >
             <DownloadIcon className="size-4" />
             {info?.has_update ? t("update.updateToVersion", { latest: info.latest ?? "" }) : t("update.updateNow")}
           </Button>
           {info?.has_backup && (
-            <Button variant="ghost" size="sm" onClick={doRollback} disabled={busy || restarting}>
+            <Button variant="ghost" size="sm" onClick={doRollback} disabled={checking || busy || restarting}>
               <RotateCcwIcon className="size-4" />
               {t("update.rollback")}
             </Button>

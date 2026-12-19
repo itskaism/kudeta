@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import "@testing-library/jest-dom/vitest";
+
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { Activity } from "@/lib/types";
+
+import { Transcript } from "./transcript";
+
+vi.mock("@/lib/mock/enabled", () => ({ MOCK: false }));
+
+const call: Activity = {
+  seq: 1,
+  worker: "main",
+  ts: "2026-01-01T00:00:00Z",
+  kind: "tool_use",
+  tool: "Bash",
+  tool_use_id: "call-1",
+  summary: "Bash pwd",
+};
+const result: Activity = { ...call, seq: 2, kind: "tool_result", summary: "Output" };
+
+afterEach(cleanup);
+
+describe("transcript details", () => {
+  it("retries only the failed part of an expanded call and reuses successful details after reopening", async () => {
+    const load = vi
+      .fn<(seq: number) => Promise<string>>()
+      .mockResolvedValueOnce('{"command":"pwd -P"}')
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce("/workspace");
+    const { rerender } = render(<Transcript activity={[call]} fetchDetail={load} live />);
+    const toggle = screen.getByRole("button", { name: /Bash/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(load).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByText(/pwd -P/)).toBeVisible();
+    rerender(<Transcript activity={[call, result]} fetchDetail={load} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load details");
+    expect(screen.getByText(/pwd -P/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/\/workspace/)).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.queryByText(/\/workspace/)).toBeNull();
+    fireEvent.click(toggle);
+    expect(await screen.findByText(/\/workspace/)).toBeVisible();
+    expect(load.mock.calls).toEqual([[1], [2], [2]]);
+  });
+
+  it("never shares a cached or late detail across task and conversation owners with the same sequence", async () => {
+    const late = Promise.withResolvers<string>();
+    const load = vi
+      .fn<(seq: number) => Promise<string>>()
+      .mockResolvedValueOnce("task detail")
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce("current conversation");
+    const { rerender } = render(<Transcript taskId="1" activity={[call]} fetchDetail={load} />);
+    fireEvent.click(screen.getByRole("button", { name: /Bash/ }));
+    expect(await screen.findByText(/task detail/)).toBeVisible();
+    rerender(<Transcript conversationId={1} activity={[call]} fetchDetail={load} />);
+    expect(screen.queryByText(/task detail/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Bash/ }));
+    rerender(<Transcript conversationId={2} activity={[call]} fetchDetail={load} />);
+    fireEvent.click(screen.getByRole("button", { name: /Bash/ }));
+    expect(await screen.findByText(/current conversation/)).toBeVisible();
+    await act(async () => late.resolve("previous conversation"));
+    expect(screen.queryByText(/previous conversation/)).toBeNull();
+    expect(screen.getByText(/current conversation/)).toBeVisible();
+  });
+
+  it("does not cache a failed note as its summary or retry it on unrelated activity", async () => {
+    const note: Activity = { ...call, kind: "thinking", summary: "Short note" };
+    const load = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce("Complete note");
+    const { rerender } = render(<Transcript activity={[note]} fetchDetail={load} />);
+    const toggle = screen.getByRole("button", { name: /Short note/ });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByRole("alert")).toBeVisible();
+    rerender(<Transcript activity={[note, { ...call, seq: 3 }]} fetchDetail={load} />);
+    expect(load).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/Complete note/)).toBeVisible();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("keeps a visible answer summary while its full text is unavailable", async () => {
+    const answer: Activity = { ...call, kind: "result", summary: "Short answer" };
+    const load = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce("Complete answer");
+    render(<Transcript activity={[answer]} fetchDetail={load} />);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByText("Short answer")).toBeVisible();
+    fireEvent.click(retry);
+    expect(await screen.findByText("Complete answer")).toBeVisible();
+    expect(screen.queryByText("Short answer")).toBeNull();
+  });
+});
+
+describe("tool receipts", () => {
+  it("distinguishes active, stopped, received and failed calls without claiming verification", () => {
+    const { rerender } = render(<Transcript activity={[call]} live />);
+    expect(screen.getByRole("button", { name: /Bash/ })).toHaveTextContent("Running…");
+    rerender(<Transcript activity={[call]} live={false} />);
+    expect(screen.getByRole("button", { name: /Bash/ })).toHaveTextContent("No result recorded");
+    rerender(<Transcript activity={[call, result]} />);
+    expect(screen.getByRole("button", { name: /Bash/ })).toHaveAccessibleName("Bash pwd Result received");
+    rerender(<Transcript activity={[call, { ...result, is_error: true }]} />);
+    expect(screen.getByRole("button", { name: /Bash/ })).toHaveTextContent("Failed");
+  });
+
+  it("does not revive an interrupted call when another round starts", () => {
+    const round: Activity = { ...call, seq: 2, kind: "round", summary: "Next round" };
+    const next = { ...call, seq: 3, tool_use_id: "call-2", summary: "Bash date" };
+    render(<Transcript activity={[call, round, next]} live />);
+    expect(screen.getByRole("button", { name: /pwd/ })).toHaveTextContent("No result recorded");
+    expect(screen.getByRole("button", { name: /date/ })).toHaveTextContent("Running…");
+  });
+});

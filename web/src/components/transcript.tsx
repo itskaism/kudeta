@@ -172,7 +172,53 @@ function toolInputText(tool: string, raw: string): string {
   }
 }
 
-function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
+type GetDetail = (seq: number) => Promise<string>;
+
+function useDetail(getDetail: GetDetail, seq: number, enabled = true) {
+  const [value, setValue] = React.useState<string>();
+  const [failed, setFailed] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!enabled || failed || value !== undefined) return;
+    let live = true;
+    getDetail(seq).then(
+      (text) => {
+        if (live) setValue(text);
+      },
+      () => {
+        if (live) setFailed(true);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [enabled, failed, getDetail, seq, value]);
+
+  const error = failed && (
+    <span role="alert" className="inline-flex flex-wrap items-center gap-2 font-sans text-foreground text-xs">
+      Could not load details.
+      <Button type="button" variant="outline" size="sm" onClick={() => setFailed(false)}>
+        Retry
+      </Button>
+    </span>
+  );
+  return { value, error };
+}
+
+function DetailPart({ step, getDetail, tool }: { step: Activity; getDetail: GetDetail; tool?: string }) {
+  const { value, error } = useDetail(getDetail, step.seq);
+  const command = step.kind === "tool_use";
+  const label = command ? "Command" : step.kind === "tool_result" ? "Output" : kindLabel(step.kind);
+  const text = value || (tool ? "(empty)" : step.summary);
+  return (
+    <span className="block not-first:mt-3">
+      {`[${label}]\n`}
+      {error || (value === undefined ? "Loading…" : command && tool ? toolInputText(tool, text) : text)}
+    </span>
+  );
+}
+
+function InterceptCard({ step, getDetail }: { step: Activity; getDetail: GetDetail }) {
   const pendingId = React.useMemo(() => {
     const match = /\(#(\d+)\)/.exec(step.summary);
     return match ? Number.parseInt(match[1], 10) : null;
@@ -182,7 +228,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     return match ? match[1] : step.summary;
   }, [step.summary]);
 
-  const [detail, setDetail] = React.useState<Record<string, unknown> | null>(null);
+  const { value: rawDetail, error: detailError } = useDetail(getDetail, step.seq);
   const [decided, setDecided] = React.useState<"allowed" | "denied" | "timeout" | null>(null);
   const [deciding, setDeciding] = React.useState(false);
   const [expanded, setExpanded] = React.useState(false);
@@ -190,22 +236,15 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
   const [statusError, setStatusError] = React.useState("");
   const [retry, setRetry] = React.useState(0);
 
-  React.useEffect(() => {
-    let live = true;
-    getDetail(step.seq)
-      .then((raw) => {
-        if (!live || !raw) return;
-        try {
-          setDetail(JSON.parse(raw));
-        } catch {
-          // Detail is display-only; malformed JSON is ignored.
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, [step.seq, getDetail]);
+  const inputPreview = React.useMemo(() => {
+    if (!rawDetail) return null;
+    try {
+      const detail = JSON.parse(rawDetail);
+      return detail?.input ? JSON.stringify(detail.input).slice(0, 200) : null;
+    } catch {
+      return null;
+    }
+  }, [rawDetail]);
 
   // Load the live status so a refresh shows an already-decided request.
   // biome-ignore lint/correctness/useExhaustiveDependencies: retry reloads the same approval.
@@ -242,7 +281,6 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     }
   }
 
-  const inputPreview = detail?.input ? JSON.stringify(detail.input).slice(0, 200) : null;
   const row = pending
     ? { ...pending, status: decided || pending.status, conv_title: "", conv_agent_key: "", rule_name: "" }
     : null;
@@ -261,6 +299,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
               {pendingId && <span className="text-muted-foreground">#{pendingId}</span>}
             </div>
             {inputPreview && <p className="truncate font-mono text-muted-foreground">{inputPreview}</p>}
+            {detailError}
           </div>
         </div>
 
@@ -346,62 +385,31 @@ function ToolBlock({
   group,
   getDetail,
   showWorker,
+  running,
   focused = false,
 }: {
   group: Extract<Group, { type: "tool" }>;
-  getDetail: (seq: number) => Promise<string>;
+  getDetail: GetDetail;
+  running: boolean;
   showWorker?: boolean;
   focused?: boolean;
 }) {
   const [open, setOpen] = React.useState(focused);
   const targetRef = React.useRef<HTMLElement>(null);
-  const [detail, setDetail] = React.useState<string | null>(null);
-  const loadedKey = React.useRef<string | null>(null);
   const { use, result } = group;
   const toolName = use?.tool || result?.tool || "Tool";
   const ToolIcon = toolName === "Bash" ? Terminal : Wrench;
-  const running = !result;
-  const ok = Boolean(result) && !result?.is_error;
-  const tone = running
-    ? "text-muted-foreground"
-    : ok
-      ? "text-emerald-800 dark:text-emerald-300"
-      : "text-red-700 dark:text-red-300";
+  const tone = result?.is_error ? "text-red-700 dark:text-red-300" : "text-muted-foreground";
   const rawCommand =
     use && use.summary.startsWith(toolName) ? use.summary.slice(toolName.length).trimStart() : (use?.summary ?? "");
   const command = toolInputText(toolName, rawCommand);
-  const statusText = running ? "Running…" : ok ? "✓" : "✕ Failed";
-
-  // Keyed by the seqs being loaded: a result arriving after expansion refetches.
-  const detailKey = `${use?.seq ?? ""}:${result?.seq ?? ""}`;
-  React.useEffect(() => {
-    if (!open || loadedKey.current === detailKey) return;
-    let live = true;
-    const segments: { label: string; seq: number }[] = [];
-    if (use) segments.push({ label: "Command", seq: use.seq });
-    if (result) segments.push({ label: `Output${result.is_error ? " ✕" : " ✓"}`, seq: result.seq });
-    void Promise.all(
-      segments.map((segment) =>
-        getDetail(segment.seq)
-          .then((value) => value || "(empty)")
-          .catch(() => "(failed to load)"),
-      ),
-    ).then((parts) => {
-      if (!live) return;
-      setDetail(
-        segments
-          .map(
-            (segment, index) =>
-              `[${segment.label}]\n${segment.label === "Command" ? toolInputText(toolName, parts[index]) : parts[index]}`,
-          )
-          .join("\n\n"),
-      );
-      loadedKey.current = detailKey;
-    });
-    return () => {
-      live = false;
-    };
-  }, [open, detailKey, use, result, getDetail, toolName]);
+  const statusText = result
+    ? result.is_error
+      ? "Failed"
+      : "Result received"
+    : running
+      ? "Running…"
+      : "No result recorded";
 
   const scrolledRef = React.useRef(false);
   React.useEffect(() => {
@@ -410,7 +418,7 @@ function ToolBlock({
   }, [focused]);
 
   React.useEffect(() => {
-    if (!focused || !open || detail === null || scrolledRef.current) return;
+    if (!focused || !open || scrolledRef.current) return;
     const element = targetRef.current;
     const viewport = element?.closest(SCROLL_VIEWPORT);
     if (!element || !viewport) return;
@@ -438,7 +446,7 @@ function ToolBlock({
       viewport.removeEventListener("touchstart", stop);
       viewport.removeEventListener("pointerdown", stop);
     };
-  }, [focused, open, detail]);
+  }, [focused, open]);
 
   return (
     <section
@@ -448,8 +456,10 @@ function ToolBlock({
     >
       <button
         type="button"
+        aria-label={`${showWorker ? `${group.worker} ` : ""}${toolName} ${command} ${statusText}`}
+        aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
-        className="flex w-full items-start gap-2 py-1 text-left hover:bg-muted/40"
+        className="flex w-full items-start gap-2 rounded-sm py-1 text-left hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring"
       >
         <span className="mt-0.5 text-muted-foreground">
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
@@ -458,11 +468,12 @@ function ToolBlock({
         {showWorker && <span className={laneChip(group.worker)}>{group.worker}</span>}
         <span className="shrink-0 font-medium text-sky-700 dark:text-sky-300">{toolName}</span>
         {command && <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{command}</span>}
-        <span className={`ml-auto shrink-0 font-medium ${tone}`}>{statusText}</span>
+        <span className={`ml-auto max-w-[45%] shrink-0 text-right font-medium ${tone}`}>{statusText}</span>
       </button>
       {open && (
         <pre className="mb-1 ml-7 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-xs leading-relaxed">
-          {detail ?? "Loading…"}
+          {use && <DetailPart key={use.seq} step={use} getDetail={getDetail} tool={toolName} />}
+          {result && <DetailPart key={result.seq} step={result} getDetail={getDetail} tool={toolName} />}
         </pre>
       )}
     </section>
@@ -475,12 +486,10 @@ function MessageBlock({
   showWorker,
 }: {
   group: Extract<Group, { type: "msg" }>;
-  getDetail: (seq: number) => Promise<string>;
+  getDetail: GetDetail;
   showWorker?: boolean;
 }) {
   const [open, setOpen] = React.useState(false);
-  const [detail, setDetail] = React.useState<string | null>(null);
-  const loadedKey = React.useRef<string | null>(null);
   const spoken = group.steps.filter((step) => step.kind !== "thinking");
   const hasThinking = group.steps.some((step) => step.kind === "thinking");
   const isError = group.steps.some((step) => step.is_error);
@@ -488,32 +497,13 @@ function MessageBlock({
   const Icon = isError ? Flag : MessageSquare;
   const tone = isError ? "text-red-700 dark:text-red-300" : "text-foreground";
 
-  const detailKey = group.steps.map((step) => step.seq).join(",");
-  React.useEffect(() => {
-    if (!open || loadedKey.current === detailKey) return;
-    let live = true;
-    void Promise.all(
-      group.steps.map((step) =>
-        getDetail(step.seq)
-          .then((value) => value || step.summary)
-          .catch(() => step.summary),
-      ),
-    ).then((parts) => {
-      if (!live) return;
-      setDetail(group.steps.map((step, index) => `[${kindLabel(step.kind)}]\n${parts[index]}`).join("\n\n"));
-      loadedKey.current = detailKey;
-    });
-    return () => {
-      live = false;
-    };
-  }, [open, detailKey, group.steps, getDetail]);
-
   return (
     <div className="text-xs">
       <button
         type="button"
+        aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
-        className="flex w-full items-start gap-2 py-1 text-left hover:bg-muted/40"
+        className="flex w-full items-start gap-2 rounded-sm py-1 text-left hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring"
       >
         <span className="mt-0.5 text-muted-foreground">
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
@@ -527,7 +517,9 @@ function MessageBlock({
       </button>
       {open && (
         <pre className="mb-1 ml-7 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-xs leading-relaxed">
-          {detail ?? "Loading…"}
+          {group.steps.map((step) => (
+            <DetailPart key={step.seq} step={step} getDetail={getDetail} />
+          ))}
         </pre>
       )}
     </div>
@@ -557,36 +549,11 @@ function parseUserBody(body: string): { text: string; attachments: MessageAttach
   return { text: body, attachments: [] };
 }
 
-function UserRow({
-  step,
-  intent,
-  getDetail,
-}: {
-  step: Activity;
-  intent?: boolean;
-  getDetail: (seq: number) => Promise<string>;
-}) {
+function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean; getDetail: GetDetail }) {
   const Icon = intent ? CrosshairIcon : UserIcon;
   const [ref, inView] = useInView();
-  const inline = step.detail && step.detail.length > 0 ? step.detail : null;
-  const [full, setFull] = React.useState<string | null>(inline);
-
-  React.useEffect(() => {
-    if (inline || !inView) return;
-    let live = true;
-    getDetail(step.seq)
-      .then((detail) => {
-        if (live) setFull(detail || step.summary);
-      })
-      .catch(() => {
-        if (live) setFull(step.summary);
-      });
-    return () => {
-      live = false;
-    };
-  }, [inView, step.seq, getDetail, step.summary, inline]);
-
-  const { text, attachments } = parseUserBody(full ?? step.summary);
+  const { value, error } = useDetail(getDetail, step.seq, inView && !step.detail);
+  const { text, attachments } = parseUserBody(step.detail?.length ? step.detail : value || step.summary);
 
   return (
     <div ref={ref} className="mt-3 mb-2 flex min-w-0 justify-end gap-2">
@@ -611,6 +578,7 @@ function UserRow({
             {text}
           </div>
         )}
+        {error}
         <ActivityTime ts={step.ts} />
       </div>
       <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10">
@@ -620,24 +588,10 @@ function UserRow({
   );
 }
 
-function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
+function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: GetDetail }) {
   const [ref, inView] = useInView();
-  const [full, setFull] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    if (!inView) return;
-    let live = true;
-    getDetail(step.seq)
-      .then((detail) => {
-        if (live) setFull(detail || step.summary);
-      })
-      .catch(() => {
-        if (live) setFull(step.summary);
-      });
-    return () => {
-      live = false;
-    };
-  }, [inView, step.seq, getDetail, step.summary]);
+  const { value, error } = useDetail(getDetail, step.seq, inView);
+  const full = value || step.summary;
 
   return (
     <div ref={ref} className="mt-1 mb-2 flex min-w-0 flex-col gap-1">
@@ -646,12 +600,9 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
           step.is_error ? "text-red-700 text-sm dark:text-red-300" : ""
         }`}
       >
-        {step.is_error ? (
-          <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
-        ) : (
-          <Markdown text={full ?? step.summary} />
-        )}
+        {step.is_error ? <span className="whitespace-pre-wrap">{full}</span> : <Markdown text={full} />}
       </div>
+      {error}
       <ActivityTime ts={step.ts} />
     </div>
   );
@@ -661,25 +612,46 @@ function ExecView({
   activity,
   taskId,
   chat,
+  live,
   fetchDetail,
   focusedSeq,
 }: {
   activity: Activity[];
   taskId?: string;
   chat?: boolean;
-  fetchDetail?: (seq: number) => Promise<string>;
+  live?: boolean;
+  fetchDetail?: GetDetail;
   focusedSeq?: number;
 }) {
-  const showWorker = new Set(activity.map((step) => step.worker)).size > 1;
+  const groups = React.useMemo(() => groupSteps(activity, Boolean(chat)), [activity, chat]);
+  const showWorker = activity.some((step) => step.worker !== activity[0].worker);
+  const boundary = live
+    ? activity.findLast(
+        (step) =>
+          step.kind === "round" ||
+          step.kind === "result" ||
+          (step.kind === "text" && step.is_error) ||
+          (chat && step.kind === "user"),
+      )
+    : undefined;
+  const [cache] = React.useState(() => new Map<number, Promise<string>>());
   const getDetail = React.useCallback(
-    (seq: number) =>
-      fetchDetail ? fetchDetail(seq) : api.activityDetail(seq, taskId).then((result) => result.detail ?? ""),
-    [fetchDetail, taskId],
+    (seq: number) => {
+      const existing = cache.get(seq);
+      if (existing) return existing;
+      const request = fetchDetail
+        ? fetchDetail(seq)
+        : api.activityDetail(seq, taskId).then((result) => result.detail ?? "");
+      cache.set(seq, request);
+      void request.catch(() => cache.delete(seq));
+      return request;
+    },
+    [cache, fetchDetail, taskId],
   );
 
   return (
     <div className="flex flex-col">
-      {groupSteps(activity, Boolean(chat)).map((group) => {
+      {groups.map((group) => {
         if (group.type === "round") {
           return (
             <div
@@ -705,6 +677,9 @@ function ExecView({
               group={group}
               getDetail={getDetail}
               showWorker={showWorker}
+              running={Boolean(
+                live && !group.result && !group.use?.inherited && (!boundary || group.key > boundary.seq),
+              )}
               focused={focusedSeq != null && group.use?.seq === focusedSeq}
             />
           );
@@ -758,7 +733,15 @@ export function Transcript({
       className="flex flex-col gap-1"
       style={focusPadding ? { paddingBlock: focusPadding } : undefined}
     >
-      <ExecView activity={activity} taskId={taskId} chat={chat} fetchDetail={fetchDetail} focusedSeq={focusedSeq} />
+      <ExecView
+        key={conversationId == null ? `activity-task-${taskId}` : `activity-conversation-${conversationId}`}
+        activity={activity}
+        taskId={taskId}
+        chat={chat}
+        live={live}
+        fetchDetail={fetchDetail}
+        focusedSeq={focusedSeq}
+      />
       {(Boolean(taskId) || Boolean(conversationId)) && (
         <OperatorQuestions
           key={conversationId ? `conversation-${conversationId}` : `task-${taskId}`}
