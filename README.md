@@ -148,7 +148,9 @@ cd web && npm ci && npm run build:static && cd ..
 rsync -a --delete web/out/ server/webui/dist/
 mkdir -p dist/amd64
 CGO_ENABLED=0 go build -tags embedui -o dist/amd64/kudeta ./cmd/kudeta
-docker build -t kudeta:local .
+docker build -t kudeta:local .                     # full arsenal image
+# Or build the lightweight core image (~1.5 GB, browser + sandbox, no heavy extras):
+# docker build -f Dockerfile.slim -t kudeta:slim .
 cp .env.example .env                 # set POSTGRES_PASSWORD
 KUDETA_IMAGE=kudeta:local docker compose up -d
 ```

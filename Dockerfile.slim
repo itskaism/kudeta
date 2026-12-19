@@ -1,0 +1,73 @@
+# syntax=docker/dockerfile:1
+#
+# Lightweight core runtime image (~1.5 GB vs ~21 GB full arsenal image).
+# Includes the Kudeta binary, bubblewrap isolated executor, egress relay,
+# file helper, core recon/web CLI utilities, and a single deduplicated Chromium
+# runtime in /opt/kudeta-browser — omitting wine64, android-sdk, azure-cli,
+# gcloud, prowler, bbot, radare2, exploitdb, and sliver.
+#
+# Build after preparing the embedded-UI binary:
+#   cd web && npm run build:static && cd ..
+#   rsync -a --delete web/out/ server/webui/dist/
+#   CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/kudeta ./cmd/kudeta
+#   docker build -f Dockerfile.slim -t kudeta:slim .
+
+# golang:1.26.12-bookworm
+FROM golang:1.26.12-bookworm@sha256:894a46c48505f54cdf650e6dec666abde7098f90454bdeba9a7d2866d18f9870 AS executor-relay
+
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY scope/ ./scope/
+COPY egress/ ./egress/
+COPY workspacepath/ ./workspacepath/
+COPY cmd/kudeta-egress-relay/ ./cmd/kudeta-egress-relay/
+COPY cmd/kudeta-files/ ./cmd/kudeta-files/
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /kudeta-egress-relay ./cmd/kudeta-egress-relay
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /kudeta-files ./cmd/kudeta-files
+
+# python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
+ARG TARGETARCH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates ripgrep curl wget git jq unzip \
+      dnsutils iputils-ping netcat-openbsd whois nmap \
+      bubblewrap procps sqlite3 libnss3-tools \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g @playwright/mcp@0.0.84 patchright@1.64.2 \
+    && patchright install --with-deps chromium \
+    && node -e "const fs=require('fs'),path=require('path'); const p=require('/usr/lib/node_modules/patchright'); fs.cpSync(path.dirname(p.chromium.executablePath()),'/opt/kudeta-browser',{recursive:true});" \
+    && test -x /opt/kudeta-browser/chrome \
+    && pip install --no-cache-dir pyyaml \
+    && rm -rf /root/.cache/ms-playwright /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY dist/${TARGETARCH}/kudeta /app/kudeta
+COPY start.sh /app/start.sh
+RUN chmod +x /app/kudeta /app/start.sh
+
+COPY deploy/opsec/opsec-curl /usr/local/opsec/bin/curl
+COPY deploy/opsec/opsec-check /usr/local/opsec/bin/opsec-check
+COPY deploy/opsec/opsec-bash /usr/local/opsec/bin/bash
+COPY deploy/opsec/opsec-c2 /usr/local/opsec/bin/opsec-c2
+COPY deploy/opsec/opsec-preflight /usr/local/opsec/bin/opsec-preflight
+COPY deploy/opsec/opsec-pool-refresh /usr/local/opsec/bin/opsec-pool-refresh
+COPY deploy/opsec/opsec-warp /usr/local/opsec/bin/opsec-warp
+COPY deploy/opsec/opsec-oob /usr/local/opsec/bin/opsec-oob
+RUN chmod +x /usr/local/opsec/bin/*
+ENV PATH=/usr/local/opsec/bin:$PATH
+ENV OPSEC_STRICT=1
+
+COPY tools/ /app/tools/
+COPY --from=executor-relay /kudeta-egress-relay /usr/local/bin/kudeta-egress-relay
+COPY --from=executor-relay /kudeta-files /usr/local/bin/kudeta-files
+COPY skills/ /app/skills/
+COPY deploy/arsenal/arsenal.py /usr/local/bin/arsenal
+RUN chmod +x /usr/local/bin/arsenal
+
+VOLUME ["/app/data"]
+EXPOSE 8787 8788
+ENTRYPOINT ["/app/start.sh"]
+CMD ["-addr", ":8787", "-proxy", ":8788"]

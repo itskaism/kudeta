@@ -104,18 +104,17 @@ RUN set -eux; \
 
 
 # Preinstall Playwright MCP and CLI (globally) so no npx network download is needed at runtime.
-# @playwright/mcp: the seeded browser invokes the installed playwright-mcp executable.
-# @playwright/cli: provides playwright-cli, verified with --help right after install.
-# Then install playwright (browser management) and preinstall chromium plus its system
-# dependencies via --with-deps, so MCP/CLI work on first start inside the container
-# without downloading browsers over the network.
 # patchright = patched Playwright chromium: no navigator.webdriver, fewer CDP tells.
-# The browser MCP is seeded to launch exactly this binary.
+# Install Chromium ONCE via patchright (--with-deps), relocate to /opt/kudeta-browser
+# (because the executor hides /root), and remove /root/.cache/ms-playwright to avoid
+# shipping duplicate Chromium copies (~1.5 GB savings).
 RUN npm install -g @playwright/mcp@0.0.84 @playwright/cli@latest playwright@latest patchright@1.64.2 \
     && playwright-cli --help \
-    && playwright install --with-deps chromium \
-    && patchright install chromium \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get update && apt-get install -y --no-install-recommends libnss3-tools \
+    && patchright install --with-deps chromium \
+    && node -e "const fs=require('fs'),path=require('path'); const p=require('/usr/lib/node_modules/patchright'); fs.cpSync(path.dirname(p.chromium.executablePath()),'/opt/kudeta-browser',{recursive:true});" \
+    && test -x /opt/kudeta-browser/chrome \
+    && rm -rf /root/.cache/ms-playwright /var/lib/apt/lists/*
 WORKDIR /app
 # pre-built binary for the matching architecture (dist/amd64/kudeta or dist/arm64/kudeta)
 COPY dist/${TARGETARCH}/kudeta /app/kudeta
@@ -356,12 +355,8 @@ COPY deploy/arsenal/arsenal.py /usr/local/bin/arsenal
 RUN chmod +x /usr/local/bin/arsenal /usr/local/bin/sliver-client /usr/local/bin/sliver.sh /usr/local/bin/mythic.sh && pip install --no-cache-dir pyyaml \
     && ln -sf /usr/local/libexec/kudeta-httpx /usr/local/bin/httpx \
     && httpx -version
-# The executor hides /root, including host browser caches. Install Chromium in
-# its read-only runtime and certutil for each browser's private gateway trust.
-RUN apt-get update && apt-get install -y --no-install-recommends libnss3-tools \
-    && node -e "const fs=require('fs'),path=require('path'); const p=require('/usr/lib/node_modules/patchright'); fs.cpSync(path.dirname(p.chromium.executablePath()),'/opt/kudeta-browser',{recursive:true});" \
-    && test -x /opt/kudeta-browser/chrome \
-    && rm -rf /var/lib/apt/lists/*
+# Verify single deduplicated Chromium runtime installed earlier in /opt/kudeta-browser.
+RUN test -x /opt/kudeta-browser/chrome && command -v certutil >/dev/null
 # Persist evidence, workspaces and secret.key; JWT signing stays outside data/.
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

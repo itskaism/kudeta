@@ -51,19 +51,14 @@ jobs:
           test -n "$sandbox_net" && test "$sandbox_net" != "$host_net"
       - run: go build ./...
       - run: go vet ./...
-      # Skipped tests, tracked in issue #9:
-      # - TestInterceptFilterHTTP, TestGraphOverviewExpandsAssociatedCompanyScope,
-      #   TestCaptureApprovalLifecycle: fail on unmodified upstream code with a
-      #   fresh database.
-      # - TestSideUsageRecordedOnceOnConsumerCancellation: concurrency/cancellation
-      #   test that passes locally but is timing-sensitive on 2-core CI runners.
-      # They now skip themselves in code (t.Skip with a pointer to the issue).
       - name: go test
         # -p 1: package test suites share the single postgres service; running
         # them in parallel makes packages delete each other's rows (observed
         # as rotating failures in the agent package). Serial package execution
         # keeps the database state deterministic.
         run: go test -p 1 ./...
+      - name: go test -race (concurrent core packages)
+        run: go test -race -p 1 -count=1 ./llmauth ./llmpool ./scope ./egress ./guard ./sidequestion ./agent
 
   # Reachable-vulnerability scan against the Go vulnerability database. Fails on a
   # finding so a vulnerable call site cannot ship silently.
@@ -111,12 +106,15 @@ jobs:
       - name: Dockerfile base images are digest-pinned
         run: |
           fail=0
-          while read -r line; do
-            case "$line" in
-              *@sha256:*) ;;
-              *) echo "unpinned: $line"; fail=1 ;;
-            esac
-          done < <(grep -E '^FROM ' Dockerfile)
+          for df in Dockerfile Dockerfile.slim; do
+            [ -f "$df" ] || continue
+            while read -r line; do
+              case "$line" in
+                *@sha256:*) ;;
+                *) echo "unpinned ($df): $line"; fail=1 ;;
+              esac
+            done < <(grep -E '^FROM ' "$df")
+          done
           exit "$fail"
       - name: Workflow service images are digest-pinned
         run: |
@@ -142,5 +140,22 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
+      - run: npx biome check --diagnostic-level=error --max-diagnostics=50
       - run: npx tsc --noEmit
+      - run: npx vitest run
       - run: npm run build:static
+      - name: Verify exported UI is English-only
+        working-directory: .
+        run: python3 scripts/check-web-english.py
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Arsenal & benchmark unit tests
+        run: |
+          python3 -m unittest discover -s deploy/arsenal -q
+          python3 -m unittest discover -s scripts/benchmark -p 'test_*.py' -q
