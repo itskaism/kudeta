@@ -3,22 +3,30 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+
 import {
   ArrowUpIcon,
   Bot,
   ChevronDownIcon,
+  KeyRoundIcon,
+  ListPlusIcon,
   Loader2Icon,
+  MessageSquareIcon,
   MoreHorizontalIcon,
   PaperclipIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  SlidersHorizontalIcon,
   Square,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { CreateTaskSheet } from "@/app/(main)/function/tasks/_components/create-task-sheet";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
@@ -51,11 +59,12 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { clearSessionDraft, getSessionDraft, setSessionDraft } from "@/lib/session-drafts";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-import { clearDraft, getDraft, sessionKey, setDraft } from "../_components/session-location";
+import { sessionKey } from "../_components/session-location";
 import { SessionRail, SessionRailSheet } from "../_components/session-rail";
 
 function fmtBytes(size: number): string {
@@ -72,7 +81,7 @@ function fmtTokens(count: number): string {
 
 // One history page; the latest page opens first, older pages load on scroll-up.
 const HISTORY_PAGE = 200;
-const DRAFT_SCOPE_KEY = "draft";
+const DRAFT_SCOPE_KEY = "draft:new";
 
 function conversationIsPinned(conversation: Conversation): boolean {
   return conversation.pinned ?? Boolean(conversation.pinned_at);
@@ -138,6 +147,7 @@ function Composer({
   onRemoveAttachment,
   uploading = false,
   allowBtw,
+  inputId,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -153,9 +163,11 @@ function Composer({
   onRemoveAttachment?: (path: string) => void;
   uploading?: boolean;
   allowBtw?: boolean;
+  inputId?: string;
 }) {
   const fileInput = React.useRef<HTMLInputElement>(null);
-  const messageId = React.useId();
+  const generatedId = React.useId();
+  const messageId = inputId ?? generatedId;
   const atts = attachments ?? [];
   const sendMode = useChatSendMode();
 
@@ -364,34 +376,62 @@ function LLMProfileRow({
 // A draft has no conversation yet; one is created on the first send or upload.
 function DraftChat({
   agents,
+  agentsLoaded,
   agentsError,
   onRetryAgents,
   profiles,
+  profilesLoaded,
+  onOpenNewTask,
   onStarted,
 }: {
   agents: Agent[];
+  agentsLoaded: boolean;
   agentsError: boolean;
   onRetryAgents: () => void;
   profiles: LLMProfile[];
+  profilesLoaded: boolean;
+  onOpenNewTask: () => void;
   onStarted: (conversation: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
-  const [agentKey, setAgentKey] = React.useState("");
+  const [agentKey, setAgentKey] = React.useState(
+    () => agents.find((entry) => entry.key === "auto")?.key ?? agents[0]?.key ?? "",
+  );
   const agentPickerLabelId = React.useId();
+  const composerInputId = React.useId();
   const [llmProfileId, setLlmProfileId] = React.useState<number | null>(null);
-  const [input, setInput] = React.useState(() => getDraft(DRAFT_SCOPE_KEY));
+  const [input, setInput] = React.useState(() => getSessionDraft(DRAFT_SCOPE_KEY));
   const [sending, setSending] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
 
   const handleInputChange = React.useCallback((nextValue: string) => {
     setInput(nextValue);
-    setDraft(DRAFT_SCOPE_KEY, nextValue);
+    setSessionDraft(DRAFT_SCOPE_KEY, nextValue);
   }, []);
 
   React.useEffect(() => {
-    if (!agentKey && agents.some((agent) => agent.key === "auto")) setAgentKey("auto");
+    if (agents.length === 0) return;
+    if (!agentKey || !agents.some((entry) => entry.key === agentKey)) {
+      const preferred = agents.find((entry) => entry.key === "auto") ?? agents[0];
+      if (preferred) setAgentKey(preferred.key);
+    }
   }, [agentKey, agents]);
 
   const agent = agents.find((entry) => entry.key === agentKey);
+
+  const focusQuickQuestion = React.useCallback(() => {
+    if (!input.trim()) {
+      const starter = "Help me review ";
+      setInput(starter);
+      setSessionDraft(DRAFT_SCOPE_KEY, starter);
+    }
+    window.requestAnimationFrame(() => {
+      const element = document.getElementById(composerInputId) as HTMLTextAreaElement | null;
+      if (!element) return;
+      element.focus();
+      const end = element.value.length;
+      element.setSelectionRange(end, end);
+    });
+  }, [composerInputId, input]);
 
   async function send() {
     const message = input.trim();
@@ -400,7 +440,7 @@ function DraftChat({
     try {
       const conversation = await api.createConversation(agentKey, "", llmProfileId);
       await api.sendConversationMessage(conversation.id, message);
-      clearDraft(DRAFT_SCOPE_KEY);
+      clearSessionDraft(DRAFT_SCOPE_KEY);
       setInput("");
       onStarted(conversation);
     } catch (error) {
@@ -418,7 +458,7 @@ function DraftChat({
       const conversation = await api.createConversation(agentKey, "", llmProfileId);
       const result = await api.chatUpload("session", `conv-${conversation.id}`, files);
       const draftText = input;
-      clearDraft(DRAFT_SCOPE_KEY);
+      clearSessionDraft(DRAFT_SCOPE_KEY);
       setInput("");
       onStarted(conversation, { input: draftText, attachments: result.attachments });
     } catch (error) {
@@ -432,9 +472,9 @@ function DraftChat({
       <span id={agentPickerLabelId} className="text-xs font-medium text-muted-foreground">
         Agent
       </span>
-      <Select value={agentKey} onValueChange={setAgentKey}>
-        <SelectTrigger aria-labelledby={agentPickerLabelId} className="w-full sm:w-40">
-          <SelectValue placeholder="Select an agent..." />
+      <Select value={agentKey} onValueChange={setAgentKey} disabled={agents.length === 0}>
+        <SelectTrigger aria-labelledby={agentPickerLabelId} className="min-h-11 w-full sm:min-h-9 sm:w-40">
+          <SelectValue placeholder={agentsLoaded ? "No agents" : "Loading..."} />
         </SelectTrigger>
         <SelectContent>
           <SelectGroup>
@@ -459,26 +499,101 @@ function DraftChat({
 
   return (
     <>
-      <div className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 py-6 sm:justify-center sm:px-10">
-        <p className="text-xs font-medium text-muted-foreground">{agent?.name ?? "Choose an agent"}</p>
-        <h2 className="text-xl font-semibold tracking-tight">New session</h2>
-        <p className="max-w-lg text-sm leading-6 text-muted-foreground">
-          {agent?.description || "Choose an agent below, then send a message to begin."}
-        </p>
-        {agentsError && agents.length === 0 && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center gap-3 rounded-md border bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-200"
-          >
-            <span>Could not load available agents.</span>
-            <Button type="button" variant="outline" size="sm" onClick={onRetryAgents}>
-              Retry
-            </Button>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 sm:justify-center sm:px-8">
+        <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
+          <div className="flex flex-col gap-1.5">
+            <p className="text-xs font-medium text-muted-foreground">
+              {agent ? `Agent: ${agent.name}` : agentsLoaded ? "No chat agents available" : "Loading agents..."}
+            </p>
+            <h2 className="text-2xl font-semibold tracking-tight text-foreground">Start a session</h2>
+            <p className="text-sm leading-6 text-muted-foreground">
+              {agent?.description ||
+                "Send a message below for a quick conversation, or launch a multi-agent task for guided investigation."}
+            </p>
           </div>
-        )}
+
+          {profilesLoaded && profiles.length === 0 && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4"
+            >
+              <div className="flex min-w-0 items-start gap-2.5">
+                <KeyRoundIcon className="mt-0.5 size-4 shrink-0 text-amber-800 dark:text-amber-300" aria-hidden />
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-amber-950 dark:text-amber-100">
+                    Connect an AI model to get started
+                  </p>
+                  <p className="mt-0.5 text-xs leading-5 text-amber-900 dark:text-amber-200">
+                    Add an API key or sign in with an AI provider so agents can reply in this workspace.
+                  </p>
+                </div>
+              </div>
+              <Button asChild size="sm" className="min-h-11 shrink-0 sm:min-h-9">
+                <Link href="/system/llm">Set up AI provider</Link>
+              </Button>
+            </div>
+          )}
+
+          {agentsError && agents.length === 0 && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-950 dark:text-amber-200"
+            >
+              <span>Could not load available agents.</span>
+              <Button type="button" variant="outline" size="sm" onClick={onRetryAgents}>
+                Retry
+              </Button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <button
+              type="button"
+              onClick={focusQuickQuestion}
+              disabled={!agentKey}
+              className="flex min-h-11 flex-col items-start gap-1.5 rounded-lg border bg-background p-3.5 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                <MessageSquareIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                Quick question
+              </span>
+              <span className="text-xs leading-5 text-muted-foreground">
+                Ask the selected agent directly with a starter prompt.
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenNewTask}
+              className="flex min-h-11 flex-col items-start gap-1.5 rounded-lg border bg-background p-3.5 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                <ListPlusIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                Launch a multi-agent task
+              </span>
+              <span className="text-xs leading-5 text-muted-foreground">
+                Set a target and goal for a coordinated agent team.
+              </span>
+            </button>
+
+            <Link
+              href="/system/llm"
+              className="flex min-h-11 flex-col items-start gap-1.5 rounded-lg border bg-background p-3.5 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                <SlidersHorizontalIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                Configure AI providers
+              </span>
+              <span className="text-xs leading-5 text-muted-foreground">
+                Connect models, OAuth accounts, or update defaults.
+              </span>
+            </Link>
+          </div>
+        </div>
       </div>
 
       <Composer
+        inputId={composerInputId}
         value={input}
         onChange={handleInputChange}
         onSend={send}
@@ -519,16 +634,16 @@ function ChatView({
   onTogglePinned: (conversation: Conversation) => Promise<void>;
   onDelete: (id: number) => Promise<void>;
 }) {
-  const draftKey = sessionKey({ kind: "conversation", id: String(conv.id) });
+  const draftKey = `conv:${conv.id}`;
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [running, setRunning] = React.useState(false);
   const [input, setInput] = React.useState(() => {
     if (initial?.input !== undefined && initial.input !== "") {
-      setDraft(draftKey, initial.input);
+      setSessionDraft(draftKey, initial.input);
       return initial.input;
     }
-    return getDraft(draftKey);
+    return getSessionDraft(draftKey);
   });
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
@@ -544,7 +659,7 @@ function ChatView({
   const handleInputChange = React.useCallback(
     (nextValue: string) => {
       setInput(nextValue);
-      setDraft(draftKey, nextValue);
+      setSessionDraft(draftKey, nextValue);
     },
     [draftKey],
   );
@@ -801,7 +916,7 @@ function ChatView({
     if (
       side.handleCommand(message, () => {
         setInput("");
-        clearDraft(draftKey);
+        clearSessionDraft(draftKey);
       })
     ) {
       return;
@@ -810,7 +925,7 @@ function ChatView({
     setSending(true);
     if (initial) onConsumeDraft(conv.id);
     setInput("");
-    clearDraft(draftKey);
+    clearSessionDraft(draftKey);
     setAttachments([]);
     try {
       await api.sendConversationMessage(conv.id, message, atts.length ? atts : undefined);
@@ -819,7 +934,7 @@ function ChatView({
     } catch (error) {
       toast.error("Send failed: " + (error as Error).message);
       setInput(message);
-      setDraft(draftKey, message);
+      setSessionDraft(draftKey, message);
       setAttachments(atts);
     } finally {
       setSending(false);
@@ -983,6 +1098,7 @@ function ChatView({
                 activity={messages}
                 live={running}
                 conversationId={conv.id}
+                attachmentScope={{ scope: "session", id: `conv-${conv.id}` }}
                 chat
                 fetchDetail={fetchDetail}
                 focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
@@ -1057,9 +1173,13 @@ function SessionUnavailablePanel({
 }
 
 export default function ChatPage() {
+  const router = useRouter();
   const [agents, setAgents] = React.useState<Agent[]>([]);
+  const [agentsLoaded, setAgentsLoaded] = React.useState(false);
   const [agentsError, setAgentsError] = React.useState(false);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = React.useState(false);
+  const [createTaskOpen, setCreateTaskOpen] = React.useState(false);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const [invalidRequested, setInvalidRequested] = React.useState(false);
@@ -1127,9 +1247,11 @@ export default function ChatPage() {
       .agents()
       .then((list) => {
         setAgents(list);
+        setAgentsLoaded(true);
         setAgentsError(false);
       })
       .catch(() => {
+        setAgentsLoaded(true);
         setAgentsError(true);
       });
   }, []);
@@ -1157,7 +1279,10 @@ export default function ChatPage() {
     reloadAgents();
     api
       .llmProfiles()
-      .then(setProfiles)
+      .then((list) => {
+        setProfiles(list);
+        setProfilesLoaded(true);
+      })
       .catch(() => {
         /* conversations still work without profile labels */
       });
@@ -1206,7 +1331,7 @@ export default function ChatPage() {
     async (id: number) => {
       try {
         await api.deleteConversation(id);
-        clearDraft(sessionKey({ kind: "conversation", id: String(id) }));
+        clearSessionDraft(`conv:${id}`);
         setSelectedId((current) => {
           if (current === id) {
             syncConversationUrl(null, "replace");
@@ -1315,9 +1440,12 @@ export default function ChatPage() {
     stage = (
       <DraftChat
         agents={chatAgents}
+        agentsLoaded={agentsLoaded}
         agentsError={agentsError}
         onRetryAgents={reloadAgents}
         profiles={profiles}
+        profilesLoaded={profilesLoaded}
+        onOpenNewTask={() => setCreateTaskOpen(true)}
         onStarted={(conversation, pending) => {
           // Insert immediately so this render resolves ChatView; the reload
           // afterwards reconciles the server title and ordering.
@@ -1367,6 +1495,19 @@ export default function ChatPage() {
 
         <div className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto">{stage}</div>
       </div>
+
+      <CreateTaskSheet
+        open={createTaskOpen}
+        onOpenChange={setCreateTaskOpen}
+        onCreated={(id) => {
+          bumpRail();
+          if (id) {
+            router.push(`/function/tasks/detail?id=${encodeURIComponent(id)}`);
+          } else {
+            router.push("/function/tasks");
+          }
+        }}
+      />
     </div>
   );
 }

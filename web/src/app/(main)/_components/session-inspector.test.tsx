@@ -12,6 +12,7 @@ const mockApi = vi.hoisted(() => ({
   taskAgents: vi.fn(),
   taskRuntimeMessages: vi.fn(),
   taskAgentMessages: vi.fn(),
+  taskEventsUrl: vi.fn((taskId: string) => `/api/tasks/${encodeURIComponent(taskId)}/events`),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -202,6 +203,9 @@ beforeEach(() => {
     messages: [],
     next_after: 0,
   });
+  mockApi.taskEventsUrl
+    .mockReset()
+    .mockImplementation((taskId: string) => `/api/tasks/${encodeURIComponent(taskId)}/events`);
 });
 
 afterEach(() => {
@@ -245,15 +249,20 @@ describe("SessionInspector", () => {
 
     await flushTimers(0);
 
-    // Roster entries with agent:// notation, state, effort, depth, and unread badge
+    // Section subtitle and polling fallback indicator (jsdom has no EventSource by default)
+    expect(screen.getByText(/Live team members, their current status/)).toBeVisible();
+    expect(screen.getByText("Syncing")).toBeVisible();
+
+    // Roster entries with agent:// notation, state, readable hierarchy/run/effort labels, and unread badge
     expect(screen.getByText("agent://coordinator")).toBeVisible();
     expect(screen.getByText("agent://recon-alpha")).toBeVisible();
     expect(screen.getByText("Running")).toBeVisible();
     expect(screen.getByText("Paused")).toBeVisible();
-    expect(screen.getByText("effort:high")).toBeVisible();
-    expect(screen.getByText("effort:medium")).toBeVisible();
-    expect(screen.getByText("d0")).toBeVisible();
-    expect(screen.getByText("d1")).toBeVisible();
+    expect(screen.getByText("Effort: high")).toBeVisible();
+    expect(screen.getByText("Effort: medium")).toBeVisible();
+    expect(screen.getByText("Lead")).toBeVisible();
+    expect(screen.getByText("Sub-agent")).toBeVisible();
+    expect(screen.getAllByText("Run 1")).toHaveLength(2);
     expect(screen.getByText("2 unread")).toBeVisible();
 
     // Chronological IRC messages distinguishing queued, delivered, acknowledged, and result
@@ -269,6 +278,9 @@ describe("SessionInspector", () => {
     fireEvent.click(screen.getByRole("button", { name: /agent:\/\/recon-alpha/ }));
     await flushTimers(0);
     expect(screen.getByRole("button", { name: /Back to agents/ })).toBeVisible();
+    expect(screen.getByText("Sub-agent")).toBeVisible();
+    expect(screen.getByText("Run 1")).toBeVisible();
+    expect(screen.getByText("Effort: medium")).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: /Back to agents/ }));
     expect(screen.getByText("Agents in this session")).toBeVisible();
@@ -276,6 +288,130 @@ describe("SessionInspector", () => {
     // Escape closes the desktop drawer
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("streams live SSE agents and messages while preserving scroll position when scrolled up", async () => {
+    const instances: MockEventSource[] = [];
+    class MockEventSource extends EventTarget {
+      readonly url: string;
+      closed = false;
+      constructor(url: string) {
+        super();
+        this.url = url;
+        instances.push(this);
+      }
+      emit(type: string, data?: unknown) {
+        if (data === undefined) {
+          this.dispatchEvent(new Event(type));
+          return;
+        }
+        this.dispatchEvent(new MessageEvent(type, { data: typeof data === "string" ? data : JSON.stringify(data) }));
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal("EventSource", MockEventSource);
+
+    render(
+      <SessionInspector
+        taskId="task-7"
+        task={sampleTask}
+        open={true}
+        onOpenChange={vi.fn()}
+        section="agents"
+        onTaskUpdated={vi.fn()}
+      />,
+    );
+
+    await flushTimers(0);
+
+    expect(instances).toHaveLength(1);
+    expect(instances[0].url).toBe("/api/tasks/task-7/events");
+    expect(screen.getByText("Syncing")).toBeVisible();
+
+    // Opening SSE flips status pill to Live.
+    act(() => {
+      instances[0].emit("open");
+    });
+    expect(screen.getByText("Live")).toBeVisible();
+
+    // Scroll up in IRC history before SSE delivers new traffic.
+    const log = screen.getByRole("log", { name: "Chronological inter-agent messages" });
+    let currentScrollTop = 0;
+    let currentScrollHeight = 800;
+    Object.defineProperty(log, "clientHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(log, "scrollHeight", { configurable: true, get: () => currentScrollHeight });
+    Object.defineProperty(log, "scrollTop", {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (value: number) => {
+        currentScrollTop = value;
+      },
+    });
+    currentScrollTop = 30;
+    fireEvent.scroll(log);
+
+    // Emit live `agents` event with a newly spawned sub-agent.
+    const nextAgent: RuntimeAgentRosterEntry = {
+      ...sampleAgents[1],
+      id: 3,
+      name: "auth-verifier",
+      state: "running",
+      generation: 2,
+      depth: 1,
+      reasoning_effort: "max",
+      message_summary: { queued: 0, delivered: 0, acknowledged: 0 },
+    };
+    act(() => {
+      instances[0].emit("agents", {
+        ...sampleRoster,
+        agents: [...sampleAgents, nextAgent],
+      });
+    });
+
+    expect(screen.getByText("agent://auth-verifier")).toBeVisible();
+    expect(screen.getByText("Run 2")).toBeVisible();
+    expect(screen.getByText("Effort: max")).toBeVisible();
+
+    // Emit live `messages` event with a new inter-agent message.
+    currentScrollHeight = 960;
+    act(() => {
+      instances[0].emit("messages", {
+        messages: [
+          {
+            id: 14,
+            exploration_id: 7,
+            sender_id: 3,
+            recipient_id: 1,
+            sender_generation: 2,
+            delivery_generation: 1,
+            client_id: "c5",
+            body: "Verified token leak via live SSE stream",
+            kind: "result",
+            state: "queued",
+            sender_name: "auth-verifier",
+            recipient_name: "coordinator",
+            created_at: "2026-12-20T00:03:00Z",
+          },
+        ],
+        next_after: 14,
+      });
+    });
+
+    expect(screen.getByText("Verified token leak via live SSE stream")).toBeVisible();
+    expect(currentScrollTop).toBe(30);
+    const pill = screen.getByRole("button", { name: /New messages \(1\)/ });
+    expect(pill).toBeVisible();
+
+    fireEvent.click(pill);
+    expect(currentScrollTop).toBe(960);
+
+    // SSE error gracefully falls back to Syncing pill.
+    act(() => {
+      instances[0].emit("error");
+    });
+    expect(screen.getByText("Syncing")).toBeVisible();
   });
 
   it("preserves reading position when scrolled up and reveals a New messages pill for incoming IRC traffic", async () => {
@@ -390,6 +526,7 @@ describe("SessionInspector", () => {
     );
 
     expect(screen.getByTestId("findings-tab")).toHaveTextContent("Findings:task-7");
+    expect(screen.getByText(/Findings, reports, retests, and actions awaiting your approval/)).toBeVisible();
 
     fireEvent.click(screen.getByRole("tab", { name: "Reviews" }));
     expect(onSubTabChange).toHaveBeenCalledWith("reviews");
@@ -397,6 +534,7 @@ describe("SessionInspector", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
     expect(screen.getByTestId("overview-tab")).toHaveTextContent("Summary:task-7");
+    expect(screen.getByText(/Task summary, activity feed, discovered assets/)).toBeVisible();
 
     fireEvent.click(screen.getByRole("tab", { name: "Session assets" }));
     expect(onSubTabChange).toHaveBeenCalledWith("assets");

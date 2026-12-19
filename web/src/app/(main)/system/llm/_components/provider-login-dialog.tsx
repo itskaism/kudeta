@@ -34,7 +34,7 @@ type CategoryFilter = "all" | LLMProviderCategory;
 
 const CATEGORIES: { value: CategoryFilter; label: string }[] = [
   { value: "all", label: "All" },
-  { value: "oauth", label: "OAuth" },
+  { value: "oauth", label: "Browser sign-in" },
   { value: "device", label: "Device code" },
   { value: "api_key", label: "API key" },
   { value: "local", label: "Local" },
@@ -44,7 +44,7 @@ const CATEGORIES: { value: CategoryFilter; label: string }[] = [
 function authModeLabel(mode: LLMProviderCatalogEntry["auth_mode"]) {
   switch (mode) {
     case "oauth_pkce":
-      return "OAuth PKCE";
+      return "Browser sign-in";
     case "device_code":
       return "Device code";
     case "api_key":
@@ -61,6 +61,7 @@ export function ProviderLoginDialog({
   onOpenChange,
   initialProviderId,
   targetProfile,
+  addToPool = false,
   onConnected,
   onSelectPreset,
 }: {
@@ -68,6 +69,7 @@ export function ProviderLoginDialog({
   onOpenChange: (open: boolean) => void;
   initialProviderId?: string;
   targetProfile?: LLMProfile | null;
+  addToPool?: boolean;
   onConnected: (profile: LLMProfile) => void;
   onSelectPreset: (provider: LLMProviderCatalogEntry) => void;
 }) {
@@ -90,65 +92,79 @@ export function ProviderLoginDialog({
   const [copiedKey, setCopiedKey] = React.useState("");
 
   const pollTimerRef = React.useRef<number | null>(null);
-  const activePollSessionRef = React.useRef("");
+  const flowRef = React.useRef(0);
+  const triggerRef = React.useRef<HTMLElement | null>(null);
+  const authorizeRef = React.useRef<HTMLAnchorElement>(null);
 
-  const stopPolling = React.useCallback(() => {
-    activePollSessionRef.current = "";
+  const clearPollTimer = React.useCallback(() => {
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   }, []);
 
-  React.useEffect(() => {
-    return () => {
-      stopPolling();
-    };
-  }, [stopPolling]);
+  const stopFlow = React.useCallback(() => {
+    flowRef.current++;
+    clearPollTimer();
+  }, [clearPollTimer]);
 
-  const loadProviders = React.useCallback(async () => {
-    setLoadingList(true);
-    setListError("");
-    try {
-      const list = await api.llmProviders();
-      setProviders(list);
-      if (initialProviderId) {
-        const match = list.find((item) => item.id === initialProviderId) ?? null;
-        if (match) {
-          setSelected(match);
-          setProfileName(targetProfile?.name ?? "");
-          setModel(targetProfile?.model ?? match.default_model);
-        }
-      }
-    } catch (reason) {
-      setListError(reason instanceof Error ? reason.message : "Failed to load providers");
-    } finally {
-      setLoadingList(false);
-    }
-  }, [initialProviderId, targetProfile]);
+  function close() {
+    stopFlow();
+    onOpenChange(false);
+  }
 
-  React.useEffect(() => {
-    if (!open) {
-      stopPolling();
-      setSession(null);
-      setCodeInput("");
-      setFlowError("");
-      setPollStatus("");
-      setCopiedKey("");
-      return;
-    }
-    setQuery("");
-    setCategory("all");
-    setSelected(null);
-    setProfileName(targetProfile?.name ?? "");
-    setModel(targetProfile?.model ?? "");
-    setDomain("");
+  const restart = React.useCallback(() => {
+    stopFlow();
+    setStarting(false);
+    setCompleting(false);
     setSession(null);
     setCodeInput("");
     setFlowError("");
     setPollStatus("");
+    setCopiedKey("");
+  }, [stopFlow]);
+
+  const loadProviders = React.useCallback(async () => {
+    const flow = flowRef.current;
+    setLoadingList(true);
+    setListError("");
+    try {
+      const list = await api.llmProviders();
+      if (flow !== flowRef.current) return;
+      setProviders(list);
+      if (initialProviderId) {
+        const match = list.find((item) => item.id === initialProviderId);
+        if (!match || (match.auth_mode !== "oauth_pkce" && match.auth_mode !== "device_code")) {
+          setListError("This provider is not available for sign-in. Check the provider settings and try again.");
+          return;
+        }
+        setSelected(match);
+        setModel(targetProfile?.model ?? match.default_model);
+      }
+    } catch (reason) {
+      if (flow === flowRef.current)
+        setListError(reason instanceof Error ? reason.message : "Could not load providers.");
+    } finally {
+      if (flow === flowRef.current) setLoadingList(false);
+    }
+  }, [initialProviderId, targetProfile]);
+
+  React.useEffect(() => {
+    restart();
+    setSelected(null);
+    if (!open) return;
+    setQuery("");
+    setCategory("all");
+    setProfileName(targetProfile?.name ?? "");
+    setModel(targetProfile?.model ?? "");
+    setDomain("");
     void loadProviders();
-  }, [open, loadProviders, stopPolling, targetProfile]);
+    return stopFlow;
+  }, [open, loadProviders, stopFlow, restart, targetProfile]);
+
+  React.useEffect(() => {
+    if (session) authorizeRef.current?.focus();
+  }, [session]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -164,45 +180,47 @@ export function ProviderLoginDialog({
     });
   }, [providers, category, query]);
 
-  const schedulePoll = React.useCallback(
-    (sessionId: string, delaySec: number) => {
-      stopPolling();
-      activePollSessionRef.current = sessionId;
-      pollTimerRef.current = window.setTimeout(async () => {
-        if (activePollSessionRef.current !== sessionId) return;
-        try {
-          const res = await api.pollLLMOAuth(sessionId);
-          if (activePollSessionRef.current !== sessionId) return;
-          if (res.status === "completed" && res.profile) {
-            stopPolling();
-            toast.success(`Connected: ${res.profile.name}`);
-            onConnected(res.profile);
-            onOpenChange(false);
-            return;
-          }
-          if (res.status === "expired" || res.status === "denied") {
-            stopPolling();
-            setPollStatus("");
-            setFlowError(res.message || `Sign-in ${res.status}.`);
-            return;
-          }
-          const nextDelay = Math.max(2, res.interval_seconds ?? delaySec);
-          setPollStatus(
-            res.status === "slow_down"
-              ? `Waiting for authorization (polling every ${nextDelay}s)…`
-              : "Waiting for browser authorization…",
-          );
-          schedulePoll(sessionId, nextDelay);
-        } catch (reason) {
-          if (activePollSessionRef.current !== sessionId) return;
-          stopPolling();
-          setPollStatus("");
-          setFlowError(reason instanceof Error ? reason.message : "Device-code poll failed");
+  function connected(profile: LLMProfile) {
+    stopFlow();
+    setPollStatus("");
+    toast.success(addToPool ? `Backup account added to ${profile.name}` : `Signed in to ${profile.name}`);
+    onConnected(profile);
+    onOpenChange(false);
+  }
+
+  function schedulePoll(started: LLMOAuthStartResponse, flow: number, delay: number) {
+    const timer = window.setTimeout(async () => {
+      if (flow !== flowRef.current) return;
+      try {
+        const res = await api.pollLLMOAuth(started.session_id);
+        if (flow !== flowRef.current) return;
+        if (res.status === "completed" && res.profile) {
+          connected(res.profile);
+          return;
         }
-      }, delaySec * 1000);
-    },
-    [onConnected, onOpenChange, stopPolling],
-  );
+        if (pollTimerRef.current !== timer) return;
+        if (res.status !== "pending" && res.status !== "slow_down") {
+          restart();
+          setFlowError(
+            res.message ||
+              (res.status === "expired"
+                ? "Sign-in expired. Start again to get a new link."
+                : res.status === "denied"
+                  ? "The provider denied access. Start again to try another account."
+                  : "Sign-in failed. Start again to retry."),
+          );
+          return;
+        }
+        const nextDelay = started.auth_mode === "device_code" ? Math.max(2, res.interval_seconds ?? delay) : delay;
+        schedulePoll(started, flow, nextDelay);
+      } catch (reason) {
+        if (flow !== flowRef.current || pollTimerRef.current !== timer) return;
+        setPollStatus("");
+        setFlowError(reason instanceof Error ? reason.message : "Could not check sign-in. Please restart sign-in.");
+      }
+    }, delay * 1000);
+    pollTimerRef.current = timer;
+  }
 
   function pickProvider(provider: LLMProviderCatalogEntry) {
     if (provider.auth_mode === "oauth_pkce" || provider.auth_mode === "device_code") {
@@ -217,32 +235,39 @@ export function ProviderLoginDialog({
       return;
     }
     onSelectPreset(provider);
-    onOpenChange(false);
+    close();
   }
 
   async function startFlow(event: React.FormEvent) {
     event.preventDefault();
     if (!selected || starting) return;
+    const flow = ++flowRef.current;
     setStarting(true);
     setFlowError("");
     setPollStatus("");
     try {
       const started = await api.startLLMOAuth({
         provider_id: selected.id,
+        auto_callback: true,
         ...(targetProfile ? { profile_id: targetProfile.id } : {}),
-        ...(profileName.trim() ? { profile_name: profileName.trim() } : {}),
-        ...(model.trim() ? { model: model.trim() } : {}),
+        ...(addToPool ? { add_to_pool: true } : {}),
+        ...(!addToPool && profileName.trim() ? { profile_name: profileName.trim() } : {}),
+        ...(!addToPool && model.trim() ? { model: model.trim() } : {}),
         ...(domain.trim() ? { domain: domain.trim() } : {}),
       });
+      if (flow !== flowRef.current) return;
       setSession(started);
       if (started.auth_mode === "device_code") {
         setPollStatus("Waiting for browser authorization…");
-        schedulePoll(started.session_id, Math.max(2, started.interval_seconds ?? 5));
+        schedulePoll(started, flow, Math.max(2, started.interval_seconds ?? 5));
+      } else if (started.auto_callback) {
+        setPollStatus("2. Waiting for automatic sign-in confirmation...");
+        schedulePoll(started, flow, 1.5);
       }
     } catch (reason) {
-      setFlowError(reason instanceof Error ? reason.message : "Failed to start sign-in");
+      if (flow === flowRef.current) setFlowError(reason instanceof Error ? reason.message : "Failed to start sign-in");
     } finally {
-      setStarting(false);
+      if (flow === flowRef.current) setStarting(false);
     }
   }
 
@@ -253,17 +278,18 @@ export function ProviderLoginDialog({
       setFlowError("Paste the authorization code or callback URL");
       return;
     }
+    const flow = flowRef.current;
+    clearPollTimer();
     setCompleting(true);
     setFlowError("");
     try {
       const res = await api.completeLLMOAuth(session.session_id, codeInput.trim());
-      toast.success(`Connected: ${res.profile.name}`);
-      onConnected(res.profile);
-      onOpenChange(false);
+      if (flow === flowRef.current) connected(res.profile);
     } catch (reason) {
-      setFlowError(reason instanceof Error ? reason.message : "Authorization exchange failed");
-    } finally {
+      if (flow !== flowRef.current) return;
       setCompleting(false);
+      setFlowError(reason instanceof Error ? reason.message : "Could not verify the code.");
+      if (session.auto_callback && pollStatus) schedulePoll(session, flow, 1.5);
     }
   }
 
@@ -280,41 +306,55 @@ export function ProviderLoginDialog({
   const isInteractive = selected && (selected.auth_mode === "oauth_pkce" || selected.auth_mode === "device_code");
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[88dvh] flex-col gap-0 p-0 sm:max-w-2xl">
-        <DialogHeader className="border-b px-5 py-4">
-          <DialogTitle className="flex items-center gap-2 text-base font-semibold">
+    <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
+      <DialogContent
+        className="flex max-h-[88dvh] flex-col gap-0 p-0 [overflow-wrap:anywhere] sm:max-w-2xl"
+        onOpenAutoFocus={() => {
+          triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }}
+        onCloseAutoFocus={(event) => {
+          if (triggerRef.current?.isConnected) {
+            event.preventDefault();
+            triggerRef.current.focus();
+          }
+        }}
+      >
+        <DialogHeader className="border-b px-4 py-4 sm:px-5">
+          <DialogTitle className="flex items-center gap-2 pr-8 text-base leading-snug font-semibold">
             {selected && !initialProviderId && (
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="size-7"
+                className="size-11 sm:size-8"
                 aria-label="Back to provider list"
                 onClick={() => {
-                  stopPolling();
+                  restart();
                   setSelected(null);
-                  setSession(null);
-                  setFlowError("");
-                  setPollStatus("");
                 }}
               >
                 <ArrowLeftIcon className="size-4" />
               </Button>
             )}
             <KeyRoundIcon className="size-4 shrink-0" />
-            {selected ? selected.name : "Connect LLM provider"}
+            {addToPool && targetProfile
+              ? `Add backup account to ${targetProfile.name}`
+              : selected?.name || "Connect a provider"}
           </DialogTitle>
           <DialogDescription>
-            {selected
-              ? selected.description || "Authenticate with this provider; tokens are encrypted at rest in PostgreSQL."
-              : "Sign in via OAuth PKCE or Device Code, or pick a preset to pre-fill an API-key or local profile."}
+            {addToPool && targetProfile
+              ? `Sign in with a different ${selected?.name ?? initialProviderId} account. Your primary account stays connected.`
+              : selected
+                ? session
+                  ? "Keep this dialog open while you sign in."
+                  : "Check the model and give this profile a name you’ll recognize."
+                : "Choose a provider to sign in, enter an API key or connect a local model."}
           </DialogDescription>
         </DialogHeader>
 
         {!isInteractive ? (
-          <div className="flex min-h-0 flex-1 flex-col gap-3 p-5">
-            <div className="grid gap-1.5">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 sm:p-5">
+            <div className="grid gap-1.5" hidden={!!initialProviderId}>
               <Label htmlFor="provider-search">Search providers</Label>
               <div className="relative">
                 <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" />
@@ -328,7 +368,7 @@ export function ProviderLoginDialog({
               </div>
             </div>
 
-            <fieldset className="flex flex-wrap gap-1.5 border-0 p-0">
+            <fieldset className="flex min-w-0 flex-wrap gap-1.5 border-0 p-0" hidden={!!initialProviderId}>
               <legend className="sr-only">Provider category</legend>
               {CATEGORIES.map((item) => {
                 const active = category === item.value;
@@ -347,11 +387,11 @@ export function ProviderLoginDialog({
               })}
             </fieldset>
 
-            <div className="min-h-0 flex-1 overflow-y-auto rounded-md border">
+            <div className="min-h-32 flex-1 overflow-y-auto rounded-md border">
               {loadingList ? (
                 <div role="status" className="text-muted-foreground flex items-center justify-center gap-2 p-8 text-sm">
-                  <Loader2Icon className="size-4 animate-spin" />
-                  Loading provider catalog…
+                  <Loader2Icon className="size-4 motion-safe:animate-spin" />
+                  Loading providers…
                 </div>
               ) : listError ? (
                 <div className="flex flex-col items-center gap-3 p-8 text-center">
@@ -385,7 +425,7 @@ export function ProviderLoginDialog({
                             {item.env_required && item.env_required.length > 0 && !item.env_configured && (
                               <Badge
                                 variant="outline"
-                                className="border-amber-500/50 text-xs text-amber-600 dark:text-amber-400"
+                                className="h-auto max-w-full whitespace-normal border-amber-500/50 text-xs text-amber-800 dark:text-amber-300"
                               >
                                 Needs {item.env_required[0]}
                               </Badge>
@@ -413,7 +453,7 @@ export function ProviderLoginDialog({
         ) : (
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
             {!session ? (
-              <form onSubmit={startFlow} className="grid gap-4">
+              <form onSubmit={startFlow} className="grid grid-cols-1 gap-4">
                 {selected.env_required && selected.env_required.length > 0 && !selected.env_configured && (
                   <p
                     role="alert"
@@ -422,24 +462,28 @@ export function ProviderLoginDialog({
                     Set {selected.env_required.join(", ")} in the server environment before starting sign-in.
                   </p>
                 )}
-                <div className="grid gap-1.5">
-                  <Label htmlFor="oauth-profile-name">Profile name (optional)</Label>
-                  <Input
-                    id="oauth-profile-name"
-                    value={profileName}
-                    onChange={(event) => setProfileName(event.target.value)}
-                    placeholder={selected.name}
-                  />
-                </div>
-                <div className="grid gap-1.5">
-                  <Label htmlFor="oauth-model">Model</Label>
-                  <Input
-                    id="oauth-model"
-                    value={model}
-                    onChange={(event) => setModel(event.target.value)}
-                    placeholder={selected.default_model}
-                  />
-                </div>
+                {!addToPool && (
+                  <>
+                    <div className="grid gap-1.5">
+                      <Label htmlFor="oauth-profile-name">Profile name (optional)</Label>
+                      <Input
+                        id="oauth-profile-name"
+                        value={profileName}
+                        onChange={(event) => setProfileName(event.target.value)}
+                        placeholder={selected.name}
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label htmlFor="oauth-model">Model</Label>
+                      <Input
+                        id="oauth-model"
+                        value={model}
+                        onChange={(event) => setModel(event.target.value)}
+                        placeholder={selected.default_model}
+                      />
+                    </div>
+                  </>
+                )}
                 {selected.supports_domain && (
                   <div className="grid gap-1.5">
                     <Label htmlFor="oauth-domain">Enterprise / self-hosted domain (optional)</Label>
@@ -457,77 +501,74 @@ export function ProviderLoginDialog({
                   </p>
                 )}
                 <Button type="submit" disabled={starting} className="min-h-11">
-                  {starting && <Loader2Icon className="size-4 animate-spin" />}
+                  {starting && <Loader2Icon className="size-4 motion-safe:animate-spin" />}
                   {selected.auth_mode === "device_code" ? "Generate device code" : "Start sign-in"}
                 </Button>
               </form>
             ) : session.auth_mode === "oauth_pkce" ? (
-              <form onSubmit={completePKCE} className="grid gap-4">
-                <p className="text-muted-foreground text-sm">{session.instructions}</p>
-                {session.authorize_url && (
-                  <div className="flex flex-wrap items-center gap-2 rounded-md border p-3">
-                    <a
-                      href={session.authorize_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-primary inline-flex items-center gap-1.5 text-sm font-medium underline-offset-4 hover:underline"
-                    >
-                      Open authorization page
-                      <ExternalLinkIcon className="size-3.5" />
-                    </a>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="ml-auto"
-                      onClick={() => void copyText("auth-url", session.authorize_url ?? "")}
-                    >
-                      {copiedKey === "auth-url" ? (
-                        <CheckIcon className="size-3.5" />
-                      ) : (
-                        <CopyIcon className="size-3.5" />
-                      )}
-                      {copiedKey === "auth-url" ? "Copied" : "Copy URL"}
-                    </Button>
-                  </div>
-                )}
-                <div className="grid gap-1.5">
-                  <Label htmlFor="oauth-code-input">Authorization code or callback URL</Label>
-                  <Input
-                    id="oauth-code-input"
-                    value={codeInput}
-                    onChange={(event) => setCodeInput(event.target.value)}
-                    placeholder="Paste code or full callback URL"
-                    autoComplete="off"
-                    spellCheck={false}
-                    autoFocus
-                  />
+              <div className="grid grid-cols-1 gap-4">
+                <div className="grid gap-2">
+                  <h3 className="font-semibold">1. Sign in in your browser</h3>
+                  {session.authorize_url && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button asChild className="min-h-11">
+                        <a ref={authorizeRef} href={session.authorize_url} target="_blank" rel="noopener noreferrer">
+                          Open sign-in page
+                          <ExternalLinkIcon aria-hidden="true" />
+                        </a>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="min-h-11"
+                        onClick={() => void copyText("auth-url", session.authorize_url ?? "")}
+                      >
+                        {copiedKey === "auth-url" ? <CheckIcon /> : <CopyIcon />}
+                        {copiedKey === "auth-url" ? "Copied" : "Copy link"}
+                      </Button>
+                    </div>
+                  )}
                 </div>
+                {pollStatus && !completing && (
+                  <p role="status" className="flex items-center gap-2 font-medium">
+                    <Loader2Icon aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
+                    {pollStatus}
+                  </p>
+                )}
+                <details open={!session.auto_callback} className="border-t pt-2">
+                  <summary className="focus-visible:outline-ring cursor-pointer rounded py-3 font-medium focus-visible:outline-2">
+                    {session.auto_callback
+                      ? "Having trouble with the redirect? Paste code or callback URL manually"
+                      : "2. Paste your code or callback URL"}
+                  </summary>
+                  <form onSubmit={completePKCE} className="grid grid-cols-1 gap-3">
+                    <p className="text-muted-foreground">
+                      {session.instructions || "Paste the code or the full address from the redirected tab."}
+                    </p>
+                    <div className="grid gap-2">
+                      <Label htmlFor="oauth-code-input">Authorization code or callback URL</Label>
+                      <Input
+                        id="oauth-code-input"
+                        value={codeInput}
+                        onChange={(event) => setCodeInput(event.target.value)}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                    </div>
+                    <Button type="submit" disabled={completing || !codeInput.trim()} className="min-h-11">
+                      {completing && <Loader2Icon className="size-4 motion-safe:animate-spin" />}
+                      {completing ? "Verifying code…" : "Complete sign-in"}
+                    </Button>
+                  </form>
+                </details>
                 {flowError && (
                   <p role="alert" className="text-destructive text-sm">
                     {flowError}
                   </p>
                 )}
-                <div className="flex gap-2">
-                  <Button type="submit" disabled={completing || !codeInput.trim()} className="min-h-11 flex-1">
-                    {completing && <Loader2Icon className="size-4 animate-spin" />}
-                    Complete sign-in
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => {
-                      setSession(null);
-                      setCodeInput("");
-                      setFlowError("");
-                    }}
-                  >
-                    Restart
-                  </Button>
-                </div>
-              </form>
+              </div>
             ) : (
-              <div className="grid gap-4">
+              <div className="grid grid-cols-1 gap-4">
                 <p className="text-muted-foreground text-sm">{session.instructions}</p>
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border p-4">
                   <div>
@@ -548,6 +589,7 @@ export function ProviderLoginDialog({
                 </div>
                 {(session.verification_uri_complete || session.verification_uri) && (
                   <a
+                    ref={authorizeRef}
                     href={session.verification_uri_complete || session.verification_uri}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -561,7 +603,7 @@ export function ProviderLoginDialog({
                 )}
                 {pollStatus && (
                   <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
-                    <Loader2Icon className="size-4 animate-spin" />
+                    <Loader2Icon className="size-4 motion-safe:animate-spin" />
                     {pollStatus}
                   </p>
                 )}
@@ -570,25 +612,18 @@ export function ProviderLoginDialog({
                     {flowError}
                   </p>
                 )}
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => {
-                    stopPolling();
-                    setSession(null);
-                    setPollStatus("");
-                    setFlowError("");
-                  }}
-                >
-                  Cancel device sign-in
-                </Button>
               </div>
             )}
           </div>
         )}
 
-        <DialogFooter className="border-t px-5 py-3">
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+        <DialogFooter className="m-0 flex-row flex-wrap justify-end border-t px-4 py-3 sm:px-5">
+          {session && (
+            <Button type="button" variant="ghost" className="min-h-11" onClick={restart}>
+              Restart
+            </Button>
+          )}
+          <Button type="button" variant="outline" className="min-h-11" onClick={close}>
             Close
           </Button>
         </DialogFooter>

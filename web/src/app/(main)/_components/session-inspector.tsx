@@ -29,9 +29,8 @@ import { InterceptTab } from "@/app/(main)/function/tasks/detail/_tabs/intercept
 import { OverviewTab } from "@/app/(main)/function/tasks/detail/_tabs/overview-tab";
 import { ReportTab } from "@/app/(main)/function/tasks/detail/_tabs/report-tab";
 import { RetestsTab } from "@/app/(main)/function/tasks/detail/_tabs/retests-tab";
-import { EffortBadge } from "@/app/(main)/function/tasks/detail/_tabs/session-parts";
 import { agentStateLabel, DEFAULT_RUNTIME_LIMITS } from "@/app/(main)/function/tasks/detail/_tabs/sessions-model";
-import { usePoll, useResource } from "@/app/(main)/function/tasks/detail/resource";
+import { usePoll } from "@/app/(main)/function/tasks/detail/resource";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
@@ -40,8 +39,11 @@ import { api } from "@/lib/api";
 import type {
   RuntimeAgentRosterEntry,
   RuntimeAgentState,
+  RuntimeLimits,
   RuntimeMessage,
   RuntimeMessageState,
+  RuntimeReasoningEffort,
+  RuntimeRoster,
   Task,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -93,6 +95,12 @@ const INSPECTOR_SECTIONS: readonly { value: InspectorSection; label: string }[] 
   { value: "evidence", label: "Evidence" },
   { value: "context", label: "Context" },
 ];
+
+const INSPECTOR_SECTION_SUBTITLES: Record<InspectorSection, string> = {
+  agents: "Live team members, their current status, and messages exchanged between agents.",
+  evidence: "Findings, reports, retests, and actions awaiting your approval.",
+  context: "Task summary, activity feed, discovered assets, coverage, and credentials.",
+};
 
 const AGENT_POLL_MS = 5000;
 const IRC_POLL_MS = 3000;
@@ -199,6 +207,45 @@ function agentRoleLabel(agentKey: string): string {
   if (agentKey === "mainagent") return "MainAgent";
   if (agentKey === "planner") return "Coordinator";
   return "Worker";
+}
+
+function InspectorEffortPill({ effort }: { effort?: RuntimeReasoningEffort | "" }) {
+  if (!effort) return null;
+  return <span className="rounded border bg-card px-1.5 py-0.5 text-xs text-foreground">Effort: {effort}</span>;
+}
+
+function parseRosterPayload(raw: string, fallbackLimits: RuntimeLimits): RuntimeRoster | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<RuntimeRoster> | RuntimeAgentRosterEntry[];
+    if (Array.isArray(parsed)) {
+      return { agents: parsed, limits: fallbackLimits, spawn_tools: [] };
+    }
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.agents)) return null;
+    return {
+      agents: parsed.agents,
+      limits: parsed.limits ?? fallbackLimits,
+      spawn_tools: Array.isArray(parsed.spawn_tools) ? parsed.spawn_tools : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseMessagesPayload(raw: string): { messages: RuntimeMessage[]; nextAfter: number } | null {
+  try {
+    const parsed = JSON.parse(raw) as { messages?: RuntimeMessage[]; next_after?: number } | RuntimeMessage[];
+    if (Array.isArray(parsed)) {
+      const maxId = parsed.reduce((acc, item) => Math.max(acc, item.id), 0);
+      return { messages: parsed, nextAfter: maxId };
+    }
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.messages)) return null;
+    return {
+      messages: parsed.messages,
+      nextAfter: typeof parsed.next_after === "number" ? parsed.next_after : 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function agentSortRank(agentKey: string): number {
@@ -331,13 +378,10 @@ function AgentsInspectorSection({
   onTaskUpdated: () => void;
   onSpawnOpenChange: (open: boolean) => void;
 }) {
-  const rosterKey = active ? taskId : null;
-  const {
-    data: roster,
-    loading: rosterLoading,
-    error: rosterError,
-    retry: refreshRoster,
-  } = useResource(rosterKey, () => api.taskAgents(taskId), AGENT_POLL_MS);
+  const [roster, setRoster] = React.useState<RuntimeRoster | null>(null);
+  const [rosterLoading, setRosterLoading] = React.useState(active);
+  const [rosterError, setRosterError] = React.useState<Error | null>(null);
+  const [sseConnected, setSseConnected] = React.useState(false);
 
   const [selectedAgentId, setSelectedAgentId] = React.useState<number | null>(null);
   const [spawnOpen, setSpawnOpen] = React.useState(false);
@@ -362,11 +406,17 @@ function AgentsInspectorSection({
   const isPinnedRef = React.useRef(true);
   const prevMessageCountRef = React.useRef(0);
   const maxMessageIdRef = React.useRef(0);
+  const hasLoadedRosterRef = React.useRef(false);
+  const rosterLimitsRef = React.useRef<RuntimeLimits>(DEFAULT_RUNTIME_LIMITS);
   const hasLoadedIrcRef = React.useRef(false);
   const hasPendingStatesRef = React.useRef(false);
 
   React.useEffect(() => {
     if (active) return;
+    setRoster(null);
+    setRosterError(null);
+    setRosterLoading(false);
+    setSseConnected(false);
     setMessages([]);
     setIrcError("");
     setIrcLoading(false);
@@ -374,9 +424,34 @@ function AgentsInspectorSection({
     isPinnedRef.current = true;
     prevMessageCountRef.current = 0;
     maxMessageIdRef.current = 0;
+    hasLoadedRosterRef.current = false;
+    rosterLimitsRef.current = DEFAULT_RUNTIME_LIMITS;
     hasLoadedIrcRef.current = false;
     hasPendingStatesRef.current = false;
   }, [active]);
+
+  const pollRoster = React.useCallback(
+    async (signal: AbortSignal): Promise<boolean> => {
+      const firstLoad = !hasLoadedRosterRef.current;
+      if (firstLoad) setRosterLoading(true);
+      try {
+        const next = await api.taskAgents(taskId);
+        if (signal.aborted) return false;
+        hasLoadedRosterRef.current = true;
+        rosterLimitsRef.current = next.limits ?? DEFAULT_RUNTIME_LIMITS;
+        setRoster(next);
+        setRosterError(null);
+        return true;
+      } catch (reason) {
+        if (signal.aborted) return false;
+        setRosterError(reason instanceof Error ? reason : new Error(String(reason)));
+        return false;
+      } finally {
+        if (!signal.aborted) setRosterLoading(false);
+      }
+    },
+    [taskId],
+  );
 
   const pollIrc = React.useCallback(
     async (signal: AbortSignal): Promise<boolean> => {
@@ -411,7 +486,108 @@ function AgentsInspectorSection({
     [taskId],
   );
 
-  const refreshIrc = usePoll(active ? `irc:${taskId}` : null, pollIrc, IRC_POLL_MS);
+  // Polling runs automatically when SSE is unavailable or disconnected, and pauses while live SSE is healthy.
+  const refreshRosterPoll = usePoll(active && !sseConnected ? `agents:${taskId}` : null, pollRoster, AGENT_POLL_MS);
+  const refreshIrcPoll = usePoll(active && !sseConnected ? `irc:${taskId}` : null, pollIrc, IRC_POLL_MS);
+
+  const refreshRoster = React.useCallback(() => {
+    if (sseConnected) {
+      const controller = new AbortController();
+      void pollRoster(controller.signal);
+      return;
+    }
+    refreshRosterPoll();
+  }, [pollRoster, refreshRosterPoll, sseConnected]);
+
+  const refreshIrc = React.useCallback(() => {
+    if (sseConnected) {
+      const controller = new AbortController();
+      void pollIrc(controller.signal);
+      return;
+    }
+    refreshIrcPoll();
+  }, [pollIrc, refreshIrcPoll, sseConnected]);
+
+  // Connect to live task SSE events while open on the Agents tab; fall back to polling if unsupported or disconnected.
+  React.useEffect(() => {
+    if (!active) return;
+    if (typeof EventSource === "undefined" || typeof api.taskEventsUrl !== "function") {
+      setSseConnected(false);
+      return;
+    }
+    const url = api.taskEventsUrl(taskId);
+    if (!url) {
+      setSseConnected(false);
+      return;
+    }
+
+    let closed = false;
+    let source: EventSource;
+    try {
+      source = new EventSource(url);
+    } catch {
+      setSseConnected(false);
+      return;
+    }
+
+    const handleOpen = () => {
+      if (!closed) setSseConnected(true);
+    };
+
+    const handleError = () => {
+      if (!closed) setSseConnected(false);
+    };
+
+    const handleAgents = (event: MessageEvent) => {
+      if (closed || typeof event.data !== "string") return;
+      const parsed = parseRosterPayload(event.data, rosterLimitsRef.current);
+      if (!parsed) return;
+      rosterLimitsRef.current = parsed.limits;
+      hasLoadedRosterRef.current = true;
+      setSseConnected(true);
+      setRoster(parsed);
+      setRosterError(null);
+      setRosterLoading(false);
+    };
+
+    const handleMessages = (event: MessageEvent) => {
+      if (closed || typeof event.data !== "string") return;
+      const parsed = parseMessagesPayload(event.data);
+      if (!parsed) return;
+      const maxIncomingId = parsed.messages.reduce((maxId, item) => Math.max(maxId, item.id), parsed.nextAfter);
+      maxMessageIdRef.current = Math.max(maxMessageIdRef.current, maxIncomingId);
+      hasLoadedIrcRef.current = true;
+      setSseConnected(true);
+      setIrcError("");
+      setIrcLoading(false);
+      setMessages((current) => {
+        const merged = mergeRuntimeMessages(current, parsed.messages);
+        hasPendingStatesRef.current = merged.some((item) => item.state !== "acknowledged");
+        return merged;
+      });
+    };
+
+    const handlePing = () => {
+      if (!closed) setSseConnected(true);
+    };
+
+    source.addEventListener("open", handleOpen);
+    source.addEventListener("error", handleError);
+    source.addEventListener("agents", handleAgents as EventListener);
+    source.addEventListener("messages", handleMessages as EventListener);
+    source.addEventListener("ping", handlePing);
+
+    return () => {
+      closed = true;
+      setSseConnected(false);
+      source.removeEventListener("open", handleOpen);
+      source.removeEventListener("error", handleError);
+      source.removeEventListener("agents", handleAgents as EventListener);
+      source.removeEventListener("messages", handleMessages as EventListener);
+      source.removeEventListener("ping", handlePing);
+      source.close();
+    };
+  }, [active, taskId]);
 
   // Smart bottom-anchor scroll: keep pinned readers at bottom; preserve reading position
   // and surface a "New messages" pill when the user has scrolled up into history.
@@ -486,11 +662,13 @@ function AgentsInspectorSection({
           <div className="flex flex-col gap-2 border-b px-3 py-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
               <span>{agentRoleLabel(selectedAgent.agent_key)}</span>
-              <span>·</span>
-              <span className="font-mono tabular-nums">d{selectedAgent.depth}</span>
-              <span>·</span>
-              <span className="font-mono tabular-nums">g{selectedAgent.generation}</span>
-              <EffortBadge effort={selectedAgent.reasoning_effort} />
+              <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs text-foreground">
+                {selectedAgent.depth <= 0 ? "Lead" : "Sub-agent"}
+              </span>
+              <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs tabular-nums text-foreground">
+                Run {Math.max(1, selectedAgent.generation)}
+              </span>
+              <InspectorEffortPill effort={selectedAgent.reasoning_effort} />
             </div>
             {selectedAgent.brief.trim() && (
               <p className="text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">{selectedAgent.brief}</p>
@@ -524,6 +702,26 @@ function AgentsInspectorSection({
                 {agents.length}
               </span>
             )}
+            <span
+              role="status"
+              aria-label={sseConnected ? "Live updates connected" : "Syncing via periodic refresh"}
+              title={sseConnected ? "Real-time updates connected" : "Polling for updates every few seconds"}
+              className={cn(
+                "inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-xs font-medium",
+                sseConnected
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+                  : "border-border bg-muted text-muted-foreground",
+              )}
+            >
+              <span
+                aria-hidden
+                className={cn(
+                  "size-1.5 rounded-full",
+                  sseConnected ? "bg-emerald-600 dark:bg-emerald-400" : "bg-muted-foreground",
+                )}
+              />
+              {sseConnected ? "Live" : "Syncing"}
+            </span>
           </div>
           <Button
             type="button"
@@ -593,8 +791,13 @@ function AgentsInspectorSection({
                           >
                             {agentStateLabel[agent.state]}
                           </span>
-                          <EffortBadge effort={agent.reasoning_effort} />
-                          <span className="font-mono text-xs tabular-nums text-muted-foreground">d{agent.depth}</span>
+                          <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs text-foreground">
+                            {agent.depth <= 0 ? "Lead" : "Sub-agent"}
+                          </span>
+                          <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
+                            Run {Math.max(1, agent.generation)}
+                          </span>
+                          <InspectorEffortPill effort={agent.reasoning_effort} />
                           {unreadCount > 0 && (
                             <span
                               className="inline-flex items-center rounded bg-blue-500/15 px-1.5 py-0.5 text-xs font-medium tabular-nums text-blue-700 dark:text-blue-300"
@@ -853,6 +1056,7 @@ export function SessionInspector({
             );
           })}
         </div>
+        <p className="mt-2 text-xs leading-4 text-muted-foreground">{INSPECTOR_SECTION_SUBTITLES[activeSection]}</p>
       </div>
 
       {/* Section body */}

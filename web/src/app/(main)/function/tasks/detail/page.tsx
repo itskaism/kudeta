@@ -88,16 +88,16 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   if (task.active_llm_profile_id) activeID = String(task.active_llm_profile_id);
   const activeProfile = profiles.find((profile) => profile.id === activeID);
   const currentLabel = exhausted
-    ? "Configuration chain exhausted"
-    : (activeProfile?.name ?? (activeID ? `Config #${activeID}` : "Follow default config"));
+    ? "Model failover exhausted"
+    : (activeProfile?.name ?? (activeID ? `Model #${activeID}` : "Default AI model"));
   const activeIndex = chain.indexOf(activeID);
   const backupCount = activeIndex >= 0 ? Math.max(0, chain.length - activeIndex - 1) : 0;
   const currentTitle = [currentLabel, activeProfile?.model, backupCount > 0 ? `${backupCount} backups` : ""]
     .filter(Boolean)
     .join(" · ");
 
-  let editorDescription = "Changes to the order or the current config take effect from the next LLM call.";
-  if (terminal) editorDescription = "The task has ended; changes only affect subsequent main agent conversations.";
+  let editorDescription = "Changes to the model order take effect on the next AI call.";
+  if (terminal) editorDescription = "This task has ended. Changes only apply to new follow-up messages.";
   let saveLabel = exhausted ? "Save and reset" : "Save";
   if (saving) saveLabel = "Saving";
 
@@ -145,7 +145,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
         <Button
           size="sm"
           variant={exhausted ? "destructive" : "outline"}
-          aria-label="View or switch the task LLM config"
+          aria-label="View or switch the AI model for this task"
           title={currentTitle}
         >
           <BrainIcon data-icon="inline-start" />
@@ -159,16 +159,16 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
         className="max-h-[var(--radix-popover-content-available-height)] w-[min(28rem,calc(100vw-2rem))] gap-4 overflow-y-auto p-4"
       >
         <PopoverHeader>
-          <PopoverTitle>Task LLM config chain</PopoverTitle>
+          <PopoverTitle>AI model failover order</PopoverTitle>
           <PopoverDescription>{editorDescription}</PopoverDescription>
         </PopoverHeader>
         {exhausted && (
           <Alert variant="destructive">
             <CircleAlertIcon />
-            <AlertTitle>Configuration chain quota exhausted</AlertTitle>
+            <AlertTitle>Model failover quota exhausted</AlertTitle>
             <AlertDescription>
               {task.llm_failover_reason ??
-                "All selected configs were judged to be out of quota. Saving the chain resets the failure state."}
+                "All selected models ran out of quota. Saving the order resets the failure state."}
             </AlertDescription>
           </Alert>
         )}
@@ -378,7 +378,9 @@ function TaskView({ id }: { id: string }) {
   ]
     .filter(Boolean)
     .join(", ");
-  const inspectTitle = inspectBreakdown ? `Inspect (${inspectBreakdown})` : "Inspect agents, evidence, and context";
+  const inspectTitle = inspectBreakdown
+    ? `Inspect team agents, messages, budget, and evidence (${inspectBreakdown})`
+    : "Inspect team agents, messages, budget, and evidence";
 
   return (
     <div className="flex h-[100dvh] min-h-0 w-full overflow-hidden bg-background">

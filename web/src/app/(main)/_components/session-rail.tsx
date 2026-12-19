@@ -4,11 +4,13 @@
 import * as React from "react";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 
 import {
   AlertTriangleIcon,
   ChevronRightIcon,
   ListPlusIcon,
+  Loader2Icon,
   PanelLeftIcon,
   PinIcon,
   PlusIcon,
@@ -17,6 +19,7 @@ import {
   XIcon,
 } from "lucide-react";
 
+import { CreateTaskSheet } from "@/app/(main)/function/tasks/_components/create-task-sheet";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -232,6 +235,7 @@ export function SessionRail({
   refreshNonce = 0,
   onNavigate,
 }: SessionRailProps): React.ReactElement {
+  const router = useRouter();
   const searchId = React.useId();
   const [sessions, setSessions] = React.useState<UnifiedSessionItem[]>([]);
   const [loaded, setLoaded] = React.useState(false);
@@ -300,7 +304,7 @@ export function SessionRail({
             <Button
               type="button"
               size="sm"
-              className="min-h-9 flex-1 justify-center gap-1.5"
+              className="min-h-11 flex-1 justify-center gap-1.5 lg:min-h-9"
               onClick={() => {
                 onNewSession();
                 onNavigate?.();
@@ -310,20 +314,35 @@ export function SessionRail({
               New session
             </Button>
           ) : (
-            <Button asChild size="sm" className="min-h-9 flex-1 justify-center gap-1.5">
+            <Button asChild size="sm" className="min-h-11 flex-1 justify-center gap-1.5 lg:min-h-9">
               <Link href="/chat" onClick={() => onNavigate?.()}>
                 <PlusIcon className="size-4" aria-hidden />
                 New session
               </Link>
             </Button>
           )}
-          <Button asChild variant="outline" size="sm" className="min-h-9 shrink-0 gap-1.5">
-            <Link href="/function/tasks" onClick={() => onNavigate?.()}>
-              <ListPlusIcon className="size-3.5" aria-hidden />
-              New task
-            </Link>
-          </Button>
+          <CreateTaskSheet
+            onCreated={(id) => {
+              void loadSessions();
+              onNavigate?.();
+              if (id) {
+                router.push(`/function/tasks/detail?id=${encodeURIComponent(id)}`);
+              } else {
+                router.push("/function/tasks");
+              }
+            }}
+            trigger={
+              <Button type="button" variant="outline" size="sm" className="min-h-11 shrink-0 gap-1.5 lg:min-h-9">
+                <ListPlusIcon className="size-3.5" aria-hidden />
+                New task
+              </Button>
+            }
+          />
         </div>
+
+        <p className="text-xs leading-4 text-muted-foreground">
+          Conversations are quick chats. Tasks run a multi-agent team.
+        </p>
 
         <div className="space-y-1">
           <label htmlFor={searchId} className="block text-xs font-medium text-muted-foreground">
@@ -397,11 +416,20 @@ export function SessionRail({
               </Button>
             </div>
           ) : !loaded ? (
-            <p role="status" className="px-2 py-6 text-center text-xs text-muted-foreground">
-              Loading sessions...
-            </p>
+            <div
+              role="status"
+              className="flex items-center justify-center gap-2 px-2 py-6 text-xs text-muted-foreground"
+            >
+              <Loader2Icon className="size-3.5 animate-spin" aria-hidden />
+              <span>Loading sessions...</span>
+            </div>
           ) : sessions.length === 0 ? (
-            <p className="px-2 py-6 text-center text-xs text-muted-foreground">No sessions yet.</p>
+            <div className="flex flex-col gap-1.5 rounded-md border bg-background px-3 py-4 text-xs">
+              <p className="font-medium text-foreground">No sessions yet.</p>
+              <p className="leading-5 text-muted-foreground">
+                Start a conversation for a direct question, or create a task to launch an autonomous agent team.
+              </p>
+            </div>
           ) : filteredSessions.length === 0 ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground">
               <p>No matching sessions.</p>
@@ -413,7 +441,12 @@ export function SessionRail({
             <>
               {pinnedSessions.length > 0 && (
                 <section aria-label="Pinned sessions" className="flex flex-col gap-0.5">
-                  <h2 className="px-2 pb-1 text-xs font-medium text-muted-foreground">Pinned</h2>
+                  <div className="flex items-center justify-between px-2 pb-1">
+                    <h2 className="text-xs font-medium text-muted-foreground">Pinned</h2>
+                    <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                      {pinnedSessions.length}
+                    </span>
+                  </div>
                   <ul className="flex flex-col gap-0.5">
                     {pinnedSessions.map((item) => {
                       const itemKey =
@@ -438,7 +471,12 @@ export function SessionRail({
 
               {recentSessions.length > 0 && (
                 <section aria-label="Recent sessions" className="flex flex-col gap-0.5">
-                  <h2 className="px-2 pb-1 text-xs font-medium text-muted-foreground">Recent</h2>
+                  <div className="flex items-center justify-between px-2 pb-1">
+                    <h2 className="text-xs font-medium text-muted-foreground">Recent</h2>
+                    <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                      {recentSessions.length}
+                    </span>
+                  </div>
                   <ul className="flex flex-col gap-0.5">
                     {recentSessions.map((item) => {
                       const itemKey =

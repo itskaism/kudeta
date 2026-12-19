@@ -2795,6 +2795,44 @@ function route(
     return { calls: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, daily: [] };
   }
 
+  if (segments[0] === "tasks" && segments[2] === "budget") {
+    const expId = Number(segments[1]) || 1;
+    if (method === "GET" || method === "PUT") {
+      return {
+        exploration_id: expId,
+        input_tokens: 48200,
+        output_tokens: 9600,
+        cache_read_tokens: 34100,
+        cache_write_tokens: 4200,
+        total_tokens: 57800,
+        spend_usd: 0.142,
+        cache_hit_rate: 0.71,
+        max_cost_usd: 5,
+        max_total_tokens: 0,
+        cost_exceeded: false,
+        tokens_exceeded: false,
+        exceeded: false,
+        profile_name: "Default",
+      };
+    }
+  }
+  if (segments[0] === "tasks" && segments[2] === "artifacts" && segments[3] && method === "GET") {
+    const name = decodeURIComponent(segments[3]);
+    return {
+      name,
+      path: `.kudeta-artifacts/${name}`,
+      size_bytes: 128,
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      offset: 0,
+      next_offset: 128,
+      has_more: false,
+      content: "Demo spilled artifact slice preview.\n",
+    };
+  }
+  if (segments[0] === "llm" && segments[1] === "oauth" && segments[3] === "accounts" && method === "GET") {
+    return { profile_id: segments[2], accounts: [] };
+  }
+
   if (segments.at(-1) === "side-questions") {
     if (method === "GET") return { items: [], current: null, next_cursor: 0, snapshot: null };
     if (method === "POST") throw new Error("demo mode does not support side questions");

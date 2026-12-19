@@ -4,6 +4,8 @@
 
 import * as React from "react";
 
+import Image from "next/image";
+
 import {
   CheckIcon,
   ChevronDown,
@@ -21,11 +23,13 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalDetail } from "@/components/approval-records";
+import { ArtifactViewerSheet } from "@/components/artifact-viewer-sheet";
 import { Markdown } from "@/components/markdown";
 import { OperatorQuestions } from "@/components/operator-questions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/lib/api";
 import type { Activity, InterceptPending } from "@/lib/types";
 
@@ -208,12 +212,25 @@ function useDetail(getDetail: GetDetail, seq: number, enabled = true) {
 const ARTIFACT_FOOTER =
   /(?:^|\n)…\[truncated: shaped preview of (\d{1,16}) bytes \/ (\d{1,16}) lines; full output saved to (\.kudeta-artifacts\/[a-zA-Z0-9_-]{1,128}\.log)(?: \(sha256:([a-fA-F0-9]{16})(?:\.\.\.)?(, artifact capped at 50 MiB)?\))? — inspect slices via Read\(offset\/limit\) or Grep\](?:\r?\n\[END UNTRUSTED EXTERNAL CONTENT\])?\s*$/;
 
-function ArtifactSummary({ text }: { text: string }) {
+type InspectedArtifact = {
+  name: string;
+  bytes?: number;
+  sha256?: string;
+};
+
+type AttachmentScope = {
+  scope: "task" | "session";
+  id: string;
+};
+
+function ArtifactSummary({ text, onInspect }: { text: string; onInspect?: (artifact: InspectedArtifact) => void }) {
   const match = React.useMemo(() => ARTIFACT_FOOTER.exec(text), [text]);
   if (!match) return null;
   const [, bytes, lines, path, digest, capped] = match;
+  const artifactName = path.replace(/^\.kudeta-artifacts\//, "");
+  const parsedBytes = Number.parseInt(bytes, 10);
   return (
-    <span className="my-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded border bg-card p-2 font-sans text-xs text-foreground whitespace-normal break-normal">
+    <span className="my-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded border bg-card p-2 font-sans text-xs text-foreground whitespace-normal break-normal">
       <span className="font-medium">Spilled artifact</span>
       <code className="min-w-0 font-mono select-text [overflow-wrap:anywhere]">{path}</code>
       <span className="tabular-nums">
@@ -221,11 +238,39 @@ function ArtifactSummary({ text }: { text: string }) {
       </span>
       {digest && <code className="font-mono select-text [overflow-wrap:anywhere]">sha256:{digest}</code>}
       {capped && <span>Artifact capped at 50 MiB</span>}
+      {onInspect && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="ml-auto min-h-11 px-2.5 text-xs sm:h-7 sm:min-h-7"
+          aria-label={`Inspect output for ${artifactName}`}
+          onClick={() =>
+            onInspect({
+              name: artifactName,
+              bytes: Number.isFinite(parsedBytes) ? parsedBytes : undefined,
+              sha256: digest || undefined,
+            })
+          }
+        >
+          Inspect output
+        </Button>
+      )}
     </span>
   );
 }
 
-function DetailPart({ step, getDetail, tool }: { step: Activity; getDetail: GetDetail; tool?: string }) {
+function DetailPart({
+  step,
+  getDetail,
+  tool,
+  onInspectArtifact,
+}: {
+  step: Activity;
+  getDetail: GetDetail;
+  tool?: string;
+  onInspectArtifact?: (artifact: InspectedArtifact) => void;
+}) {
   const inline = step.kind === "tool_result" ? step.detail : undefined;
   const { value: loaded, error } = useDetail(getDetail, step.seq, inline === undefined);
   const value = inline ?? loaded;
@@ -235,7 +280,7 @@ function DetailPart({ step, getDetail, tool }: { step: Activity; getDetail: GetD
   return (
     <span className="block not-first:mt-3">
       {`[${label}]\n`}
-      {step.kind === "tool_result" && value && <ArtifactSummary text={value} />}
+      {step.kind === "tool_result" && value && <ArtifactSummary text={value} onInspect={onInspectArtifact} />}
       {error || (value === undefined ? "Loading…" : command && tool ? toolInputText(tool, text) : text)}
     </span>
   );
@@ -410,12 +455,14 @@ function ToolBlock({
   showWorker,
   running,
   focused = false,
+  onInspectArtifact,
 }: {
   group: Extract<Group, { type: "tool" }>;
   getDetail: GetDetail;
   running: boolean;
   showWorker?: boolean;
   focused?: boolean;
+  onInspectArtifact?: (artifact: InspectedArtifact) => void;
 }) {
   const [open, setOpen] = React.useState(focused);
   const targetRef = React.useRef<HTMLElement>(null);
@@ -496,7 +543,15 @@ function ToolBlock({
       {open && (
         <pre className="mb-1 ml-7 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-xs leading-relaxed">
           {use && <DetailPart key={use.seq} step={use} getDetail={getDetail} tool={toolName} />}
-          {result && <DetailPart key={result.seq} step={result} getDetail={getDetail} tool={toolName} />}
+          {result && (
+            <DetailPart
+              key={result.seq}
+              step={result}
+              getDetail={getDetail}
+              tool={toolName}
+              onInspectArtifact={onInspectArtifact}
+            />
+          )}
         </pre>
       )}
     </section>
@@ -557,6 +612,124 @@ function formatBytes(bytes: number): string {
 
 type MessageAttachment = { name: string; path: string; size: number };
 
+const RASTER_UPLOAD_PATH = /^uploads\/(?!.*\.\.)[^\\\0]+\.(?:png|jpe?g|webp|gif)$/i;
+
+function AttachmentPill({ attachment }: { attachment: MessageAttachment }) {
+  return (
+    <div
+      className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border bg-card px-2 py-1 text-xs"
+      title={attachment.path}
+    >
+      <PaperclipIcon className="size-3 shrink-0 text-primary" />
+      <span className="max-w-[180px] truncate font-medium">{attachment.name}</span>
+      <span className="shrink-0 tabular-nums text-muted-foreground">{formatBytes(attachment.size)}</span>
+    </div>
+  );
+}
+
+function AttachmentThumb({
+  attachment,
+  scope,
+  enabled,
+}: {
+  attachment: MessageAttachment;
+  scope: AttachmentScope;
+  enabled: boolean;
+}) {
+  const [url, setUrl] = React.useState("");
+  const [failed, setFailed] = React.useState(false);
+  const [open, setOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    let objectUrl = "";
+    setFailed(false);
+    setUrl("");
+
+    async function load() {
+      try {
+        const blob = await api.fetchChatAttachment(scope.scope, scope.id, attachment.path, controller.signal);
+        if (controller.signal.aborted) return;
+        if (blob.type && (!blob.type.startsWith("image/") || blob.type === "image/svg+xml")) {
+          setFailed(true);
+          return;
+        }
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      }
+    }
+
+    void load();
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [attachment.path, enabled, scope.id, scope.scope]);
+
+  if (failed) {
+    return <AttachmentPill attachment={attachment} />;
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        disabled={!url}
+        aria-label={`Open full preview of ${attachment.name}`}
+        onClick={() => setOpen(true)}
+        className="flex w-36 max-w-full flex-col overflow-hidden rounded-md border bg-card text-left text-xs transition-colors hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default"
+      >
+        <div className="flex h-20 w-full items-center justify-center bg-muted/40">
+          {url ? (
+            <Image
+              src={url}
+              alt={`Uploaded image attachment ${attachment.name}`}
+              width={144}
+              height={80}
+              unoptimized
+              className="h-20 w-full object-cover"
+            />
+          ) : (
+            <span role="status" className="text-muted-foreground text-xs">
+              Loading...
+            </span>
+          )}
+        </div>
+        <span className="flex min-w-0 items-center justify-between gap-1.5 border-t px-2 py-1">
+          <span className="min-w-0 truncate font-medium">{attachment.name}</span>
+          <span className="shrink-0 tabular-nums text-muted-foreground">{formatBytes(attachment.size)}</span>
+        </span>
+      </button>
+
+      {url && (
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogContent className="sm:max-w-3xl">
+            <DialogHeader>
+              <DialogTitle className="break-words pr-8">{attachment.name}</DialogTitle>
+              <DialogDescription className="font-mono text-xs [overflow-wrap:anywhere]">
+                {attachment.path} ({formatBytes(attachment.size)})
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex items-center justify-center overflow-hidden rounded-md border bg-muted/30 p-2">
+              <Image
+                src={url}
+                alt={`Full preview of ${attachment.name}`}
+                width={1280}
+                height={960}
+                unoptimized
+                className="max-h-[70dvh] w-full object-contain"
+              />
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+    </>
+  );
+}
+
 // Uploaded user turns serialize as JSON; plain text may still start with "{".
 function parseUserBody(body: string): { text: string; attachments: MessageAttachment[] } {
   if (body.startsWith("{")) {
@@ -572,7 +745,17 @@ function parseUserBody(body: string): { text: string; attachments: MessageAttach
   return { text: body, attachments: [] };
 }
 
-function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean; getDetail: GetDetail }) {
+function UserRow({
+  step,
+  intent,
+  getDetail,
+  attachmentScope,
+}: {
+  step: Activity;
+  intent?: boolean;
+  getDetail: GetDetail;
+  attachmentScope?: AttachmentScope;
+}) {
   const Icon = intent ? CrosshairIcon : UserIcon;
   const [ref, inView] = useInView();
   const { value, error } = useDetail(getDetail, step.seq, inView && !step.detail);
@@ -583,17 +766,18 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
       <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1.5">
         {attachments.length > 0 && (
           <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-1.5">
-            {attachments.map((attachment) => (
-              <div
-                key={attachment.path}
-                className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border bg-card px-2 py-1 text-xs shadow-sm"
-                title={attachment.path}
-              >
-                <PaperclipIcon className="size-3 shrink-0 text-primary" />
-                <span className="max-w-[180px] truncate font-medium">{attachment.name}</span>
-                <span className="shrink-0 text-muted-foreground">{formatBytes(attachment.size)}</span>
-              </div>
-            ))}
+            {attachments.map((attachment) =>
+              attachmentScope && RASTER_UPLOAD_PATH.test(attachment.path) ? (
+                <AttachmentThumb
+                  key={attachment.path}
+                  attachment={attachment}
+                  scope={attachmentScope}
+                  enabled={inView}
+                />
+              ) : (
+                <AttachmentPill key={attachment.path} attachment={attachment} />
+              ),
+            )}
           </div>
         )}
         {text && (
@@ -638,6 +822,8 @@ function ExecView({
   live,
   fetchDetail,
   focusedSeq,
+  attachmentScope,
+  onInspectArtifact,
 }: {
   activity: Activity[];
   taskId?: string;
@@ -645,6 +831,8 @@ function ExecView({
   live?: boolean;
   fetchDetail?: GetDetail;
   focusedSeq?: number;
+  attachmentScope?: AttachmentScope;
+  onInspectArtifact?: (artifact: InspectedArtifact) => void;
 }) {
   const groups = React.useMemo(() => groupSteps(activity, Boolean(chat)), [activity, chat]);
   const showWorker = activity.some((step) => step.worker !== activity[0].worker);
@@ -688,7 +876,15 @@ function ExecView({
           );
         }
         if (group.type === "user") {
-          return <UserRow key={`u${group.key}`} step={group.step} intent={group.intent} getDetail={getDetail} />;
+          return (
+            <UserRow
+              key={`u${group.key}`}
+              step={group.step}
+              intent={group.intent}
+              getDetail={getDetail}
+              attachmentScope={attachmentScope}
+            />
+          );
         }
         if (group.type === "answer") {
           return <AnswerBlock key={`a${group.key}`} step={group.step} getDetail={getDetail} />;
@@ -704,6 +900,7 @@ function ExecView({
                 live && !group.result && !group.use?.inherited && (!boundary || group.key > boundary.seq),
               )}
               focused={focusedSeq != null && group.use?.seq === focusedSeq}
+              onInspectArtifact={onInspectArtifact}
             />
           );
         }
@@ -724,6 +921,7 @@ export function Transcript({
   chat,
   fetchDetail,
   focusedSeq,
+  attachmentScope,
 }: {
   activity: Activity[];
   live?: boolean;
@@ -732,9 +930,11 @@ export function Transcript({
   chat?: boolean;
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
+  attachmentScope?: AttachmentScope;
 }) {
   const transcriptRef = React.useRef<HTMLDivElement>(null);
   const [focusPadding, setFocusPadding] = React.useState(0);
+  const [inspectedArtifact, setInspectedArtifact] = React.useState<InspectedArtifact | null>(null);
 
   React.useLayoutEffect(() => {
     if (focusedSeq == null) {
@@ -764,7 +964,21 @@ export function Transcript({
         live={live}
         fetchDetail={fetchDetail}
         focusedSeq={focusedSeq}
+        attachmentScope={attachmentScope}
+        onInspectArtifact={taskId ? setInspectedArtifact : undefined}
       />
+      {taskId && (
+        <ArtifactViewerSheet
+          open={inspectedArtifact !== null}
+          onOpenChange={(open) => {
+            if (!open) setInspectedArtifact(null);
+          }}
+          taskId={taskId}
+          artifactName={inspectedArtifact?.name ?? ""}
+          initialBytes={inspectedArtifact?.bytes}
+          initialSha256={inspectedArtifact?.sha256}
+        />
+      )}
       {(Boolean(taskId) || Boolean(conversationId)) && (
         <OperatorQuestions
           key={conversationId ? `conversation-${conversationId}` : `task-${taskId}`}

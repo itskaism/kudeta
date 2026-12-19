@@ -10,10 +10,24 @@ import type { UnifiedSessionItem, UnifiedSessionsResponse } from "@/lib/types";
 import { SessionRail, SessionRailSheet } from "./session-rail";
 
 const sessionsMock = vi.hoisted(() => vi.fn<() => Promise<UnifiedSessionsResponse>>());
+const createTaskMock = vi.hoisted(() => vi.fn());
+const pushMock = vi.hoisted(() => vi.fn());
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({
+    push: pushMock,
+  }),
+}));
 
 vi.mock("@/lib/api", () => ({
   api: {
     sessions: sessionsMock,
+    createTask: createTaskMock,
+    llmProfiles: async () => [],
+    companies: async () => [],
+    taskTemplates: async () => [],
+    tasks: async () => ({ tasks: [] }),
+    taskCategories: async () => [],
   },
 }));
 
@@ -40,6 +54,8 @@ function makeSession(
 
 beforeEach(() => {
   sessionsMock.mockReset();
+  createTaskMock.mockReset().mockResolvedValue({ id: "task-55" });
+  pushMock.mockReset();
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -116,8 +132,19 @@ describe("SessionRail", () => {
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
     expect(onNewSession).toHaveBeenCalledTimes(1);
 
-    expect(screen.getByRole("link", { name: "New task" })).toHaveAttribute("href", "/function/tasks");
+    expect(screen.getByRole("button", { name: "New task" })).toBeVisible();
     expect(screen.getByRole("link", { name: "All records" })).toHaveAttribute("href", "/function/tasks");
+
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(await screen.findByLabelText("Target and scope"), {
+      target: { value: "api.example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Goal"), {
+      target: { value: "Verify auth rules" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(pushMock).toHaveBeenCalledWith("/function/tasks/detail?id=task-55"));
   });
 
   it("filters sessions by title, ID, or kind and resets empty search results", async () => {

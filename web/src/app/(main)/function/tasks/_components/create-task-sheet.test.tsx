@@ -17,17 +17,20 @@ class TestObserver {
   disconnect = vi.fn();
 }
 
+const onCreatedMock = vi.fn();
+
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", TestObserver);
-  create.mockReset();
-  render(<CreateTaskSheet tasks={[]} categories={[]} onCreated={vi.fn()} onCategoriesChanged={vi.fn()} />);
+  create.mockReset().mockResolvedValue({ id: "task-42" });
+  onCreatedMock.mockReset();
+  render(<CreateTaskSheet tasks={[]} categories={[]} onCreated={onCreatedMock} onCategoriesChanged={vi.fn()} />);
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
-function click(name: string) {
+function click(name: string | RegExp) {
   fireEvent.click(screen.getByRole("button", { name }));
 }
 function fill(label: string, value: string) {
@@ -35,14 +38,22 @@ function fill(label: string, value: string) {
 }
 function openDraft() {
   click("New task");
-  fill("Description", "Check the test site");
+  fill("Target and scope", "Check the test site");
   fill("Goal", "Confirm access");
 }
+function openAdvancedOptions() {
+  click(/Advanced options/i);
+}
 
-describe("Create task accounts", () => {
-  it("never reuses accounts on the next task in the same tab", async () => {
+describe("Create task sheet", () => {
+  it("keeps advanced options collapsed by default, shows configured count, passes taskId to onCreated, and never reuses accounts", async () => {
     openDraft();
+    expect(screen.queryByRole("button", { name: "Add account" })).not.toBeInTheDocument();
+
+    openAdvancedOptions();
     click("Add account");
+    expect(screen.getByText("1 configured")).toBeVisible();
+
     fill("Domain", "test.example");
     fill("Email or username", "test-user");
     expect(screen.getByLabelText("Password (optional)")).toHaveAttribute("type", "password");
@@ -50,14 +61,17 @@ describe("Create task accounts", () => {
     fill("Note (optional)", "test account");
     click("Create");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(onCreatedMock).toHaveBeenCalledWith("task-42");
     expect(create.mock.calls[0][0].credentials).toEqual([
       { domain: "test.example", username: "test-user", password: "test-password", note: "test account" },
     ]);
+
     click("New task");
     expect(screen.queryByLabelText("Domain")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Description")).toHaveValue("");
+    expect(screen.queryByText("1 configured")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Target and scope")).toHaveValue("");
     expect(screen.getByLabelText("Goal")).toHaveValue("");
-    fill("Description", "Another test site");
+    fill("Target and scope", "Another test site");
     fill("Goal", "Check availability");
     click("Create");
     await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
@@ -67,6 +81,7 @@ describe("Create task accounts", () => {
   it("rejects partial accounts and keeps the draft for retry on failure", async () => {
     create.mockRejectedValueOnce(new Error("Unavailable"));
     openDraft();
+    openAdvancedOptions();
     click("Add account");
     fill("Domain", "account.example");
     click("Create");

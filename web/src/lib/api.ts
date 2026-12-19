@@ -56,6 +56,7 @@ import type {
   JudgeUsage,
   LLMOAuthCompleteResponse,
   LLMOAuthPollResponse,
+  LLMOAuthPoolAccountStatus,
   LLMOAuthStartRequest,
   LLMOAuthStartResponse,
   LLMPoolStatus,
@@ -89,6 +90,7 @@ import type {
   SkillCall,
   SkillItem,
   SpawnRuntimeAgentInput,
+  SpilledArtifactSlice,
   SSProject,
   SSTask,
   Stats,
@@ -97,6 +99,8 @@ import type {
   TaskArchivePage,
   TaskAssetMutation,
   TaskAssetScopeMutation,
+  TaskBudgetUpdateInput,
+  TaskBudgetUsage,
   TaskCategory,
   TaskConstraint,
   TaskCredential,
@@ -1109,6 +1113,40 @@ export const api = {
   refreshLLMOAuth: (profileId: string) =>
     post<{ ok: boolean; profile: LLMProfile }>(`/llm/oauth/${encodeURIComponent(profileId)}/refresh`, {}),
   disconnectLLMOAuth: (profileId: string) => del<{ ok: boolean }>(`/llm/oauth/${encodeURIComponent(profileId)}`),
+  llmOAuthAccounts: (profileId: string) =>
+    get<{ profile_id: string; accounts: LLMOAuthPoolAccountStatus[] }>(
+      `/llm/oauth/${encodeURIComponent(profileId)}/accounts`,
+    ).then((response) => arr(response.accounts)),
+  deleteLLMOAuthPoolAccount: (profileId: string, accountId: string) =>
+    del<{ ok: boolean }>(`/llm/oauth/${encodeURIComponent(profileId)}/accounts/${encodeURIComponent(accountId)}`),
+
+  taskBudget: (taskId: string) => get<TaskBudgetUsage>(`/tasks/${encodeURIComponent(taskId)}/budget`),
+  updateTaskBudget: (taskId: string, input: TaskBudgetUpdateInput) =>
+    put<TaskBudgetUsage>(`/tasks/${encodeURIComponent(taskId)}/budget`, input),
+  readTaskArtifact: (taskId: string, name: string, offset = 0, limit = 16384, signal?: AbortSignal) =>
+    http<SpilledArtifactSlice>(
+      `/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(name)}?offset=${Math.max(0, Math.floor(offset))}&limit=${Math.max(1024, Math.min(65536, Math.floor(limit)))}`,
+      signal ? { signal } : undefined,
+    ),
+  fetchChatAttachment: async (
+    scope: "task" | "session" | "staging",
+    id: string,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<Blob> => {
+    const token = getToken();
+    const qs = new URLSearchParams({ scope, id, path });
+    const response = await fetch(`/api/chat/attachment?${qs.toString()}`, {
+      method: "GET",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal,
+    });
+    if (!response.ok) {
+      throw Object.assign(new Error(`Attachment unavailable (${response.status})`), { status: response.status });
+    }
+    return response.blob();
+  },
+  taskEventsUrl: (taskId: string) => sseUrl(`/api/tasks/${encodeURIComponent(taskId)}/events`),
 
   agents: () => get<{ agents: Agent[] }>("/agents").then((response) => arr(response.agents)),
   getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),

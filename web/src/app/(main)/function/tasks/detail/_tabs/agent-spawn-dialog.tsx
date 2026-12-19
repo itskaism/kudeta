@@ -529,9 +529,9 @@ export function AgentSpawnDialog({
                 {tools.size ? `${tools.size} selected` : "all permitted"}
               </span>
             </div>
-            {roster.spawn_tools.length ? (
+            {(roster.spawn_tools ?? []).length ? (
               <div className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto rounded-md border p-2 sm:grid-cols-2">
-                {roster.spawn_tools.map((key) => (
+                {(roster.spawn_tools ?? []).map((key) => (
                   <div key={key} className="hover:bg-accent/50 flex items-center gap-2 rounded px-1 py-0.5">
                     <Checkbox
                       checked={tools.has(key)}

@@ -19,7 +19,6 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { clearDraft, getDraft, setDraft } from "@/app/(main)/_components/session-location";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
@@ -46,6 +45,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
+import { clearSessionDraft, getSessionDraft, setSessionDraft } from "@/lib/session-drafts";
 import { isBtwCommand } from "@/lib/side-questions";
 import type {
   Activity,
@@ -179,7 +179,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const draftScopeKeyRef = React.useRef(draftScopeKey);
   draftScopeKeyRef.current = draftScopeKey;
   const previousDraftScopeRef = React.useRef(draftScopeKey);
-  const [input, setInput] = React.useState(() => getDraft(draftScopeKey));
+  const [input, setInput] = React.useState(() => getSessionDraft(draftScopeKey));
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
   const [mainChatRunning, setMainChatRunning] = React.useState<boolean | null>(null);
@@ -206,17 +206,16 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const updateInput = React.useCallback(
     (next: string) => {
       setInput(next);
-      if (next) setDraft(draftScopeKey, next);
-      else clearDraft(draftScopeKey);
+      setSessionDraft(draftScopeKey, next);
     },
     [draftScopeKey],
   );
 
-  // Isolate drafts per task/agent/chapter and clear pending attachments on switch (Astra Finding #2).
+  // Isolate drafts per task/agent/chapter and clear pending attachments on switch.
   React.useEffect(() => {
     if (previousDraftScopeRef.current === draftScopeKey) return;
     previousDraftScopeRef.current = draftScopeKey;
-    setInput(getDraft(draftScopeKey));
+    setInput(getSessionDraft(draftScopeKey));
     setAttachments([]);
   }, [draftScopeKey]);
 
@@ -1105,7 +1104,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     const targetScopeKey = draftScopeKey;
     if (side.handleCommand(text, () => updateInput(""))) return;
     if ((!text && currentAttachments.length === 0) || sending || mainBusy) return;
-    clearDraft(targetScopeKey);
+    clearSessionDraft(targetScopeKey);
     setInput("");
     setAttachments([]);
     setSending(true);
@@ -1117,7 +1116,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         setMainChatRunning(mode === "llm");
       })
       .catch((error) => {
-        if (text) setDraft(targetScopeKey, text);
+        if (text) setSessionDraft(targetScopeKey, text);
         if (draftScopeKeyRef.current === targetScopeKey) {
           setInput(text);
           setAttachments(currentAttachments);
@@ -1552,6 +1551,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                     activity={activity}
                     live={active.live}
                     taskId={taskId}
+                    attachmentScope={{ scope: "task", id: taskId }}
                     chat={isMain}
                     focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
                   />

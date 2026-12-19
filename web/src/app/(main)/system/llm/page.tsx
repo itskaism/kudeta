@@ -4,6 +4,7 @@
 import * as React from "react";
 
 import {
+  ChevronDownIcon,
   KeyRoundIcon,
   Loader2Icon,
   PlugZapIcon,
@@ -27,6 +28,7 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
+  AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -40,7 +42,14 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMProviderCatalogEntry, LLMRetryOverride } from "@/lib/types";
+import type {
+  LLMOAuthPoolAccountStatus,
+  LLMPoolMember,
+  LLMPoolStatus,
+  LLMProfile,
+  LLMProviderCatalogEntry,
+  LLMRetryOverride,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ProviderLoginDialog } from "./_components/provider-login-dialog";
@@ -858,6 +867,221 @@ function ProfileSheet({
   );
 }
 
+type ProviderLogin = {
+  profile: LLMProfile | null;
+  refreshAccounts?: () => void;
+};
+
+function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (login: ProviderLogin) => void }) {
+  const [accounts, setAccounts] = React.useState<LLMOAuthPoolAccountStatus[] | null>(null);
+  const [loadError, setLoadError] = React.useState("");
+  const [loading, setLoading] = React.useState(true);
+  const [removing, setRemoving] = React.useState<string | null>(null);
+  const [now, setNow] = React.useState(Date.now);
+  const requestId = React.useRef(0);
+  const addRef = React.useRef<HTMLButtonElement>(null);
+
+  const reload = React.useCallback(async () => {
+    const id = ++requestId.current;
+    setLoading(true);
+    setLoadError("");
+    try {
+      const result = await api.llmOAuthAccounts(profile.id);
+      if (id !== requestId.current) return;
+      setAccounts(result);
+      setNow(Date.now());
+    } catch (error) {
+      if (id === requestId.current) setLoadError(error instanceof Error ? error.message : "Please try again.");
+    } finally {
+      if (id === requestId.current) setLoading(false);
+    }
+  }, [profile.id]);
+
+  React.useEffect(() => {
+    void reload();
+    return () => {
+      requestId.current++;
+    };
+  }, [reload]);
+
+  React.useEffect(() => {
+    if (!accounts || loading || loadError || removing) return;
+    let nextChange = Infinity;
+    let nextTick = Infinity;
+    for (const account of accounts) {
+      const until = account.on_cooldown && account.cooldown_until ? Date.parse(account.cooldown_until) : 0;
+      const expiry = account.expires_at ? Date.parse(account.expires_at) : 0;
+      if (until > now) {
+        nextChange = Math.min(nextChange, until);
+        const unit = until - now <= 60_000 ? 1000 : 60_000;
+        nextTick = Math.min(nextTick, now + ((until - now) % unit || unit));
+      }
+      if (expiry > now) nextChange = Math.min(nextChange, expiry);
+    }
+    if (!Number.isFinite(nextChange)) return;
+    const delay = Math.min(2_147_483_647, Math.min(nextChange, nextTick) - Date.now());
+    const timer = window.setTimeout(() => {
+      const time = Date.now();
+      if (time >= nextChange) void reload();
+      else setNow(time);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [accounts, now, loading, loadError, removing, reload]);
+
+  async function removeAccount(accountId: string) {
+    setRemoving(accountId);
+    try {
+      await api.deleteLLMOAuthPoolAccount(profile.id, accountId);
+      setAccounts((list) => list?.filter((entry) => entry.id !== accountId) ?? null);
+      toast.success("Backup account removed");
+      void reload();
+      addRef.current?.focus();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not remove the backup account.");
+    } finally {
+      setRemoving(null);
+    }
+  }
+
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-3 border-t pt-3 [overflow-wrap:anywhere]">
+      <p className="text-muted-foreground text-sm">
+        If an account reaches its rate limit or runs out of quota, this profile automatically tries another account.
+      </p>
+      {loading && <p role="status">{accounts ? "Refreshing accounts…" : "Loading accounts…"}</p>}
+      {loadError && (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert">
+            {accounts ? "Account details may be out of date. " : "Could not load accounts. "}
+            {loadError}
+          </p>
+          <Button type="button" variant="outline" size="sm" onClick={reload}>
+            Retry
+          </Button>
+        </div>
+      )}
+      {accounts?.length === 0 && <p>No accounts linked. Sign in again to connect the primary account.</p>}
+      {accounts && accounts.length > 0 && (
+        <ul className="divide-y">
+          {accounts.map((account) => {
+            const label = account.email || account.account_id || (account.is_primary ? "Primary account" : account.id);
+            const remaining = account.cooldown_until ? Math.ceil((Date.parse(account.cooldown_until) - now) / 1000) : 0;
+            const expired = account.expires_at && Date.parse(account.expires_at) <= now;
+            return (
+              <li key={account.id} className="grid grid-cols-1 gap-1.5 py-3 first:pt-0 last:pb-0">
+                <span className="select-text text-sm font-medium">{label}</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {account.is_primary && <Badge variant="outline">Primary</Badge>}
+                  {account.active && <Badge variant="secondary">Active</Badge>}
+                  {account.on_cooldown && (
+                    <Badge
+                      variant="outline"
+                      className="border-amber-500/50 text-amber-800 tabular-nums dark:text-amber-300"
+                    >
+                      Cooldown{remaining > 0 ? ` · ${cooldownText(remaining)}` : ""}
+                    </Badge>
+                  )}
+                  {expired && <Badge variant="outline">Token expired</Badge>}
+                  {!account.is_primary && (
+                    <AlertDialog>
+                      <AlertDialogTrigger asChild>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="ml-auto min-h-11 sm:min-h-8"
+                          disabled={!!removing || loading || !!loadError}
+                          aria-label={`Remove ${label}`}
+                        >
+                          {removing === account.id ? "Removing…" : "Remove"}
+                        </Button>
+                      </AlertDialogTrigger>
+                      <AlertDialogContent className="[overflow-wrap:anywhere]">
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>Remove backup account?</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            {profile.name} will no longer use {label}. You can sign in again to add it back.
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel>Cancel</AlertDialogCancel>
+                          <AlertDialogAction variant="destructive" onClick={() => void removeAccount(account.id)}>
+                            Remove account
+                          </AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
+                  )}
+                </div>
+                {account.expires_at && (
+                  <p className="text-muted-foreground tabular-nums">
+                    {expired ? "Expired " : "Token expires "}
+                    <time dateTime={account.expires_at}>{new Date(account.expires_at).toLocaleString()}</time>
+                    {account.refreshable && " · Can refresh automatically"}
+                  </p>
+                )}
+                {account.last_error && <p className="text-muted-foreground">Last error: {account.last_error}</p>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <Button
+        ref={addRef}
+        type="button"
+        variant="outline"
+        className="h-auto min-h-11 whitespace-normal"
+        disabled={!!removing}
+        onClick={() => onLogin({ profile, refreshAccounts: reload })}
+      >
+        <PlusIcon aria-hidden="true" /> Add backup account
+      </Button>
+    </div>
+  );
+}
+
+function ProfileAccounts({
+  profile,
+  onLogin,
+  children,
+}: {
+  profile: LLMProfile;
+  onLogin: (login: ProviderLogin) => void;
+  children: React.ReactNode;
+}) {
+  const [expanded, setExpanded] = React.useState(false);
+  const panelId = React.useId();
+  const primaryAccount = profile.oauth_email ?? profile.oauth_account_id;
+
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-2 border-y py-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
+        <KeyRoundIcon className="text-muted-foreground size-3.5" />
+        <span className="font-medium">{profile.oauth_provider}</span>
+        {!expanded && primaryAccount && <span className="text-muted-foreground">{primaryAccount}</span>}
+      </div>
+      <div className="flex flex-wrap items-center gap-1">
+        <Button
+          variant="outline"
+          type="button"
+          size="sm"
+          className="mr-auto min-h-11 sm:min-h-8"
+          aria-expanded={expanded}
+          aria-controls={panelId}
+          onClick={() => setExpanded(!expanded)}
+        >
+          Accounts
+          <ChevronDownIcon aria-hidden="true" className={expanded ? "rotate-180" : undefined} />
+        </Button>
+        {children}
+      </div>
+      <div id={panelId} hidden={!expanded}>
+        {expanded && <AccountList profile={profile} onLogin={onLogin} />}
+      </div>
+    </div>
+  );
+}
+
 export default function LLMPage() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
@@ -867,8 +1091,7 @@ export default function LLMPage() {
   const [editing, setEditing] = React.useState<LLMProfile | null>(null);
   const [presetDraft, setPresetDraft] = React.useState<LLMProviderCatalogEntry | null>(null);
   const [loginOpen, setLoginOpen] = React.useState(false);
-  const [loginProviderId, setLoginProviderId] = React.useState<string | undefined>(undefined);
-  const [loginTargetProfile, setLoginTargetProfile] = React.useState<LLMProfile | null>(null);
+  const [login, setLogin] = React.useState<ProviderLogin>({ profile: null });
   const [refreshingId, setRefreshingId] = React.useState<string | null>(null);
   const [deleting, setDeleting] = React.useState<LLMProfile | null>(null);
   const [removing, setRemoving] = React.useState(false);
@@ -879,9 +1102,8 @@ export default function LLMPage() {
     setEditOpen(true);
   }, []);
 
-  const openProviderLogin = React.useCallback((providerId?: string, target: LLMProfile | null = null) => {
-    setLoginProviderId(providerId);
-    setLoginTargetProfile(target);
+  const openProviderLogin = React.useCallback((options: ProviderLogin = { profile: null }) => {
+    setLogin(options);
     setLoginOpen(true);
   }, []);
 
@@ -980,15 +1202,18 @@ export default function LLMPage() {
   }
 
   const poolOn = poolState === "ready" && pool?.enabled;
+  const firstProfile = profilesState === "ready" && profiles.length === 0;
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">LLM</h1>
-          <p className="text-muted-foreground text-sm">
-            Select a profile name to edit its model, format or rate limits. The star marks the active profile.
-          </p>
+          <h1 className="text-2xl font-semibold tracking-tight">LLM profiles</h1>
+          {profiles.length > 0 && (
+            <p className="text-muted-foreground text-sm">
+              Select a profile name to edit its model, format or rate limits. The star marks the active profile.
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="outline" disabled={poolState !== "ready"} onClick={() => setPoolOpen(true)}>
@@ -999,12 +1224,21 @@ export default function LLMPage() {
               </Badge>
             )}
           </Button>
-          <Button size="sm" disabled={profilesState !== "ready"} onClick={() => openProviderLogin()}>
-            <KeyRoundIcon /> Sign in / Providers
-          </Button>
-          <Button size="sm" variant="outline" disabled={profilesState !== "ready"} onClick={() => openEditor(null)}>
-            <PlusIcon /> Create
-          </Button>
+          {!firstProfile && (
+            <>
+              <Button
+                className="min-h-11"
+                size="sm"
+                disabled={profilesState !== "ready"}
+                onClick={() => openProviderLogin()}
+              >
+                <KeyRoundIcon /> Sign in with provider
+              </Button>
+              <Button size="sm" variant="outline" disabled={profilesState !== "ready"} onClick={() => openEditor(null)}>
+                <PlusIcon /> Create
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
@@ -1032,9 +1266,36 @@ export default function LLMPage() {
               </Button>
             </div>
           ) : profilesState === "loading" ? (
-            <p>Loading profiles…</p>
+            <p role="status">Loading profiles…</p>
+          ) : firstProfile ? (
+            <Card className="max-w-2xl gap-0 py-4 shadow-none">
+              <CardContent className="grid grid-cols-1 gap-4 px-4 text-sm">
+                <h2 className="font-semibold">Connect your first AI model</h2>
+                <ol className="grid list-decimal gap-4 pl-5 marker:font-medium">
+                  <li className="pl-1">
+                    <p>Sign in with an existing provider subscription or paste an API key.</p>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <Button className="h-auto min-h-11 whitespace-normal" onClick={() => openProviderLogin()}>
+                        <KeyRoundIcon aria-hidden="true" /> Sign in with provider
+                      </Button>
+                      <Button
+                        className="h-auto min-h-11 whitespace-normal"
+                        variant="outline"
+                        onClick={() => openEditor(null)}
+                      >
+                        Add API key manually
+                      </Button>
+                    </div>
+                  </li>
+                  <li className="pl-1">
+                    Select <strong className="font-medium">Set as active</strong> on the saved profile to use it for
+                    your agents.
+                  </li>
+                </ol>
+              </CardContent>
+            </Card>
           ) : (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-3">
               {profiles.map((profile) => {
                 const currentHealth = healthOf(profile, health.get(profile.id));
                 return (
@@ -1042,7 +1303,7 @@ export default function LLMPage() {
                     key={profile.id}
                     className={cn("gap-0 py-4", profile.is_default && "border-amber-400/50 bg-amber-400/5")}
                   >
-                    <CardContent className="grid gap-2 px-4">
+                    <CardContent className="grid min-w-0 grid-cols-1 gap-2 px-4">
                       <div className="flex items-start gap-2">
                         <StarIcon
                           className={cn(
@@ -1078,62 +1339,44 @@ export default function LLMPage() {
                       </div>
 
                       {profile.oauth_provider && (
-                        <div className="bg-muted/40 ml-6 flex flex-wrap items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs">
-                          <KeyRoundIcon className="text-muted-foreground size-3.5 shrink-0" />
-                          <span className="font-medium">OAuth · {profile.oauth_provider}</span>
-                          {(profile.oauth_email || profile.oauth_account_id) && (
-                            <span className="text-muted-foreground truncate">
-                              ({profile.oauth_email || profile.oauth_account_id})
-                            </span>
-                          )}
-                          {profile.oauth_expires_at && (
-                            <span className="text-muted-foreground font-mono">
-                              exp{" "}
-                              {new Date(profile.oauth_expires_at).toLocaleTimeString([], {
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              })}
-                            </span>
-                          )}
-                          <div className="ml-auto flex flex-wrap items-center gap-1">
-                            {profile.oauth_refreshable && (
-                              <Button
-                                type="button"
-                                size="icon"
-                                variant="ghost"
-                                className="size-6"
-                                aria-label={`Refresh OAuth token for ${profile.name}`}
-                                title="Refresh OAuth token"
-                                disabled={refreshingId === profile.id}
-                                onClick={() => refreshOAuth(profile)}
-                              >
-                                <RefreshCwIcon
-                                  className={cn("size-3", refreshingId === profile.id && "animate-spin")}
-                                />
-                              </Button>
-                            )}
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              className="h-6 px-1.5 text-xs"
-                              onClick={() => openProviderLogin(profile.oauth_provider, profile)}
-                            >
-                              Re-auth
-                            </Button>
+                        <ProfileAccounts profile={profile} onLogin={openProviderLogin}>
+                          {profile.oauth_refreshable && (
                             <Button
                               type="button"
                               size="icon"
                               variant="ghost"
-                              className="size-6"
-                              aria-label={`Disconnect OAuth for ${profile.name}`}
-                              title="Disconnect OAuth"
-                              onClick={() => disconnectOAuth(profile)}
+                              className="size-11 sm:size-8"
+                              aria-label={`Refresh OAuth token for ${profile.name}`}
+                              title="Refresh OAuth token"
+                              disabled={refreshingId === profile.id}
+                              onClick={() => refreshOAuth(profile)}
                             >
-                              <UnlinkIcon className="text-destructive size-3" />
+                              <RefreshCwIcon
+                                className={cn(refreshingId === profile.id && "motion-safe:animate-spin")}
+                              />
                             </Button>
-                          </div>
-                        </div>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="min-h-11 sm:min-h-8"
+                            onClick={() => openProviderLogin({ profile })}
+                          >
+                            Sign in again
+                          </Button>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="size-11 sm:size-8"
+                            aria-label={`Disconnect OAuth for ${profile.name}`}
+                            title="Disconnect OAuth"
+                            onClick={() => disconnectOAuth(profile)}
+                          >
+                            <UnlinkIcon className="text-destructive" />
+                          </Button>
+                        </ProfileAccounts>
                       )}
 
                       <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-0.5 pl-6 text-xs">
@@ -1178,11 +1421,6 @@ export default function LLMPage() {
                   </Card>
                 );
               })}
-              {profiles.length === 0 && (
-                <div className="text-muted-foreground col-span-full rounded-lg border border-dashed p-10 text-center text-sm">
-                  No model profiles yet. Click &quot;Create&quot; in the top right to add the first one.
-                </div>
-              )}
             </div>
           )}
         </TabsContent>
@@ -1220,9 +1458,10 @@ export default function LLMPage() {
       <ProviderLoginDialog
         open={loginOpen}
         onOpenChange={setLoginOpen}
-        initialProviderId={loginProviderId}
-        targetProfile={loginTargetProfile}
-        onConnected={() => void load()}
+        initialProviderId={login.profile?.oauth_provider}
+        targetProfile={login.profile}
+        addToPool={!!login.refreshAccounts}
+        onConnected={login.refreshAccounts ?? load}
         onSelectPreset={(provider) => openEditor(null, provider)}
       />
     </div>

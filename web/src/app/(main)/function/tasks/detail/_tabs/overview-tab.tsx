@@ -30,6 +30,7 @@ import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import type { AuthorizedScope, TaskConstraint, TaskGoal, TaskScopeRow } from "@/lib/types";
 
+import { TaskBudgetCard } from "../_components/task-budget-card";
 import { ReadStatus, useResource } from "../resource";
 import { useLiveTask } from "../task-live";
 import { TaskInterceptRulesCard } from "./task-intercept-rules-card";
@@ -518,6 +519,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
         </CardContent>
       </Card>
+
+      <TaskBudgetCard taskId={taskId} />
 
       <Card>
         <CardHeader>

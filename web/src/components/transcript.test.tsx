@@ -5,7 +5,8 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { Activity } from "@/lib/types";
+import { api } from "@/lib/api";
+import type { Activity, SpilledArtifactSlice } from "@/lib/types";
 
 import { Transcript } from "./transcript";
 
@@ -22,7 +23,10 @@ const call: Activity = {
 };
 const result: Activity = { ...call, seq: 2, kind: "tool_result", summary: "Output" };
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("transcript details", () => {
   it("retries only the failed part of an expanded call and reuses successful details after reopening", async () => {
@@ -160,5 +164,105 @@ describe("tool receipts", () => {
     render(<Transcript activity={[call, round, next]} live />);
     expect(screen.getByRole("button", { name: /pwd/ })).toHaveTextContent("No result recorded");
     expect(screen.getByRole("button", { name: /date/ })).toHaveTextContent("Running…");
+  });
+});
+
+describe("spilled artifact inspection and image attachments", () => {
+  it("opens ArtifactViewerSheet when Inspect output is clicked for a valid spilled artifact", async () => {
+    const slice: SpilledArtifactSlice = {
+      name: "0001-bash-12345678.log",
+      path: ".kudeta-artifacts/0001-bash-12345678.log",
+      size_bytes: 32768,
+      sha256: "1234567890abcdef1111111111111111",
+      offset: 0,
+      next_offset: 16384,
+      has_more: true,
+      content: "full spilled log payload",
+    };
+    const readSpy = vi.spyOn(api, "readTaskArtifact").mockResolvedValueOnce(slice);
+
+    const output = [
+      "preview",
+      "…[truncated: shaped preview of 32768 bytes / 420 lines; full output saved to .kudeta-artifacts/0001-bash-12345678.log (sha256:1234567890abcdef) — inspect slices via Read(offset/limit) or Grep]",
+    ].join("\n");
+
+    render(
+      <Transcript
+        taskId="55"
+        activity={[call, result]}
+        fetchDetail={async (seq) => (seq === call.seq ? "pwd" : output)}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Bash/ }));
+    const inspectButton = await screen.findByRole("button", { name: /Inspect output/i });
+    fireEvent.click(inspectButton);
+
+    expect(await screen.findByText("full spilled log payload")).toBeVisible();
+    expect(readSpy).toHaveBeenCalledWith("55", "0001-bash-12345678.log", 0, 16384, expect.any(AbortSignal));
+  });
+
+  it("keeps invalid artifact paths as plain text without an Inspect output button even when taskId is set", async () => {
+    const output =
+      "…[truncated: shaped preview of 42500 bytes / 86 lines; full output saved to .kudeta-artifacts/../other.log (sha256:1234567890abcdef) — inspect slices via Read(offset/limit) or Grep]";
+    render(
+      <Transcript
+        taskId="55"
+        activity={[call, result]}
+        fetchDetail={async (seq) => (seq === call.seq ? "pwd" : output)}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Bash/ }));
+    expect(await screen.findByText(`[Output] ${output}`)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Inspect output/i })).toBeNull();
+  });
+
+  it("loads raster image thumbnails via fetchChatAttachment, opens lightbox, revokes URL on unmount, and falls back on error", async () => {
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:thumb-1");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const fetchSpy = vi
+      .spyOn(api, "fetchChatAttachment")
+      .mockResolvedValueOnce(new Blob(["png-bytes"], { type: "image/png" }))
+      .mockRejectedValueOnce(new Error("not found"));
+
+    const userStep: Activity = {
+      seq: 10,
+      worker: "main",
+      ts: "2026-01-01T00:00:00Z",
+      kind: "user",
+      summary: "Uploaded evidence",
+      detail: JSON.stringify({
+        text: "Check screenshots",
+        attachments: [
+          { name: "ok.png", path: "uploads/ok.png", size: 2048 },
+          { name: "broken.jpg", path: "uploads/broken.jpg", size: 1024 },
+          { name: "vector.svg", path: "uploads/vector.svg", size: 512 },
+        ],
+      }),
+    };
+
+    const { unmount } = render(
+      <Transcript
+        taskId="55"
+        attachmentScope={{ scope: "task", id: "55" }}
+        activity={[userStep]}
+        fetchDetail={async () => userStep.detail ?? ""}
+      />,
+    );
+
+    const thumbImg = await screen.findByAltText("Uploaded image attachment ok.png");
+    expect(thumbImg).toHaveAttribute("src", "blob:thumb-1");
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenNthCalledWith(1, "task", "55", "uploads/ok.png", expect.any(AbortSignal));
+    expect(fetchSpy).toHaveBeenNthCalledWith(2, "task", "55", "uploads/broken.jpg", expect.any(AbortSignal));
+    expect(screen.getByText("vector.svg")).toBeVisible();
+    expect(await screen.findByText("broken.jpg")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open full preview of ok.png" }));
+    expect(await screen.findByAltText("Full preview of ok.png")).toBeVisible();
+
+    unmount();
+    expect(createUrl).toHaveBeenCalledTimes(1);
+    expect(revokeUrl).toHaveBeenCalledWith("blob:thumb-1");
   });
 });

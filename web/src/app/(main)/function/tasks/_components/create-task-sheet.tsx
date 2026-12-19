@@ -57,18 +57,35 @@ function appendUploads(description: string, attachments: ChatAttachment[]): stri
   return `${head}${UPLOAD_MARKER} worker can open them by path with Read/Bash:\n${bullets}\n`;
 }
 
+export interface CreateTaskSheetProps {
+  tasks?: Task[];
+  categories?: TaskCategory[];
+  onCreated?: (taskId: string) => void;
+  onCategoriesChanged?: () => void;
+  trigger?: React.ReactNode;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}
+
 export function CreateTaskSheet({
   tasks,
   categories,
   onCreated,
   onCategoriesChanged,
-}: {
-  tasks: Task[];
-  categories: TaskCategory[];
-  onCreated: () => void;
-  onCategoriesChanged: () => void;
-}) {
-  const [open, setOpen] = React.useState(false);
+  trigger,
+  open: controlledOpen,
+  onOpenChange,
+}: CreateTaskSheetProps) {
+  const [internalOpen, setInternalOpen] = React.useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) setInternalOpen(next);
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
+  const [advancedOpen, setAdvancedOpen] = React.useState(false);
   const [name, setName] = React.useState("");
   const [categoryID, setCategoryID] = React.useState<number | undefined>(undefined);
   const [description, setDescription] = React.useState("");
@@ -76,6 +93,8 @@ export function CreateTaskSheet({
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [companies, setCompanies] = React.useState<Company[]>([]);
+  const [loadedTasks, setLoadedTasks] = React.useState<Task[]>([]);
+  const [loadedCategories, setLoadedCategories] = React.useState<TaskCategory[]>([]);
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
@@ -92,16 +111,92 @@ export function CreateTaskSheet({
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
 
+  const effectiveTasks = tasks ?? loadedTasks;
+  const effectiveCategories = categories ?? loadedCategories;
+
   React.useEffect(() => {
-    api
-      .llmProfiles()
-      .then(setProfiles)
-      .catch(() => setProfiles([]));
-    api
-      .companies()
-      .then(setCompanies)
-      .catch(() => setCompanies([]));
-  }, []);
+    if (!open) return;
+    let live = true;
+    if (typeof api.llmProfiles === "function") {
+      api
+        .llmProfiles()
+        .then((list) => {
+          if (live) setProfiles(list);
+        })
+        .catch(() => {
+          if (live) setProfiles([]);
+        });
+    }
+    if (typeof api.companies === "function") {
+      api
+        .companies()
+        .then((list) => {
+          if (live) setCompanies(list);
+        })
+        .catch(() => {
+          if (live) setCompanies([]);
+        });
+    }
+    if (tasks === undefined && typeof api.tasks === "function") {
+      api
+        .tasks()
+        .then((result) => {
+          if (live) setLoadedTasks(result.tasks ?? []);
+        })
+        .catch(() => {
+          if (live) setLoadedTasks([]);
+        });
+    }
+    if (categories === undefined && typeof api.taskCategories === "function") {
+      api
+        .taskCategories()
+        .then((list) => {
+          if (live) setLoadedCategories(list);
+        })
+        .catch(() => {
+          if (live) setLoadedCategories([]);
+        });
+    }
+    return () => {
+      live = false;
+    };
+  }, [open, tasks, categories]);
+
+  const handleCategoriesChanged = React.useCallback(() => {
+    onCategoriesChanged?.();
+    if (categories === undefined && typeof api.taskCategories === "function") {
+      api
+        .taskCategories()
+        .then(setLoadedCategories)
+        .catch(() => setLoadedCategories([]));
+    }
+  }, [categories, onCategoriesChanged]);
+
+  const advancedConfiguredCount = React.useMemo(() => {
+    let count = 0;
+    if (categoryID !== undefined) count += 1;
+    if (sourceTaskIDs.length > 0) count += 1;
+    if (companyIDs.length > 0) count += 1;
+    if (interceptRules.some((rule) => rule.pattern.trim() !== "")) count += 1;
+    if (llmProfileIDs.length > 0) count += 1;
+    if (credentials.length > 0) count += 1;
+    if (timeoutMin.trim() !== "" && Number(timeoutMin) > 0) count += 1;
+    if (heartbeatMin.trim() !== "" && heartbeatMin.trim() !== "10") count += 1;
+    if (seedFirstIntent) count += 1;
+    if (!coverageEnabled) count += 1;
+    return count;
+  }, [
+    categoryID,
+    sourceTaskIDs.length,
+    companyIDs.length,
+    interceptRules,
+    llmProfileIDs.length,
+    credentials.length,
+    timeoutMin,
+    heartbeatMin,
+    seedFirstIntent,
+    coverageEnabled,
+  ]);
 
   function updateAccount(index: number, key: keyof TaskCredentialInput, value: string) {
     setCredentials((rows) => rows.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
@@ -141,6 +236,7 @@ export function CreateTaskSheet({
     setCoverageEnabled(true);
     setInterceptRules([]);
     setUploadCount(0);
+    setAdvancedOpen(false);
     draftIdRef.current = "";
     setCredentials([]);
   }
@@ -148,7 +244,7 @@ export function CreateTaskSheet({
   async function createTask() {
     if (creating || uploading) return;
     if (!description.trim() || !goal.trim()) {
-      toast.error("Please fill in the description and goal");
+      toast.error("Please fill in the target scope and goal");
       return;
     }
     if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
@@ -164,7 +260,10 @@ export function CreateTaskSheet({
     const incomplete = accounts.findIndex((account) => !account.domain || !account.username);
     if (incomplete !== -1) {
       const field = accounts[incomplete].domain ? "username" : "domain";
-      document.getElementById(`account-${incomplete}-${field}`)?.focus();
+      setAdvancedOpen(true);
+      const focusMissingField = () => document.getElementById(`account-${incomplete}-${field}`)?.focus();
+      focusMissingField();
+      if (typeof window !== "undefined") window.requestAnimationFrame(focusMissingField);
       toast.error(`Account ${incomplete + 1} needs a domain and a username. Complete or remove the account.`);
       return;
     }
@@ -172,7 +271,7 @@ export function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60;
-      await api.createTask({
+      const created = await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
         description: description.trim(),
@@ -192,7 +291,7 @@ export function CreateTaskSheet({
       toast.success("Task created");
       resetDraft();
       setOpen(false);
-      onCreated();
+      onCreated?.(created?.id ?? "");
     } catch (error) {
       toast.error("Create failed: " + (error as Error).message);
     } finally {
@@ -202,69 +301,53 @@ export function CreateTaskSheet({
 
   return (
     <Sheet open={open} onOpenChange={setOpen}>
-      <SheetTrigger asChild>
-        <Button size="sm">
-          <PlusIcon /> New task
-        </Button>
-      </SheetTrigger>
+      {trigger ? (
+        <SheetTrigger asChild>{trigger}</SheetTrigger>
+      ) : controlledOpen === undefined ? (
+        <SheetTrigger asChild>
+          <Button size="sm" className="min-h-11 sm:min-h-9">
+            <PlusIcon /> New task
+          </Button>
+        </SheetTrigger>
+      ) : null}
       <SheetContent ref={sheetContentRef} side="right" className="w-full! gap-0 p-0 sm:max-w-3xl!">
         <SheetHeader className="border-b p-6">
           <SheetTitle>New task</SheetTitle>
           <SheetDescription>
-            Fill in the test target and goal; advanced parameters can be expanded as needed.
+            Describe the target and what the agent team should accomplish. Advanced options can be expanded below if
+            needed.
           </SheetDescription>
         </SheetHeader>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
           <div className="grid grid-cols-1 gap-5" inert={creating}>
-            <TaskTemplateControls
-              description={description}
-              goal={goal}
-              categoryID={categoryID}
-              interceptRules={interceptRules}
-              selectedTemplateID={selectedTemplateID}
-              onSelectedTemplateIDChange={setSelectedTemplateID}
-              onApply={(template) => {
-                setDescription(template.description);
-                setGoal(template.goal);
-                setCategoryID(template.category_id ?? undefined);
-                setInterceptRules(template.intercept_rules ?? []);
-                setUploadCount(0);
-              }}
-              portalContainer={sheetContentRef}
-            />
             <div className="grid gap-2">
-              <Label htmlFor="name">Name (optional)</Label>
+              <Label htmlFor="name">Task name (optional)</Label>
               <Input
                 id="name"
-                placeholder="A recognizable name for the task, e.g. Acme website penetration test"
+                placeholder="e.g. Acme API authentication review"
                 value={name}
                 onChange={(event) => setName(event.target.value)}
               />
+              <p className="text-muted-foreground text-xs">
+                A short label to identify this task in your session rail and task list.
+              </p>
             </div>
-            <Field>
-              <FieldLabel htmlFor="task-category">Task category</FieldLabel>
-              <CategoryPicker
-                categories={categories}
-                value={categoryID}
-                onValueChange={setCategoryID}
-                onCategoryCreated={onCategoriesChanged}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                Optional, single category; used for task list filtering and archiving, never affecting agent execution.
-              </FieldDescription>
-            </Field>
+
             <div className="grid gap-2">
-              <Label htmlFor="description">Description</Label>
+              <Label htmlFor="description">Target and scope</Label>
               <Textarea
                 id="description"
-                className="min-h-32"
-                placeholder="Test target and background, e.g. test the example.com site"
+                className="min-h-28"
+                placeholder="List domains, URLs, IPs, or context in scope, e.g. staging.example.com and its /api/v1 endpoints"
                 value={description}
                 onChange={(event) => setDescription(event.target.value)}
               />
-              <div className="flex flex-wrap items-center gap-2">
+              <p className="text-muted-foreground text-xs">
+                State what systems are authorized for inspection and any helpful background. You can also attach files
+                for agents to read.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -284,224 +367,267 @@ export function CreateTaskSheet({
                 </Button>
                 <span className="text-muted-foreground text-xs">
                   {uploadCount > 0
-                    ? `${uploadCount} files uploaded; their absolute paths were appended to the end of the description (editable)`
-                    : "Multi-select; after upload, absolute file paths are appended to the description for the worker to open with Read/Bash"}
+                    ? `${uploadCount} ${uploadCount === 1 ? "file" : "files"} uploaded; paths appended to the target field`
+                    : "Optional. Uploaded file paths are appended to the target field for agents to read."}
                 </span>
               </div>
             </div>
+
             <div className="grid gap-2">
               <Label htmlFor="goal">Goal</Label>
               <Textarea
                 id="goal"
-                className="min-h-32"
-                placeholder="What to achieve, e.g. gain admin panel access or server privileges"
+                className="min-h-28"
+                placeholder="What should the agents work toward? e.g. Verify access controls and identify exposed endpoints"
                 value={goal}
                 onChange={(event) => setGoal(event.target.value)}
               />
+              <p className="text-muted-foreground text-xs">
+                Agents use this goal to plan sub-tasks, prioritize evidence, and decide when the run is complete.
+              </p>
             </div>
-            <Field>
-              <FieldLabel htmlFor="source-tasks">Linked tasks</FieldLabel>
-              <SourceTaskPicker
-                tasks={tasks}
-                value={sourceTaskIDs}
-                onValueChange={setSourceTaskIDs}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                Link up to {MAX_SOURCE_TASKS} tasks. Live, read-only inheritance of the selected tasks' persistent
-                blackboards, asset scope, and related traffic; the new task writes to its own blackboard.
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-companies">Linked company asset scope</FieldLabel>
-              <CompanyPicker
-                companies={companies}
-                value={companyIDs}
-                onValueChange={setCompanyIDs}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                On task creation, the selected companies' current assets are added to "Test assets", and their domains,
-                IPs, CIDRs, ICPs, and company keywords are provided to the agent as scope context; no intents are
-                generated automatically and execution goals are not forced to change.
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-intercept-rules">
-                Task-level asset intercept / allow rules (optional)
-              </FieldLabel>
-              <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />
-              <FieldDescription>
-                Applies to this task only and is not written to global rules. Evaluation order: "Block" rules (including
-                global ones) match first, and a hit forbids testing; with no hit and "Allow" rules configured for this
-                task, an asset must match an allow rule to be permitted, otherwise testing is likewise forbidden; with
-                no allow rules configured, no whitelist is active.
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="llm-profiles">LLM config chain</FieldLabel>
-              <TaskLLMProfileChain
-                profiles={profiles}
-                value={llmProfileIDs}
-                onValueChange={setLLMProfileIDs}
-                inputId="llm-profiles"
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                Failover follows the list order; the first entry is the current config, and the next one is used only
-                when the quota is clearly insufficient.
-              </FieldDescription>
-            </Field>
-            <Field>
-              <span className="font-medium text-sm">Test accounts (optional)</span>
-              <div className="grid grid-cols-1 gap-2">
-                {credentials.map((credential, index) => (
-                  <fieldset key={index} className="grid min-w-0 gap-2 border-t py-2 sm:grid-cols-2">
-                    <legend className="text-sm">Account {index + 1}</legend>
-                    <div className="grid min-w-0 gap-1">
-                      <Label htmlFor={`account-${index}-domain`}>Domain</Label>
-                      <Input
-                        id={`account-${index}-domain`}
-                        required
-                        autoComplete="off"
-                        value={credential.domain}
-                        onChange={(event) => updateAccount(index, "domain", event.target.value)}
-                      />
-                    </div>
-                    <div className="grid min-w-0 gap-1">
-                      <Label htmlFor={`account-${index}-username`}>Email or username</Label>
-                      <Input
-                        id={`account-${index}-username`}
-                        required
-                        autoComplete="off"
-                        value={credential.username}
-                        onChange={(event) => updateAccount(index, "username", event.target.value)}
-                      />
-                    </div>
-                    <div className="grid min-w-0 gap-1">
-                      <Label htmlFor={`account-${index}-password`}>Password (optional)</Label>
-                      <Input
-                        id={`account-${index}-password`}
-                        type="password"
-                        autoComplete="new-password"
-                        value={credential.password}
-                        onChange={(event) => updateAccount(index, "password", event.target.value)}
-                      />
-                    </div>
-                    <div className="grid min-w-0 gap-1">
-                      <Label htmlFor={`account-${index}-note`}>Note (optional)</Label>
-                      <Input
-                        id={`account-${index}-note`}
-                        value={credential.note ?? ""}
-                        onChange={(event) => updateAccount(index, "note", event.target.value)}
-                      />
-                    </div>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="justify-self-start"
-                      aria-label={`Remove account ${index + 1}`}
-                      onClick={() =>
-                        setCredentials((previous) => previous.filter((_, entryIndex) => entryIndex !== index))
-                      }
-                    >
-                      <TrashIcon /> Remove account
-                    </Button>
-                  </fieldset>
-                ))}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="w-fit"
-                  onClick={() =>
-                    setCredentials((previous) => [...previous, { domain: "", username: "", password: "", note: "" }])
-                  }
-                >
-                  <PlusIcon className="size-4" /> Add account
-                </Button>
-              </div>
-              <FieldDescription>
-                Test accounts reused by the agent for authenticated testing. Leave the password empty to have the agent
-                register that account itself and record the password it chose. Use dedicated test accounts only:
-                anything declared here is sent to the configured LLM provider during the task.
-              </FieldDescription>
-            </Field>
 
-            <Collapsible>
-              <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 text-sm font-medium">
-                <ChevronRightIcon className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
-                Advanced settings
-                <span className="text-muted-foreground ml-auto text-xs font-normal">
-                  Timeout · Heartbeat · First intent
-                </span>
+            <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+              <CollapsibleTrigger asChild>
+                <button
+                  type="button"
+                  className="group flex min-h-11 w-full items-center gap-2 rounded-md border bg-muted/20 px-3 py-2 text-left text-sm font-medium transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:min-h-10"
+                >
+                  <ChevronRightIcon className="text-muted-foreground size-4 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+                  <span>Advanced options</span>
+                  {advancedConfiguredCount > 0 ? (
+                    <span className="ml-auto inline-flex items-center rounded bg-foreground px-1.5 py-0.5 font-mono text-xs font-medium tabular-nums text-background">
+                      {advancedConfiguredCount} configured
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground ml-auto text-xs font-normal">
+                      Scope rules, accounts, models, timing
+                    </span>
+                  )}
+                </button>
               </CollapsibleTrigger>
               <CollapsibleContent className="grid gap-5 pt-5">
-                <div className="grid gap-2">
-                  <Label htmlFor="timeout-min">Task timeout (minutes, optional)</Label>
-                  <Input
-                    id="timeout-min"
-                    type="number"
-                    min={0}
-                    className="w-40"
-                    placeholder="Empty = no limit"
-                    value={timeoutMin}
-                    onChange={(event) => setTimeoutMin(event.target.value)}
+                <TaskTemplateControls
+                  description={description}
+                  goal={goal}
+                  categoryID={categoryID}
+                  interceptRules={interceptRules}
+                  selectedTemplateID={selectedTemplateID}
+                  onSelectedTemplateIDChange={setSelectedTemplateID}
+                  onApply={(template) => {
+                    setDescription(template.description);
+                    setGoal(template.goal);
+                    setCategoryID(template.category_id ?? undefined);
+                    setInterceptRules(template.intercept_rules ?? []);
+                    setUploadCount(0);
+                  }}
+                  portalContainer={sheetContentRef}
+                />
+
+                <Field>
+                  <FieldLabel htmlFor="task-category">Task category</FieldLabel>
+                  <CategoryPicker
+                    categories={effectiveCategories}
+                    value={categoryID}
+                    onValueChange={setCategoryID}
+                    onCategoryCreated={handleCategoriesChanged}
+                    portalContainer={sheetContentRef}
                   />
-                  <p className="text-muted-foreground text-xs">
-                    When the time is up, a graceful wind-down is triggered (each agent writes back + the planner makes
-                    the final verdict) and the task enters the timeout terminal state.
-                  </p>
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="heartbeat-min">planner heartbeat (minutes)</Label>
-                  <Input
-                    id="heartbeat-min"
-                    type="number"
-                    min={10}
-                    className="w-40"
-                    placeholder="Default 10"
-                    value={heartbeatMin}
-                    onChange={(event) => setHeartbeatMin(event.target.value)}
+                  <FieldDescription>
+                    Optional category for filtering and archiving tasks. Does not affect agent execution.
+                  </FieldDescription>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="source-tasks">Linked tasks</FieldLabel>
+                  <SourceTaskPicker
+                    tasks={effectiveTasks}
+                    value={sourceTaskIDs}
+                    onValueChange={setSourceTaskIDs}
+                    portalContainer={sheetContentRef}
                   />
-                  <p className="text-muted-foreground text-xs">
-                    When this much time has passed since the last planning round ended or the task started, with no
-                    triggers in between, a planning round fires automatically (deadlock backstop + wakes supervision of
-                    running workers). Minimum 10 minutes.
-                  </p>
-                </div>
-                <div className="grid gap-2">
-                  <label htmlFor="seed-first-intent" className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      id="seed-first-intent"
-                      checked={seedFirstIntent}
-                      onCheckedChange={(value) => setSeedFirstIntent(Boolean(value))}
+                  <FieldDescription>
+                    Link up to {MAX_SOURCE_TASKS} tasks for read-only inheritance of their findings, asset scope, and
+                    recorded traffic. The new task writes to its own workspace.
+                  </FieldDescription>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="task-companies">Linked company asset scope</FieldLabel>
+                  <CompanyPicker
+                    companies={companies}
+                    value={companyIDs}
+                    onValueChange={setCompanyIDs}
+                    portalContainer={sheetContentRef}
+                  />
+                  <FieldDescription>
+                    Copies the selected companies' current domains, IPs, CIDRs, and keywords into this task's scope
+                    context without changing your goal.
+                  </FieldDescription>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="task-intercept-rules">
+                    Task-level asset intercept / allow rules (optional)
+                  </FieldLabel>
+                  <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />
+                  <FieldDescription>
+                    Applies only to this task. Block rules (including global rules) always match first. If allow rules
+                    are set, only matching assets are permitted.
+                  </FieldDescription>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="llm-profiles">AI model failover chain</FieldLabel>
+                  <TaskLLMProfileChain
+                    profiles={profiles}
+                    value={llmProfileIDs}
+                    onValueChange={setLLMProfileIDs}
+                    inputId="llm-profiles"
+                    portalContainer={sheetContentRef}
+                  />
+                  <FieldDescription>
+                    Failover follows this order. The first entry is active; later entries are used if quota runs out.
+                  </FieldDescription>
+                </Field>
+
+                <Field>
+                  <span className="font-medium text-sm">Test accounts (optional)</span>
+                  <div className="grid grid-cols-1 gap-2">
+                    {credentials.map((credential, index) => (
+                      <fieldset key={index} className="grid min-w-0 gap-2 border-t py-2 sm:grid-cols-2">
+                        <legend className="text-sm">Account {index + 1}</legend>
+                        <div className="grid min-w-0 gap-1">
+                          <Label htmlFor={`account-${index}-domain`}>Domain</Label>
+                          <Input
+                            id={`account-${index}-domain`}
+                            required
+                            autoComplete="off"
+                            value={credential.domain}
+                            onChange={(event) => updateAccount(index, "domain", event.target.value)}
+                          />
+                        </div>
+                        <div className="grid min-w-0 gap-1">
+                          <Label htmlFor={`account-${index}-username`}>Email or username</Label>
+                          <Input
+                            id={`account-${index}-username`}
+                            required
+                            autoComplete="off"
+                            value={credential.username}
+                            onChange={(event) => updateAccount(index, "username", event.target.value)}
+                          />
+                        </div>
+                        <div className="grid min-w-0 gap-1">
+                          <Label htmlFor={`account-${index}-password`}>Password (optional)</Label>
+                          <Input
+                            id={`account-${index}-password`}
+                            type="password"
+                            autoComplete="new-password"
+                            value={credential.password}
+                            onChange={(event) => updateAccount(index, "password", event.target.value)}
+                          />
+                        </div>
+                        <div className="grid min-w-0 gap-1">
+                          <Label htmlFor={`account-${index}-note`}>Note (optional)</Label>
+                          <Input
+                            id={`account-${index}-note`}
+                            value={credential.note ?? ""}
+                            onChange={(event) => updateAccount(index, "note", event.target.value)}
+                          />
+                        </div>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="justify-self-start"
+                          aria-label={`Remove account ${index + 1}`}
+                          onClick={() =>
+                            setCredentials((previous) => previous.filter((_, entryIndex) => entryIndex !== index))
+                          }
+                        >
+                          <TrashIcon /> Remove account
+                        </Button>
+                      </fieldset>
+                    ))}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="w-fit"
+                      onClick={() =>
+                        setCredentials((previous) => [
+                          ...previous,
+                          { domain: "", username: "", password: "", note: "" },
+                        ])
+                      }
+                    >
+                      <PlusIcon className="size-4" /> Add account
+                    </Button>
+                  </div>
+                  <FieldDescription>
+                    Dedicated test accounts reused for authenticated checks. Leave password empty if agents should
+                    register the account themselves. Only provide test accounts.
+                  </FieldDescription>
+                </Field>
+
+                <div className="grid gap-5 border-t pt-4">
+                  <div className="grid gap-2">
+                    <Label htmlFor="timeout-min">Task timeout (minutes, optional)</Label>
+                    <Input
+                      id="timeout-min"
+                      type="number"
+                      min={0}
+                      className="w-40"
+                      placeholder="Empty = no limit"
+                      value={timeoutMin}
+                      onChange={(event) => setTimeoutMin(event.target.value)}
                     />
-                    Dispatch the first intent directly (description + goal)
-                  </label>
-                  <p className="text-muted-foreground text-xs">
-                    When enabled, the "description + goal" is dispatched as one intent right at creation; the worker
-                    starts without waiting for the first planning round and the planner takes over afterwards to
-                    judge/follow up. Recommended for settings like CTF where one run usually solves it directly;
-                    disabled follows the standard plan-then-execute flow.
-                  </p>
-                </div>
-                <div className="grid gap-2">
-                  <label htmlFor="coverage-enabled" className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      id="coverage-enabled"
-                      checked={coverageEnabled}
-                      onCheckedChange={(value) => setCoverageEnabled(Boolean(value))}
+                    <p className="text-muted-foreground text-xs">
+                      Triggers a graceful wrap-up when time expires so agents save findings and finalize the verdict.
+                    </p>
+                  </div>
+                  <div className="grid gap-2">
+                    <Label htmlFor="heartbeat-min">Coordinator heartbeat (minutes)</Label>
+                    <Input
+                      id="heartbeat-min"
+                      type="number"
+                      min={10}
+                      className="w-40"
+                      placeholder="Default 10"
+                      value={heartbeatMin}
+                      onChange={(event) => setHeartbeatMin(event.target.value)}
                     />
-                    Asset coverage feature
-                  </label>
-                  <p className="text-muted-foreground text-xs">
-                    On by default: computes and displays test coverage, shows testing progress on the situational graph,
-                    and automatically accumulates the test scope. When off, coverage is no longer computed or displayed,
-                    the situational graph shows assets without progress, and agents no longer receive scope-related
-                    tools. Disabling does not affect "Linked company asset scope".
-                  </p>
+                    <p className="text-muted-foreground text-xs">
+                      Minimum 10 minutes. Automatically wakes a planning check if no triggers fired within this window.
+                    </p>
+                  </div>
+                  <div className="grid gap-2">
+                    <label htmlFor="seed-first-intent" className="flex items-center gap-2 text-sm">
+                      <Checkbox
+                        id="seed-first-intent"
+                        checked={seedFirstIntent}
+                        onCheckedChange={(value) => setSeedFirstIntent(Boolean(value))}
+                      />
+                      Dispatch the first intent directly (target + goal)
+                    </label>
+                    <p className="text-muted-foreground text-xs">
+                      Starts a worker immediately with your target and goal instead of waiting for an initial planning
+                      round.
+                    </p>
+                  </div>
+                  <div className="grid gap-2">
+                    <label htmlFor="coverage-enabled" className="flex items-center gap-2 text-sm">
+                      <Checkbox
+                        id="coverage-enabled"
+                        checked={coverageEnabled}
+                        onCheckedChange={(value) => setCoverageEnabled(Boolean(value))}
+                      />
+                      Track asset coverage
+                    </label>
+                    <p className="text-muted-foreground text-xs">
+                      On by default. Tracks discovered scope and testing progress on the coverage graph.
+                    </p>
+                  </div>
                 </div>
               </CollapsibleContent>
             </Collapsible>
@@ -510,11 +636,16 @@ export function CreateTaskSheet({
 
         <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
           <SheetClose asChild>
-            <Button variant="outline" disabled={creating || uploading} onClick={resetDraft}>
+            <Button
+              variant="outline"
+              className="min-h-11 sm:min-h-9"
+              disabled={creating || uploading}
+              onClick={resetDraft}
+            >
               Cancel
             </Button>
           </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading}>
+          <Button className="min-h-11 sm:min-h-9" onClick={createTask} disabled={creating || uploading}>
             {creating && <Spinner data-icon="inline-start" />}
             {creating ? "Creating" : "Create"}
           </Button>

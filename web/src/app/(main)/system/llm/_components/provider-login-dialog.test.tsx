@@ -2,7 +2,7 @@
 
 import "@testing-library/jest-dom/vitest";
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { LLMProfile, LLMProviderCatalogEntry } from "@/lib/types";
@@ -65,13 +65,54 @@ const connectedProfile: LLMProfile = {
   oauth_refreshable: true,
 };
 
+const pkceSession = {
+  session_id: "sess_pkce_1",
+  provider_id: "anthropic",
+  provider_name: "Anthropic (Claude Pro/Max)",
+  auth_mode: "oauth_pkce",
+  authorize_url: "https://claude.ai/oauth/authorize?code_challenge=abc",
+  instructions: "Paste the code below.",
+  expires_at: "2099-01-01T00:00:00Z",
+};
+
+async function startPKCE(autoCallback?: boolean, addToPool = false) {
+  request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }));
+  const onConnected = vi.fn();
+  const onOpenChange = vi.fn();
+  const view = render(
+    <ProviderLoginDialog
+      open
+      onOpenChange={onOpenChange}
+      onConnected={onConnected}
+      onSelectPreset={vi.fn()}
+      initialProviderId={addToPool ? connectedProfile.oauth_provider : undefined}
+      targetProfile={addToPool ? connectedProfile : null}
+      addToPool={addToPool}
+    />,
+  );
+  if (!addToPool) fireEvent.click(await screen.findByRole("button", { name: /Anthropic \(Claude Pro\/Max\)/i }));
+  const start = await screen.findByRole("button", { name: "Start sign-in" });
+  vi.useFakeTimers();
+  request.mockResolvedValueOnce(Response.json({ ...pkceSession, auto_callback: autoCallback }));
+  await act(async () => {
+    fireEvent.click(start);
+  });
+  return { ...view, onConnected, onOpenChange };
+}
+
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
 beforeEach(() => {
   vi.stubGlobal("fetch", request.mockReset());
 });
 
 afterEach(() => {
-  vi.useRealTimers();
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -94,37 +135,130 @@ describe("ProviderLoginDialog", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("runs OAuth PKCE start and complete flow end to end", async () => {
-    request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }, { status: 200 }));
-    const onConnected = vi.fn();
-    const onOpenChange = vi.fn();
+  it("polls automatic browser sign-in every 1.5 seconds until the profile connects", async () => {
+    const { onConnected, onOpenChange } = await startPKCE(true);
+    expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toMatchObject({
+      provider_id: "anthropic",
+      auto_callback: true,
+    });
+    expect(screen.getByRole("link", { name: "Open sign-in page" })).toHaveAttribute("href", pkceSession.authorize_url);
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for automatic sign-in confirmation");
+    expect(screen.getByText(/Having trouble with the redirect/).closest("details")).not.toHaveAttribute("open");
 
-    render(<ProviderLoginDialog open onOpenChange={onOpenChange} onConnected={onConnected} onSelectPreset={vi.fn()} />);
-
-    fireEvent.click(await screen.findByRole("button", { name: /Anthropic \(Claude Pro\/Max\)/i }));
-    request.mockResolvedValueOnce(
-      Response.json(
-        {
-          session_id: "sess_pkce_1",
-          provider_id: "anthropic",
-          provider_name: "Anthropic (Claude Pro/Max)",
-          auth_mode: "oauth_pkce",
-          authorize_url: "https://claude.ai/oauth/authorize?code_challenge=abc",
-          instructions: "Paste the code below.",
-          expires_at: "2099-01-01T00:00:00Z",
-        },
-        { status: 200 },
-      ),
+    request.mockResolvedValueOnce(Response.json({ status: "pending" }));
+    await advance(1499);
+    expect(request).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(request).toHaveBeenLastCalledWith(
+      "/api/llm/oauth/poll",
+      expect.objectContaining({ body: JSON.stringify({ session_id: pkceSession.session_id }) }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Start sign-in" }));
+    expect(onConnected).not.toHaveBeenCalled();
 
-    const codeInput = await screen.findByLabelText("Authorization code or callback URL");
-    fireEvent.change(codeInput, { target: { value: "code_123#state_1" } });
-    request.mockResolvedValueOnce(Response.json({ status: "completed", profile: connectedProfile }, { status: 200 }));
-    fireEvent.click(screen.getByRole("button", { name: "Complete sign-in" }));
-
-    await waitFor(() => expect(onConnected).toHaveBeenCalledWith(connectedProfile));
+    request.mockResolvedValueOnce(Response.json({ status: "completed", profile: connectedProfile }));
+    await advance(1500);
+    expect(onConnected).toHaveBeenCalledWith(connectedProfile);
     expect(onOpenChange).toHaveBeenCalledWith(false);
+    await advance(5000);
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([false, undefined, true])("accepts manual sign-in when auto_callback is %s", async (autoCallback) => {
+    const { onConnected, onOpenChange } = await startPKCE(autoCallback);
+    if (autoCallback) fireEvent.click(screen.getByText(/Having trouble with the redirect/));
+    const codeInput = screen.getByLabelText("Authorization code or callback URL");
+    expect(codeInput.closest("details")).toHaveAttribute("open");
+    const code = autoCallback ? "http://localhost:1234/callback?code=abc&state=xyz" : "code_123#state_1";
+    fireEvent.change(codeInput, { target: { value: ` ${code} ` } });
+    request.mockResolvedValueOnce(Response.json({ status: "completed", profile: connectedProfile }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Complete sign-in" }));
+    });
+    expect(request).toHaveBeenLastCalledWith(
+      "/api/llm/oauth/complete",
+      expect.objectContaining({ body: JSON.stringify({ session_id: pkceSession.session_id, code }) }),
+    );
+    expect(onConnected).toHaveBeenCalledWith(connectedProfile);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    await advance(3000);
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("accepts a manual exchange even if an in-flight poll sees its session was consumed", async () => {
+    const { onConnected } = await startPKCE(true);
+    const poll = Promise.withResolvers<Response>();
+    const exchange = Promise.withResolvers<Response>();
+    request.mockReturnValueOnce(poll.promise).mockReturnValueOnce(exchange.promise);
+    await advance(1500);
+    fireEvent.click(screen.getByText(/Having trouble with the redirect/));
+    fireEvent.change(screen.getByLabelText("Authorization code or callback URL"), { target: { value: "code" } });
+    fireEvent.click(screen.getByRole("button", { name: "Complete sign-in" }));
+    await act(async () => {
+      poll.resolve(Response.json({ status: "expired" }));
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await act(async () => {
+      exchange.resolve(Response.json({ status: "completed", profile: connectedProfile }));
+    });
+    expect(onConnected).toHaveBeenCalledWith(connectedProfile);
+    expect(onConnected).toHaveBeenCalledTimes(1);
+  });
+
+  it("adds a backup to the linked provider without changing the existing model or profile name", async () => {
+    await startPKCE(true, true);
+    expect(screen.getByRole("dialog")).toHaveAccessibleName(`Add backup account to ${connectedProfile.name}`);
+    const [url, options] = request.mock.calls[1];
+    expect(url).toBe("/api/llm/oauth/start");
+    expect(JSON.parse(String(options?.body))).toEqual({
+      provider_id: "anthropic",
+      profile_id: connectedProfile.id,
+      add_to_pool: true,
+      auto_callback: true,
+    });
+  });
+
+  it.each(["expired", "denied", "error"])("stops polling and offers a fresh sign-in after %s", async (status) => {
+    const { onConnected } = await startPKCE(true);
+    request.mockResolvedValueOnce(Response.json({ status, message: `Provider response: ${status}` }));
+    await advance(1500);
+    expect(screen.getByRole("alert")).toHaveTextContent(`Provider response: ${status}`);
+    expect(screen.getByRole("button", { name: "Start sign-in" })).toBeEnabled();
+    await advance(3000);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(onConnected).not.toHaveBeenCalled();
+  });
+
+  it.each(["back", "close", "restart", "unmount"])("ignores a late browser confirmation after %s", async (action) => {
+    const { onConnected, unmount } = await startPKCE(true);
+    const { promise, resolve } = Promise.withResolvers<Response>();
+    request.mockReturnValueOnce(promise);
+    await advance(1500);
+    if (action === "unmount") unmount();
+    else if (action === "back") fireEvent.click(screen.getByRole("button", { name: "Back to provider list" }));
+    else if (action === "restart") fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+    else fireEvent.click(screen.getByText("Close", { selector: "button" }));
+    await act(async () => {
+      resolve(Response.json({ status: "completed", profile: connectedProfile }));
+    });
+    await advance(3000);
+    expect(onConnected).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not begin polling if a start request finishes after going back", async () => {
+    request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }));
+    render(<ProviderLoginDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} onSelectPreset={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Anthropic \(Claude Pro\/Max\)/i }));
+    vi.useFakeTimers();
+    request.mockResolvedValueOnce(Response.json({ ...pkceSession, auto_callback: true }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Start sign-in" }));
+      fireEvent.click(screen.getByRole("button", { name: "Back to provider list" }));
+    });
+    await advance(3000);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText("Search providers")).toBeInTheDocument();
   });
 
   it("polls Device Code pending then completed and stops cleanly on unmount", async () => {

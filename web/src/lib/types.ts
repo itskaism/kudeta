@@ -1147,6 +1147,8 @@ export interface LLMOAuthStartRequest {
   domain?: string;
   client_id?: string;
   redirect_uri?: string;
+  auto_callback?: boolean;
+  add_to_pool?: boolean;
 }
 
 export interface LLMOAuthStartResponse {
@@ -1156,6 +1158,8 @@ export interface LLMOAuthStartResponse {
   auth_mode: "oauth_pkce" | "device_code";
   authorize_url?: string;
   redirect_uri?: string;
+  auto_callback?: boolean;
+  callback_url?: string;
   user_code?: string;
   verification_uri?: string;
   verification_uri_complete?: string;
@@ -1167,13 +1171,65 @@ export interface LLMOAuthStartResponse {
 export interface LLMOAuthCompleteResponse {
   status: "completed";
   profile: LLMProfile;
+  pool_account_id?: string;
 }
 
 export interface LLMOAuthPollResponse {
-  status: "pending" | "slow_down" | "expired" | "denied" | "completed";
+  status: "pending" | "slow_down" | "expired" | "denied" | "error" | "completed";
+  auto_callback?: boolean;
   interval_seconds?: number;
   message?: string;
   profile?: LLMProfile;
+  pool_account_id?: string;
+}
+
+export interface LLMOAuthPoolAccountStatus {
+  id: string;
+  provider_id: string;
+  auth_mode: "oauth_pkce" | "device_code";
+  account_id?: string;
+  email?: string;
+  is_primary: boolean;
+  active: boolean;
+  on_cooldown: boolean;
+  cooldown_until?: string;
+  expires_at?: string;
+  refreshable: boolean;
+  last_error?: string;
+}
+
+export interface TaskBudgetUsage {
+  exploration_id: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  spend_usd: number;
+  cache_hit_rate: number;
+  max_cost_usd: number;
+  max_total_tokens: number;
+  cost_exceeded: boolean;
+  tokens_exceeded: boolean;
+  exceeded: boolean;
+  profile_id?: number;
+  profile_name?: string;
+}
+
+export interface TaskBudgetUpdateInput {
+  max_cost_usd?: number;
+  max_total_tokens?: number;
+}
+
+export interface SpilledArtifactSlice {
+  name: string;
+  path: string;
+  size_bytes: number;
+  sha256: string;
+  offset: number;
+  next_offset: number;
+  has_more: boolean;
+  content: string;
 }
 
 export interface LLMRetryRule {

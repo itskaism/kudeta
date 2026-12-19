@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { clearAllSessionDrafts } from "@/lib/session-drafts";
+
 const TOKEN_KEY = "kudeta_token";
 const COOKIE_MAX_AGE = 7 * 24 * 60 * 60;
 
@@ -18,6 +20,10 @@ export const auth = {
   },
 
   setToken(token: string): void {
+    const previous = localStorage.getItem(TOKEN_KEY);
+    if (previous && previous !== token) {
+      clearAllSessionDrafts();
+    }
     localStorage.setItem(TOKEN_KEY, token);
     // The Next.js middleware reads the mirror cookie server-side.
     document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax`;
@@ -26,6 +32,7 @@ export const auth = {
   clearToken(): void {
     localStorage.removeItem(TOKEN_KEY);
     document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
+    clearAllSessionDrafts();
   },
 
   // Display-only: trusts the unverified JWT payload's `sub` and `role` claims.
