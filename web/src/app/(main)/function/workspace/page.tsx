@@ -16,6 +16,16 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -44,27 +54,43 @@ function fmtTime(ms: number) {
   });
 }
 
-type EditState = { file: WorkspaceFile; content: string; dirty: boolean; saving: boolean };
+type EditState = { file: WorkspaceFile; content: string; revision: number; savedRevision: number; saving: boolean };
 
 export default function WorkspacePage() {
   const [path, setPath] = React.useState("");
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [edit, setEdit] = React.useState<EditState | null>(null);
+  const directoryRequest = React.useRef(0);
+  const fileRequest = React.useRef(0);
+  const [failed, setFailed] = React.useState(false);
+  const [filePath, setFilePath] = React.useState<string | null>(null);
+  const [fileFailed, setFileFailed] = React.useState(false);
+  const [discard, setDiscard] = React.useState(false);
+  const dirty = edit !== null && edit.revision !== edit.savedRevision;
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [mkdirName, setMkdirName] = React.useState("");
   const uploadRef = React.useRef<HTMLInputElement>(null);
 
   const load = React.useCallback((nextPath: string) => {
+    const request = ++directoryRequest.current;
+    setFailed(false);
+    setEntries([]);
+    setPath(nextPath);
     setLoading(true);
     api
       .workspaceList(nextPath)
       .then((result) => {
+        if (request !== directoryRequest.current) return;
         setEntries(result.entries);
         setPath(result.path);
       })
-      .catch((cause) => toast.error(`Failed to read directory: ${(cause as Error).message}`))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        if (request === directoryRequest.current) setFailed(true);
+      })
+      .finally(() => {
+        if (request === directoryRequest.current) setLoading(false);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -82,28 +108,45 @@ export default function WorkspacePage() {
     return trail;
   }, [path]);
 
-  const openFile = (entry: WorkspaceEntry) => {
-    api
-      .workspaceRead(entry.path)
-      .then((file) => setEdit({ file, content: file.content ?? "", dirty: false, saving: false }))
-      .catch((cause) => toast.error(`Failed to open file: ${(cause as Error).message}`));
-  };
+  function closeFile() {
+    fileRequest.current++;
+    setFilePath(null);
+    setEdit(null);
+    setDiscard(false);
+  }
 
-  const saveFile = () => {
-    if (!edit) return;
+  async function openFile(nextPath: string) {
+    const request = ++fileRequest.current;
+    setFilePath(nextPath);
+    setEdit(null);
+    setFileFailed(false);
+    try {
+      const file = await api.workspaceRead(nextPath);
+      if (request !== fileRequest.current) return;
+      if (file.path !== nextPath) throw new Error("File path mismatch");
+      setEdit({ file, content: file.content ?? "", revision: 0, savedRevision: 0, saving: false });
+    } catch {
+      if (request === fileRequest.current) setFileFailed(true);
+    }
+  }
+
+  async function saveFile() {
+    if (!edit || !dirty || edit.saving || filePath !== edit.file.path) return;
+    const request = fileRequest.current;
     setEdit({ ...edit, saving: true });
-    api
-      .workspaceWrite(edit.file.path, edit.content)
-      .then(() => {
-        toast.success("Saved");
-        setEdit((current) => (current ? { ...current, dirty: false, saving: false } : current));
-        load(path);
-      })
-      .catch((cause) => {
-        toast.error(`Save failed: ${(cause as Error).message}`);
-        setEdit((current) => (current ? { ...current, saving: false } : current));
-      });
-  };
+    try {
+      await api.workspaceWrite(edit.file.path, edit.content);
+      if (request !== fileRequest.current) return;
+      setEdit((current) =>
+        current?.file === edit.file ? { ...current, savedRevision: edit.revision, saving: false } : current,
+      );
+      load(path);
+    } catch (cause) {
+      if (request !== fileRequest.current) return;
+      toast.error(`Save failed: ${(cause as Error).message}`);
+      setEdit((current) => (current?.file === edit.file ? { ...current, saving: false } : current));
+    }
+  }
 
   const remove = (entry: WorkspaceEntry) => {
     const suffix = entry.dir ? " (including everything inside)" : "";
@@ -147,8 +190,9 @@ export default function WorkspacePage() {
 
   return (
     <div className="flex flex-col gap-4">
+      <h1 className="text-2xl font-semibold tracking-tight">Workspace</h1>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-1 text-sm">
+        <div className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
           <HardDriveIcon className="text-muted-foreground mr-1 size-4 shrink-0" />
           {crumbs.map((crumb, index) => (
             <React.Fragment key={crumb.path}>
@@ -166,11 +210,11 @@ export default function WorkspacePage() {
             </React.Fragment>
           ))}
         </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setMkdirOpen(true)}>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button disabled={loading || failed} variant="outline" size="sm" onClick={() => setMkdirOpen(true)}>
             <FolderPlusIcon /> New folder
           </Button>
-          <Button variant="outline" size="sm" onClick={() => uploadRef.current?.click()}>
+          <Button disabled={loading || failed} variant="outline" size="sm" onClick={() => uploadRef.current?.click()}>
             <UploadIcon /> Upload
           </Button>
           <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path)} title="Refresh">
@@ -186,6 +230,14 @@ export default function WorkspacePage() {
         </div>
       </div>
 
+      {failed && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          Could not read this folder.{" "}
+          <Button type="button" variant="outline" size="sm" onClick={() => load(path)}>
+            Retry
+          </Button>
+        </div>
+      )}
       <Card>
         <CardContent className="p-0">
           <Table>
@@ -198,7 +250,7 @@ export default function WorkspacePage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {entries.length === 0 ? (
+              {!failed && entries.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={4} className="text-muted-foreground py-10 text-center text-sm">
                     {loading ? "Loading…" : "Empty directory"}
@@ -210,7 +262,7 @@ export default function WorkspacePage() {
                   <TableCell>
                     <button
                       type="button"
-                      onClick={() => (entry.dir ? load(entry.path) : openFile(entry))}
+                      onClick={() => (entry.dir ? load(entry.path) : openFile(entry.path))}
                       className="flex items-center gap-2 text-left hover:underline"
                     >
                       {entry.dir ? (
@@ -260,8 +312,19 @@ export default function WorkspacePage() {
         </CardContent>
       </Card>
 
-      <Sheet open={edit !== null} onOpenChange={(open) => !open && setEdit(null)}>
-        <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-2xl">
+      <Sheet
+        open={filePath !== null}
+        onOpenChange={(open) => {
+          if (open || edit?.saving) return;
+          if (dirty) setDiscard(true);
+          else closeFile();
+        }}
+      >
+        <SheetContent
+          side="right"
+          className="flex w-full! flex-col gap-0 p-0 sm:max-w-2xl!"
+          aria-describedby={undefined}
+        >
           {edit ? (
             <>
               <SheetHeader className="border-b p-4">
@@ -289,19 +352,22 @@ export default function WorkspacePage() {
                 <>
                   <div className="min-h-0 flex-1 p-3">
                     <Textarea
+                      aria-label={edit.file.path}
                       value={edit.content}
-                      onChange={(event) => setEdit({ ...edit, content: event.target.value, dirty: true })}
+                      onChange={(event) =>
+                        setEdit({ ...edit, content: event.target.value, revision: edit.revision + 1 })
+                      }
                       spellCheck={false}
-                      className="h-full min-h-[50vh] resize-none font-mono text-xs leading-relaxed"
+                      className="h-full min-h-0 resize-none font-mono text-xs leading-relaxed"
                     />
                   </div>
-                  <SheetFooter className="flex-row items-center justify-between border-t p-3">
-                    <span className="text-muted-foreground text-xs">{edit.dirty ? "Unsaved changes" : "In sync"}</span>
+                  <SheetFooter className="flex-row flex-wrap items-center justify-between border-t p-3">
+                    <span className="text-muted-foreground text-xs">{dirty ? "Unsaved changes" : "In sync"}</span>
                     <div className="flex gap-2">
                       <Button variant="outline" onClick={() => api.workspaceDownload(edit.file.path)}>
                         <DownloadIcon /> Download
                       </Button>
-                      <Button onClick={saveFile} disabled={!edit.dirty || edit.saving}>
+                      <Button onClick={saveFile} disabled={!dirty || edit.saving}>
                         <SaveIcon /> {edit.saving ? "Saving…" : "Save"}
                       </Button>
                     </div>
@@ -309,9 +375,40 @@ export default function WorkspacePage() {
                 </>
               )}
             </>
-          ) : null}
+          ) : (
+            <SheetHeader>
+              <SheetTitle className="break-all">{filePath}</SheetTitle>
+              {fileFailed ? (
+                <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+                  Could not open this file.{" "}
+                  <Button type="button" variant="outline" size="sm" onClick={() => filePath && openFile(filePath)}>
+                    Retry
+                  </Button>
+                </div>
+              ) : (
+                <p>Loading file…</p>
+              )}
+            </SheetHeader>
+          )}
         </SheetContent>
       </Sheet>
+      <AlertDialog
+        open={discard}
+        onOpenChange={(open) => {
+          if (!open) setDiscard(false);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Discard unsaved edits?</AlertDialogTitle>
+            <AlertDialogDescription>Changes to {filePath} will be lost.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={closeFile}>Discard</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <Dialog open={mkdirOpen} onOpenChange={setMkdirOpen}>
         <DialogContent className="sm:max-w-sm">

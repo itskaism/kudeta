@@ -5,17 +5,7 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import {
-  ArrowUpRightIcon,
-  BugIcon,
-  ChevronRightIcon,
-  ClockIcon,
-  DownloadIcon,
-  InfoIcon,
-  SearchIcon,
-  ShieldAlertIcon,
-  TriangleAlertIcon,
-} from "lucide-react";
+import { ArrowUpRightIcon, BugIcon, ChevronRightIcon, DownloadIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
@@ -42,17 +32,10 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { statusMeta } from "@/lib/status";
-import type {
-  ActiveFindingRetest,
-  Finding,
-  FindingAssetNode,
-  FindingGroup,
-  FindingStats,
-  FindingStatus,
-  Severity,
-} from "@/lib/types";
+import type { ActiveFindingRetest, Finding, FindingGroup, FindingStats, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { ReadStatus, useResource } from "../tasks/detail/resource";
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
 import {
   FINDING_STATUSES,
@@ -71,24 +54,6 @@ const PREFERENCE_KEY = "kudeta_finding_list_preferences";
 type FindingView = "flat" | "grouped" | "asset";
 const VIEWS: FindingView[] = ["flat", "grouped", "asset"];
 
-interface AssetTreeState {
-  nodes: FindingAssetNode[];
-  findingTotal: number;
-  truncated: boolean;
-  droppedKinds: string[];
-  loaded: boolean;
-  loading: boolean;
-}
-
-const EMPTY_TREE: AssetTreeState = {
-  nodes: [],
-  findingTotal: 0,
-  truncated: false,
-  droppedKinds: [],
-  loaded: false,
-  loading: false,
-};
-
 interface GroupFindingsState {
   items: Finding[];
   total: number;
@@ -96,16 +61,9 @@ interface GroupFindingsState {
   pageSize: number;
   loaded: boolean;
   loading: boolean;
+  updatedAt?: number;
+  error?: { missing: boolean; message: string };
 }
-
-interface FlatFindingsState {
-  items: Finding[];
-  total: number;
-  loaded: boolean;
-  loading: boolean;
-}
-
-const EMPTY_FLAT: FlatFindingsState = { items: [], total: 0, loaded: false, loading: false };
 
 const EMPTY_STATS: FindingStats = {
   total: 0,
@@ -132,18 +90,14 @@ export default function FindingsPage() {
   const [search, setSearch] = React.useState("");
   const [query, setQuery] = React.useState("");
   const [expanded, setExpanded] = React.useState<string | null>(null);
-  const [flat, setFlat] = React.useState<FlatFindingsState>(EMPTY_FLAT);
   const [flatPage, setFlatPage] = React.useState(1);
   const [flatPageSize, setFlatPageSize] = React.useState(20);
-  const [assetTree, setAssetTree] = React.useState<AssetTreeState>(EMPTY_TREE);
   const [assetScope, setAssetScope] = React.useState<string | null>(null);
-  const [groups, setGroups] = React.useState<FindingGroup[]>([]);
-  const [groupTotal, setGroupTotal] = React.useState(0);
   const [expandedGroups, setExpandedGroups] = React.useState<Set<string>>(() => new Set());
   const [groupFindings, setGroupFindings] = React.useState<Record<string, GroupFindingsState>>({});
-  const [total, setTotal] = React.useState(0);
-  const [stats, setStats] = React.useState<FindingStats>(EMPTY_STATS);
-  const [statsLoaded, setStatsLoaded] = React.useState(false);
+  const summary = useResource("finding-stats", () => api.findingStats(), 5000);
+  const { data: stats = EMPTY_STATS, retry: refreshStats } = summary;
+  const statsLoaded = Boolean(summary.data);
   const [hydrated, setHydrated] = React.useState(false);
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(10);
@@ -157,9 +111,37 @@ export default function FindingsPage() {
   const [deepenDescription, setDeepenDescription] = React.useState("");
   const [deepening, setDeepening] = React.useState(false);
 
-  const filterFingerprint = JSON.stringify([severity, status, vulnclass, task, sort, query]);
-  const liveFingerprint = React.useRef(filterFingerprint);
-  liveFingerprint.current = filterFingerprint;
+  const filters = { severity, status, vulnclass, task, sort, query };
+  const filterFingerprint = JSON.stringify([view, filters]);
+  const scopedAsset = view === "asset" ? assetScope : null;
+  const flatKey = JSON.stringify([view, filters, scopedAsset, flatPage, flatPageSize]);
+  const list = useResource(
+    hydrated && view !== "grouped" ? flatKey : null,
+    () =>
+      api.findingsPage({
+        ...filters,
+        page: flatPage,
+        pageSize: flatPageSize,
+        assetScope: scopedAsset ?? undefined,
+      }),
+    5000,
+  );
+  const { data: flat, update: setFlat, retry: loadFlat } = list;
+  const tree = useResource(hydrated && view === "asset" ? filterFingerprint : null, () =>
+    api.findingAssetTree(filters),
+  );
+  const { data: assetTree, retry: loadTree } = tree;
+  const groupFingerprint = JSON.stringify([filterFingerprint, page, pageSize]);
+  const groupList = useResource(
+    hydrated && view === "grouped" ? groupFingerprint : null,
+    () => api.findingGroups({ ...filters, page, pageSize }),
+    5000,
+  );
+  const { retry: refreshGroups } = groupList;
+  const groups = groupList.data?.items ?? [];
+  const groupTotal = groupList.data?.total;
+  const liveFingerprint = React.useRef(groupFingerprint);
+  liveFingerprint.current = groupFingerprint;
 
   // Active retests come from one light poll, not from every row.
   React.useEffect(() => {
@@ -220,14 +202,17 @@ export default function FindingsPage() {
   }, [search]);
 
   // One writer updates both cached views so a view switch cannot show stale rows.
-  const setFindings = React.useCallback((update: (current: Finding[]) => Finding[]) => {
-    setFlat((current) => ({ ...current, items: update(current.items) }));
-    setGroupFindings((current) => {
-      const next: Record<string, GroupFindingsState> = {};
-      for (const [key, state] of Object.entries(current)) next[key] = { ...state, items: update(state.items) };
-      return next;
-    });
-  }, []);
+  const setFindings = React.useCallback(
+    (update: (current: Finding[]) => Finding[]) => {
+      setFlat((current) => ({ ...current, items: update(current.items) }));
+      setGroupFindings((current) => {
+        const next: Record<string, GroupFindingsState> = {};
+        for (const [key, state] of Object.entries(current)) next[key] = { ...state, items: update(state.items) };
+        return next;
+      });
+    },
+    [setFlat],
+  );
 
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
   const [exportOpen, setExportOpen] = React.useState(false);
@@ -278,101 +263,33 @@ export default function FindingsPage() {
     }
   }
 
-  const flatRequest = React.useRef(0);
-  const treeRequest = React.useRef(0);
   const groupRequests = React.useRef<Record<string, number>>({});
-  const groupsRequest = React.useRef(0);
-  const flatRef = React.useRef(flat);
   const expandedGroupsRef = React.useRef(expandedGroups);
   const groupFindingsRef = React.useRef(groupFindings);
   const visibleGroupKeys = React.useRef<Set<string>>(new Set());
-  flatRef.current = flat;
   expandedGroupsRef.current = expandedGroups;
   groupFindingsRef.current = groupFindings;
   visibleGroupKeys.current = new Set(groups.map(groupKey));
 
-  const scopedAsset = view === "asset" ? assetScope : null;
-
-  const loadFlat = React.useCallback(async () => {
-    const expected = filterFingerprint;
-    if (liveFingerprint.current !== expected) return;
-    const request = ++flatRequest.current;
-    setFlat((current) => ({ ...current, loading: true }));
-    try {
-      const result = await api.findingsPage({
-        page: flatPage,
-        pageSize: flatPageSize,
-        severity,
-        status,
-        vulnclass,
-        task,
-        query,
-        sort,
-        assetScope: scopedAsset ?? undefined,
-      });
-      if (request !== flatRequest.current || liveFingerprint.current !== expected) return;
-      setFlat({ items: result.items, total: result.total, loaded: true, loading: false });
-    } catch {
-      if (request !== flatRequest.current || liveFingerprint.current !== expected) return;
-      setFlat((current) => ({ ...current, loading: false }));
-    }
-  }, [scopedAsset, filterFingerprint, flatPage, flatPageSize, severity, status, vulnclass, task, query, sort]);
-
-  const loadTree = React.useCallback(async () => {
-    const expected = filterFingerprint;
-    if (liveFingerprint.current !== expected) return;
-    const request = ++treeRequest.current;
-    setAssetTree((current) => ({ ...current, loading: true }));
-    try {
-      const result = await api.findingAssetTree({ severity, status, vulnclass, task, query, sort });
-      if (request !== treeRequest.current || liveFingerprint.current !== expected) return;
-      setAssetTree({
-        nodes: result.nodes ?? [],
-        findingTotal: result.finding_total ?? 0,
-        truncated: Boolean(result.truncated),
-        droppedKinds: result.dropped_kinds ?? [],
-        loaded: true,
-        loading: false,
-      });
-    } catch (cause) {
-      if (request !== treeRequest.current || liveFingerprint.current !== expected) return;
-      setAssetTree((current) => ({ ...current, loading: false }));
-      toast.error(`Failed to load the asset tree: ${(cause as Error).message}`);
-    }
-  }, [filterFingerprint, severity, status, vulnclass, task, query, sort]);
-
-  const refreshGroups = React.useCallback(async () => {
-    const expected = filterFingerprint;
-    if (liveFingerprint.current !== expected) return;
-    const request = ++groupsRequest.current;
-    try {
-      const result = await api.findingGroups({ page, pageSize, severity, status, vulnclass, task, query, sort });
-      if (request !== groupsRequest.current || liveFingerprint.current !== expected) return;
-      setGroups(result.items);
-      setGroupTotal(result.total);
-      setTotal(result.finding_total);
-    } catch {
-      // Keep the last snapshot on a transient failure.
-    }
-  }, [filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, sort]);
-
   const loadGroup = React.useCallback(
     async (key: string, nextPage: number, nextSize: number) => {
       const request = (groupRequests.current[key] ?? 0) + 1;
-      const expected = filterFingerprint;
+      const expected = groupFingerprint;
       if (liveFingerprint.current !== expected) return;
       groupRequests.current[key] = request;
-      setGroupFindings((current) => ({
-        ...current,
-        [key]: {
-          items: current[key]?.items ?? [],
-          total: current[key]?.total ?? 0,
-          page: nextPage,
-          pageSize: nextSize,
-          loaded: current[key]?.loaded ?? false,
-          loading: true,
-        },
-      }));
+      setGroupFindings((current) => {
+        const previous = current[key];
+        const samePage = previous?.page === nextPage && previous.pageSize === nextSize;
+        return {
+          ...current,
+          [key]: {
+            ...(samePage ? previous : { items: [], total: 0, loaded: false }),
+            page: nextPage,
+            pageSize: nextSize,
+            loading: true,
+          },
+        };
+      });
       try {
         const result = await api.findingsPage({
           page: nextPage,
@@ -394,20 +311,24 @@ export default function FindingsPage() {
             pageSize: result.page_size,
             loaded: true,
             loading: false,
+            updatedAt: Date.now(),
           },
         }));
-      } catch {
+      } catch (reason) {
         if (groupRequests.current[key] !== request || liveFingerprint.current !== expected) return;
+        const missing = (reason as { status?: number }).status === 404;
         setGroupFindings((current) => ({
           ...current,
           [key]: {
-            ...(current[key] ?? { items: [], total: 0, page: nextPage, pageSize: nextSize, loaded: false }),
+            ...current[key],
             loading: false,
+            error: { missing, message: "" },
+            ...(missing ? { items: [], loaded: false, updatedAt: undefined } : {}),
           },
         }));
       }
     },
-    [filterFingerprint, severity, status, vulnclass, query, sort],
+    [groupFingerprint, severity, status, vulnclass, query, sort],
   );
 
   React.useEffect(() => {
@@ -433,6 +354,7 @@ export default function FindingsPage() {
 
   const refreshAfterMutation = React.useCallback(
     (finding: Finding, removed = false) => {
+      refreshStats();
       if (view === "asset") {
         void loadFlat();
         void loadTree();
@@ -451,7 +373,7 @@ export default function FindingsPage() {
         void loadGroup(key, Math.min(state.page, lastPage), state.pageSize);
       }
     },
-    [loadFlat, loadTree, loadGroup, refreshGroups, view],
+    [refreshStats, loadFlat, loadTree, loadGroup, refreshGroups, view],
   );
 
   React.useEffect(() => {
@@ -461,76 +383,48 @@ export default function FindingsPage() {
     setExpandedGroups(new Set());
     setGroupFindings({});
     setFlatPage(1);
-    setFlat(EMPTY_FLAT);
     setAssetScope(null);
-    setAssetTree(EMPTY_TREE);
   }, [filterFingerprint]);
 
   React.useEffect(() => {
-    void assetScope;
+    void flatKey;
+    setExpanded(null);
+  }, [flatKey]);
+
+  const selectAsset = (key: string | null) => {
     setFlatPage(1);
-  }, [assetScope]);
+    setAssetScope(key);
+  };
+
+  const lastRetests = React.useRef(retestFingerprint);
+  React.useEffect(() => {
+    if (lastRetests.current === retestFingerprint) return;
+    lastRetests.current = retestFingerprint;
+    if (view === "asset") loadTree();
+    if (view === "grouped") refreshGroups();
+    else loadFlat();
+  }, [retestFingerprint, loadFlat, loadTree, refreshGroups, view]);
 
   React.useEffect(() => {
-    if (!hydrated || view !== "asset") return;
-    void retestFingerprint;
-    void loadTree();
-  }, [retestFingerprint, loadTree, hydrated, view]);
+    if (!groupList.data) return;
+    for (const key of expandedGroupsRef.current) {
+      if (!visibleGroupKeys.current.has(key)) continue;
+      const state = groupFindingsRef.current[key];
+      if (!state?.loading) void loadGroup(key, state?.page ?? 1, state?.pageSize ?? 10);
+    }
+  }, [groupList.data, loadGroup]);
 
   React.useEffect(() => {
-    if (!hydrated) return;
-    void retestFingerprint;
-    const refresh = () => {
-      if (view === "flat" || view === "asset") {
-        if (!flatRef.current.loading) void loadFlat();
-        return;
-      }
-      void refreshGroups();
-      for (const key of expandedGroupsRef.current) {
-        if (!visibleGroupKeys.current.has(key)) continue;
-        const state = groupFindingsRef.current[key];
-        if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
-      }
-    };
-    refresh();
-    if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
-  }, [retestFingerprint, loadFlat, loadGroup, hydrated, refreshGroups, view]);
-
-  React.useEffect(() => {
+    if (groupTotal === undefined) return;
     const lastPage = Math.max(1, Math.ceil(groupTotal / pageSize));
     if (page > lastPage) setPage(lastPage);
   }, [groupTotal, page, pageSize]);
 
   React.useEffect(() => {
-    if (!flat.loaded) return;
+    if (!flat) return;
     const lastPage = Math.max(1, Math.ceil(flat.total / flatPageSize));
     if (flatPage > lastPage) setFlatPage(lastPage);
-  }, [flat.loaded, flat.total, flatPage, flatPageSize]);
-
-  // Aggregates cover the whole table, not the visible page.
-  React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .findingStats()
-        .then((value) => {
-          if (!alive) return;
-          setStats(value);
-          setStatsLoaded(true);
-        })
-        .catch(() => {
-          // Keep the previous aggregate until the next poll.
-        });
-    };
-    load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, []);
+  }, [flat, flatPage, flatPageSize]);
 
   React.useEffect(() => {
     if (!statsLoaded) return;
@@ -552,16 +446,8 @@ export default function FindingsPage() {
       try {
         await api.setFindingStatus(finding.finding_id, next);
         toast.success(`Marked as "${statusMeta("finding", next).label}"`);
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The row update stands even if aggregates fail.
-          });
         if (status !== "all" && next !== status) {
           setFindings((current) => current.filter((row) => !isSameFinding(row, finding)));
-          setTotal((value) => Math.max(0, value - 1));
-          setFlat((current) => ({ ...current, total: Math.max(0, current.total - 1) }));
         }
         refreshAfterMutation(finding);
       } catch (cause) {
@@ -617,12 +503,6 @@ export default function FindingsPage() {
           ),
         );
         toast.success("Saved");
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The edit stands even if aggregates fail.
-          });
         refreshAfterMutation(finding);
       } catch (cause) {
         toast.error(`Save failed: ${(cause as Error).message}`);
@@ -644,17 +524,9 @@ export default function FindingsPage() {
           next.delete(finding.finding_id as string);
           return next;
         });
-        setTotal((value) => Math.max(0, value - 1));
-        setFlat((current) => ({ ...current, total: Math.max(0, current.total - 1) }));
         const key = findingRowKey(finding);
         setExpanded((current) => (current === key ? null : current));
         toast.success("Vulnerability deleted");
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The deletion stands even if aggregates fail.
-          });
         refreshAfterMutation(finding, true);
       } catch (cause) {
         toast.error(`Delete failed: ${(cause as Error).message}`);
@@ -688,19 +560,10 @@ export default function FindingsPage() {
     }
   }
 
-  const statCards = [
-    { label: "Total findings", value: stats.total, icon: BugIcon },
-    { label: "Pending", value: stats.pending, tone: "text-amber-500", icon: ClockIcon },
-    { label: "Critical", value: stats.critical, tone: "text-rose-600", icon: ShieldAlertIcon },
-    { label: "High", value: stats.high, tone: "text-red-500", icon: TriangleAlertIcon },
-    { label: "Medium", value: stats.medium, tone: "text-amber-500", icon: TriangleAlertIcon },
-    { label: "Low", value: stats.low, tone: "text-slate-500", icon: InfoIcon },
-  ];
-
-  const filteredTotal = view === "grouped" ? total : flat.total;
+  const filteredTotal = view === "grouped" ? groupList.data?.finding_total : flat?.total;
   const breadcrumb = React.useMemo(
-    () => (view === "asset" ? assetPathOf(assetTree.nodes, assetScope) : []),
-    [assetScope, assetTree.nodes, view],
+    () => (assetTree ? assetPathOf(assetTree.nodes ?? [], assetScope) : []),
+    [assetScope, assetTree],
   );
 
   const rowProps = {
@@ -724,11 +587,8 @@ export default function FindingsPage() {
   const listCard = (
     <Card className="gap-0 py-0">
       <CardContent className="px-0">
-        {flat.loading && !flat.loaded ? (
-          <div className="flex min-h-36 items-center justify-center">
-            <Spinner />
-          </div>
-        ) : (
+        <ReadStatus resource={list} label="findings" />
+        {flat && (
           <>
             <FindingsTable items={flat.items} selectAllLabel="Select all on this page" {...rowProps} />
             <TablePagination
@@ -752,7 +612,7 @@ export default function FindingsPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Findings</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Findings</h1>
           <p className="text-muted-foreground text-sm">Cross-task vulnerability overview</p>
         </div>
         <Tabs value={view} onValueChange={(value) => setView(value as FindingView)}>
@@ -764,23 +624,6 @@ export default function FindingsPage() {
         </Tabs>
       </div>
       <div className="flex flex-1 flex-col gap-4 md:gap-6">
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
-          {statCards.map((stat) => {
-            const Icon = stat.icon;
-            return (
-              <Card key={stat.label} className="gap-1 py-4">
-                <CardHeader className="px-4">
-                  <CardDescription>{stat.label}</CardDescription>
-                  <CardTitle className={cn("flex items-center gap-2 text-2xl tabular-nums", stat.tone)}>
-                    <Icon className="size-5" aria-hidden="true" />
-                    {stat.value}
-                  </CardTitle>
-                </CardHeader>
-              </Card>
-            );
-          })}
-        </div>
-
         <div className="flex flex-wrap items-center gap-2">
           <InputGroup className="w-full sm:w-72">
             <InputGroupInput
@@ -893,25 +736,45 @@ export default function FindingsPage() {
           </div>
         </div>
 
+        <ReadStatus resource={summary} label="finding totals" />
+        {statsLoaded && (
+          <dl
+            aria-label="All findings"
+            className="flex flex-wrap items-center gap-x-5 gap-y-2 border-y py-2 text-sm tabular-nums"
+          >
+            {(
+              [
+                ["All findings", stats.total],
+                ["Pending", stats.pending],
+                ["Critical", stats.critical],
+                ["High", stats.high],
+                ["Medium", stats.medium],
+                ["Low", stats.low],
+              ] as const
+            ).map(([label, value]) => (
+              <div className="flex items-baseline gap-1.5" key={label}>
+                <dt className="text-muted-foreground">{label}</dt>
+                <dd className="font-medium">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
         {view === "flat" ? listCard : null}
 
         {view === "asset" ? (
           <div className="grid min-h-0 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
             <Card className="gap-0 py-3 lg:sticky lg:top-4">
               <CardContent className="flex flex-col px-3">
-                {assetTree.loading && !assetTree.loaded ? (
-                  <div className="flex min-h-36 items-center justify-center">
-                    <Spinner />
-                  </div>
-                ) : (
+                <ReadStatus resource={tree} label="asset tree" />
+                {assetTree && (
                   <AssetTree
-                    nodes={assetTree.nodes}
+                    nodes={assetTree.nodes ?? []}
                     selected={assetScope}
-                    onSelect={setAssetScope}
-                    loading={assetTree.loading}
-                    truncated={assetTree.truncated}
-                    droppedKinds={assetTree.droppedKinds}
-                    findingTotal={assetTree.findingTotal}
+                    onSelect={selectAsset}
+                    loading={tree.loading}
+                    truncated={Boolean(assetTree.truncated)}
+                    droppedKinds={assetTree.dropped_kinds ?? []}
+                    findingTotal={assetTree.finding_total}
                     onRefresh={() => void loadTree()}
                   />
                 )}
@@ -922,7 +785,7 @@ export default function FindingsPage() {
                 <button
                   type="button"
                   className={cn("hover:text-foreground", assetScope === null && "font-medium text-foreground")}
-                  onClick={() => setAssetScope(null)}
+                  onClick={() => selectAsset(null)}
                 >
                   All assets
                 </button>
@@ -936,21 +799,26 @@ export default function FindingsPage() {
                         node.key === assetScope && "font-medium text-foreground",
                       )}
                       title={node.label}
-                      onClick={() => setAssetScope(node.key)}
+                      onClick={() => selectAsset(node.key)}
                     >
                       {node.display}
                     </button>
                   </React.Fragment>
                 ))}
-                <span className="ml-auto shrink-0 text-xs tabular-nums">{flat.total} in total</span>
+                {flat && <span className="ml-auto shrink-0 text-xs tabular-nums">{flat.total} in total</span>}
               </div>
-              {listCard}
+              {assetScope && !breadcrumb.length ? (
+                <p role="status">Selected asset is unavailable. Select another asset.</p>
+              ) : (
+                listCard
+              )}
             </div>
           </div>
         ) : null}
 
         {view === "grouped" ? (
           <div className="flex flex-col gap-3">
+            <ReadStatus resource={groupList} label="finding groups" />
             {groups.map((group) => {
               const key = groupKey(group);
               const open = expandedGroups.has(key);
@@ -1021,49 +889,61 @@ export default function FindingsPage() {
                   </CardHeader>
                   {open ? (
                     <CardContent className="px-0">
+                      <ReadStatus
+                        resource={{
+                          ...state,
+                          loading: false,
+                          retry: () => void loadGroup(key, state.page, state.pageSize),
+                        }}
+                        label="group findings"
+                      />
                       {state.loading && !state.loaded ? (
                         <div className="flex min-h-36 items-center justify-center">
                           <Spinner />
                         </div>
                       ) : (
-                        <>
-                          <FindingsTable
-                            items={state.items}
-                            selectAllLabel="Select all on this page in this group"
-                            {...rowProps}
-                          />
-                          <TablePagination
-                            page={state.page}
-                            pageSize={state.pageSize}
-                            total={state.total}
-                            onPageChange={(next) => void loadGroup(key, next, state.pageSize)}
-                            onPageSizeChange={(next) => void loadGroup(key, 1, next)}
-                          />
-                        </>
+                        state.loaded && (
+                          <>
+                            <FindingsTable
+                              items={state.items}
+                              selectAllLabel="Select all on this page in this group"
+                              {...rowProps}
+                            />
+                            <TablePagination
+                              page={state.page}
+                              pageSize={state.pageSize}
+                              total={state.total}
+                              onPageChange={(next) => void loadGroup(key, next, state.pageSize)}
+                              onPageSizeChange={(next) => void loadGroup(key, 1, next)}
+                            />
+                          </>
+                        )
                       )}
                     </CardContent>
                   ) : null}
                 </Card>
               );
             })}
-            {groups.length === 0 ? (
+            {groupList.data && groups.length === 0 ? (
               <Card>
                 <CardContent className="py-12 text-center text-sm text-muted-foreground">
                   No matching findings.
                 </CardContent>
               </Card>
             ) : null}
-            <TablePagination
-              page={page}
-              pageSize={pageSize}
-              total={groupTotal}
-              onPageChange={setPage}
-              onPageSizeChange={(next) => {
-                setPageSize(next);
-                setPage(1);
-              }}
-              pageSizeOptions={[5, 10, 20]}
-            />
+            {groupTotal !== undefined && (
+              <TablePagination
+                page={page}
+                pageSize={pageSize}
+                total={groupTotal}
+                onPageChange={setPage}
+                onPageSizeChange={(next) => {
+                  setPageSize(next);
+                  setPage(1);
+                }}
+                pageSizeOptions={[5, 10, 20]}
+              />
+            )}
           </div>
         ) : null}
       </div>
@@ -1160,7 +1040,7 @@ export default function FindingsPage() {
               <RadioGroup value={exportScope} onValueChange={(value) => setExportScope(value as typeof exportScope)}>
                 <label htmlFor="export-scope-filtered" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-scope-filtered" value="filtered" /> Export the current filter results (
-                  {filteredTotal} items)
+                  {filteredTotal ?? "—"} items)
                 </label>
                 <label htmlFor="export-scope-all" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-scope-all" value="all" /> Export all

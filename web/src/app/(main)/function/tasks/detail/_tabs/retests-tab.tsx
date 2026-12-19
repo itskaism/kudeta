@@ -9,14 +9,14 @@ import { ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-reac
 
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { StatusBadge } from "@/components/status-badge";
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
-import type { Finding, FindingsPage } from "@/lib/types";
+import type { Finding } from "@/lib/types";
+
+import { ReadStatus, useResource } from "../resource";
 
 const PAGE_SIZE = 20;
 const POLL_MS = 3000;
@@ -27,46 +27,24 @@ function findingLabel(finding: Finding): string {
 
 export function RetestsTab({ taskId }: { taskId: string }) {
   const [page, setPage] = React.useState(1);
-  const [data, setData] = React.useState<FindingsPage | null>(null);
   const [selectedId, setSelectedId] = React.useState("");
-  const [error, setError] = React.useState("");
-  const [refreshVersion, setRefreshVersion] = React.useState(0);
-  const refresh = React.useCallback(() => setRefreshVersion((version) => version + 1), []);
-
-  // Only this task's own findings, including those without graph nodes. Fetch
-  // history only for the selection, and wait for each poll to finish.
+  const result = useResource(
+    JSON.stringify([taskId, page]),
+    () => api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" }),
+    POLL_MS,
+  );
+  const { data, retry: refresh } = result;
   React.useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-
-    async function load() {
-      try {
-        const result = await api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" });
-        if (disposed) return;
-        const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
-        if (page > lastPage) {
-          setPage(lastPage);
-          return;
-        }
-        setData(result);
-        setSelectedId((current) =>
-          result.items.some((finding) => finding.id === current) ? current : (result.items[0]?.id ?? ""),
-        );
-        setError("");
-      } catch (reason) {
-        if (!disposed) setError((reason as Error).message);
-      } finally {
-        if (!disposed) timer = setTimeout(() => void load(), POLL_MS);
-      }
+    if (!data) return;
+    const lastPage = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+    if (page > lastPage) {
+      setPage(lastPage);
+      return;
     }
-
-    void refreshVersion;
-    void load();
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-    };
-  }, [taskId, page, refreshVersion]);
+    setSelectedId((current) =>
+      data.items.some((finding) => finding.id === current) ? current : (data.items[0]?.id ?? ""),
+    );
+  }, [data, page]);
 
   const loaded = data?.page === page;
   const findings = loaded ? data.items : [];
@@ -74,16 +52,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
-      {error ? (
-        <Alert variant="destructive">
-          <AlertDescription>
-            Failed to load task vulnerabilities: {error}
-            <Button variant="outline" size="sm" onClick={refresh}>
-              Retry
-            </Button>
-          </AlertDescription>
-        </Alert>
-      ) : null}
+      <ReadStatus resource={result} label="task vulnerabilities" />
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(16rem,22rem)_minmax(0,1fr)]">
         <Card className="min-w-0">
           <CardHeader>
@@ -93,7 +62,6 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             </CardDescription>
           </CardHeader>
           <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
-            {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
             {findings.map((finding, index) => (
               <React.Fragment key={finding.id}>
                 {index > 0 ? <Separator className="my-1" /> : null}

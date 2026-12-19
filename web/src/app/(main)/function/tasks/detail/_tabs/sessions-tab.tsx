@@ -50,18 +50,16 @@ import type {
   Activity,
   ChatAttachment,
   IntentAsset,
-  InterceptApprovalRow,
   RuntimeAgentRosterEntry,
-  RuntimeRoster,
   Session,
-  SessionTokenUsage,
   TaskLLMResolution,
-  TaskLLMResolutions,
   TaskNode,
   TokenTotal,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { usePoll, useResource } from "../resource";
+import { useLiveTask } from "../task-live";
 import { AgentRuntimePanel } from "./agent-runtime-panel";
 import { AgentSpawnDialog } from "./agent-spawn-dialog";
 import { EffortBadge, SessionItem, WorkerAssetBadge } from "./session-parts";
@@ -170,7 +168,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   });
   const [store, setStore] = React.useState<SessionStore>({});
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
-  const [intentAssets, setIntentAssets] = React.useState<IntentAsset[]>([]);
+  const { data: intentAssets = [] } = useResource(taskId, () => api.taskIntentAssets(taskId), 15000);
   const [olderIntents, setOlderIntents] = React.useState<TaskNode[]>([]);
   const [firstIntentsHasMore, setFirstIntentsHasMore] = React.useState(false);
   const [olderIntentsHasMore, setOlderIntentsHasMore] = React.useState(false);
@@ -186,9 +184,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [deleteMode, setDeleteMode] = React.useState<DeleteMode>("soft");
   const deleteOpenerRef = React.useRef<HTMLButtonElement | null>(null);
   const newMainOpenerRef = React.useRef<HTMLButtonElement | null>(null);
-  const [roster, setRoster] = React.useState<RuntimeRoster | null>(null);
-  const [rosterLoading, setRosterLoading] = React.useState(true);
-  const [rosterError, setRosterError] = React.useState("");
+  const {
+    data: roster,
+    loading: rosterLoading,
+    error: rosterFailure,
+    retry: refreshRoster,
+  } = useResource(taskId, () => api.taskAgents(taskId), 5000);
+  const rosterError = rosterFailure?.message || (rosterFailure ? "Failed to load agents" : "");
   const [spawnOpen, setSpawnOpen] = React.useState(false);
   const [spawnParentID, setSpawnParentID] = React.useState(0);
   const [createdAgent, setCreatedAgent] = React.useState<RuntimeAgentRosterEntry | null>(null);
@@ -197,10 +199,18 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   const [sseLive, setSseLive] = React.useState(false);
-  const [taskTokens, setTaskTokens] = React.useState<TokenTotal | null>(null);
-  const [sessionTokens, setSessionTokens] = React.useState<Record<string, SessionTokenUsage>>({});
-  const [llmResolutions, setLLMResolutions] = React.useState<TaskLLMResolutions | null>(null);
-  const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
+  const { data: tokens } = useResource(taskId, () => api.tokenStats(taskId), 15000);
+  const taskTokens = tokens?.total;
+  const sessionTokens = React.useMemo(
+    () => Object.fromEntries((tokens?.sessions ?? []).map((item) => [item.session, item])),
+    [tokens],
+  );
+  const { data: llmResolutions, retry: refreshResolution } = useResource(
+    taskId,
+    () => api.taskLLMResolution(taskId),
+    15000,
+  );
+  const { pending: pendingIntercepts } = useLiveTask();
 
   const esRef = React.useRef<EventSource | null>(null);
   const activeKeyRef = React.useRef(mainSessionKey(0));
@@ -209,8 +219,6 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const firstIntentsRef = React.useRef<TaskNode[]>([]);
   const reqTokenRef = React.useRef<Record<string, number>>({});
   const loadingKeysRef = React.useRef<Set<string>>(new Set());
-  const rosterLoadedRef = React.useRef(false);
-  const rosterBusyRef = React.useRef(false);
 
   const patchStore = React.useCallback((key: string, update: (state: SessionState) => SessionState) => {
     setStore((current) => ({ ...current, [key]: update(current[key] ?? emptyState()) }));
@@ -337,7 +345,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   );
 
   async function pickFiles(files: FileList | null) {
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0 || uploading || sending) return;
     setUploading(true);
     try {
       const result = await api.chatUpload("task", taskId, Array.from(files));
@@ -421,86 +429,20 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     [controllingIntent, patchIntentState, taskId],
   );
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .tokenStats(taskId)
-        .then((result) => {
-          if (!alive) return;
-          setTaskTokens(result.total);
-          setSessionTokens(Object.fromEntries(result.sessions.map((item) => [item.session, item])));
-        })
-        .catch(() => {
-          // Best-effort polling.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
-
-  React.useEffect(() => {
-    let alive = true;
-    setMainChatRunning(null);
-    const load = () => {
+  usePoll(
+    taskId,
+    async (signal) => {
       const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
-        })
-        .catch(() => {
-          // Keep the last authoritative value.
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
-
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .taskLLMResolution(taskId)
-        .then((value) => {
-          if (alive) setLLMResolutions(value);
-        })
-        .catch(() => {
-          // Best-effort polling.
-        });
-    void load();
-    const timer = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
-
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((row) => row.status === "pending"));
-        })
-        .catch(() => {
-          // Best-effort polling.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+      try {
+        const { running } = await api.chatStatus(taskId);
+        if (!signal.aborted && chatStatusRequestRef.current === request) setMainChatRunning(running);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    5000,
+  );
 
   const [, setTick] = React.useState(0);
   React.useEffect(() => {
@@ -513,20 +455,15 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   React.useEffect(() => {
     setStore({});
     setIntents([]);
-    setIntentAssets([]);
     setOlderIntents([]);
     setFirstIntentsHasMore(false);
     setOlderIntentsHasMore(false);
     setHasLoadedOlderIntentsPage(false);
-    setTaskTokens(null);
-    setSessionTokens({});
-    setLLMResolutions(null);
     setSseLive(false);
-    setRoster(null);
-    setRosterError("");
     setSpawnOpen(false);
     setCreatedAgent(null);
-    rosterLoadedRef.current = false;
+    firstIntentsRef.current = [];
+    setMainChatRunning(null);
     setActiveId(MAIN_ID);
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
@@ -628,14 +565,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
             } else {
               toast.info(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
             }
-            void api
-              .taskLLMResolution(taskId)
-              .then((value) => {
-                if (alive) setLLMResolutions(value);
-              })
-              .catch(() => {
-                // The periodic resolver poll retries.
-              });
+            refreshResolution();
           }
 
           const key = sessionKeyOf(activity);
@@ -688,117 +618,36 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, patchStore]);
+  }, [taskId, patchStore, refreshResolution]);
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () =>
-      api
-        .taskIntentAssets(taskId)
-        .then((assets) => {
-          if (active) setIntentAssets(assets);
-        })
-        .catch(() => {
-          // The next poll retries.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
-
-  React.useEffect(() => {
-    let active = true;
-    firstIntentsRef.current = [];
-    setIntents([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
-    const load = () =>
-      api
-        .intentsPage(taskId, 0, 300)
-        .then((result) => {
-          if (!active) return;
-          const freshIds = new Set(result.items.map((item) => item.id));
-          const oldestFreshId = result.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
-          const displaced = result.hasMore
-            ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
-            : [];
-          if (displaced.length > 0) {
-            setOlderIntents((previous) => {
-              const byId = new Map(previous.map((item) => [item.id, item]));
-              for (const item of displaced) byId.set(item.id, item);
-              return [...byId.values()];
-            });
-          }
-          firstIntentsRef.current = result.items;
-          setIntents(result.items);
-          setFirstIntentsHasMore(result.hasMore);
-        })
-        .catch(() => {
-          // Best-effort polling.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
-
-  const refreshRoster = React.useCallback(
-    () =>
-      api
-        .taskAgents(taskId)
-        .then((value) => {
-          rosterLoadedRef.current = true;
-          setRoster(value);
-          setRosterError("");
-        })
-        .catch(() => {
-          // The roster poll owns retry and error display.
-        }),
-    [taskId],
+  usePoll(
+    taskId,
+    async (signal) => {
+      try {
+        const result = await api.intentsPage(taskId, 0, 300);
+        if (signal.aborted) return false;
+        const freshIds = new Set(result.items.map((item) => item.id));
+        const oldestFreshId = result.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
+        const displaced = result.hasMore
+          ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
+          : [];
+        if (displaced.length > 0) {
+          setOlderIntents((previous) => {
+            const byId = new Map(previous.map((item) => [item.id, item]));
+            for (const item of displaced) byId.set(item.id, item);
+            return [...byId.values()];
+          });
+        }
+        firstIntentsRef.current = result.items;
+        setIntents(result.items);
+        setFirstIntentsHasMore(result.hasMore);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    5000,
   );
-
-  React.useEffect(() => {
-    let active = true;
-    setRoster(null);
-    setRosterLoading(true);
-    setRosterError("");
-    rosterLoadedRef.current = false;
-    rosterBusyRef.current = false;
-    const load = (initial: boolean) => {
-      if (rosterBusyRef.current) return;
-      rosterBusyRef.current = true;
-      return api
-        .taskAgents(taskId)
-        .then((value) => {
-          if (!active) return;
-          rosterLoadedRef.current = true;
-          setRoster(value);
-          setRosterError("");
-        })
-        .catch((reason) => {
-          if (!active) return;
-          if (initial || !rosterLoadedRef.current) setRosterError((reason as Error).message || "Failed to load agents");
-        })
-        .finally(() => {
-          rosterBusyRef.current = false;
-          if (active) setRosterLoading(false);
-        });
-    };
-    void load(true);
-    const timer = setInterval(() => void load(false), 3000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-    // roster is intentionally omitted: polling keeps the last successful roster.
-    // biome-ignore lint/correctness/useExhaustiveDependencies: see above.
-  }, [taskId]);
 
   React.useEffect(() => {
     if (createdAgent && roster?.agents.some((agent) => agent.id === createdAgent.id)) setCreatedAgent(null);
@@ -1226,6 +1075,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   }
 
   function send() {
+    if (uploading) return;
     const text = input.trim();
     const currentAttachments = attachments;
     if (side.handleCommand(text, () => setInput(""))) return;
@@ -1727,7 +1577,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                     placeholder={
                       mainBusy
                         ? "The main agent is running; type /btw to ask a side question…"
-                        : "Message the main agent; @ to reference findings, assets, and more…"
+                        : `Message the main agent, @ to reference records, ${sendMode === "ctrl-enter" ? "Ctrl/Cmd+Enter" : "Enter"} to send`
                     }
                     value={input}
                     disabled={sending}
@@ -1751,7 +1601,12 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                       {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
                     </InputGroupButton>
                     {mainBusy && isBtwCommand(input) && (
-                      <InputGroupButton size="icon-xs" onClick={send} aria-label="Send side question">
+                      <InputGroupButton
+                        size="icon-xs"
+                        onClick={send}
+                        disabled={uploading}
+                        aria-label="Send side question"
+                      >
                         <ArrowUpIcon />
                       </InputGroupButton>
                     )}
@@ -1773,7 +1628,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                         size="icon-xs"
                         variant="default"
                         onClick={send}
-                        disabled={(!input.trim() && attachments.length === 0) || sending}
+                        disabled={(!input.trim() && attachments.length === 0) || sending || uploading}
                         title="Send message"
                         aria-label="Send message"
                       >

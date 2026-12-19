@@ -103,6 +103,10 @@ export function CreateTaskSheet({
       .catch(() => setCompanies([]));
   }, []);
 
+  function updateAccount(index: number, key: keyof TaskCredentialInput, value: string) {
+    setCredentials((rows) => rows.map((row, i) => (i === index ? { ...row, [key]: value } : row)));
+  }
+
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
     if (!draftIdRef.current) {
@@ -122,13 +126,46 @@ export function CreateTaskSheet({
     }
   }
 
+  function resetDraft() {
+    setName("");
+    setCategoryID(undefined);
+    setDescription("");
+    setGoal("");
+    setSelectedTemplateID(null);
+    setSourceTaskIDs([]);
+    setCompanyIDs([]);
+    setLLMProfileIDs([]);
+    setTimeoutMin("");
+    setHeartbeatMin("10");
+    setSeedFirstIntent(false);
+    setCoverageEnabled(true);
+    setInterceptRules([]);
+    setUploadCount(0);
+    draftIdRef.current = "";
+    setCredentials([]);
+  }
+
   async function createTask() {
+    if (creating || uploading) return;
     if (!description.trim() || !goal.trim()) {
       toast.error("Please fill in the description and goal");
       return;
     }
     if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
       toast.error(`Link up to ${MAX_SOURCE_TASKS} source tasks`);
+      return;
+    }
+    const accounts = credentials.map(({ domain, username, password, note }) => ({
+      domain: domain.trim(),
+      username: username.trim(),
+      password,
+      note: note?.trim() ?? "",
+    }));
+    const incomplete = accounts.findIndex((account) => !account.domain || !account.username);
+    if (incomplete !== -1) {
+      const field = accounts[incomplete].domain ? "username" : "domain";
+      document.getElementById(`account-${incomplete}-${field}`)?.focus();
+      toast.error(`Account ${incomplete + 1} needs a domain and a username. Complete or remove the account.`);
       return;
     }
     setCreating(true);
@@ -150,31 +187,10 @@ export function CreateTaskSheet({
         interceptRules: interceptRules
           .map((rule) => ({ ...rule, pattern: rule.pattern.trim() }))
           .filter((rule) => rule.pattern !== ""),
-        credentials: credentials
-          .map((credential) => ({
-            domain: credential.domain.trim(),
-            username: credential.username.trim(),
-            password: credential.password,
-            note: credential.note?.trim() ?? "",
-          }))
-          .filter((credential) => credential.domain !== "" && credential.username !== ""),
+        credentials: accounts,
       });
       toast.success("Task created");
-      setName("");
-      setCategoryID(undefined);
-      setDescription("");
-      setGoal("");
-      setSelectedTemplateID(null);
-      setSourceTaskIDs([]);
-      setCompanyIDs([]);
-      setLLMProfileIDs([]);
-      setTimeoutMin("");
-      setHeartbeatMin("10");
-      setSeedFirstIntent(false);
-      setCoverageEnabled(true);
-      setInterceptRules([]);
-      setUploadCount(0);
-      draftIdRef.current = "";
+      resetDraft();
       setOpen(false);
       onCreated();
     } catch (error) {
@@ -191,11 +207,7 @@ export function CreateTaskSheet({
           <PlusIcon /> New task
         </Button>
       </SheetTrigger>
-      <SheetContent
-        ref={sheetContentRef}
-        side="right"
-        className="w-full! max-w-none! gap-0 p-0 sm:w-[45vw]! sm:max-w-[45vw]!"
-      >
+      <SheetContent ref={sheetContentRef} side="right" className="w-full! gap-0 p-0 sm:max-w-3xl!">
         <SheetHeader className="border-b p-6">
           <SheetTitle>New task</SheetTitle>
           <SheetDescription>
@@ -203,8 +215,8 @@ export function CreateTaskSheet({
           </SheetDescription>
         </SheetHeader>
 
-        <div className="flex-1 overflow-y-auto p-6">
-          <div className="grid gap-5">
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+          <div className="grid grid-cols-1 gap-5" inert={creating}>
             <TaskTemplateControls
               description={description}
               goal={goal}
@@ -341,67 +353,62 @@ export function CreateTaskSheet({
               </FieldDescription>
             </Field>
             <Field>
-              <FieldLabel htmlFor="task-credentials">Test accounts (optional)</FieldLabel>
-              <div className="grid gap-2">
+              <span className="font-medium text-sm">Test accounts (optional)</span>
+              <div className="grid grid-cols-1 gap-2">
                 {credentials.map((credential, index) => (
-                  <div key={index} className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
-                    <Input
-                      placeholder="domain (e.g. target.example.com)"
-                      value={credential.domain}
-                      onChange={(event) =>
-                        setCredentials((previous) =>
-                          previous.map((entry, entryIndex) =>
-                            entryIndex === index ? { ...entry, domain: event.target.value } : entry,
-                          ),
-                        )
-                      }
-                    />
-                    <Input
-                      placeholder="email or username"
-                      value={credential.username}
-                      onChange={(event) =>
-                        setCredentials((previous) =>
-                          previous.map((entry, entryIndex) =>
-                            entryIndex === index ? { ...entry, username: event.target.value } : entry,
-                          ),
-                        )
-                      }
-                    />
-                    <Input
-                      placeholder="password (empty = agent generates)"
-                      value={credential.password}
-                      onChange={(event) =>
-                        setCredentials((previous) =>
-                          previous.map((entry, entryIndex) =>
-                            entryIndex === index ? { ...entry, password: event.target.value } : entry,
-                          ),
-                        )
-                      }
-                    />
+                  <fieldset key={index} className="grid min-w-0 gap-2 border-t py-2 sm:grid-cols-2">
+                    <legend className="text-sm">Account {index + 1}</legend>
+                    <div className="grid min-w-0 gap-1">
+                      <Label htmlFor={`account-${index}-domain`}>Domain</Label>
+                      <Input
+                        id={`account-${index}-domain`}
+                        required
+                        autoComplete="off"
+                        value={credential.domain}
+                        onChange={(event) => updateAccount(index, "domain", event.target.value)}
+                      />
+                    </div>
+                    <div className="grid min-w-0 gap-1">
+                      <Label htmlFor={`account-${index}-username`}>Email or username</Label>
+                      <Input
+                        id={`account-${index}-username`}
+                        required
+                        autoComplete="off"
+                        value={credential.username}
+                        onChange={(event) => updateAccount(index, "username", event.target.value)}
+                      />
+                    </div>
+                    <div className="grid min-w-0 gap-1">
+                      <Label htmlFor={`account-${index}-password`}>Password (optional)</Label>
+                      <Input
+                        id={`account-${index}-password`}
+                        type="password"
+                        autoComplete="new-password"
+                        value={credential.password}
+                        onChange={(event) => updateAccount(index, "password", event.target.value)}
+                      />
+                    </div>
+                    <div className="grid min-w-0 gap-1">
+                      <Label htmlFor={`account-${index}-note`}>Note (optional)</Label>
+                      <Input
+                        id={`account-${index}-note`}
+                        value={credential.note ?? ""}
+                        onChange={(event) => updateAccount(index, "note", event.target.value)}
+                      />
+                    </div>
                     <Button
                       type="button"
                       variant="ghost"
-                      size="icon"
-                      aria-label="Remove account"
+                      size="sm"
+                      className="justify-self-start"
+                      aria-label={`Remove account ${index + 1}`}
                       onClick={() =>
                         setCredentials((previous) => previous.filter((_, entryIndex) => entryIndex !== index))
                       }
                     >
-                      <TrashIcon />
+                      <TrashIcon /> Remove account
                     </Button>
-                    <Input
-                      className="sm:col-span-4"
-                      placeholder="note (optional, e.g. program alias account)"
-                      value={credential.note ?? ""}
-                      onChange={(event) =>
-                        setCredentials((previous) =>
-                          previous.map((entry, entryIndex) =>
-                            entryIndex === index ? { ...entry, note: event.target.value } : entry,
-                          ),
-                        )
-                      }
-                    />
-                  </div>
+                  </fieldset>
                 ))}
                 <Button
                   type="button"
@@ -503,7 +510,9 @@ export function CreateTaskSheet({
 
         <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
           <SheetClose asChild>
-            <Button variant="outline">Cancel</Button>
+            <Button variant="outline" disabled={creating || uploading} onClick={resetDraft}>
+              Cancel
+            </Button>
           </SheetClose>
           <Button onClick={createTask} disabled={creating || uploading}>
             {creating && <Spinner data-icon="inline-start" />}

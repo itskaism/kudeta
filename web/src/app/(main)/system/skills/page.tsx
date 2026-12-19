@@ -282,16 +282,95 @@ function SkillsOverview({
   );
 }
 
+function SkillVisibility({ name, agents }: { name: string; agents: Agent[] }) {
+  const [ids, setIds] = React.useState<string[]>([]);
+  const [saving, setSaving] = React.useState(false);
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
+    try {
+      const result = await api.skillVisibility(name);
+      if (id !== request.current) return;
+      setIds(result);
+      setState("ready");
+    } catch {
+      if (id === request.current) setState("unavailable");
+    }
+  }, [name]);
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function toggle(agent: Agent, enabled: boolean) {
+    if (saving || state !== "ready") return;
+    setSaving(true);
+    try {
+      await api.toggleSkillVisibility(agent.id, name, enabled);
+      setIds((current) => (enabled ? [...current, agent.id] : current.filter((id) => id !== agent.id)));
+    } catch (error) {
+      toast.error(`Could not update visibility: ${(error as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (state === "loading") return <span className="text-xs">Loading visibility…</span>;
+  if (state === "unavailable")
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+        Could not load visibility.{" "}
+        <Button type="button" variant="outline" size="sm" onClick={load}>
+          Retry
+        </Button>
+      </div>
+    );
+  if (!agents.length) return <span className="text-xs">No agents.</span>;
+  return agents.map((agent) => (
+    <label key={agent.id} className="flex items-center gap-2 text-sm">
+      <Checkbox
+        checked={ids.includes(agent.id)}
+        disabled={saving}
+        onCheckedChange={(next) => toggle(agent, next === true)}
+      />
+      {agent.name}
+    </label>
+  ));
+}
+
 export default function SkillsPage() {
   const [skills, setSkills] = React.useState<SkillItem[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [selected, setSelected] = React.useState<Selected | null>(null);
-  const [visibility, setVisibility] = React.useState<Record<string, string[]>>({});
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
-  const [fileContent, setFileContent] = React.useState("");
-  const [fileLoading, setFileLoading] = React.useState(false);
-  const [dirty, setDirty] = React.useState(false);
-  const [saving, setSaving] = React.useState(false);
+  const [editor, setEditor] = React.useState<{
+    target: Selected;
+    content: string;
+    revision: number;
+    savedRevision: number;
+    saving: boolean;
+  } | null>(null);
+  const [readFailure, setReadFailure] = React.useState<Selected | null>(null);
+  const [pendingSelection, setPendingSelection] = React.useState<Selected | null>(null);
+  const file = editor?.target === selected ? editor : null;
+  const dirty = !!file && file.revision !== file.savedRevision;
+
+  function select(next: Selected) {
+    if (next.path === selected?.path && next.skill === selected.skill) return;
+    if (dirty) setPendingSelection(next);
+    else setSelected(next);
+  }
+
+  React.useEffect(() => {
+    if (!dirty) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
   const [creating, setCreating] = React.useState<Creating>(null);
   const [newEntryName, setNewEntryName] = React.useState("");
   const inlineRef = React.useRef<HTMLInputElement>(null);
@@ -315,35 +394,26 @@ export default function SkillsPage() {
   const [usageLoading, setUsageLoading] = React.useState(false);
   const [missing, setMissing] = React.useState<MissingSkill[]>([]);
 
-  const load = React.useCallback(() => {
-    api
-      .agents()
-      .then(setAgents)
-      .catch((error: Error) => toast.error(`Failed to load agents: ${error.message}`));
-    api
-      .mcpServers()
-      .then(setMcpOptions)
-      .catch((error: Error) => toast.error(`Failed to load MCP servers: ${error.message}`));
-    api
-      .missingSkills()
-      .then(setMissing)
-      .catch((error: Error) => toast.error(`Failed to load missing skills: ${error.message}`));
-    api
-      .skills()
-      .then((list) => {
-        setSkills(list);
-        for (const skill of list) {
-          api
-            .skillVisibility(skill.name)
-            .then((ids) => setVisibility((current) => ({ ...current, [skill.name]: ids })))
-            .catch((error: Error) => toast.error(`Failed to load visibility for ${skill.name}: ${error.message}`));
-        }
-      })
-      .catch((error: Error) => toast.error(`Failed to load skills: ${error.message}`));
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
+    try {
+      const result = await Promise.all([api.skills(), api.agents(), api.mcpServers(), api.missingSkills()]);
+      if (id !== request.current) return;
+      setSkills(result[0]);
+      setAgents(result[1]);
+      setMcpOptions(result[2]);
+      setMissing(result[3]);
+      setState("ready");
+    } catch {
+      if (id === request.current) setState("unavailable");
+    }
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   async function uploadZip(file: File, overwrite = false) {
@@ -351,7 +421,7 @@ export default function SkillsPage() {
     try {
       const result = await api.uploadSkill(file, overwrite);
       toast.success(`Skill installed: ${result.name} (${result.files} files)`);
-      load();
+      void load();
     } catch (error) {
       const message = (error as Error).message;
       if (!overwrite && message.includes("already exists")) {
@@ -385,35 +455,48 @@ export default function SkillsPage() {
     setDetailMcps(skills.find((skill) => skill.name === selected.skill)?.mcps ?? []);
   }, [selected, skills]);
 
-  React.useEffect(() => {
-    if (!selected || selected.path !== null) {
-      setUsageCalls([]);
-      return;
-    }
-    const name = selected.skill;
+  const [usageFailed, setUsageFailed] = React.useState(false);
+  const retryUsageGeneration = React.useRef(0);
+  const retryUsage = React.useCallback(() => {
+    if (!selected || selected.path !== null) return;
+    const generation = ++retryUsageGeneration.current;
     setUsageLoading(true);
+    setUsageFailed(false);
     api
-      .skillUsage(name, 20)
-      .then(setUsageCalls)
-      .catch(() => setUsageCalls([]))
-      .finally(() => setUsageLoading(false));
+      .skillUsage(selected.skill, 20)
+      .then((calls) => {
+        if (generation === retryUsageGeneration.current) setUsageCalls(calls);
+      })
+      .catch(() => {
+        if (generation === retryUsageGeneration.current) setUsageFailed(true);
+      })
+      .finally(() => {
+        if (generation === retryUsageGeneration.current) setUsageLoading(false);
+      });
   }, [selected]);
+  React.useEffect(() => {
+    retryUsage();
+    return () => {
+      retryUsageGeneration.current++;
+    };
+  }, [retryUsage]);
 
   React.useEffect(() => {
-    if (!selected || selected.path === null) {
-      setFileContent("");
-      setDirty(false);
-      return;
-    }
-    setFileLoading(true);
+    setEditor(null);
+    setReadFailure(null);
+    if (!selected || selected.path === null) return;
+    let active = true;
     api
       .readSkillFile(selected.skill, selected.path)
       .then((content) => {
-        setFileContent(content);
-        setDirty(false);
+        if (active) setEditor({ target: selected, content, revision: 0, savedRevision: 0, saving: false });
       })
-      .catch(() => toast.error("Failed to read the file"))
-      .finally(() => setFileLoading(false));
+      .catch(() => {
+        if (active) setReadFailure(selected);
+      });
+    return () => {
+      active = false;
+    };
   }, [selected]);
 
   function toggleExpanded(key: string) {
@@ -475,10 +558,10 @@ export default function SkillsPage() {
       } else {
         await api.writeSkillFile(target.skill, fullPath, "");
         toast.success(`File created: ${fullPath}`);
-        setSelected({ skill: target.skill, path: fullPath });
+        if (!selected) setSelected((current) => current ?? { skill: target.skill, path: fullPath });
         ensureExpanded(target.skill, target.inDir);
       }
-      load();
+      void load();
     } catch (error) {
       toast.error(`Create failed: ${(error as Error).message}`);
     }
@@ -494,8 +577,10 @@ export default function SkillsPage() {
     try {
       await api.deleteSkillPath(skill, path);
       toast.success(`Deleted: ${path}`);
-      if (selected?.skill === skill && selected.path === path) setSelected(null);
-      load();
+      setSelected((current) =>
+        current?.skill === skill && (current.path === path || current.path?.startsWith(path + "/")) ? null : current,
+      );
+      void load();
     } catch (error) {
       toast.error(`Delete failed: ${(error as Error).message}`);
     }
@@ -505,8 +590,8 @@ export default function SkillsPage() {
     try {
       await api.deleteSkill(name);
       toast.success(`Skill deleted: ${name}`);
-      if (selected?.skill === name) setSelected(null);
-      load();
+      setSelected((current) => (current?.skill === name ? null : current));
+      void load();
     } catch (error) {
       toast.error(`Delete failed: ${(error as Error).message}`);
     }
@@ -526,16 +611,16 @@ export default function SkillsPage() {
   }
 
   async function saveFile() {
-    if (!selected || selected.path === null) return;
-    setSaving(true);
+    if (!file || file.saving || !dirty || file.target.path === null) return;
+    setEditor({ ...file, saving: true });
     try {
-      await api.writeSkillFile(selected.skill, selected.path, fileContent);
-      toast.success("Saved");
-      setDirty(false);
+      await api.writeSkillFile(file.target.skill, file.target.path, file.content);
+      setEditor((current) =>
+        current?.target === file.target ? { ...current, savedRevision: file.revision, saving: false } : current,
+      );
     } catch (error) {
-      toast.error(`Save failed: ${(error as Error).message}`);
-    } finally {
-      setSaving(false);
+      setEditor((current) => (current?.target === file.target ? { ...current, saving: false } : current));
+      toast.error(`Could not save ${file.target.skill}/${file.target.path}: ${(error as Error).message}`);
     }
   }
 
@@ -546,21 +631,9 @@ export default function SkillsPage() {
     try {
       await api.updateSkillMeta(skillName, { mcps: next });
       toast.success(`${on ? "Linked" : "Unlinked"} "${mcpName}"`);
-      load();
+      void load();
     } catch (error) {
       setDetailMcps(previous);
-      toast.error(`Operation failed: ${(error as Error).message}`);
-    }
-  }
-
-  async function toggleVisibility(skillName: string, agentId: string, agentName: string) {
-    const on = (visibility[skillName] ?? []).includes(agentId);
-    try {
-      await api.toggleSkillVisibility(agentId, skillName, !on);
-      toast.success(`${on ? "Revoked" : "Granted"} visibility to "${agentName}"`);
-      const ids = await api.skillVisibility(skillName);
-      setVisibility((current) => ({ ...current, [skillName]: ids }));
-    } catch (error) {
       toast.error(`Operation failed: ${(error as Error).message}`);
     }
   }
@@ -595,7 +668,7 @@ export default function SkillsPage() {
       setNewInst("");
       setNewMcps([]);
       setNewVisibility([]);
-      load();
+      void load();
     } catch (error) {
       toast.error(`Create failed: ${(error as Error).message}`);
     } finally {
@@ -722,7 +795,7 @@ export default function SkillsPage() {
             type="button"
             className="flex min-w-0 flex-1 items-center gap-1 rounded text-left focus-visible:outline-2 focus-visible:outline-ring"
             aria-pressed={isSelected}
-            onClick={() => setSelected({ skill, path: node.path })}
+            onClick={() => select({ skill, path: node.path })}
           >
             <FileTextIcon className="text-muted-foreground size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
@@ -757,9 +830,9 @@ export default function SkillsPage() {
 
   return (
     <div data-content-padding="false" className="flex flex-1 flex-col overflow-hidden">
-      <div className="flex items-center gap-3 border-b px-4 py-2.5 lg:px-6">
+      <div className="flex flex-wrap items-center gap-3 border-b px-4 py-2.5 lg:px-6">
         <div className="flex flex-col gap-0.5">
-          <h1 className="text-sm leading-tight font-semibold">Skill</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Skills</h1>
           <p className="text-muted-foreground text-xs">
             Skill library · agentskills.io spec · visibility granted per agent
           </p>
@@ -792,10 +865,25 @@ export default function SkillsPage() {
         )}
       </div>
 
+      {state === "unavailable" && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          Could not load the skill library.{" "}
+          <Button type="button" variant="outline" size="sm" onClick={load}>
+            Retry
+          </Button>
+        </div>
+      )}
+      {state === "loading" && <p className="p-4 text-sm">Loading skill library…</p>}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
         <div className="flex h-56 w-full shrink-0 flex-col border-b md:h-auto md:w-64 md:border-r md:border-b-0">
           <div className="flex flex-col gap-2 border-b p-2">
-            <Button size="sm" variant="outline" className="w-full" onClick={() => setNewOpen(true)}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="w-full"
+              disabled={state !== "ready"}
+              onClick={() => setNewOpen(true)}
+            >
               <PlusIcon className="size-3.5" />
               Create skill
             </Button>
@@ -804,7 +892,7 @@ export default function SkillsPage() {
               size="sm"
               variant="outline"
               className="w-full"
-              disabled={uploading}
+              disabled={uploading || state !== "ready"}
               onClick={() => uploadRef.current?.click()}
               title="Upload a .zip archive containing SKILL.md"
             >
@@ -815,103 +903,104 @@ export default function SkillsPage() {
           {/* The Radix viewport wraps children in a table div; block it so names truncate. */}
           <ScrollArea className="flex-1 [&>[data-slot=scroll-area-viewport]>div]:!block">
             <div className="p-1">
-              {skills.map((skill) => {
-                const isOpen = expanded.has(skill.name);
-                const tree = buildTree(skill.files);
-                const isSkillSelected = selected?.skill === skill.name && selected.path === null;
-                return (
-                  <div key={skill.name}>
-                    <div
-                      className={cn(
-                        "group relative flex items-center gap-1 rounded px-2 py-1 text-sm select-none",
-                        isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
-                      )}
-                    >
-                      <button
-                        type="button"
-                        className="flex min-w-0 flex-1 items-center gap-1 rounded text-left focus-visible:outline-2 focus-visible:outline-ring"
-                        aria-expanded={isOpen}
-                        onClick={() => {
-                          toggleExpanded(skill.name);
-                          setSelected({ skill: skill.name, path: null });
-                        }}
-                      >
-                        <ChevronRightIcon
-                          className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
-                        />
-                        {isOpen ? (
-                          <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
-                        ) : (
-                          <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
-                        )}
-                        <span className="min-w-0 flex-1 truncate font-semibold" title={skill.name}>
-                          {skill.name}
-                        </span>
-                        {skill.calls > 0 && (
-                          <span
-                            className="bg-muted text-muted-foreground shrink-0 rounded px-1 text-[10px] tabular-nums"
-                            title={`Called ${skill.calls} times · last ${formatTime(skill.last_used)}`}
-                          >
-                            {skill.calls}
-                          </span>
-                        )}
-                      </button>
-                      <span
+              {state === "ready" &&
+                skills.map((skill) => {
+                  const isOpen = expanded.has(skill.name);
+                  const tree = buildTree(skill.files);
+                  const isSkillSelected = selected?.skill === skill.name && selected.path === null;
+                  return (
+                    <div key={skill.name}>
+                      <div
                         className={cn(
-                          "bg-muted absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex group-focus-within:flex",
-                          isSkillSelected && "bg-accent",
+                          "group relative flex items-center gap-1 rounded px-2 py-1 text-sm select-none",
+                          isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
                         )}
                       >
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="size-5"
-                          title="New file"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            startCreate(skill.name, "", "file");
+                        <button
+                          type="button"
+                          className="flex min-w-0 flex-1 items-center gap-1 rounded text-left focus-visible:outline-2 focus-visible:outline-ring"
+                          aria-expanded={isOpen}
+                          onClick={() => {
+                            if (!dirty) toggleExpanded(skill.name);
+                            select({ skill: skill.name, path: null });
                           }}
                         >
-                          <FilePlusIcon className="text-muted-foreground size-3" />
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="size-5"
-                          title="New folder"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            startCreate(skill.name, "", "dir");
-                          }}
+                          <ChevronRightIcon
+                            className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
+                          />
+                          {isOpen ? (
+                            <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
+                          ) : (
+                            <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate font-semibold" title={skill.name}>
+                            {skill.name}
+                          </span>
+                          {skill.calls > 0 && (
+                            <span
+                              className="bg-muted text-muted-foreground shrink-0 rounded px-1 text-[10px] tabular-nums"
+                              title={`Called ${skill.calls} times · last ${formatTime(skill.last_used)}`}
+                            >
+                              {skill.calls}
+                            </span>
+                          )}
+                        </button>
+                        <span
+                          className={cn(
+                            "bg-muted absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex group-focus-within:flex",
+                            isSkillSelected && "bg-accent",
+                          )}
                         >
-                          <FolderPlusIcon className="text-muted-foreground size-3" />
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="size-5"
-                          title="Delete skill"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            setPendingDelete({ kind: "skill", skill: skill.name });
-                          }}
-                        >
-                          <Trash2Icon className="text-destructive size-3" />
-                        </Button>
-                      </span>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-5"
+                            title="New file"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              startCreate(skill.name, "", "file");
+                            }}
+                          >
+                            <FilePlusIcon className="text-muted-foreground size-3" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-5"
+                            title="New folder"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              startCreate(skill.name, "", "dir");
+                            }}
+                          >
+                            <FolderPlusIcon className="text-muted-foreground size-3" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-5"
+                            title="Delete skill"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setPendingDelete({ kind: "skill", skill: skill.name });
+                            }}
+                          >
+                            <Trash2Icon className="text-destructive size-3" />
+                          </Button>
+                        </span>
+                      </div>
+
+                      {isOpen && (
+                        <>
+                          {renderTree(tree, skill.name, 0)}
+                          {creating?.skill === skill.name && creating.inDir === "" && inlineInput(22)}
+                        </>
+                      )}
                     </div>
+                  );
+                })}
 
-                    {isOpen && (
-                      <>
-                        {renderTree(tree, skill.name, 0)}
-                        {creating?.skill === skill.name && creating.inDir === "" && inlineInput(22)}
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-
-              {skills.length === 0 && (
+              {state === "ready" && skills.length === 0 && (
                 <p className="text-muted-foreground p-3 text-xs">
                   No skills yet. Create a skill or upload a ZIP archive.
                 </p>
@@ -921,15 +1010,15 @@ export default function SkillsPage() {
         </div>
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto p-4">
-          {!selected && (
+          {state === "ready" && !selected && (
             <SkillsOverview
               skills={skills}
               missing={missing}
-              onSelect={(name) => setSelected({ skill: name, path: null })}
+              onSelect={(name) => select({ skill: name, path: null })}
             />
           )}
 
-          {selected && selected.path === null && selectedSkill && (
+          {state === "ready" && selected && selected.path === null && selectedSkill && (
             <div className="max-w-5xl space-y-5">
               <div>
                 <h2 className="font-mono text-base font-semibold">{selectedSkill.name}</h2>
@@ -981,6 +1070,13 @@ export default function SkillsPage() {
                   )}
                   {usageLoading ? (
                     <p className="text-muted-foreground text-xs">Loading call details…</p>
+                  ) : usageFailed ? (
+                    <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+                      Could not load calls.{" "}
+                      <Button type="button" variant="outline" size="sm" onClick={retryUsage}>
+                        Retry
+                      </Button>
+                    </div>
                   ) : usageCalls.length > 0 ? (
                     <div className="rounded-md border">
                       <div className="text-muted-foreground border-b px-2 py-1 text-xs">
@@ -1039,16 +1135,7 @@ export default function SkillsPage() {
                   <div className="space-y-2">
                     <Label className="text-muted-foreground text-xs">Visibility (granted per agent)</Label>
                     <div className="space-y-2">
-                      {agents.map((agent) => (
-                        <label key={agent.key} className="flex cursor-pointer items-center gap-2 text-sm">
-                          <Checkbox
-                            checked={(visibility[selectedSkill.name] ?? []).includes(agent.id)}
-                            onCheckedChange={() => toggleVisibility(selectedSkill.name, agent.id, agent.name)}
-                          />
-                          {agent.name}
-                        </label>
-                      ))}
-                      {agents.length === 0 && <span className="text-muted-foreground text-xs">(no agents)</span>}
+                      <SkillVisibility key={selectedSkill.name} name={selectedSkill.name} agents={agents} />
                     </div>
                   </div>
                 </div>
@@ -1058,30 +1145,54 @@ export default function SkillsPage() {
 
           {selected && selected.path !== null && (
             <div className="flex h-full flex-col gap-2">
-              <div className="text-muted-foreground flex items-center gap-2 text-xs">
+              <div className="text-muted-foreground flex flex-wrap break-all items-center gap-2 text-xs">
                 <span className="text-foreground font-medium">{selected.skill}</span>
                 <span>/</span>
                 <span className="font-mono">{selected.path}</span>
-                <Button size="sm" className="ml-auto" onClick={saveFile} disabled={!dirty || saving}>
-                  {saving ? "Saving…" : "Save"}
+                {dirty && <span>Unsaved changes</span>}
+                <Button size="sm" className="ml-auto" onClick={saveFile} disabled={!file || !dirty || file.saving}>
+                  {file?.saving ? "Saving…" : "Save"}
                 </Button>
               </div>
-              {fileLoading ? (
+              {readFailure === selected ? (
+                <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+                  Could not read this file.{" "}
+                  <Button type="button" variant="outline" size="sm" onClick={() => setSelected({ ...selected })}>
+                    Retry
+                  </Button>
+                </div>
+              ) : !file ? (
                 <p className="text-muted-foreground text-xs">Loading…</p>
               ) : (
                 <Textarea
                   className="flex-1 resize-none font-mono text-xs"
-                  value={fileContent}
-                  onChange={(event) => {
-                    setFileContent(event.target.value);
-                    setDirty(true);
-                  }}
+                  aria-label={selected.path}
+                  value={file.content}
+                  onChange={(event) => setEditor({ ...file, content: event.target.value, revision: file.revision + 1 })}
                 />
               )}
             </div>
           )}
         </div>
       </div>
+
+      <AlertDialog
+        open={pendingSelection !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingSelection(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Discard unsaved edits?</AlertDialogTitle>
+            <AlertDialogDescription>Changes to {selected?.path} will be lost.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => setSelected(pendingSelection)}>Discard</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog
         open={!!pendingDelete}
@@ -1097,6 +1208,9 @@ export default function SkillsPage() {
               {pendingDelete?.kind === "file" && `Delete file "${pendingDelete.path}"?`}
             </AlertDialogTitle>
             <AlertDialogDescription>
+              {dirty &&
+                selected?.skill === pendingDelete?.skill &&
+                "Any unsaved changes in deleted files will be lost. "}
               {pendingDelete?.kind === "skill"
                 ? "This deletes all of the skill's files, MCP links and visibility config. This action cannot be undone."
                 : pendingDelete?.kind === "dir"
@@ -1120,30 +1234,32 @@ export default function SkillsPage() {
       </AlertDialog>
 
       <Sheet open={newOpen} onOpenChange={setNewOpen}>
-        <SheetContent side="right" className="flex w-full flex-col gap-0 data-[side=right]:sm:max-w-xl">
+        <SheetContent side="right" className="flex w-full! flex-col gap-0 data-[side=right]:sm:max-w-xl">
           <SheetHeader className="px-4 pt-4">
             <SheetTitle>Create skill</SheetTitle>
           </SheetHeader>
           <Tabs defaultValue="basic" className="flex min-h-0 flex-1 flex-col">
-            <TabsList className="mx-4 mt-3 shrink-0 justify-start">
-              <TabsTrigger value="basic">Basics</TabsTrigger>
-              <TabsTrigger value="mcp">
-                Linked MCP
-                {newMcps.length > 0 && (
-                  <span className="bg-primary text-primary-foreground ml-1.5 rounded-full px-1.5 py-0.5 text-[10px] leading-none">
-                    {newMcps.length}
-                  </span>
-                )}
-              </TabsTrigger>
-              <TabsTrigger value="visibility">
-                Visibility
-                {newVisibility.length > 0 && (
-                  <span className="bg-primary text-primary-foreground ml-1.5 rounded-full px-1.5 py-0.5 text-[10px] leading-none">
-                    {newVisibility.length}
-                  </span>
-                )}
-              </TabsTrigger>
-            </TabsList>
+            <div className="mx-4 mt-2 shrink-0 overflow-x-auto py-1">
+              <TabsList className="h-auto w-max">
+                <TabsTrigger value="basic">Basics</TabsTrigger>
+                <TabsTrigger value="mcp">
+                  Linked MCP
+                  {newMcps.length > 0 && (
+                    <span className="bg-primary text-primary-foreground ml-1.5 rounded-full px-1.5 py-0.5 text-[10px] leading-none">
+                      {newMcps.length}
+                    </span>
+                  )}
+                </TabsTrigger>
+                <TabsTrigger value="visibility">
+                  Visibility
+                  {newVisibility.length > 0 && (
+                    <span className="bg-primary text-primary-foreground ml-1.5 rounded-full px-1.5 py-0.5 text-[10px] leading-none">
+                      {newVisibility.length}
+                    </span>
+                  )}
+                </TabsTrigger>
+              </TabsList>
+            </div>
 
             <TabsContent
               value="basic"

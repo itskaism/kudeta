@@ -24,7 +24,7 @@ export const THEME_PRESET_OPTIONS = [
     label: "Brutalist",
     value: "brutalist",
     primary: {
-      light: "oklch(0.6489 0.237 26.9728)",
+      light: "#b91c1c",
       dark: "oklch(0.7044 0.1872 23.1858)",
     },
   },
@@ -40,8 +40,8 @@ export const THEME_PRESET_OPTIONS = [
     label: "Tangerine",
     value: "tangerine",
     primary: {
-      light: "oklch(0.64 0.17 36.44)",
-      dark: "oklch(0.64 0.17 36.44)",
+      light: "#9b371a",
+      dark: "#fa9065",
     },
   },
 ] as const;

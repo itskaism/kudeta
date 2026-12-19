@@ -12,6 +12,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import { copyText } from "@/lib/utils";
 
+import { ReadStatus, useResource } from "../resource";
+
 function ReportPlaceholder({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex flex-col items-center justify-center gap-2 rounded-md border border-dashed py-16 text-muted-foreground text-sm">
@@ -22,28 +24,9 @@ function ReportPlaceholder({ children }: { children: React.ReactNode }) {
 }
 
 export function ReportTab({ taskId }: { taskId: string }) {
-  const [report, setReport] = React.useState("");
-  const [loading, setLoading] = React.useState(true);
+  const result = useResource(taskId, () => api.report(taskId));
+  const report = result.data;
   const [copied, setCopied] = React.useState(false);
-
-  React.useEffect(() => {
-    let active = true;
-    setLoading(true);
-    api
-      .report(taskId)
-      .then((text) => {
-        if (active) setReport(text);
-      })
-      .catch(() => {
-        if (active) setReport("");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [taskId]);
 
   async function copy() {
     if (!report) return;
@@ -57,8 +40,8 @@ export function ReportTab({ taskId }: { taskId: string }) {
   }
 
   let content: React.ReactNode;
-  if (loading) {
-    content = <ReportPlaceholder>Loading…</ReportPlaceholder>;
+  if (!result.data && (result.error || result.loading)) {
+    content = <ReadStatus resource={result} label="task report" />;
   } else if (report) {
     content = (
       <div className="max-h-[60vh] overflow-auto rounded-md border bg-muted/20 p-4">

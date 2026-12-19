@@ -109,7 +109,7 @@ export default function LoginPage() {
       <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">
         <div className="w-full max-w-md space-y-10 py-8 lg:py-16">
           <div className="space-y-4 text-center">
-            <h2 className="text-2xl font-medium tracking-tight">Sign in</h2>
+            <h1 className="text-2xl font-semibold tracking-tight">Sign in</h1>
             <p className="mx-auto max-w-xl text-muted-foreground">
               Enter your credentials to sign in to {APP_CONFIG.name}.
             </p>

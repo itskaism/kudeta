@@ -92,6 +92,10 @@ export function sessionKeyOf(activity: Activity): string {
 // passes through here so a late history page cannot clobber live records.
 export function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
   if (!incoming.length) return current;
+  const last = current.at(-1)?.seq ?? -Infinity;
+  if (incoming[0].seq > last && incoming.every((item, index) => index === 0 || item.seq > incoming[index - 1].seq)) {
+    return current.concat(incoming);
+  }
   const bySeq = new Map<number, Activity>();
   for (const activity of current) bySeq.set(activity.seq, activity);
   for (const activity of incoming) bySeq.set(activity.seq, activity);

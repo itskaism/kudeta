@@ -12,8 +12,10 @@ import { Card, CardContent } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
-import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
+import type { CoverageAssetRef, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { ReadStatus, useResource } from "../resource";
 
 const FOLD_LIMIT = 20;
 const FOLD_STEP = 20;
@@ -274,24 +276,11 @@ function AssetSheet({
 }) {
   const meta = node ? kindMeta[node.kind] : null;
   const Icon = meta?.icon;
-  const [refs, setRefs] = React.useState<CoverageAssetRefs | null>(null);
-
-  React.useEffect(() => {
-    setRefs(null);
-    if (!node?.asset_id) return;
-    let cancelled = false;
-    api
-      .taskAssetRefs(taskId, node.asset_id)
-      .then((value) => {
-        if (!cancelled) setRefs(value);
-      })
-      .catch(() => {
-        // No refs or an error: skip the section.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [node, taskId]);
+  const assetId = node?.asset_id;
+  const references = useResource(assetId ? JSON.stringify([taskId, assetId]) : null, () =>
+    api.taskAssetRefs(taskId, assetId!),
+  );
+  const refs = references.data;
 
   return (
     <Sheet open={node !== null} onOpenChange={onOpenChange}>
@@ -343,6 +332,7 @@ function AssetSheet({
                     {node.asset_id ? <span className="font-mono text-xs">{node.asset_id}</span> : undefined}
                   </DetailRow>
                 </section>
+                <ReadStatus resource={references} label="asset references" />
                 {refs && (refs.intents.length > 0 || refs.facts.length > 0 || refs.findings.length > 0) && (
                   <section className="flex flex-col gap-3 border-t pt-3">
                     <RefList title="Related intents" items={refs.intents} />
@@ -429,11 +419,9 @@ function FoldSheet({
 }
 
 function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; coverageEnabled?: boolean }) {
-  const [data, setData] = React.useState<{ nodes: CoverageGraphNode[]; edges: CoverageGraphEdge[] } | null>(null);
   const [expanded, setExpanded] = React.useState<Map<string, number>>(new Map());
   const [selectedAsset, setSelectedAsset] = React.useState<CoverageGraphNode | null>(null);
   const [selectedFoldId, setSelectedFoldId] = React.useState<string | null>(null);
-  const [loading, setLoading] = React.useState(true);
 
   const containerRef = React.useRef<HTMLDivElement>(null);
   const graphRef = React.useRef<G6Graph | null>(null);
@@ -443,26 +431,15 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     edges: [],
   });
 
-  const fetchGraph = React.useCallback(() => {
-    setLoading(true);
-    api
-      .taskCoverageGraph(taskId)
-      .then((graph) => {
-        // Coverage-disabled tasks keep the graph but flatten tested state.
-        const nodes = coverageEnabled
-          ? (graph.nodes ?? [])
-          : (graph.nodes ?? []).map((node) => ({ ...node, tested: false }));
-        setData({ nodes, edges: graph.edges ?? [] });
-      })
-      .catch(() => {
-        // Keep the previous data.
-      })
-      .finally(() => setLoading(false));
-  }, [taskId, coverageEnabled]);
-
-  React.useEffect(() => {
-    fetchGraph();
-  }, [fetchGraph]);
+  const result = useResource(JSON.stringify([taskId, coverageEnabled]), async () => {
+    const graph = await api.taskCoverageGraph(taskId);
+    const nodes = graph.nodes ?? [];
+    return {
+      nodes: coverageEnabled ? nodes : nodes.map((node) => ({ ...node, tested: false })),
+      edges: graph.edges ?? [],
+    };
+  });
+  const { data, retry: fetchGraph, loading } = result;
 
   const { renderNodes, renderEdges } = React.useMemo(
     () =>
@@ -604,7 +581,8 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     <div className="relative h-full w-full">
       <div ref={containerRef} className="h-full w-full" />
 
-      <div className="bg-card/95 pointer-events-auto absolute top-3 left-3 flex max-w-[340px] flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur">
+      <div className="bg-card pointer-events-auto absolute top-3 left-3 flex max-w-[340px] flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur">
+        <ReadStatus resource={result} label="asset coverage graph" />
         <div className="flex items-center justify-between gap-3">
           {total > 0 ? (
             <span className="text-muted-foreground">
@@ -617,14 +595,14 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
                 </>
               )}
             </span>
-          ) : (
-            <span className="text-muted-foreground">
-              {loading ? "Loading…" : "No in-scope assets yet (anchor the task scope first)"}
-            </span>
+          ) : data ? (
+            <span className="text-muted-foreground">No in-scope assets yet.</span>
+          ) : null}
+          {data && (
+            <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title="Refresh">
+              <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+            </Button>
           )}
-          <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title="Refresh">
-            <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
-          </Button>
         </div>
         <div className="flex flex-wrap gap-x-3 gap-y-1.5">
           {(Object.keys(kindMeta) as Kind[]).map((kind) => {

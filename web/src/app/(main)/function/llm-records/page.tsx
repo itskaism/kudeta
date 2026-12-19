@@ -8,12 +8,12 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CopyIcon,
-  Loader2Icon,
   RadioIcon,
   SearchIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import {
   AlertDialog,
@@ -33,8 +33,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { LLMRecordDetail, LLMRecordItem, LLMTask } from "@/lib/types";
+import type { LLMRecordItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { ReadStatus, useResource } from "../tasks/detail/resource";
 
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("en-US", {
@@ -102,6 +104,7 @@ function CopyButton({ text }: { text: string }) {
       size="icon"
       className="size-5 shrink-0"
       disabled={!text}
+      aria-label={copied ? "Copied" : "Copy content"}
       title={copied ? "Copied" : "Copy content"}
       onClick={copy}
     >
@@ -119,23 +122,34 @@ export default function LLMRecordsPage() {
   const [settledSession, setSettledSession] = React.useState("");
   const [model, setModel] = React.useState("");
 
-  const [records, setRecords] = React.useState<LLMRecordItem[]>([]);
-  const [total, setTotal] = React.useState(0);
-  const [loading, setLoading] = React.useState(false);
-
-  const [recording, setRecording] = React.useState(false);
+  const settings = useResource("recording", async () => Boolean((await api.settings()).llm_record));
+  const { data: recording, update: setRecording } = settings;
   const [recordingBusy, setRecordingBusy] = React.useState(false);
 
-  const [selected, setSelected] = React.useState<LLMRecordItem | null>(null);
-  const [detail, setDetail] = React.useState<LLMRecordDetail | null>(null);
-  const [detailLoading, setDetailLoading] = React.useState(false);
+  const [selection, setSelection] = React.useState<{ key: string; record: LLMRecordItem } | null>(null);
+  const opener = React.useRef<HTMLButtonElement>(null);
   const [rawView, setRawView] = React.useState(false);
 
-  const [tasks, setTasks] = React.useState<LLMTask[]>([]);
   const [pickedTask, setPickedTask] = React.useState("");
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
-  const [reloadTick, setReloadTick] = React.useState(0);
+  const key = JSON.stringify([pickedTask, model, settledSession, page, size]);
+  const list = useResource(key, () =>
+    api.llmRecords({
+      model: model || undefined,
+      session: settledSession || undefined,
+      task: pickedTask || undefined,
+      page,
+      size,
+    }),
+  );
+  const records = list.data?.records ?? [];
+  const total = list.data?.total ?? 0;
+  const index = useResource("llm-tasks", () => api.llmTasks());
+  const tasks = index.data?.tasks ?? [];
+  const selected = selection?.key === key ? selection.record : null;
+  const details = useResource(selected ? String(selected.id) : null, () => api.llmRecordDetail(selected!.id));
+  const detail = details.data;
 
   const hasRaw = Boolean(detail?.raw_request || detail?.raw_response);
   const showRaw = rawView && hasRaw;
@@ -143,21 +157,6 @@ export default function LLMRecordsPage() {
     ? detail?.raw_request && tryFormatJSON(detail.raw_request)
     : detail?.request_body && tryFormatJSON(detail.request_body);
   const responseText = showRaw ? detail?.raw_response : detail?.response_body && tryFormatJSON(detail.response_body);
-
-  React.useEffect(() => {
-    let alive = true;
-    api
-      .settings()
-      .then((settings) => {
-        if (alive) setRecording(Boolean(settings.llm_record));
-      })
-      .catch(() => {
-        /* Keep the previous state. */
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
 
   const toggleRecording = async (on: boolean) => {
     setRecordingBusy(true);
@@ -173,48 +172,15 @@ export default function LLMRecordsPage() {
   };
 
   React.useEffect(() => {
-    const timer = setTimeout(() => setSettledSession(session.trim()), 300);
+    const timer = setTimeout(() => {
+      if (settledSession !== session.trim()) {
+        setSettledSession(session.trim());
+        setPage(0);
+        setSelection(null);
+      }
+    }, 300);
     return () => clearTimeout(timer);
-  }, [session]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: filters intentionally restart paging.
-  React.useEffect(() => {
-    setPage(0);
-  }, [settledSession, model, size, pickedTask]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is the manual refetch trigger.
-  React.useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    api
-      .llmRecords({
-        model: model || undefined,
-        session: settledSession || undefined,
-        task: pickedTask || undefined,
-        page,
-        size,
-      })
-      .then((result) => {
-        if (!alive) return;
-        setRecords(result.records ?? []);
-        setTotal(result.total ?? 0);
-      })
-      .catch(() => {
-        /* Keep the previous state. */
-      })
-      .finally(() => alive && setLoading(false));
-    api
-      .llmTasks()
-      .then((result) => {
-        if (alive) setTasks(result.tasks ?? []);
-      })
-      .catch(() => {
-        /* Keep the previous state. */
-      });
-    return () => {
-      alive = false;
-    };
-  }, [page, size, settledSession, model, pickedTask, reloadTick]);
+  }, [session, settledSession]);
 
   const confirmDelete = () => {
     setDeleting(true);
@@ -222,41 +188,14 @@ export default function LLMRecordsPage() {
       .llmRecordsDeleteTask(pickedTask)
       .then(() => {
         setDeleteOpen(false);
-        setSelected(null);
-        setDetail(null);
+        setSelection(null);
         setPickedTask("");
         setPage(0);
-        setReloadTick((value) => value + 1);
+        index.retry();
       })
-      .catch(() => {
-        /* Keep the previous state. */
-      })
+      .catch(() => toast.error("Could not delete task conversations."))
       .finally(() => setDeleting(false));
   };
-
-  React.useEffect(() => {
-    if (!selected) {
-      setDetail(null);
-      return;
-    }
-    let alive = true;
-    setDetailLoading(true);
-    setDetail(null);
-    api
-      .llmRecordDetail(selected.id)
-      .then((value) => {
-        if (alive) setDetail(value);
-      })
-      .catch(() => {
-        /* Keep the previous state. */
-      })
-      .finally(() => {
-        if (alive) setDetailLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [selected]);
 
   const totalPages = Math.max(1, Math.ceil(total / size));
   const rangeStart = total === 0 ? 0 : page * size + 1;
@@ -267,46 +206,75 @@ export default function LLMRecordsPage() {
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-2">
           <RadioIcon className="h-5 w-5 text-muted-foreground" />
-          <h1 className="text-xl font-semibold tracking-tight">LLM recording</h1>
-          <Badge variant="secondary">{total}</Badge>
+          <h1 className="text-2xl font-semibold tracking-tight">LLM recording</h1>
+          {list.data && <Badge variant="secondary">{total}</Badge>}
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative max-w-sm flex-1">
-          <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor="llm-session" className="text-xs font-medium">
+            Session ID
+          </label>{" "}
+          <div className="relative max-w-sm flex-1">
+            <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              id="llm-session"
+              placeholder="Search Session ID..."
+              value={session}
+              onChange={(event) => setSession(event.target.value)}
+              className="h-8 pl-8"
+            />
+          </div>
+        </div>
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor="llm-model" className="text-xs font-medium">
+            Model
+          </label>{" "}
           <Input
-            placeholder="Search Session ID..."
-            value={session}
-            onChange={(event) => setSession(event.target.value)}
-            className="h-8 pl-8"
+            id="llm-model"
+            placeholder="Model"
+            className="h-8 w-48"
+            value={model}
+            onChange={(event) => {
+              setPage(0);
+              setSelection(null);
+              setModel(event.target.value);
+            }}
           />
         </div>
-        <Input
-          placeholder="Model"
-          className="h-8 w-48"
-          value={model}
-          onChange={(event) => setModel(event.target.value)}
-        />
-        <Select value={pickedTask} onValueChange={setPickedTask}>
-          <SelectTrigger size="sm" className="w-56">
-            <SelectValue placeholder="Select a task…" />
-          </SelectTrigger>
-          <SelectContent>
-            {tasks.length === 0 ? (
-              <SelectItem value="__none__" disabled>
-                No task records yet
-              </SelectItem>
-            ) : (
-              tasks.map((task) => (
-                <SelectItem key={task.task_id} value={task.task_id}>
-                  <span className="font-mono">#{task.task_id}</span>
-                  <span className="ml-2 text-muted-foreground"> ({task.count})</span>
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor="llm-task" className="text-xs font-medium">
+            Task
+          </label>{" "}
+          <Select
+            value={pickedTask}
+            onValueChange={(value) => {
+              setPage(0);
+              setSelection(null);
+              setPickedTask(value === "all" ? "" : value);
+            }}
+          >
+            <SelectTrigger id="llm-task" size="sm" className="w-56">
+              <SelectValue placeholder="Select a task…" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All tasks</SelectItem>
+              {index.data && tasks.length === 0 ? (
+                <SelectItem value="__none__" disabled>
+                  No task records yet
                 </SelectItem>
-              ))
-            )}
-          </SelectContent>
-        </Select>
+              ) : (
+                tasks.map((task) => (
+                  <SelectItem key={task.task_id} value={task.task_id}>
+                    <span className="font-mono">#{task.task_id}</span>
+                    <span className="ml-2 text-muted-foreground"> ({task.count})</span>
+                  </SelectItem>
+                ))
+              )}
+            </SelectContent>
+          </Select>
+        </div>
         <Button
           variant="destructive"
           size="sm"
@@ -318,26 +286,38 @@ export default function LLMRecordsPage() {
           <Trash2Icon className="size-3.5" />
           Delete task conversations
         </Button>
-        <Select value={String(size)} onValueChange={(value) => setSize(Number(value))}>
-          <SelectTrigger size="sm" className="w-28">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {PAGE_SIZES.map((value) => (
-              <SelectItem key={value} value={String(value)}>
-                {value} / page
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor="llm-size" className="text-xs font-medium">
+            Rows per page
+          </label>{" "}
+          <Select
+            value={String(size)}
+            onValueChange={(value) => {
+              setPage(0);
+              setSelection(null);
+              setSize(Number(value));
+            }}
+          >
+            <SelectTrigger id="llm-size" size="sm" className="w-28">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {PAGE_SIZES.map((value) => (
+                <SelectItem key={value} value={String(value)}>
+                  {value} / page
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
 
         <div className="flex items-center gap-2 rounded-md border px-2.5 py-1">
           <Switch
             id="llm-rec-toggle"
             size="sm"
-            checked={recording}
+            checked={recording ?? false}
             onCheckedChange={toggleRecording}
-            disabled={recordingBusy}
+            disabled={recordingBusy || recording === undefined}
           />
           <label
             htmlFor="llm-rec-toggle"
@@ -346,42 +326,57 @@ export default function LLMRecordsPage() {
               recording ? "text-foreground" : "text-muted-foreground",
             )}
           >
-            {recording ? "Recording" : "Off"}
+            {recording === undefined ? "Recording status unavailable" : recording ? "Recording" : "Off"}
           </label>
         </div>
 
         <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            {rangeStart}-{rangeEnd} / {total}
-          </span>
+          {list.data && (
+            <span className="tabular-nums">
+              {rangeStart}-{rangeEnd} / {total}
+            </span>
+          )}
           <Button
+            aria-label="Previous LLM record page"
             variant="outline"
             size="icon"
             className="size-8"
             disabled={page <= 0}
-            onClick={() => setPage((value) => Math.max(0, value - 1))}
+            onClick={() => {
+              setSelection(null);
+              setPage((value) => Math.max(0, value - 1));
+            }}
           >
             <ChevronLeftIcon />
           </Button>
-          <span className="tabular-nums">
-            {page + 1} / {totalPages}
-          </span>
+          {list.data && (
+            <span className="tabular-nums">
+              {page + 1} / {totalPages}
+            </span>
+          )}
           <Button
+            aria-label="Next LLM record page"
             variant="outline"
             size="icon"
             className="size-8"
             disabled={page + 1 >= totalPages}
-            onClick={() => setPage((value) => Math.min(totalPages - 1, value + 1))}
+            onClick={() => {
+              setSelection(null);
+              setPage((value) => Math.min(totalPages - 1, value + 1));
+            }}
           >
             <ChevronRightIcon />
           </Button>
         </div>
       </div>
 
+      <ReadStatus resource={settings} label="recording status" />
+      <ReadStatus resource={index} label="recorded tasks" />
+      <ReadStatus resource={list} label="LLM records" />
       <div className="flex h-[calc(100vh-13rem)] min-h-0 flex-col gap-3">
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
           <div className="min-h-0 flex-1 overflow-auto">
-            <Table>
+            <Table aria-label="LLM call records">
               <TableHeader className="sticky top-0 z-10 bg-card">
                 <TableRow>
                   <TableHead className="w-[130px]">Time</TableHead>
@@ -395,13 +390,7 @@ export default function LLMRecordsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {loading && records.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={8} className="py-12 text-center">
-                      <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
-                    </TableCell>
-                  </TableRow>
-                ) : records.length === 0 ? (
+                {!list.data ? null : records.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
                       No LLM call records yet
@@ -409,11 +398,7 @@ export default function LLMRecordsPage() {
                   </TableRow>
                 ) : (
                   records.map((record) => (
-                    <TableRow
-                      key={record.id}
-                      className={cn("cursor-pointer", selected?.id === record.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(record)}
-                    >
+                    <TableRow key={record.id} className={cn(selected?.id === record.id && "bg-accent hover:bg-accent")}>
                       <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(record.ts)}</TableCell>
                       <TableCell className="font-mono text-xs text-muted-foreground">
                         {record.task_id ? `#${record.task_id}` : "-"}
@@ -427,7 +412,17 @@ export default function LLMRecordsPage() {
                         <span className="text-xs">{record.profile_name || "-"}</span>
                       </TableCell>
                       <TableCell>
-                        <span className="font-mono text-xs">{record.model || "-"}</span>
+                        <button
+                          type="button"
+                          className="rounded font-mono text-xs underline-offset-4 hover:underline focus-visible:ring-2"
+                          aria-label={`View ${record.model || "LLM"} record #${record.id}`}
+                          onClick={(event) => {
+                            opener.current = event.currentTarget;
+                            setSelection({ key, record });
+                          }}
+                        >
+                          {record.model || `#${record.id}`}
+                        </button>
                       </TableCell>
                       <TableCell>
                         <span className={cn("text-xs", record.latency_ms > 30000 && "text-amber-500")}>
@@ -441,11 +436,11 @@ export default function LLMRecordsPage() {
                       </TableCell>
                       <TableCell>
                         {record.status === "ok" ? (
-                          <Badge variant="secondary" className="text-xs text-emerald-600">
+                          <Badge variant="secondary" className="bg-muted text-xs text-status-success-fg">
                             OK
                           </Badge>
                         ) : (
-                          <Badge variant="destructive" className="text-xs">
+                          <Badge variant="secondary" className="bg-muted text-xs text-status-error-fg">
                             Error
                           </Badge>
                         )}
@@ -460,7 +455,7 @@ export default function LLMRecordsPage() {
 
         {selected ? (
           <Card className="flex h-[42%] min-h-0 flex-col overflow-hidden py-0">
-            <div className="flex items-center gap-2 border-b px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
               <Badge variant="outline" className="font-mono text-xs">
                 #{selected.id}
               </Badge>
@@ -480,11 +475,11 @@ export default function LLMRecordsPage() {
                 {fmtLatency(selected.latency_ms)}
               </span>
               {selected.status === "ok" ? (
-                <Badge variant="secondary" className="text-xs text-emerald-600">
+                <Badge variant="secondary" className="bg-muted text-xs text-status-success-fg">
                   OK
                 </Badge>
               ) : (
-                <Badge variant="destructive" className="text-xs">
+                <Badge variant="secondary" className="bg-muted text-xs text-status-error-fg">
                   Error
                 </Badge>
               )}
@@ -493,6 +488,7 @@ export default function LLMRecordsPage() {
                 size="sm"
                 className="ml-auto h-7 shrink-0 text-xs"
                 disabled={!hasRaw}
+                aria-pressed={showRaw}
                 title={
                   hasRaw
                     ? "View the raw HTTP actually exchanged with the provider"
@@ -502,41 +498,39 @@ export default function LLMRecordsPage() {
               >
                 Raw
               </Button>
-              <Button variant="ghost" size="icon" className="size-7 shrink-0" onClick={() => setSelected(null)}>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-7 shrink-0"
+                aria-label="Close LLM record"
+                onClick={() => {
+                  setSelection(null);
+                  opener.current?.focus();
+                }}
+              >
                 <XIcon />
               </Button>
             </div>
-            <div className="grid min-h-0 flex-1 grid-cols-2 divide-x">
-              <div className="flex min-h-0 min-w-0 flex-col">
-                <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
-                  <span>Request{showRaw ? " · raw" : ""}</span>
-                  <CopyButton text={requestText || ""} />
-                </div>
-                <div className="min-h-0 flex-1 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-3 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      Loading…
-                    </div>
-                  ) : (
+            <ReadStatus resource={details} label="LLM record details" />
+            {detail && (
+              <div className="grid min-h-0 flex-1 grid-cols-2 divide-x">
+                <div className="flex min-h-0 min-w-0 flex-col">
+                  <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
+                    <span>Request{showRaw ? " · raw" : ""}</span>
+                    <CopyButton text={requestText || ""} />
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-auto">
                     <pre className="p-3 font-mono text-xs break-all whitespace-pre-wrap">
                       {requestText || "(empty)"}
                     </pre>
-                  )}
+                  </div>
                 </div>
-              </div>
-              <div className="flex min-h-0 min-w-0 flex-col">
-                <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
-                  <span>Response{showRaw ? " · raw (SSE)" : ""}</span>
-                  <CopyButton text={responseText || ""} />
-                </div>
-                <div className="min-h-0 flex-1 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-3 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      Loading…
-                    </div>
-                  ) : (
+                <div className="flex min-h-0 min-w-0 flex-col">
+                  <div className="flex items-center gap-2 border-b py-0.5 pr-1.5 pl-3 text-[11px] font-medium text-muted-foreground">
+                    <span>Response{showRaw ? " · raw (SSE)" : ""}</span>
+                    <CopyButton text={responseText || ""} />
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-auto">
                     <pre
                       className={cn(
                         "p-3 font-mono text-xs break-all whitespace-pre-wrap",
@@ -545,10 +539,10 @@ export default function LLMRecordsPage() {
                     >
                       {responseText || "(empty)"}
                     </pre>
-                  )}
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
           </Card>
         ) : null}
       </div>

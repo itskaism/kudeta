@@ -3,7 +3,7 @@
 
 import * as React from "react";
 
-import { BarChart3Icon, ChevronLeftIcon, ChevronRightIcon, Loader2Icon, SearchIcon, TerminalIcon } from "lucide-react";
+import { BarChart3Icon, ChevronLeftIcon, ChevronRightIcon, SearchIcon, TerminalIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,8 +14,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { CommandRecord, ToolStat } from "@/lib/types";
+import type { CommandRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { ReadStatus, useResource } from "../tasks/detail/resource";
 
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("en-US", {
@@ -56,61 +58,27 @@ export default function CommandsPage() {
   const [settledQuery, setSettledQuery] = React.useState("");
   const [taskFilter, setTaskFilter] = React.useState("");
 
-  const [commands, setCommands] = React.useState<CommandRecord[]>([]);
-  const [total, setTotal] = React.useState(0);
-  const [loading, setLoading] = React.useState(false);
-
   const [statsOpen, setStatsOpen] = React.useState(false);
-  const [stats, setStats] = React.useState<ToolStat[]>([]);
-  const [statsLoading, setStatsLoading] = React.useState(false);
+  const opener = React.useRef<HTMLButtonElement>(null);
 
   const [selected, setSelected] = React.useState<CommandRecord | null>(null);
 
   React.useEffect(() => {
-    const timer = setTimeout(() => setSettledQuery(query.trim()), 300);
+    const timer = setTimeout(() => {
+      if (settledQuery !== query.trim()) {
+        setSettledQuery(query.trim());
+        setPage(0);
+      }
+    }, 300);
     return () => clearTimeout(timer);
-  }, [query]);
+  }, [query, settledQuery]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: each filter change restarts paging.
-  React.useEffect(() => {
-    setPage(0);
-  }, [settledQuery, taskFilter, size]);
-
-  React.useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    api
-      .commands({ task: taskFilter || undefined, q: settledQuery || undefined, page, size })
-      .then((result) => {
-        if (!alive) return;
-        setCommands(result.commands ?? []);
-        setTotal(result.total ?? 0);
-      })
-      .catch(() => {
-        if (!alive) return;
-        setCommands([]);
-        setTotal(0);
-      })
-      .finally(() => alive && setLoading(false));
-    return () => {
-      alive = false;
-    };
-  }, [page, size, settledQuery, taskFilter]);
-
-  // Stats describe the filtered set, independent of the current page.
-  React.useEffect(() => {
-    if (!statsOpen) return;
-    let alive = true;
-    setStatsLoading(true);
-    api
-      .commandStats({ task: taskFilter || undefined, q: settledQuery || undefined })
-      .then((result) => alive && setStats(result.stats ?? []))
-      .catch(() => alive && setStats([]))
-      .finally(() => alive && setStatsLoading(false));
-    return () => {
-      alive = false;
-    };
-  }, [statsOpen, settledQuery, taskFilter]);
+  const filters = { task: taskFilter || undefined, q: settledQuery || undefined };
+  const list = useResource(JSON.stringify([filters, page, size]), () => api.commands({ ...filters, page, size }));
+  const commands = list.data?.commands ?? [];
+  const total = list.data?.total ?? 0;
+  const usage = useResource(statsOpen ? JSON.stringify(filters) : null, () => api.commandStats(filters));
+  const stats = usage.data?.stats ?? [];
 
   const statsTotal = stats.reduce((sum, stat) => sum + stat.total, 0);
   const statsErrors = stats.reduce((sum, stat) => sum + stat.errors, 0);
@@ -124,39 +92,65 @@ export default function CommandsPage() {
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-2">
           <TerminalIcon className="h-5 w-5 text-muted-foreground" />
-          <h1 className="text-xl font-semibold tracking-tight">Tool executions</h1>
-          <Badge variant="secondary">{total}</Badge>
+          <h1 className="text-2xl font-semibold tracking-tight">Tool executions</h1>
+          {list.data && <Badge variant="secondary">{total}</Badge>}
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative max-w-sm flex-1">
-          <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor="command-search" className="text-xs font-medium">
+            Tool or arguments
+          </label>{" "}
+          <div className="relative max-w-sm flex-1">
+            <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              id="command-search"
+              placeholder="Search tools / arguments..."
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              className="h-8 pl-8"
+            />
+          </div>
+        </div>
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor="command-task" className="text-xs font-medium">
+            Task ID
+          </label>{" "}
           <Input
-            placeholder="Search tools / arguments..."
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            className="h-8 pl-8"
+            id="command-task"
+            placeholder="Task ID"
+            className="h-8 w-28"
+            value={taskFilter}
+            onChange={(event) => {
+              setPage(0);
+              setTaskFilter(event.target.value.replace(/\D/g, ""));
+            }}
           />
         </div>
-        <Input
-          placeholder="Task ID"
-          className="h-8 w-28"
-          value={taskFilter}
-          onChange={(event) => setTaskFilter(event.target.value.replace(/\D/g, ""))}
-        />
-        <Select value={String(size)} onValueChange={(value) => setSize(Number(value))}>
-          <SelectTrigger size="sm" className="w-28">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {PAGE_SIZES.map((value) => (
-              <SelectItem key={value} value={String(value)}>
-                {value} / page
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor="command-size" className="text-xs font-medium">
+            Rows per page
+          </label>{" "}
+          <Select
+            value={String(size)}
+            onValueChange={(value) => {
+              setPage(0);
+              setSize(Number(value));
+            }}
+          >
+            <SelectTrigger id="command-size" size="sm" className="w-28">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {PAGE_SIZES.map((value) => (
+                <SelectItem key={value} value={String(value)}>
+                  {value} / page
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
 
         <Button variant="outline" size="sm" className="h-8" onClick={() => setStatsOpen(true)}>
           <BarChart3Icon className="size-4" />
@@ -164,10 +158,13 @@ export default function CommandsPage() {
         </Button>
 
         <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            {rangeStart}-{rangeEnd} / {total}
-          </span>
+          {list.data && (
+            <span className="tabular-nums">
+              {rangeStart}-{rangeEnd} / {total}
+            </span>
+          )}
           <Button
+            aria-label="Previous execution page"
             variant="outline"
             size="icon"
             className="size-8"
@@ -176,10 +173,13 @@ export default function CommandsPage() {
           >
             <ChevronLeftIcon />
           </Button>
-          <span className="tabular-nums">
-            {page + 1} / {totalPages}
-          </span>
+          {list.data && (
+            <span className="tabular-nums">
+              {page + 1} / {totalPages}
+            </span>
+          )}
           <Button
+            aria-label="Next execution page"
             variant="outline"
             size="icon"
             className="size-8"
@@ -191,10 +191,11 @@ export default function CommandsPage() {
         </div>
       </div>
 
+      <ReadStatus resource={list} label="tool executions" />
       <div className="flex h-[calc(100vh-13rem)] min-h-0 flex-col">
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
           <div className="min-h-0 flex-1 overflow-auto">
-            <Table>
+            <Table aria-label="Tool executions">
               <TableHeader className="sticky top-0 z-10 bg-card">
                 <TableRow>
                   <TableHead className="w-[130px]">Time</TableHead>
@@ -206,13 +207,7 @@ export default function CommandsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {loading && commands.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="py-12 text-center">
-                      <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
-                    </TableCell>
-                  </TableRow>
-                ) : commands.length === 0 ? (
+                {!list.data ? null : commands.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={6} className="py-12 text-center text-sm text-muted-foreground">
                       No tool execution records yet
@@ -222,8 +217,7 @@ export default function CommandsPage() {
                   commands.map((command) => (
                     <TableRow
                       key={command.id}
-                      className={cn("cursor-pointer", selected?.id === command.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(command)}
+                      className={cn(selected?.id === command.id && "bg-accent hover:bg-accent")}
                     >
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
                         {fmtTime(command.created_at)}
@@ -237,9 +231,20 @@ export default function CommandsPage() {
                         </Badge>
                       </TableCell>
                       <TableCell>
-                        <Badge variant="secondary" className="font-mono text-xs">
-                          {command.tool || "-"}
-                        </Badge>
+                        <button
+                          type="button"
+                          className="rounded hover:underline focus-visible:ring-2"
+                          aria-label={`View ${command.tool || "tool"} execution #${command.id}`}
+                          onClick={(event) => {
+                            opener.current = event.currentTarget;
+                            setSelected(command);
+                          }}
+                        >
+                          {" "}
+                          <Badge variant="secondary" className="font-mono text-xs">
+                            {command.tool || "-"}
+                          </Badge>
+                        </button>
                       </TableCell>
                       <TableCell className="max-w-0">
                         <code className="block truncate font-mono text-xs">
@@ -248,11 +253,11 @@ export default function CommandsPage() {
                       </TableCell>
                       <TableCell>
                         {command.is_error ? (
-                          <Badge variant="destructive" className="text-xs">
+                          <Badge variant="secondary" className="bg-muted text-xs text-status-error-fg">
                             Failed
                           </Badge>
                         ) : (
-                          <Badge variant="secondary" className="text-xs text-emerald-600">
+                          <Badge variant="secondary" className="bg-muted text-xs text-status-success-fg">
                             Success
                           </Badge>
                         )}
@@ -288,11 +293,8 @@ export default function CommandsPage() {
             </DialogDescription>
           </DialogHeader>
 
-          {statsLoading && stats.length === 0 ? (
-            <div className="py-10 text-center">
-              <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
-            </div>
-          ) : stats.length === 0 ? (
+          <ReadStatus resource={usage} label="tool statistics" />
+          {!usage.data ? null : stats.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">No stats data</div>
           ) : (
             <div className="-mr-2 max-h-[55vh] space-y-1 overflow-auto pr-2">
@@ -328,7 +330,15 @@ export default function CommandsPage() {
       </Dialog>
 
       <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
-        <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[46rem]! sm:max-w-[46rem]!">
+        <SheetContent
+          className="w-full! gap-0 p-0 sm:max-w-3xl!"
+          onCloseAutoFocus={(event) => {
+            if (opener.current?.isConnected) {
+              event.preventDefault();
+              opener.current.focus();
+            }
+          }}
+        >
           {selected ? (
             <>
               <SheetHeader className="border-b px-5 py-4">
@@ -345,11 +355,11 @@ export default function CommandsPage() {
                     {selected.tool || "-"}
                   </Badge>
                   {selected.is_error ? (
-                    <Badge variant="destructive" className="text-xs">
+                    <Badge variant="secondary" className="bg-muted text-xs text-status-error-fg">
                       Failed
                     </Badge>
                   ) : (
-                    <Badge variant="secondary" className="text-xs text-emerald-600">
+                    <Badge variant="secondary" className="bg-muted text-xs text-status-success-fg">
                       Success
                     </Badge>
                   )}

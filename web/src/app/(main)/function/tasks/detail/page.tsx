@@ -9,6 +9,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { SearchTrigger } from "@/app/(main)/_components/sidebar/search-dialog";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -51,6 +52,7 @@ import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { TaskLiveProvider, useLiveTask } from "./task-live";
 
 const TABS = [
   { value: "sessions", label: "Sessions" },
@@ -67,7 +69,6 @@ const TABS = [
 ] as const;
 
 const TERMINAL_STATUSES: Record<string, true> = { done: true, failed: true, timeout: true };
-const POLL_MS = 5000;
 
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) return task.llm_profile_ids.map(String);
@@ -159,7 +160,11 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           {backupCount > 0 && <span className="hidden text-muted-foreground xl:inline">+{backupCount}</span>}
         </Button>
       </PopoverTrigger>
-      <PopoverContent ref={popoverContentRef} align="start" className="w-[min(28rem,calc(100vw-2rem))] gap-4 p-4">
+      <PopoverContent
+        ref={popoverContentRef}
+        align="start"
+        className="w-[min(28rem,calc(100vw-2rem))] max-h-[var(--radix-popover-content-available-height)] gap-4 overflow-y-auto p-4"
+      >
         <PopoverHeader>
           <PopoverTitle>Task LLM config chain</PopoverTitle>
           <PopoverDescription>{editorDescription}</PopoverDescription>
@@ -201,32 +206,29 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   );
 }
 
-function MissingTask({ id, loaded }: { id: string; loaded: boolean }) {
+function TaskDetailInner() {
+  const id = useSearchParams().get("id");
+  if (!id) return <p className="p-4">Select a task to view its details.</p>;
   return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-      <p className="text-muted-foreground">
-        {loaded ? `Task ${id} was deleted, archived, or does not exist` : "Loading…"}
-      </p>
-      {loaded && (
-        <Button asChild variant="outline">
-          <Link href="/function/tasks">
-            <ArrowLeftIcon /> Back to task list
-          </Link>
-        </Button>
-      )}
-    </div>
+    <TaskLiveProvider key={id} id={id}>
+      <TaskView id={id} />
+    </TaskLiveProvider>
   );
 }
 
-function TaskDetailInner() {
+function TaskView({ id }: { id: string }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const id = searchParams.get("id") ?? "";
-  const [task, setTask] = React.useState<Task | null>(null);
-  const [paused, setPaused] = React.useState(false);
-  const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState("sessions");
-  const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
+  const tab = TABS.find((entry) => entry.value === searchParams.get("tab"))?.value ?? "sessions";
+  const setTab = (value: string) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", value);
+    window.history.replaceState(null, "", url);
+  };
+  const { task, pending, retry: load } = useLiveTask();
+  const interceptPendingCount = pending.length;
+  const paused = task.paused ?? task.status === "paused";
+  const [controlling, setControlling] = React.useState(false);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
 
@@ -237,70 +239,18 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(id)
-        .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((row) => row.status === "pending").length);
-        })
-        .catch(() => {
-          // Best-effort; the next interval retries.
-        });
-    void load();
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [id]);
-
-  const taskLoadInFlight = React.useRef<string | null>(null);
-  const load = React.useCallback(() => {
-    if (taskLoadInFlight.current === id) return;
-    taskLoadInFlight.current = id;
-    Promise.all([api.task(id), api.stats(id).catch(() => null)])
-      .then(([nextTask, stats]) => {
-        if (taskLoadInFlight.current !== id) return;
-        const base = { ...nextTask };
-        const active = stats?.active_task;
-        if (active) {
-          base.in_flight = active.in_flight;
-          base.goals_total = active.goals_total;
-          base.goals_met = active.goals_met;
-          base.engine_mode = stats?.engine_mode ?? active.engine_mode;
-          base.paused = active.paused;
-        }
-        setTask(base);
-        setPaused(active?.paused ?? base.paused ?? false);
-      })
-      .catch(() => {
-        // Keep the last rendered state during a transient poll failure.
-      })
-      .finally(() => {
-        if (taskLoadInFlight.current === id) {
-          taskLoadInFlight.current = null;
-          setLoaded(true);
-        }
-      });
-  }, [id]);
-
-  React.useEffect(() => {
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => clearInterval(timer);
-  }, [load]);
-
   async function togglePause() {
-    if (task && TERMINAL_STATUSES[task.status]) return;
+    if (TERMINAL_STATUSES[task.status] || controlling) return;
+    setControlling(true);
     const next = !paused;
     try {
       await api.controlTask(id, next ? "pause" : "resume");
-      setPaused(next);
+      load();
       toast.success(next ? "Exploration paused" : "Exploration resumed");
     } catch (error) {
       toast.error("Operation failed: " + (error as Error).message);
+    } finally {
+      setControlling(false);
     }
   }
 
@@ -316,8 +266,6 @@ function TaskDetailInner() {
       setArchiving(false);
     }
   }
-
-  if (!task) return <MissingTask id={id} loaded={loaded} />;
 
   const completed = task.status === "done";
   const terminal = Boolean(TERMINAL_STATUSES[task.status]);
@@ -355,11 +303,12 @@ function TaskDetailInner() {
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background px-4 py-2.5 lg:px-6">
         <div className="flex flex-wrap items-center gap-2">
           <SidebarTrigger className="-ml-1" />
+          <SearchTrigger compact />
           <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href="/function/tasks">
+            <Link aria-label="Back to tasks" href="/function/tasks">
               <ArrowLeftIcon />
             </Link>
           </Button>
@@ -399,20 +348,25 @@ function TaskDetailInner() {
                 <TooltipContent>{archiveDisabledReason}</TooltipContent>
               </Tooltip>
             )}
-            <Button size="sm" variant={controlVariant} onClick={() => void togglePause()} disabled={terminal}>
+            <Button
+              size="sm"
+              variant={controlVariant}
+              onClick={() => void togglePause()}
+              disabled={terminal || controlling}
+            >
               {controlIcon}
               {controlLabel}
             </Button>
           </div>
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
-        <div className="no-scrollbar min-w-0 overflow-x-auto">
+        <div className="min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">
             {TABS.map((entry) => (
               <TabsTrigger key={entry.value} value={entry.value}>
                 {entry.label}
                 {entry.value === "intercept" && interceptPendingCount > 0 && (
-                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] leading-none font-semibold text-white">
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded bg-muted px-1 text-xs font-semibold text-status-warning-fg">
                     {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
                   </span>
                 )}
@@ -424,7 +378,7 @@ function TaskDetailInner() {
 
       <div className="flex-1 p-4 lg:p-6">
         <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} taskPaused={task.status === "paused"} />
+          <SessionsTab taskId={id} taskPaused={paused} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />

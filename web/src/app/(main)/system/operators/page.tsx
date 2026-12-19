@@ -6,6 +6,16 @@ import * as React from "react";
 import { KeyRoundIcon, PlusIcon, Trash2Icon, UsersIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -40,6 +50,188 @@ function RoleBadge({ role }: { role: OperatorRole }) {
   );
 }
 
+function OperatorTokens({ operator }: { operator: Operator }) {
+  const [tokens, setTokens] = React.useState<APIToken[]>([]);
+  const [tokenName, setTokenName] = React.useState("");
+  const [tokenRole, setTokenRole] = React.useState(operator.role);
+  const [issuedToken, setIssuedToken] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+  const [revoking, setRevoking] = React.useState<APIToken | null>(null);
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const reloadGeneration = React.useRef(0);
+  const reload = React.useCallback(() => {
+    const generation = ++reloadGeneration.current;
+    setState("loading");
+    api
+      .apiTokens(operator.id)
+      .then((items) => {
+        if (generation !== reloadGeneration.current) return;
+        if (items.some((token) => token.operator_id !== operator.id)) {
+          setState("unavailable");
+          return;
+        }
+        setTokens(items);
+        setState("ready");
+      })
+      .catch(() => {
+        if (generation === reloadGeneration.current) setState("unavailable");
+      });
+  }, [operator.id]);
+  React.useEffect(() => {
+    reload();
+    return () => {
+      reloadGeneration.current++;
+    };
+  }, [reload]);
+
+  async function handleCreateToken() {
+    if (!tokenName.trim()) {
+      toast.error("Token name is required");
+      return;
+    }
+    setSaving(true);
+    try {
+      const created = await api.createAPIToken({
+        name: tokenName.trim(),
+        role: tokenRole,
+        operatorId: operator.id,
+      });
+      setIssuedToken(created.token);
+      setTokenName("");
+      reload();
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function revoke() {
+    if (!revoking || saving || state !== "ready" || revoking.operator_id !== operator.id) return;
+    setSaving(true);
+    try {
+      await api.revokeAPIToken(revoking.id);
+      reload();
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <SheetContent side="right" className="flex w-full! flex-col gap-0 p-0 sm:max-w-lg!">
+      <SheetHeader className="border-b px-6 py-4">
+        <SheetTitle>API tokens</SheetTitle>
+        <SheetDescription>Tokens authenticate as {operator.username}.</SheetDescription>
+      </SheetHeader>
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
+        <div className="grid sm:grid-cols-[1fr_130px] gap-3">
+          <Field label="Name">
+            <Input
+              aria-label="Token name"
+              value={tokenName}
+              onChange={(event) => setTokenName(event.target.value)}
+              placeholder="ci"
+            />
+          </Field>
+          <Field label="Role">
+            <Select value={tokenRole} onValueChange={(value) => setTokenRole(value as OperatorRole)}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="operator">Operator</SelectItem>
+                {operator.role === "admin" && <SelectItem value="admin">Admin</SelectItem>}
+              </SelectContent>
+            </Select>
+          </Field>
+        </div>
+        <Button size="sm" onClick={handleCreateToken} disabled={state !== "ready" || saving || !tokenName.trim()}>
+          <PlusIcon className="h-4 w-4" />
+          Create token
+        </Button>
+        {issuedToken && (
+          <div className="space-y-1.5">
+            <Label className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
+              New token (copy now)
+            </Label>
+            <code className="bg-muted block break-all rounded px-2 py-1.5 font-mono text-xs">{issuedToken}</code>
+          </div>
+        )}
+        <Separator />
+        {state === "loading" ? (
+          <p>Loading tokens…</p>
+        ) : state === "unavailable" ? (
+          <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+            Could not load tokens.{" "}
+            <Button type="button" variant="outline" size="sm" onClick={reload}>
+              Retry
+            </Button>
+          </div>
+        ) : tokens.length === 0 ? (
+          <p className="text-muted-foreground text-sm">No tokens for this operator.</p>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead>Name</TableHead>
+                <TableHead className="w-[90px]">Role</TableHead>
+                <TableHead className="w-[150px]">Last used</TableHead>
+                <TableHead className="w-[60px]" />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {tokens.map((token) => (
+                <TableRow key={token.id}>
+                  <TableCell className="font-mono text-xs">{token.name}</TableCell>
+                  <TableCell>
+                    <RoleBadge role={token.role} />
+                  </TableCell>
+                  <TableCell className="text-muted-foreground text-xs">
+                    {token.last_used ? new Date(token.last_used).toLocaleString("en-US") : "never"}
+                  </TableCell>
+                  <TableCell>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="text-destructive hover:text-destructive h-7 w-7"
+                      disabled={saving}
+                      onClick={() => setRevoking(token)}
+                      aria-label={`Revoke token ${token.name}`}
+                    >
+                      <Trash2Icon className="h-3.5 w-3.5" />
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </div>
+      <AlertDialog
+        open={revoking !== null}
+        onOpenChange={(open) => {
+          if (!open) setRevoking(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revoke token “{revoking?.name}”?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Requests using this token for {operator.username} will stop working.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={revoke}>Revoke</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </SheetContent>
+  );
+}
+
 // Operators manage tasks, findings, assets and traffic; admins additionally own
 // system configuration and these accounts.
 export default function OperatorsPage() {
@@ -55,18 +247,21 @@ export default function OperatorsPage() {
   const [resetTarget, setResetTarget] = React.useState<Operator | null>(null);
   const [newPassword, setNewPassword] = React.useState("");
   const [tokenTarget, setTokenTarget] = React.useState<Operator | null>(null);
-  const [tokens, setTokens] = React.useState<APIToken[]>([]);
-  const [tokenName, setTokenName] = React.useState("");
-  const [tokenRole, setTokenRole] = React.useState<OperatorRole>("operator");
-  const [issuedToken, setIssuedToken] = React.useState("");
+  const [deleting, setDeleting] = React.useState<Operator | null>(null);
+  const [failed, setFailed] = React.useState(false);
+  const request = React.useRef(0);
 
   const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setLoading(true);
+    setFailed(false);
     try {
-      setOperators(await api.operators());
-    } catch (error) {
-      toast.error((error as Error).message);
+      const items = await api.operators();
+      if (request.current === id) setOperators(items);
+    } catch {
+      if (request.current === id) setFailed(true);
     } finally {
-      setLoading(false);
+      if (request.current === id) setLoading(false);
     }
   }, []);
 
@@ -113,13 +308,16 @@ export default function OperatorsPage() {
   }
 
   async function handleDelete(operator: Operator) {
-    if (!window.confirm(`Delete operator "${operator.username}"? Its API tokens stop working.`)) return;
+    if (saving) return;
+    setSaving(true);
     try {
       await api.deleteOperator(operator.id);
       toast.success("Operator deleted");
       await load();
     } catch (error) {
       toast.error((error as Error).message);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -138,58 +336,12 @@ export default function OperatorsPage() {
     }
   }
 
-  async function openTokens(operator: Operator) {
-    setTokenTarget(operator);
-    setTokenRole(operator.role);
-    setIssuedToken("");
-    setTokenName("");
-    try {
-      setTokens(await api.apiTokens(operator.id));
-    } catch (error) {
-      toast.error((error as Error).message);
-    }
-  }
-
-  async function handleCreateToken() {
-    if (!tokenTarget || !tokenName.trim()) {
-      toast.error("Token name is required");
-      return;
-    }
-    setSaving(true);
-    try {
-      const created = await api.createAPIToken({
-        name: tokenName.trim(),
-        role: tokenRole,
-        operatorId: tokenTarget.id,
-      });
-      setIssuedToken(created.token);
-      setTokenName("");
-      setTokens(await api.apiTokens(tokenTarget.id));
-      toast.success("Token created");
-    } catch (error) {
-      toast.error((error as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleRevokeToken(token: APIToken) {
-    if (!window.confirm(`Revoke token "${token.name}"?`)) return;
-    try {
-      await api.revokeAPIToken(token.id);
-      if (tokenTarget) setTokens(await api.apiTokens(tokenTarget.id));
-      toast.success("Token revoked");
-    } catch (error) {
-      toast.error((error as Error).message);
-    }
-  }
-
   return (
     <div className="flex flex-1 flex-col gap-5 p-6">
       <div className="flex items-center gap-2.5">
         <UsersIcon className="h-5 w-5 shrink-0" />
         <div>
-          <h1 className="text-lg font-semibold leading-tight">Operators</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Operators</h1>
           <p className="text-muted-foreground mt-0.5 text-sm">
             Accounts that sign in to Kudeta. Operators run tasks and read findings, assets and traffic; admins also
             manage system configuration.
@@ -197,11 +349,12 @@ export default function OperatorsPage() {
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-muted-foreground text-xs">
           Passwords are bcrypt-hashed. API tokens are shown once and stored only as SHA-256.
         </p>
         <Button
+          disabled={failed || loading || saving}
           onClick={() => {
             setForm({ username: "", password: "", role: "operator" });
             setCreateOpen(true);
@@ -218,6 +371,13 @@ export default function OperatorsPage() {
         <CardContent className="p-0">
           {loading ? (
             <p className="text-muted-foreground p-6 text-sm">Loading…</p>
+          ) : failed ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+              Could not load operators.{" "}
+              <Button type="button" variant="outline" size="sm" onClick={load}>
+                Retry
+              </Button>
+            </div>
           ) : operators.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
               <UsersIcon className="text-muted-foreground/40 h-8 w-8" />
@@ -242,7 +402,7 @@ export default function OperatorsPage() {
                         value={operator.role}
                         onValueChange={(value) => handleRole(operator, value as OperatorRole)}
                       >
-                        <SelectTrigger className="h-8 w-[130px]">
+                        <SelectTrigger aria-label={`Role for ${operator.username}`} className="h-8 w-[130px]">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -252,7 +412,11 @@ export default function OperatorsPage() {
                       </Select>
                     </TableCell>
                     <TableCell className="text-center">
-                      <Switch checked={!operator.disabled} onCheckedChange={(on) => handleDisabled(operator, !on)} />
+                      <Switch
+                        aria-label={`Enable ${operator.username}`}
+                        checked={!operator.disabled}
+                        onCheckedChange={(on) => handleDisabled(operator, !on)}
+                      />
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center justify-end gap-1">
@@ -272,7 +436,7 @@ export default function OperatorsPage() {
                           size="sm"
                           variant="ghost"
                           className="h-7 px-2 text-xs"
-                          onClick={() => openTokens(operator)}
+                          onClick={() => setTokenTarget(operator)}
                         >
                           Tokens
                         </Button>
@@ -280,8 +444,9 @@ export default function OperatorsPage() {
                           size="icon"
                           variant="ghost"
                           className="text-destructive hover:text-destructive h-7 w-7"
-                          onClick={() => handleDelete(operator)}
-                          aria-label="Delete operator"
+                          disabled={saving}
+                          onClick={() => setDeleting(operator)}
+                          aria-label={`Delete operator ${operator.username}`}
                         >
                           <Trash2Icon className="h-3.5 w-3.5" />
                         </Button>
@@ -368,84 +533,25 @@ export default function OperatorsPage() {
       </Sheet>
 
       <Sheet open={tokenTarget !== null} onOpenChange={(open) => !open && setTokenTarget(null)}>
-        <SheetContent side="right" className="flex flex-col gap-0 p-0 sm:max-w-lg">
-          <SheetHeader className="border-b px-6 py-4">
-            <SheetTitle>API tokens</SheetTitle>
-            <SheetDescription className="text-xs">
-              {tokenTarget ? `Tokens authenticate as ${tokenTarget.username}.` : ""}
-            </SheetDescription>
-          </SheetHeader>
-          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
-            <div className="grid grid-cols-[1fr_130px] gap-3">
-              <Field label="Name">
-                <Input value={tokenName} onChange={(event) => setTokenName(event.target.value)} placeholder="ci" />
-              </Field>
-              <Field label="Role">
-                <Select value={tokenRole} onValueChange={(value) => setTokenRole(value as OperatorRole)}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="operator">Operator</SelectItem>
-                    {tokenTarget?.role === "admin" && <SelectItem value="admin">Admin</SelectItem>}
-                  </SelectContent>
-                </Select>
-              </Field>
-            </div>
-            <Button size="sm" onClick={handleCreateToken} disabled={saving || !tokenName.trim()}>
-              <PlusIcon className="h-4 w-4" />
-              Create token
-            </Button>
-            {issuedToken && (
-              <div className="space-y-1.5">
-                <Label className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
-                  New token (copy now)
-                </Label>
-                <code className="bg-muted block break-all rounded px-2 py-1.5 font-mono text-xs">{issuedToken}</code>
-              </div>
-            )}
-            <Separator />
-            {tokens.length === 0 ? (
-              <p className="text-muted-foreground text-sm">No tokens for this operator.</p>
-            ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow className="hover:bg-transparent">
-                    <TableHead>Name</TableHead>
-                    <TableHead className="w-[90px]">Role</TableHead>
-                    <TableHead className="w-[150px]">Last used</TableHead>
-                    <TableHead className="w-[60px]" />
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {tokens.map((token) => (
-                    <TableRow key={token.id}>
-                      <TableCell className="font-mono text-xs">{token.name}</TableCell>
-                      <TableCell>
-                        <RoleBadge role={token.role} />
-                      </TableCell>
-                      <TableCell className="text-muted-foreground text-xs">
-                        {token.last_used ? new Date(token.last_used).toLocaleString("en-US") : "never"}
-                      </TableCell>
-                      <TableCell>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="text-destructive hover:text-destructive h-7 w-7"
-                          onClick={() => handleRevokeToken(token)}
-                          aria-label="Revoke token"
-                        >
-                          <Trash2Icon className="h-3.5 w-3.5" />
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            )}
-          </div>
-        </SheetContent>
+        {tokenTarget && <OperatorTokens key={tokenTarget.id} operator={tokenTarget} />}
       </Sheet>
+      <AlertDialog
+        open={deleting !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleting(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete operator “{deleting?.username}”?</AlertDialogTitle>
+            <AlertDialogDescription>All API tokens for this operator will stop working.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => deleting && handleDelete(deleting)}>Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

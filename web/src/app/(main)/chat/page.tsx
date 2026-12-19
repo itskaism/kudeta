@@ -159,7 +159,7 @@ function Composer({
   attachments,
   onPickFiles,
   onRemoveAttachment,
-  uploading,
+  uploading = false,
   allowBtw,
 }: {
   value: string;
@@ -185,7 +185,7 @@ function Composer({
   function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (!shouldSubmitOnKey(event, sendMode)) return;
     event.preventDefault();
-    onSend();
+    if (!uploading) onSend();
   }
 
   return (
@@ -226,7 +226,11 @@ function Composer({
             id={messageId}
             className="max-h-40 min-h-11 w-full resize-none"
             rows={1}
-            placeholder={placeholder}
+            placeholder={
+              running
+                ? placeholder
+                : `${placeholder}, ${sendMode === "ctrl-enter" ? "Ctrl/Cmd+Enter" : "Enter"} to send`
+            }
             value={value}
             disabled={disabled && !(running && allowBtw)}
             onValueChange={onChange}
@@ -262,7 +266,13 @@ function Composer({
         )}
         <div className="ml-auto flex items-center gap-2 sm:ml-0">
           {running && allowBtw && isBtwCommand(value) && (
-            <Button size="icon" onClick={onSend} aria-label="Send side question" title="Send side question">
+            <Button
+              size="icon"
+              disabled={uploading}
+              onClick={onSend}
+              aria-label="Send side question"
+              title="Send side question"
+            >
               <ArrowUpIcon />
             </Button>
           )}
@@ -281,7 +291,7 @@ function Composer({
             <Button
               size="icon"
               onClick={onSend}
-              disabled={disabled || (!value.trim() && atts.length === 0)}
+              disabled={disabled || (!value.trim() && atts.length === 0) || uploading}
               title="Send message"
               aria-label="Send message"
             >
@@ -399,7 +409,7 @@ function DraftChat({
 
   async function send() {
     const message = input.trim();
-    if (!message || !agentKey || sending) return;
+    if (!message || !agentKey || sending || uploading) return;
     setSending(true);
     try {
       const conversation = await api.createConversation(agentKey, "", llmProfileId);
@@ -471,7 +481,7 @@ function DraftChat({
         onChange={setInput}
         onSend={send}
         disabled={sending || uploading || !agentKey}
-        placeholder="Type a message, @ to reference records, Enter to send"
+        placeholder="Type a message, @ to reference records"
         leftSlot={agentPicker}
         onPickFiles={pickFiles}
         uploading={uploading}
@@ -724,7 +734,7 @@ function ChatView({
   }, [messages]);
 
   async function pickFiles(files: File[]) {
-    if (files.length === 0) return;
+    if (files.length === 0 || uploading || sending) return;
     setUploading(true);
     try {
       const result = await api.chatUpload("session", `conv-${conv.id}`, files);
@@ -737,6 +747,7 @@ function ChatView({
   }
 
   async function send() {
+    if (uploading) return;
     const message = input.trim();
     const atts = attachments;
     if (side.handleCommand(message, () => setInput(""))) return;
@@ -863,9 +874,7 @@ function ChatView({
         disabled={!historyLoaded || running || sending}
         allowBtw
         placeholder={
-          running
-            ? "Agent is replying; type /btw to ask a side question…"
-            : "Type a message, @ to reference records, Enter to send"
+          running ? "Agent is replying; type /btw to ask a side question…" : "Type a message, @ to reference records"
         }
         running={running}
         onStop={stop}

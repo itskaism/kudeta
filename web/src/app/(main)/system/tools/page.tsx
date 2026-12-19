@@ -354,23 +354,25 @@ export default function ToolsPage() {
   const [customEdit, setCustomEdit] = React.useState<Tool | "new" | null>(null);
   const [query, setQuery] = React.useState("");
 
-  const reload = React.useCallback(() => {
-    api
-      .tools()
-      .then(setTools)
-      .catch(() => setTools([]));
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
+  const reload = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
+    try {
+      const result = await Promise.all([api.tools(), api.agents(), api.settings()]);
+      if (id !== request.current) return;
+      setTools(result[0]);
+      setAgents(result[1]);
+      setCaptureOn(!!result[2].traffic_capture);
+      setState("ready");
+    } catch {
+      if (id === request.current) setState("unavailable");
+    }
   }, []);
 
   React.useEffect(() => {
-    reload();
-    api
-      .agents()
-      .then(setAgents)
-      .catch((error: Error) => toast.error(`Failed to load agents: ${error.message}`));
-    api
-      .settings()
-      .then((settings) => setCaptureOn(!!settings.traffic_capture))
-      .catch((error: Error) => toast.error(`Failed to load settings: ${error.message}`));
+    void reload();
   }, [reload]);
 
   const selected = tools.find((tool) => tool.key === selectedKey) ?? null;
@@ -402,92 +404,107 @@ export default function ToolsPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Tools</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Tools</h1>
           <p className="text-muted-foreground text-sm">
             Descriptions/bindings for system tools, plus custom tools (command/script/http)
           </p>
         </div>
-        <div className="relative w-64">
-          <SearchIcon className="text-muted-foreground absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
-          <Input
-            className="h-8 pl-8 text-sm"
-            placeholder="Search tool name, description, agent…"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
+        <div className="grid w-full max-w-xs gap-1">
+          <Label htmlFor="tool-filter">Filter tools</Label>
+          <div className="relative">
+            <SearchIcon className="text-muted-foreground absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
+            <Input
+              id="tool-filter"
+              className="h-8 pl-8 text-sm"
+              placeholder="Search tool name, description, agent…"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </div>
         </div>
       </div>
 
-      <Tabs defaultValue="system">
-        <TabsList>
-          <TabsTrigger value="system">System tools</TabsTrigger>
-          <TabsTrigger value="custom">Custom tools</TabsTrigger>
-        </TabsList>
+      {state === "loading" ? (
+        <p className="p-4 text-sm">Loading tools, agents or settings…</p>
+      ) : state === "unavailable" ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          Could not load tools, agents or settings.{" "}
+          <Button type="button" variant="outline" size="sm" onClick={reload}>
+            Retry
+          </Button>
+        </div>
+      ) : (
+        <Tabs defaultValue="system">
+          <TabsList>
+            <TabsTrigger value="system">System tools</TabsTrigger>
+            <TabsTrigger value="custom">Custom tools</TabsTrigger>
+          </TabsList>
 
-        <TabsContent value="system">
-          <Card>
-            <CardHeader>
-              <CardTitle>System tools</CardTitle>
-              <CardDescription>
-                {query.trim()
-                  ? `${systemTools.length} / ${allSystemCount} matching; click a card to edit the description, parameter defaults and agent bindings`
-                  : `${allSystemCount} total; click a card to edit the description, parameter defaults and agent bindings`}
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {systemTools.length === 0 ? (
-                <p className="text-muted-foreground py-6 text-center text-sm">
-                  {query.trim() ? "No matching system tools" : "(no system tools yet, waiting for the backend seed)"}
-                </p>
-              ) : (
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {systemTools.map((tool) => (
-                    <ToolGridCard key={tool.key} tool={tool} onClick={() => openTool(tool)} />
-                  ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="custom">
-          <Card>
-            <CardHeader>
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <CardTitle>Custom tools</CardTitle>
-                  <CardDescription>
-                    {query.trim()
-                      ? `shell/command/script/http, ${customTools.length} / ${allCustomCount} matching; click a card to edit`
-                      : `shell (bash declaration) / command (command template) / script (Python) / http (API), ${allCustomCount} total; click a card to edit`}
-                  </CardDescription>
-                </div>
-                <Button size="sm" onClick={() => setCustomEdit("new")}>
-                  <PlusIcon /> Create custom tool
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent>
-              {customTools.length === 0 ? (
-                <p className="text-muted-foreground py-6 text-center text-sm">
+          <TabsContent value="system">
+            <Card>
+              <CardHeader>
+                <CardTitle>System tools</CardTitle>
+                <CardDescription>
                   {query.trim()
-                    ? "No matching custom tools"
-                    : "(no custom tools yet; click 'Create custom tool' in the top right)"}
-                </p>
-              ) : (
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {customTools.map((tool) => (
-                    <ToolGridCard key={tool.key} tool={tool} onClick={() => openTool(tool)} />
-                  ))}
+                    ? `${systemTools.length} / ${allSystemCount} matching; click a card to edit the description, parameter defaults and agent bindings`
+                    : `${allSystemCount} total; click a card to edit the description, parameter defaults and agent bindings`}
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                {systemTools.length === 0 ? (
+                  <p className="text-muted-foreground py-6 text-center text-sm">
+                    {query.trim() ? "No matching system tools" : "(no system tools yet, waiting for the backend seed)"}
+                  </p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {systemTools.map((tool) => (
+                      <ToolGridCard key={tool.key} tool={tool} onClick={() => openTool(tool)} />
+                    ))}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="custom">
+            <Card>
+              <CardHeader>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <CardTitle>Custom tools</CardTitle>
+                    <CardDescription>
+                      {query.trim()
+                        ? `shell/command/script/http, ${customTools.length} / ${allCustomCount} matching; click a card to edit`
+                        : `shell (bash declaration) / command (command template) / script (Python) / http (API), ${allCustomCount} total; click a card to edit`}
+                    </CardDescription>
+                  </div>
+                  <Button size="sm" onClick={() => setCustomEdit("new")}>
+                    <PlusIcon /> Create custom tool
+                  </Button>
                 </div>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
+              </CardHeader>
+              <CardContent>
+                {customTools.length === 0 ? (
+                  <p className="text-muted-foreground py-6 text-center text-sm">
+                    {query.trim()
+                      ? "No matching custom tools"
+                      : "(no custom tools yet; click 'Create custom tool' in the top right)"}
+                  </p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {customTools.map((tool) => (
+                      <ToolGridCard key={tool.key} tool={tool} onClick={() => openTool(tool)} />
+                    ))}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
+      )}
 
       <Sheet open={!!selected} onOpenChange={(open) => !open && setSelectedKey(null)}>
-        <SheetContent side="right" className="gap-0 p-0 data-[side=right]:w-[30vw] data-[side=right]:sm:max-w-[30vw]">
+        <SheetContent side="right" className="gap-0 p-0 w-full! sm:max-w-xl!">
           {selected && (
             <>
               <SheetHeader className="px-4">
@@ -513,7 +530,7 @@ export default function ToolsPage() {
         onClose={() => setCustomEdit(null)}
         onSaved={() => {
           setCustomEdit(null);
-          reload();
+          void reload();
         }}
       />
     </div>
@@ -732,10 +749,7 @@ function CustomToolDialog({
 
   return (
     <Sheet open={!!edit} onOpenChange={(open) => !open && onClose()}>
-      <SheetContent
-        side="right"
-        className="flex flex-col gap-0 p-0 data-[side=right]:w-[45vw] data-[side=right]:min-w-[480px] data-[side=right]:sm:max-w-[45vw]"
-      >
+      <SheetContent side="right" className="flex flex-col gap-0 p-0 w-full! sm:max-w-2xl!">
         <SheetHeader className="px-4">
           <SheetTitle>{isNew ? "Create custom tool" : `Edit ${tool?.key}`}</SheetTitle>
           <SheetDescription>

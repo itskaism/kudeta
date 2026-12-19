@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 "use client";
 
+import { useEffect } from "react";
+
 import { Settings } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -8,7 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { type FontKey, fontOptions } from "@/lib/fonts/registry";
+import { type FontKey, fontOptions, normalizeFont } from "@/lib/fonts/registry";
 import type { ContentLayout, NavbarStyle, SidebarCollapsible, SidebarVariant } from "@/lib/preferences/layout";
 import {
   applyContentLayout,
@@ -39,6 +41,13 @@ export function LayoutControls() {
   const setSidebarCollapsible = usePreferencesStore((state) => state.setSidebarCollapsible);
   const font = usePreferencesStore((state) => state.font);
   const setFont = usePreferencesStore((state) => state.setFont);
+
+  useEffect(() => {
+    if (font) return;
+    const saved = normalizeFont(document.documentElement.dataset.font);
+    applyFont(saved);
+    setFont(saved);
+  }, [font, setFont]);
 
   function changePreset(preset: ThemePreset) {
     applyThemePreset(preset);
@@ -106,7 +115,7 @@ export function LayoutControls() {
           <Settings />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end">
+      <PopoverContent align="end" collisionPadding={8} className="max-w-[calc(100vw-1rem)]">
         <div className="flex flex-col gap-5">
           <div className="space-y-1.5">
             <h4 className="font-medium text-sm leading-none">Preferences</h4>
@@ -140,7 +149,7 @@ export function LayoutControls() {
 
             <div className="space-y-1">
               <Label className="font-medium text-xs">Font</Label>
-              <Select value={font} onValueChange={changeFont}>
+              <Select value={font ?? PREFERENCE_DEFAULTS.font} onValueChange={changeFont}>
                 <SelectTrigger size="sm" aria-label="Font" className="w-full text-xs">
                   <SelectValue placeholder="Select font" />
                 </SelectTrigger>

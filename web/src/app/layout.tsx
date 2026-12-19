@@ -1,21 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import type { ReactNode } from "react";
 
+import localFont from "next/font/local";
+
+import { GeistPixelSquare } from "geist/font/pixel";
 import type { Metadata } from "next";
 
+import { RouteTitle } from "@/app/(main)/_components/route-title";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { APP_CONFIG } from "@/config/app-config";
 import { IntlRuntimeProvider } from "@/i18n/intl-runtime-provider";
-import { fontVars } from "@/lib/fonts/registry";
 import { PREFERENCE_DEFAULTS } from "@/lib/preferences/preferences-config";
 import { ThemeBootScript } from "@/scripts/theme-boot";
 import { PreferencesStoreProvider } from "@/stores/preferences/preferences-provider";
 
 import "./globals.css";
 
+const geist = localFont({
+  src: "../../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2",
+  variable: "--font-geist",
+});
+const geistMono = localFont({
+  src: "../../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2",
+  variable: "--font-geist-mono",
+});
+
 export const metadata: Metadata = {
-  title: APP_CONFIG.meta.title,
   description: APP_CONFIG.meta.description,
 };
 
@@ -26,6 +37,7 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
   return (
     <html
       lang="en"
+      className={`${geist.variable} ${geistMono.variable} ${GeistPixelSquare.variable}`}
       data-theme-mode={theme_mode}
       data-theme-preset={theme_preset}
       data-content-layout={content_layout}
@@ -39,7 +51,8 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
         {/* Restores persisted appearance before first paint to avoid a flash. */}
         <ThemeBootScript />
       </head>
-      <body className={`${fontVars} min-h-screen antialiased`}>
+      <body className="min-h-screen antialiased">
+        <RouteTitle />
         <IntlRuntimeProvider>
           <TooltipProvider>
             <PreferencesStoreProvider

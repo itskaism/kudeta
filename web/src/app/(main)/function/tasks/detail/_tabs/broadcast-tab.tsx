@@ -28,12 +28,13 @@ import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
 import type { Edge, ExploreKind, FindingAsset, NewAssetType, TaskNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { ReadStatus, useResource } from "../resource";
 
 const PAGE_SIZES = [20, 50, 100];
 const POLL_MS = 8000;
@@ -429,12 +430,19 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   const [size, setSize] = React.useState(20);
   const [live, setLive] = React.useState(true);
 
-  const [items, setItems] = React.useState<TaskNode[]>([]);
-  const [edges, setEdges] = React.useState<Edge[]>([]);
-  const [refs, setRefs] = React.useState<Record<string, TaskNode>>({});
-  const [assets, setAssets] = React.useState<Record<string, FindingAsset[]>>({});
-  const [total, setTotal] = React.useState(0);
-  const [loaded, setLoaded] = React.useState(false);
+  const stream = JSON.stringify([taskId, kinds, query, order]);
+  const key = JSON.stringify([stream, page, size]);
+  const result = useResource(
+    key,
+    () => api.explorationNodes(taskId, { page, size, kinds, q: query, order }),
+    live ? POLL_MS : 0,
+  );
+  const [anchored, setAnchored] = React.useState<{ key: string; data: typeof result.data } | null>(null);
+  const latest = result.data;
+  const atLive = page === 1 && order === "desc";
+  const snapshot = latest && !atLive && anchored?.key === key ? anchored.data : latest;
+  const { items = [], edges = [], refs = {}, assets = {} } = snapshot ?? {};
+  const total = latest?.total ?? 0;
   const [freshIDs, setFreshIDs] = React.useState<Set<string>>(() => new Set());
   const [pending, setPending] = React.useState(0);
   const [now, setNow] = React.useState(0);
@@ -442,9 +450,6 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   const seenRef = React.useRef<Set<string>>(new Set());
   const baselineRef = React.useRef<number | null>(null);
   const streamRef = React.useRef("");
-  // Only the newest-first first page is the live seat; other positions only
-  // update the unread count so content does not shift under the user.
-  const atLive = page === 1 && order === "desc";
 
   React.useEffect(() => {
     setNow(Date.now());
@@ -461,61 +466,27 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   }, [queryInput]);
 
   React.useEffect(() => {
-    let alive = true;
-    let rendered = false;
-    const stream = `${taskId}|${kinds.join(",")}|${query}|${order}`;
     if (streamRef.current !== stream) {
       streamRef.current = stream;
       seenRef.current = new Set();
       baselineRef.current = null;
       setPending(0);
     }
-
-    const load = () =>
-      api
-        .explorationNodes(taskId, { page, size, kinds, q: query, order })
-        .then((result) => {
-          if (!alive) return;
-          if (atLive || !rendered) {
-            rendered = true;
-            setItems(result.items);
-            setEdges(result.edges);
-            setRefs(result.refs);
-            setAssets(result.assets);
-          }
-          setTotal(result.total);
-          if (atLive) {
-            const seen = seenRef.current;
-            setFreshIDs(
-              seen.size === 0
-                ? new Set()
-                : new Set(result.items.filter((node) => !seen.has(node.id)).map((node) => node.id)),
-            );
-            seenRef.current = new Set(result.items.map((node) => node.id));
-            baselineRef.current = result.total;
-            setPending(0);
-          } else {
-            const base = baselineRef.current;
-            setPending(base === null ? 0 : Math.max(0, result.total - base));
-          }
-          setLoaded(true);
-        })
-        .catch(() => {
-          // Keep the last successful content; the next poll retries.
-        });
-
-    void load();
-    if (!live) {
-      return () => {
-        alive = false;
-      };
+    if (!latest) return;
+    if (!atLive) setAnchored((old) => (old?.key === key ? old : { key, data: latest }));
+    if (atLive) {
+      const seen = seenRef.current;
+      setFreshIDs(
+        seen.size === 0 ? new Set() : new Set(latest.items.filter((node) => !seen.has(node.id)).map((node) => node.id)),
+      );
+      seenRef.current = new Set(latest.items.map((node) => node.id));
+      baselineRef.current = latest.total;
+      setPending(0);
+    } else {
+      const base = baselineRef.current;
+      setPending(base === null ? 0 : Math.max(0, latest.total - base));
     }
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId, page, size, kinds, query, order, live, atLive]);
+  }, [latest, atLive, key, stream]);
 
   const toggleKind = (kind: ExploreKind) => {
     setKinds((current) => (current.includes(kind) ? current.filter((entry) => entry !== kind) : [...current, kind]));
@@ -540,8 +511,8 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   const end = (page - 1) * size + items.length;
 
   React.useEffect(() => {
-    if (page > pageCount) setPage(pageCount);
-  }, [page, pageCount]);
+    if (latest && page > pageCount) setPage(pageCount);
+  }, [latest, page, pageCount]);
 
   const groups: Array<{ day: string; rows: TaskNode[] }> = [];
   for (const node of items) {
@@ -641,13 +612,8 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
       )}
 
       <CardContent className="px-4 py-0">
-        {!loaded ? (
-          <div className="flex flex-col gap-3 py-4">
-            {[0, 1, 2, 3].map((key) => (
-              <Skeleton key={key} className="h-12 w-full" />
-            ))}
-          </div>
-        ) : items.length === 0 ? (
+        <ReadStatus resource={result} label="task broadcasts" />
+        {!latest ? null : items.length === 0 ? (
           <p className="py-10 text-center text-sm text-muted-foreground">
             {query || kinds.length > 0
               ? "No broadcasts match the filters."
@@ -694,9 +660,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
             </SelectGroup>
           </SelectContent>
         </Select>
-        <span className="tabular-nums">
-          {start}-{end} / {total}
-        </span>
+        <span className="tabular-nums">{latest && `${start}-${end} / ${total}`}</span>
         <div className="ml-auto flex items-center gap-2">
           <Button
             variant="outline"
@@ -707,9 +671,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
           >
             <ChevronLeftIcon />
           </Button>
-          <span className="tabular-nums">
-            {page} / {pageCount}
-          </span>
+          <span className="tabular-nums">{latest && `${page} / ${pageCount}`}</span>
           <Button
             variant="outline"
             size="icon-sm"

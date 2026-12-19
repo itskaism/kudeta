@@ -305,7 +305,7 @@ export function CategoryManagementSheet({
             Category management
           </Button>
         </SheetTrigger>
-        <SheetContent className="grid h-full w-full! max-w-none! grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
+        <SheetContent className="grid h-full w-full! grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:max-w-3xl!">
           <SheetHeader className="border-b px-6 py-5">
             <SheetTitle>Task category management</SheetTitle>
             <SheetDescription>

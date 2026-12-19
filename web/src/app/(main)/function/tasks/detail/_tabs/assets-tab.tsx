@@ -45,6 +45,8 @@ import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { ReadStatus, useResource } from "../resource";
+
 const PAGE_SIZES = [25, 50, 100, 200];
 const POLL_MS = 10_000;
 const DEBOUNCE_MS = 400;
@@ -208,7 +210,7 @@ function AssetCard({
   return (
     <Card className="flex min-h-0 flex-1 flex-col py-0">
       <CardContent className="min-h-0 flex-1 overflow-auto p-0">
-        <Table>
+        <Table aria-label="Task assets">
           <TableHeader className="sticky top-0 z-10 bg-card">
             <TableRow>
               {cols.map((column) => (
@@ -501,95 +503,35 @@ function endpointRows(rows: Asset[], remove: (asset: Asset) => React.ReactNode):
 }
 
 export function AssetsTab({ taskId }: { taskId: string }) {
-  const [rows, setRows] = React.useState<Asset[]>([]);
-  const [total, setTotal] = React.useState(0);
-  const [counts, setCounts] = React.useState<Record<string, number>>({});
-  const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState<NewAssetType>("root_domain");
   const [page, setPage] = React.useState(0);
   const [size, setSize] = React.useState(50);
   const [query, setQuery] = React.useState("");
-  const [loading, setLoading] = React.useState(false);
-  const [dslError, setDslError] = React.useState("");
-  const [refreshKey, setRefreshKey] = React.useState(0);
   const [addOpen, setAddOpen] = React.useState(false);
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
-  const requestRef = React.useRef(0);
-  const dslMode = query.trim() !== "";
-
+  const dsl = query.trim();
+  const result = useResource(
+    JSON.stringify([taskId, dsl, tab, page, size]),
+    () =>
+      dsl ? api.searchTaskAssets(taskId, dsl, tab, size, page * size) : api.taskAssets(taskId, tab, size, page * size),
+    POLL_MS,
+    dsl ? DEBOUNCE_MS : 0,
+  );
+  const countResult = useResource(taskId, () => api.assetCounts(taskId), POLL_MS);
+  const rows = result.data?.assets ?? [];
+  const total = result.data?.total ?? 0;
+  const counts = countResult.data ?? {};
+  const loaded = Boolean(result.data);
   React.useEffect(() => {
-    setPage(0);
-    setRows([]);
-    setLoaded(false);
-  }, []);
-
-  // Switching type tabs resets the search: DSL fields differ per type.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: tab changes intentionally reset tab-local controls.
-  React.useEffect(() => {
-    setQuery("");
-    setDslError("");
-  }, [tab]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset pagination.
-  React.useEffect(() => setPage(0), [tab, size, query]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit reload trigger.
-  React.useEffect(() => {
-    let active = true;
-    const dsl = query.trim();
-    const request = ++requestRef.current;
-
-    const load = async () => {
-      setLoading(true);
-      try {
-        const [current, nextCounts] = await Promise.all([
-          dsl
-            ? api.searchTaskAssets(taskId, dsl, tab, size, page * size)
-            : api.taskAssets(taskId, tab, size, page * size),
-          api.assetCounts(taskId),
-        ]);
-        if (!active || requestRef.current !== request) return;
-        setRows(current.assets);
-        setTotal(current.total);
-        setCounts(nextCounts ?? {});
-        setDslError("");
-      } catch (reason) {
-        if (!active || requestRef.current !== request) return;
-        const message = String((reason as Error)?.message ?? reason);
-        if (dsl) {
-          setDslError(message);
-          setRows([]);
-          setTotal(0);
-        } else {
-          toast.error(`Failed to load task assets: ${message}`);
-        }
-      } finally {
-        if (active && requestRef.current === request) {
-          setLoading(false);
-          setLoaded(true);
-        }
-      }
-    };
-
-    const debounce = setTimeout(() => void load(), dsl ? DEBOUNCE_MS : 0);
-    const timer = setInterval(() => void load(), POLL_MS);
-    return () => {
-      active = false;
-      clearTimeout(debounce);
-      clearInterval(timer);
-    };
-  }, [page, query, refreshKey, size, tab, taskId]);
-
-  React.useEffect(() => {
+    if (!loaded) return;
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);
     if (page > maxPage) setPage(maxPage);
-  }, [page, size, total]);
-
-  const refresh = React.useCallback(() => {
-    setLoaded(false);
-    setRefreshKey((current) => current + 1);
-  }, []);
+  }, [loaded, page, size, total]);
+  function refresh() {
+    result.retry();
+    countResult.retry();
+  }
 
   async function remove() {
     if (!removeTarget) return;
@@ -618,7 +560,17 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     </Button>
   );
 
-  const commonCardProps = { loaded, onPage: setPage, onSize: setSize, page, size, total };
+  const commonCardProps = {
+    loaded,
+    onPage: setPage,
+    onSize: (next: number) => {
+      setSize(next);
+      setPage(0);
+    },
+    page,
+    size,
+    total,
+  };
   const totalAll = TABS.reduce((sum, item) => sum + (counts[item.key] ?? 0), 0);
 
   return (
@@ -626,7 +578,10 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-sm font-medium">Test assets</h2>
-          <p className="text-muted-foreground text-xs">This task is linked to {totalAll} assets in total</p>
+          <ReadStatus resource={countResult} label="asset counts" />
+          {countResult.data && (
+            <p className="text-muted-foreground text-xs">This task is linked to {totalAll} assets in total</p>
+          )}
         </div>
         <Button size="sm" onClick={() => setAddOpen(true)}>
           <PlusIcon data-icon="inline-start" />
@@ -636,7 +591,11 @@ export function AssetsTab({ taskId }: { taskId: string }) {
 
       <Tabs
         value={tab}
-        onValueChange={(value) => setTab(value as NewAssetType)}
+        onValueChange={(value) => {
+          setTab(value as NewAssetType);
+          setPage(0);
+          setQuery("");
+        }}
         className="flex min-h-0 flex-1 flex-col gap-2"
       >
         <div className="overflow-x-auto overflow-y-hidden">
@@ -645,7 +604,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
               <TabsTrigger key={item.key} value={item.key}>
                 <item.icon data-icon="inline-start" />
                 {item.label}
-                <span className="text-muted-foreground tabular-nums">{counts[item.key] ?? 0}</span>
+                <span className="text-muted-foreground tabular-nums">
+                  {countResult.data ? (counts[item.key] ?? 0) : "—"}
+                </span>
               </TabsTrigger>
             ))}
           </TabsList>
@@ -653,63 +614,71 @@ export function AssetsTab({ taskId }: { taskId: string }) {
 
         <AssetDslSearch
           query={query}
-          onChange={setQuery}
-          loading={loading}
-          error={dslError}
-          count={dslMode ? total : undefined}
+          onChange={(value) => {
+            setQuery(value);
+            setPage(0);
+          }}
+          loading={result.loading}
+          error={dsl ? (result.error?.message ?? "") : ""}
+          count={dsl && loaded ? total : undefined}
         />
 
-        <TabsContent value="root_domain" className="mt-0 flex min-h-0 flex-1 flex-col">
-          <AssetCard cols={["Domain", "ICP record", "Source", "Actions"]} {...commonCardProps}>
-            {rootDomainRows(rows, removeButton)}
-          </AssetCard>
-        </TabsContent>
-        <TabsContent value="ip" className="mt-0 flex min-h-0 flex-1 flex-col">
-          <AssetCard
-            cols={["IP", "C segment", "Bound domains", "Open ports", "Source", "Actions"]}
-            {...commonCardProps}
-          >
-            {ipRows(rows, removeButton)}
-          </AssetCard>
-        </TabsContent>
-        <TabsContent value="subdomain" className="mt-0 flex min-h-0 flex-1 flex-col">
-          <AssetCard
-            cols={["Domain", "Root domain", "Record type", "Record value", "Source", "Actions"]}
-            {...commonCardProps}
-          >
-            {subdomainRows(rows, removeButton)}
-          </AssetCard>
-        </TabsContent>
-        <TabsContent value="app" className="mt-0 flex min-h-0 flex-1 flex-col">
-          <AssetCard
-            cols={["App", "Address", "Category", "Title", "Fingerprints", "Source", "Actions"]}
-            {...commonCardProps}
-          >
-            {appRows(rows, removeButton)}
-          </AssetCard>
-        </TabsContent>
-        <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col">
-          <AssetCard
-            cols={[
-              "Address / service",
-              "Status code",
-              "Title",
-              "Response size",
-              "Fingerprints",
-              "Auth",
-              "Source",
-              "Actions",
-            ]}
-            {...commonCardProps}
-          >
-            {serviceRows(rows, removeButton)}
-          </AssetCard>
-        </TabsContent>
-        <TabsContent value="endpoint" className="mt-0 flex min-h-0 flex-1 flex-col">
-          <AssetCard cols={["Method", "Full URL", "Params", "Source", "Actions"]} {...commonCardProps}>
-            {endpointRows(rows, removeButton)}
-          </AssetCard>
-        </TabsContent>
+        <ReadStatus resource={result} label="task assets" />
+        {loaded && (
+          <>
+            <TabsContent value="root_domain" className="mt-0 flex min-h-0 flex-1 flex-col">
+              <AssetCard cols={["Domain", "ICP record", "Source", "Actions"]} {...commonCardProps}>
+                {rootDomainRows(rows, removeButton)}
+              </AssetCard>
+            </TabsContent>
+            <TabsContent value="ip" className="mt-0 flex min-h-0 flex-1 flex-col">
+              <AssetCard
+                cols={["IP", "C segment", "Bound domains", "Open ports", "Source", "Actions"]}
+                {...commonCardProps}
+              >
+                {ipRows(rows, removeButton)}
+              </AssetCard>
+            </TabsContent>
+            <TabsContent value="subdomain" className="mt-0 flex min-h-0 flex-1 flex-col">
+              <AssetCard
+                cols={["Domain", "Root domain", "Record type", "Record value", "Source", "Actions"]}
+                {...commonCardProps}
+              >
+                {subdomainRows(rows, removeButton)}
+              </AssetCard>
+            </TabsContent>
+            <TabsContent value="app" className="mt-0 flex min-h-0 flex-1 flex-col">
+              <AssetCard
+                cols={["App", "Address", "Category", "Title", "Fingerprints", "Source", "Actions"]}
+                {...commonCardProps}
+              >
+                {appRows(rows, removeButton)}
+              </AssetCard>
+            </TabsContent>
+            <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col">
+              <AssetCard
+                cols={[
+                  "Address / service",
+                  "Status code",
+                  "Title",
+                  "Response size",
+                  "Fingerprints",
+                  "Auth",
+                  "Source",
+                  "Actions",
+                ]}
+                {...commonCardProps}
+              >
+                {serviceRows(rows, removeButton)}
+              </AssetCard>
+            </TabsContent>
+            <TabsContent value="endpoint" className="mt-0 flex min-h-0 flex-1 flex-col">
+              <AssetCard cols={["Method", "Full URL", "Params", "Source", "Actions"]} {...commonCardProps}>
+                {endpointRows(rows, removeButton)}
+              </AssetCard>
+            </TabsContent>
+          </>
+        )}
       </Tabs>
 
       <AddTaskAssetsSheet onAttached={refresh} onOpenChange={setAddOpen} open={addOpen} taskId={taskId} />

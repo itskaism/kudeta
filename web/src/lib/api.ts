@@ -3,7 +3,6 @@
 
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle } from "@/lib/mock/handler";
 import type {
   ActiveFindingRetest,
   Activity,
@@ -127,7 +126,11 @@ function getToken(): string | null {
 }
 
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  if (MOCK) {
+    // A static import ships the demo fixtures in every API consumer's initial bundle.
+    const { mockHandle } = await import("@/lib/mock/handler");
+    return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  }
 
   const token = getToken();
   const response = await fetch(`/api${path}`, {
@@ -854,7 +857,7 @@ export const api = {
     const response = await fetch(`/api/report${taskQuery(task)}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
-    if (!response.ok) throw new Error(`report: ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`report: ${response.status}`), { status: response.status });
     return response.text();
   },
   chatMentions: (kind: string, query: string, signal?: AbortSignal, cursor = "") =>

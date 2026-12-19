@@ -25,6 +25,7 @@ import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import type { RuntimeAgentRosterEntry, RuntimeLimits, RuntimeMessage, RuntimeMessageState } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { usePoll } from "../resource";
 import { messageStateLabel, newRuntimeClientID, utf8Bytes } from "./sessions-model";
 
 const MESSAGE_PAGE = 50;
@@ -124,9 +125,11 @@ export function AgentRuntimePanel({
           after = result.next_after;
         }
         setError("");
+        return true;
       } catch (reason) {
         if (requestRef.current !== request) return;
         setError((reason as Error).message || "Failed to load mailbox");
+        return false;
       } finally {
         if (requestRef.current === request) {
           setLoading(false);
@@ -158,14 +161,9 @@ export function AgentRuntimePanel({
         Boolean(agent.result.trim()),
     );
     setLoading(true);
-    void load(true);
   }, [agent.id, load]);
 
-  React.useEffect(() => {
-    if (!open) return;
-    const timer = setInterval(() => void load(false), MESSAGE_POLL_MS);
-    return () => clearInterval(timer);
-  }, [open, load]);
+  usePoll(open ? JSON.stringify([taskId, agent.id]) : null, async () => (await load(false)) !== false, MESSAGE_POLL_MS);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: new messages scroll the open log.
   React.useLayoutEffect(() => {

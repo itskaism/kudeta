@@ -3,57 +3,47 @@
 
 import * as React from "react";
 
-import { ExplorationGraph } from "@/components/exploration-graph";
+import dynamic from "next/dynamic";
+
 import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
-import type { Edge, TaskNode } from "@/lib/types";
+
+import { ReadStatus, useResource } from "../resource";
+
+const ExplorationGraph = dynamic(
+  () => import("@/components/exploration-graph").then((module) => module.ExplorationGraph),
+  {
+    ssr: false,
+    loading: () => (
+      <p role="status" className="p-4 text-sm text-muted-foreground">
+        Loading graph…
+      </p>
+    ),
+  },
+);
 
 const POLL_MS = 20_000;
 
 export function GraphTab({ taskId }: { taskId: string }) {
-  const [nodes, setNodes] = React.useState<TaskNode[]>([]);
-  const [edges, setEdges] = React.useState<Edge[]>([]);
-  // Polling must not rebuild the graph while the user drags nodes: compare the
-  // render-affecting fields and only commit when they changed.
-  const signatureRef = React.useRef("");
-
-  React.useEffect(() => {
-    let cancelled = false;
-    signatureRef.current = "";
-
-    const load = () => {
-      api
-        .explorationGraph(taskId)
-        .then((graph) => {
-          if (cancelled) return;
-          const nextNodes = graph.nodes ?? [];
-          const nextEdges = graph.edges ?? [];
-          const signature = JSON.stringify([
-            nextNodes.map((n) => [n.id, n.type, n.state, n.priority, n.payload]),
-            nextEdges.map((e) => [e.src, e.dst, e.rel]),
-          ]);
-          if (signature === signatureRef.current) return;
-          signatureRef.current = signature;
-          setNodes(nextNodes);
-          setEdges(nextEdges);
-        })
-        .catch(() => {
-          // Keep the last good graph; the next poll retries.
-        });
-    };
-
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+  const graph = useResource(taskId, () => api.explorationGraph(taskId), POLL_MS);
+  // Preserve node positions while the user drags an unchanged graph.
+  const nodes = graph.data?.nodes ?? [];
+  const edges = graph.data?.edges ?? [];
+  const signature = JSON.stringify([
+    nodes.map((n) => [n.id, n.type, n.state, n.priority, n.payload]),
+    edges.map((e) => [e.src, e.dst, e.rel]),
+  ]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only render-affecting fields invalidate the canvas.
+  const canvas = React.useMemo(
+    () => graph.data && <ExplorationGraph nodes={nodes} edges={edges} className="h-[72vh]" />,
+    [signature, Boolean(graph.data)],
+  );
 
   return (
     <Card>
       <CardContent className="p-0">
-        <ExplorationGraph nodes={nodes} edges={edges} className="h-[72vh]" />
+        <ReadStatus resource={graph} label="exploration graph" />
+        {canvas}
       </CardContent>
     </Card>
   );

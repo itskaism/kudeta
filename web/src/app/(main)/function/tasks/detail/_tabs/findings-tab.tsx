@@ -18,6 +18,8 @@ import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { ReadStatus, useResource } from "../resource";
+
 type FindingSortField = "time";
 
 const FINDING_SORT_FIELDS: readonly FindingSortField[] = ["time"];
@@ -142,7 +144,8 @@ function FindingRow({
 }
 
 export function FindingsTab({ taskId }: { taskId: string }) {
-  const [findings, setFindings] = React.useState<Finding[]>([]);
+  const result = useResource(taskId, () => api.findings(taskId), POLL_MS);
+  const { data: findings = [], update: setFindings } = result;
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
     FINDING_SORT_FIELDS,
@@ -150,39 +153,21 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     "desc",
   );
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () => {
-      api
-        .findings(taskId)
-        .then((rows) => {
-          if (active) setFindings(rows);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-    };
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
-
-  const onStatus = React.useCallback(async (finding: Finding, next: FindingStatus) => {
-    if (finding.inherited || !finding.finding_id || next === finding.status) return;
-    const previous = finding.status;
-    setFindings((current) => current.map((row) => (row.id === finding.id ? { ...row, status: next } : row)));
-    try {
-      await api.setFindingStatus(finding.finding_id, next);
-      toast.success(`Marked as "${statusMeta("finding", next).label}"`);
-    } catch (reason) {
-      setFindings((current) => current.map((row) => (row.id === finding.id ? { ...row, status: previous } : row)));
-      toast.error("Update failed: " + (reason as Error).message);
-    }
-  }, []);
-
+  const onStatus = React.useCallback(
+    async (finding: Finding, next: FindingStatus) => {
+      if (finding.inherited || !finding.finding_id || next === finding.status) return;
+      const previous = finding.status;
+      setFindings((current) => current.map((row) => (row.id === finding.id ? { ...row, status: next } : row)));
+      try {
+        await api.setFindingStatus(finding.finding_id, next);
+        toast.success(`Marked as "${statusMeta("finding", next).label}"`);
+      } catch (reason) {
+        setFindings((current) => current.map((row) => (row.id === finding.id ? { ...row, status: previous } : row)));
+        toast.error("Update failed: " + (reason as Error).message);
+      }
+    },
+    [setFindings],
+  );
   const items = findings
     .filter((finding) => finding.task_id === taskId || finding.inherited)
     .sort((left, right) => {
@@ -217,10 +202,11 @@ export function FindingsTab({ taskId }: { taskId: string }) {
             )}
           </button>
         </div>
+        <ReadStatus resource={result} label="task findings" />
         {items.map((finding) => (
           <FindingRow key={finding.id} finding={finding} contextTaskId={taskId} onStatus={onStatus} />
         ))}
-        {items.length === 0 && (
+        {result.data && items.length === 0 && (
           <p className="px-4 py-8 text-center text-sm text-muted-foreground">
             No confirmed findings yet for this task or its directly linked tasks.
           </p>

@@ -6,6 +6,16 @@ import * as React from "react";
 import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -57,10 +67,68 @@ function parseEnv(text: string): Record<string, string> {
   return result;
 }
 
+function ServerVisibility({ serverId, agents }: { serverId: number; agents: Agent[] }) {
+  const [ids, setIds] = React.useState<string[]>([]);
+  const [saving, setSaving] = React.useState(false);
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
+    try {
+      const result = await api.resourceVisibility("mcp", serverId);
+      if (id !== request.current) return;
+      setIds(result);
+      setState("ready");
+    } catch {
+      if (id === request.current) setState("unavailable");
+    }
+  }, [serverId]);
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function toggle(agent: Agent, enabled: boolean) {
+    if (saving || state !== "ready") return;
+    setSaving(true);
+    try {
+      await api.toggleVisibility(agent.id, "mcp", serverId, enabled);
+      setIds((current) => (enabled ? [...current, agent.id] : current.filter((id) => id !== agent.id)));
+    } catch (error) {
+      toast.error(`Could not update visibility: ${(error as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (state === "loading") return <span className="text-xs">Loading visibility…</span>;
+  if (state === "unavailable")
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+        Could not load visibility.{" "}
+        <Button type="button" variant="outline" size="sm" onClick={load}>
+          Retry
+        </Button>
+      </div>
+    );
+  if (!agents.length) return <span className="text-xs">No agents.</span>;
+  return agents.map((agent) => (
+    <label key={agent.id} className="flex items-center gap-2 text-sm">
+      <Checkbox
+        checked={ids.includes(agent.id)}
+        disabled={saving}
+        onCheckedChange={(next) => toggle(agent, next === true)}
+      />
+      {agent.name}
+    </label>
+  ));
+}
+
 export default function MCPPage() {
   const [servers, setServers] = React.useState<MCPServer[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
+  const [deleting, setDeleting] = React.useState<MCPServer | null>(null);
+  const [removing, setRemoving] = React.useState(false);
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<MCPServer | null>(null);
   const [tab, setTab] = React.useState<"config" | "tools">("config");
@@ -70,27 +138,24 @@ export default function MCPPage() {
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
 
-  const load = React.useCallback(() => {
-    api
-      .agents()
-      .then(setAgents)
-      .catch((error: Error) => toast.error(`Failed to load agents: ${error.message}`));
-    api
-      .mcpServers()
-      .then((list) => {
-        setServers(list);
-        for (const server of list) {
-          api
-            .resourceVisibility("mcp", server.id)
-            .then((ids) => setVisibility((current) => ({ ...current, [server.id]: ids })))
-            .catch((error: Error) => toast.error(`Failed to load visibility for ${server.name}: ${error.message}`));
-        }
-      })
-      .catch((error: Error) => toast.error(`Failed to load MCP servers: ${error.message}`));
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
+    try {
+      const result = await Promise.all([api.mcpServers(), api.agents()]);
+      if (id !== request.current) return;
+      setServers(result[0]);
+      setAgents(result[1]);
+      setState("ready");
+    } catch {
+      if (id === request.current) setState("unavailable");
+    }
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   function setField(patch: Partial<FormState>) {
@@ -176,7 +241,7 @@ export default function MCPPage() {
       });
       toast.success(editing ? "Saved" : "MCP server added");
       if (!editing) setOpen(false);
-      load();
+      void load();
     } catch (error) {
       toast.error(`Save failed: ${(error as Error).message}`);
     } finally {
@@ -191,7 +256,7 @@ export default function MCPPage() {
       const found = await api.refreshMcpServer(editing.id);
       setTools(found);
       toast.success(`Found ${found.length} tools`);
-      load();
+      void load();
     } catch (error) {
       toast.error(`Refresh failed: ${(error as Error).message}`);
     } finally {
@@ -200,31 +265,23 @@ export default function MCPPage() {
   }
 
   async function removeServer(server: MCPServer) {
+    if (removing) return;
+    setRemoving(true);
     try {
       await api.deleteMcpServer(server.id);
       toast.success(`Deleted: ${server.name}`);
-      setOpen(false);
-      load();
+      setServers((current) => current.filter((item) => item.id !== server.id));
     } catch (error) {
       toast.error(`Delete failed: ${(error as Error).message}`);
+    } finally {
+      setRemoving(false);
     }
   }
 
   async function toggleEnabled(server: MCPServer) {
     try {
       await api.saveMcpServer({ ...server, enabled: !server.enabled });
-      load();
-    } catch (error) {
-      toast.error(`Operation failed: ${(error as Error).message}`);
-    }
-  }
-
-  async function toggleVisibility(serverId: number, agentId: string, agentName: string) {
-    const on = (visibility[serverId] ?? []).includes(agentId);
-    try {
-      await api.toggleVisibility(agentId, "mcp", serverId, !on);
-      toast.success(`${on ? "Revoked" : "Granted"} visibility to "${agentName}"`);
-      load();
+      void load();
     } catch (error) {
       toast.error(`Operation failed: ${(error as Error).message}`);
     }
@@ -355,87 +412,117 @@ export default function MCPPage() {
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">MCP</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">MCP</h1>
         <p className="text-muted-foreground text-sm">External MCP tool servers · visibility granted per agent</p>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <button
-          type="button"
-          onClick={openAdd}
-          className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[116px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
-        >
-          <PlusIcon className="size-6" />
-          <span className="text-sm">Add MCP</span>
-        </button>
+      {state === "loading" ? (
+        <p className="p-4 text-sm">Loading MCP servers or agents…</p>
+      ) : state === "unavailable" ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          Could not load MCP servers or agents.{" "}
+          <Button type="button" variant="outline" size="sm" onClick={load}>
+            Retry
+          </Button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <button
+            type="button"
+            onClick={openAdd}
+            className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[116px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
+          >
+            <PlusIcon className="size-6" />
+            <span className="text-sm">Add MCP</span>
+          </button>
 
-        {servers.map((server) => (
-          <Card key={server.id} className="gap-3">
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="min-w-0 text-base">
-                  <button
-                    type="button"
-                    onClick={() => openEdit(server)}
-                    className="max-w-full truncate rounded text-left underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
-                  >
-                    {server.name}
-                  </button>
-                </CardTitle>
-                <Badge variant="outline" className="uppercase">
-                  {server.transport}
-                </Badge>
-                {server.last_connect_ok === false ? (
-                  <Badge
-                    variant="destructive"
-                    className="max-w-55 truncate font-normal"
-                    title={server.last_connect_err ?? "connect failed"}
-                  >
-                    down: {server.last_connect_err ? server.last_connect_err.slice(0, 60) : "connect failed"}
+          {servers.map((server) => (
+            <Card key={server.id} className="gap-3">
+              <CardHeader>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ServerIcon className="text-muted-foreground size-4 shrink-0" />
+                  <CardTitle className="min-w-0 text-base">
+                    <button
+                      type="button"
+                      onClick={() => openEdit(server)}
+                      className="max-w-full truncate rounded text-left underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                    >
+                      {server.name}
+                    </button>
+                  </CardTitle>
+                  <Badge variant="outline" className="uppercase">
+                    {server.transport}
                   </Badge>
-                ) : server.last_connect_ok === true ? (
-                  <Badge variant="secondary" className="font-normal">
-                    ok {server.last_connect_at ? new Date(server.last_connect_at).toLocaleTimeString("en-US") : ""}
-                  </Badge>
-                ) : (
-                  <Badge variant="outline" className="text-muted-foreground font-normal">
-                    not connected yet
-                  </Badge>
-                )}
-                <div className="ml-auto flex items-center gap-2">
-                  <Switch checked={server.enabled} onCheckedChange={() => toggleEnabled(server)} aria-label="Enable" />
-                  <Button size="icon" variant="outline" aria-label="Delete" onClick={() => removeServer(server)}>
-                    <Trash2Icon className="text-destructive" />
-                  </Button>
+                  {server.last_connect_ok === false ? (
+                    <Badge
+                      variant="destructive"
+                      className="max-w-55 truncate font-normal"
+                      title={server.last_connect_err ?? "connect failed"}
+                    >
+                      down: {server.last_connect_err ? server.last_connect_err.slice(0, 60) : "connect failed"}
+                    </Badge>
+                  ) : server.last_connect_ok === true ? (
+                    <Badge variant="secondary" className="font-normal">
+                      ok {server.last_connect_at ? new Date(server.last_connect_at).toLocaleTimeString("en-US") : ""}
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="text-muted-foreground font-normal">
+                      not connected yet
+                    </Badge>
+                  )}
+                  <div className="ml-auto flex items-center gap-2">
+                    <Switch
+                      checked={server.enabled}
+                      onCheckedChange={() => toggleEnabled(server)}
+                      aria-label={`Enable ${server.name}`}
+                    />
+                    <Button
+                      size="icon"
+                      variant="outline"
+                      disabled={removing}
+                      aria-label={`Delete ${server.name}`}
+                      onClick={() => setDeleting(server)}
+                    >
+                      <Trash2Icon className="text-destructive" />
+                    </Button>
+                  </div>
                 </div>
-              </div>
-            </CardHeader>
-            <CardContent className="grid gap-3">
-              <p className="text-muted-foreground text-sm">
-                {server.tools && server.tools.length > 0 ? `${server.tools.length} tools` : "No tools discovered yet"}
-              </p>
-              <div className="grid gap-2">
-                <span className="text-muted-foreground text-xs">Visibility (granted per agent)</span>
-                <div className="flex flex-wrap gap-x-4 gap-y-2">
-                  {agents.map((agent) => (
-                    <label key={agent.key} className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={(visibility[server.id] ?? []).includes(agent.id)}
-                        onCheckedChange={() => toggleVisibility(server.id, agent.id, agent.name)}
-                      />
-                      {agent.name}
-                    </label>
-                  ))}
+              </CardHeader>
+              <CardContent className="grid gap-3">
+                <p className="text-muted-foreground text-sm">
+                  {server.tools && server.tools.length > 0 ? `${server.tools.length} tools` : "No tools discovered yet"}
+                </p>
+                <div className="grid gap-2">
+                  <span className="text-muted-foreground text-xs">Visibility (granted per agent)</span>
+                  <div className="flex flex-wrap gap-x-4 gap-y-2">
+                    <ServerVisibility serverId={server.id} agents={agents} />
+                  </div>
                 </div>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+      <AlertDialog
+        open={deleting !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleting(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete MCP server “{deleting?.name}”?</AlertDialogTitle>
+            <AlertDialogDescription>Agents will lose access to tools from this server.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => deleting && removeServer(deleting)}>Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent side="right" className="w-full data-[side=right]:sm:max-w-lg">
+        <SheetContent side="right" className="w-full! data-[side=right]:sm:max-w-lg">
           <SheetHeader>
             <SheetTitle>{editing ? editing.name : "Add MCP server"}</SheetTitle>
             <SheetDescription>stdio (local process) or http (remote Streamable HTTP)</SheetDescription>

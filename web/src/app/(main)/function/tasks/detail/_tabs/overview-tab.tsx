@@ -28,21 +28,13 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
-import type {
-  AuthorizedScope,
-  Finding,
-  ModelTokenStat,
-  Stats,
-  Task,
-  TaskConstraint,
-  TaskGoal,
-  TaskNode,
-  TaskScopeRow,
-} from "@/lib/types";
+import type { AuthorizedScope, TaskConstraint, TaskGoal, TaskScopeRow } from "@/lib/types";
 
+import { ReadStatus, useResource } from "../resource";
+import { useLiveTask } from "../task-live";
 import { TaskInterceptRulesCard } from "./task-intercept-rules-card";
 
-const POLL_MS = 3000;
+const POLL_MS = 15000;
 
 function fmtTokens(value: number): string {
   if (value >= 1_000_000) return (value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1) + "M";
@@ -270,26 +262,24 @@ function ConstraintRow({
 }
 
 export function OverviewTab({ taskId }: { taskId: string }) {
-  const [task, setTask] = React.useState<Task | null>(null);
-  const [stats, setStats] = React.useState<Stats | null>(null);
-  const [intents, setIntents] = React.useState<TaskNode[]>([]);
-  const [findings, setFindings] = React.useState<Finding[]>([]);
-  const [coverage, setCoverage] = React.useState<{
-    enabled: boolean;
-    scope_rows: number;
-    denominator: number;
-    tested: number;
-    pct: number | null;
-    by_type: { type: string; total: number; tested: number }[];
-  } | null>(null);
+  const { task, stats } = useLiveTask();
+  const intentResult = useResource(taskId, () => api.intents(taskId), 5000);
+  const { data: intents = [], update: setIntents } = intentResult;
+  const findingResult = useResource(taskId, () => api.findings(taskId), POLL_MS);
+  const findings = findingResult.data ?? [];
+  const coverageResult = useResource(taskId, () => api.taskCoverage(taskId), POLL_MS);
+  const coverage = coverageResult.data;
   const [rerunning, setRerunning] = React.useState<Set<string>>(() => new Set());
-  const [scope, setScope] = React.useState<TaskScopeRow[]>([]);
+  const scopeResult = useResource(taskId, async () => (await api.taskScope(taskId)).scope);
+  const { data: scope = [], retry: loadScope, update: setScope } = scopeResult;
   const [scopeKind, setScopeKind] = React.useState<TaskScopeRow["kind"]>("root_domain");
   const [scopeValueInput, setScopeValueInput] = React.useState("");
   const [scopeBusy, setScopeBusy] = React.useState(false);
   const [scopeError, setScopeError] = React.useState("");
-  const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
-  const [goals, setGoals] = React.useState<TaskGoal[]>([]);
+  const tokenResult = useResource(taskId, async () => (await api.tokensByModel(taskId)).models, POLL_MS);
+  const modelTokens = tokenResult.data ?? [];
+  const goalResult = useResource(taskId, async () => (await api.taskGoals(taskId)).goals, POLL_MS);
+  const { data: goals = [], retry: loadGoals, update: setGoals } = goalResult;
   const [goalText, setGoalText] = React.useState("");
   const [goalVuln, setGoalVuln] = React.useState("");
   const [goalBusy, setGoalBusy] = React.useState(false);
@@ -297,7 +287,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingGoalId, setEditingGoalId] = React.useState<string | null>(null);
   const [editGoalText, setEditGoalText] = React.useState("");
   const [editGoalVuln, setEditGoalVuln] = React.useState("");
-  const [constraints, setConstraints] = React.useState<TaskConstraint[]>([]);
+  const constraintResult = useResource(taskId, async () => (await api.taskConstraints(taskId)).constraints, POLL_MS);
+  const { data: constraints = [], retry: loadConstraints, update: setConstraints } = constraintResult;
   const [constraintText, setConstraintText] = React.useState("");
   const [constraintKind, setConstraintKind] = React.useState<TaskConstraint["kind"]>("deny");
   const [constraintBusy, setConstraintBusy] = React.useState(false);
@@ -311,38 +302,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [authError, setAuthError] = React.useState("");
   const authHelpId = React.useId();
 
-  const loadTokens = React.useCallback(async () => {
-    try {
-      setModelTokens((await api.tokensByModel(taskId)).models);
-    } catch {
-      // Without PG the endpoint errors and the card stays empty.
-    }
-  }, [taskId]);
-
-  const loadScope = React.useCallback(async () => {
-    try {
-      setScope((await api.taskScope(taskId)).scope);
-    } catch {
-      // Without an asset store the endpoint 503s and the card stays empty.
-    }
-  }, [taskId]);
-
-  const loadGoals = React.useCallback(async () => {
-    try {
-      setGoals((await api.taskGoals(taskId)).goals);
-    } catch {
-      // The next poll retries.
-    }
-  }, [taskId]);
-
-  const loadConstraints = React.useCallback(async () => {
-    try {
-      setConstraints((await api.taskConstraints(taskId)).constraints);
-    } catch {
-      // The next poll retries.
-    }
-  }, [taskId]);
-
   const loadAuthScope = React.useCallback(async () => {
     setAuthScope(null);
     setAuthText("");
@@ -352,7 +311,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       setAuthScope(response);
       setAuthText(response.source);
     } catch (reason) {
-      setAuthError(reason instanceof Error ? reason.message : "Failed to load authorized scope. Reload and try again.");
+      setAuthError(
+        (reason as { status?: number }).status === 404
+          ? "Authorized scope not found (404)."
+          : "Could not load authorized scope.",
+      );
     }
   }, [taskId]);
 
@@ -516,68 +479,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   }
 
   React.useEffect(() => {
-    let cancelled = false;
-    let loading = false;
-
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [taskResponse, statsResponse, intentsResponse, findingsResponse] = await Promise.all([
-          api.task(taskId),
-          api.stats(taskId),
-          api.intents(taskId),
-          api.findings(taskId),
-        ]);
-        if (cancelled) return;
-        const activeTask = statsResponse.active_task;
-        setTask(
-          activeTask
-            ? {
-                ...taskResponse,
-                in_flight: activeTask.in_flight,
-                goals_total: activeTask.goals_total,
-                goals_met: activeTask.goals_met,
-                engine_mode: statsResponse.engine_mode ?? activeTask.engine_mode,
-                paused: activeTask.paused,
-              }
-            : taskResponse,
-        );
-        setStats(statsResponse);
-        setIntents(intentsResponse);
-        setFindings(findingsResponse);
-        api
-          .taskCoverage(taskId)
-          .then((value) => {
-            if (!cancelled) setCoverage(value);
-          })
-          .catch(() => {
-            // Coverage may 503 without an asset store; the next poll retries.
-          });
-      } catch {
-        // Transient errors are retried by the next poll.
-      } finally {
-        loading = false;
-      }
-    };
-
-    void load();
-    void loadScope();
-    void loadTokens();
-    void loadGoals();
-    void loadConstraints();
     void loadAuthScope();
-    const timer = setInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-      void loadConstraints();
-    }, POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints, loadAuthScope]);
+  }, [loadAuthScope]);
 
   const running = intents.filter((node) => node.state === "running");
   const open = intents.filter((node) => node.state === "open");
@@ -621,7 +524,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardTitle className="flex items-center gap-2 text-base">
             <ListChecksIcon className="text-primary size-4" /> Goal management
             <span className="text-muted-foreground text-xs font-normal">
-              (final verifiable goals, {goals.length} in total; adds/edits notify the planner and revive the task)
+              (final verifiable goals, {goalResult.data ? goals.length : "—"} in total; adds/edits notify the planner
+              and revive the task)
             </span>
           </CardTitle>
         </CardHeader>
@@ -652,6 +556,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </Button>
             {goalError && <span className="text-xs text-red-500">{goalError}</span>}
           </div>
+          <ReadStatus resource={goalResult} label="task goals" />
           {goals.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               {goals.map((goal) => (
@@ -680,9 +585,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               ))}
             </div>
           ) : (
-            <p className="text-muted-foreground text-sm">
-              No goals yet. Once added, the planner dispatches exploration intents from them and judges completion.
-            </p>
+            goalResult.data && (
+              <p className="text-muted-foreground text-sm">
+                No goals yet. Once added, the planner dispatches exploration intents from them and judges completion.
+              </p>
+            )
           )}
         </CardContent>
       </Card>
@@ -723,6 +630,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             >
               {authBusy ? "Saving…" : authScope ? "Save scope" : authError ? "Scope unavailable" : "Loading scope…"}
             </Button>
+            {authError && !authScope && (
+              <Button size="sm" variant="outline" onClick={loadAuthScope}>
+                Retry
+              </Button>
+            )}
             {authError ? (
               <span id={`${authHelpId}-error`} role="alert" className="text-destructive min-w-0 break-words text-xs">
                 {authError}
@@ -737,8 +649,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldAlertIcon className="size-4 text-amber-500" /> Operation constraints
             <span className="text-muted-foreground text-xs font-normal">
-              (bounds planner/worker exploration, {constraints.length} in total; changes take effect at the next
-              planning round)
+              (bounds planner/worker exploration, {constraintResult.data ? constraints.length : "—"} in total; changes
+              take effect at the next planning round)
             </span>
           </CardTitle>
         </CardHeader>
@@ -772,6 +684,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </Button>
             {constraintError && <span className="text-xs text-red-500">{constraintError}</span>}
           </div>
+          <ReadStatus resource={constraintResult} label="operation constraints" />
           {constraints.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               {constraints.map((constraint) => (
@@ -800,16 +713,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               ))}
             </div>
           ) : (
-            <p className="text-muted-foreground text-sm">
-              No operation constraints yet. They are extracted automatically from the description/goal at task creation;
-              you can also add, edit, or delete them here to bound which operations are allowed/denied.
-            </p>
+            constraintResult.data && (
+              <p className="text-muted-foreground text-sm">
+                No operation constraints yet. They are extracted automatically from the description/goal at task
+                creation; you can also add, edit, or delete them here to bound which operations are allowed/denied.
+              </p>
+            )
           )}
         </CardContent>
       </Card>
 
       <TaskInterceptRulesCard taskId={taskId} />
 
+      <ReadStatus resource={coverageResult} label="asset coverage" />
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -854,6 +770,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
+          <ReadStatus resource={tokenResult} label="model usage" />
           {modelTokens.length > 0 ? (
             <>
               <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
@@ -908,9 +825,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               </div>
             </>
           ) : (
-            <p className="text-muted-foreground text-sm">
-              No LLM usage yet (the task has made no calls, or records are still being written).
-            </p>
+            tokenResult.data && (
+              <p className="text-muted-foreground text-sm">
+                No LLM usage yet (the task has made no calls, or records are still being written).
+              </p>
+            )
           )}
         </CardContent>
       </Card>
@@ -920,7 +839,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldCheckIcon className="size-4 text-emerald-500" /> Test scope
             <span className="text-muted-foreground text-xs font-normal">
-              (coverage denominator + authorization boundary, {scope.length} in total)
+              (coverage denominator + authorization boundary, {scopeResult.data ? scope.length : "—"} in total)
             </span>
           </CardTitle>
         </CardHeader>
@@ -969,6 +888,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </Button>
             {scopeError && <span className="text-xs text-red-500">{scopeError}</span>}
           </div>
+          <ReadStatus resource={scopeResult} label="test scope" />
           {scope.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               {scope.map((row) => (
@@ -994,13 +914,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               ))}
             </div>
           ) : (
-            <p className="text-muted-foreground text-sm">
-              No test scope yet; once added it serves as the asset coverage denominator.
-            </p>
+            scopeResult.data && (
+              <p className="text-muted-foreground text-sm">
+                No test scope yet; once added it serves as the asset coverage denominator.
+              </p>
+            )
           )}
         </CardContent>
       </Card>
 
+      <ReadStatus resource={intentResult} label="intents" />
+      <ReadStatus resource={findingResult} label="task findings" />
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
@@ -1019,7 +943,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           <div>
             <div className="text-xs text-muted-foreground">Running workers</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums">{running.length}</div>
+            <div className="mt-1 text-lg font-semibold tabular-nums">{intentResult.data ? running.length : "—"}</div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">Last activity</div>
@@ -1030,9 +954,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           <div>
             <div className="text-xs text-muted-foreground">
-              Goals {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
+              Goals {task.goals_met ?? "—"}/{task.goals_total ?? "—"}
             </div>
-            <Progress value={goalsPct} className="mt-2" />
+            {task.goals_met != null && task.goals_total != null && <Progress value={goalsPct} className="mt-2" />}
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
@@ -1046,68 +970,69 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <TargetIcon className="size-4" /> Running intents
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-2">
-            {running.slice(0, 6).map((intent) => (
-              <div key={intent.id} className="flex items-center gap-2 text-sm">
-                <StatusBadge domain="intent" value={intent.state} />
-                <span className="min-w-0 flex-1 truncate">{intent.payload}</span>
+      {intentResult.data && findingResult.data && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <TargetIcon className="size-4" /> Running intents
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2">
+              {running.slice(0, 6).map((intent) => (
+                <div key={intent.id} className="flex items-center gap-2 text-sm">
+                  <StatusBadge domain="intent" value={intent.state} />
+                  <span className="min-w-0 flex-1 truncate">{intent.payload}</span>
+                </div>
+              ))}
+              {running.length === 0 && <p className="text-sm text-muted-foreground">No running intents</p>}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <AlertTriangleIcon className="size-4 text-amber-500" /> Needs attention
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="grid grid-cols-2 gap-3 text-sm">
+              <div>
+                <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
+                <div className="text-xs text-muted-foreground">Confirmed vulnerabilities</div>
               </div>
-            ))}
-            {running.length === 0 && <p className="text-sm text-muted-foreground">No running intents</p>}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <AlertTriangleIcon className="size-4 text-amber-500" /> Needs attention
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="grid grid-cols-2 gap-3 text-sm">
-            <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
-              <div className="text-xs text-muted-foreground">Confirmed vulnerabilities</div>
-            </div>
-            <div>
-              <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
-              <div className="text-xs text-muted-foreground">Running</div>
-            </div>
-            <div>
-              <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
-              <div className="text-xs text-muted-foreground">frontier open</div>
-            </div>
-            <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
-              <div className="text-xs text-muted-foreground">Blocked intents</div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <BugIcon className="size-4 text-red-500" /> Recent findings
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-2">
-            {taskFindings.slice(0, 6).map((finding) => (
-              <div key={finding.id} className="flex items-center gap-2 text-sm">
-                <StatusBadge domain="severity" value={finding.severity} dot />
-                <span className="min-w-0 flex-1 truncate">{finding.summary}</span>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
+                <div className="text-xs text-muted-foreground">Running</div>
               </div>
-            ))}
-            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">No findings yet</p>}
-          </CardContent>
-        </Card>
-      </div>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
+                <div className="text-xs text-muted-foreground">frontier open</div>
+              </div>
+              <div>
+                <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
+                <div className="text-xs text-muted-foreground">Blocked intents</div>
+              </div>
+            </CardContent>
+          </Card>
 
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <BugIcon className="size-4 text-red-500" /> Recent findings
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2">
+              {taskFindings.slice(0, 6).map((finding) => (
+                <div key={finding.id} className="flex items-center gap-2 text-sm">
+                  <StatusBadge domain="severity" value={finding.severity} dot />
+                  <span className="min-w-0 flex-1 truncate">{finding.summary}</span>
+                </div>
+              ))}
+              {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">No findings yet</p>}
+            </CardContent>
+          </Card>
+        </div>
+      )}
       {blocked.length > 0 && (
         <Card className="border-red-500/30">
           <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
@@ -1148,16 +1073,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </Card>
       )}
 
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
-        <StatCard label="Open intents" value={open.length} icon={ShieldCheckIcon} sub="frontier open" />
-        <StatCard label="Confirmed findings" value={taskFindings.length} icon={BugIcon} sub="this task" />
-        <StatCard
-          label="Total intents"
-          value={intents.length}
-          icon={AlertTriangleIcon}
-          sub="all intents of this task"
-        />
-      </div>
+      {intentResult.data && findingResult.data && (
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
+          <StatCard label="Open intents" value={open.length} icon={ShieldCheckIcon} sub="frontier open" />
+          <StatCard label="Confirmed findings" value={taskFindings.length} icon={BugIcon} sub="this task" />
+          <StatCard
+            label="Total intents"
+            value={intents.length}
+            icon={AlertTriangleIcon}
+            sub="all intents of this task"
+          />
+        </div>
+      )}
     </div>
   );
 }

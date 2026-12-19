@@ -35,7 +35,6 @@ export default function SystemSettingsPage() {
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
-  const [loaded, setLoaded] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
@@ -70,13 +69,24 @@ export default function SystemSettingsPage() {
     setOpsecVpn(settings.opsec_vpn !== false);
   }, []);
 
-  React.useEffect(() => {
-    api
-      .settings()
-      .then(apply)
-      .catch(() => undefined)
-      .finally(() => setLoaded(true));
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
+    try {
+      const result = await api.settings();
+      if (id !== request.current) return;
+      apply(result);
+      setState("ready");
+    } catch {
+      if (id === request.current) setState("unavailable");
+    }
   }, [apply]);
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+  const loaded = state === "ready";
 
   async function saveOpsec(value: boolean) {
     setOpsec(value);
@@ -98,7 +108,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ workers: count })
       .then((settings) => {
-        apply(settings);
+        setWorkers(String(settings.workers ?? 3));
         toast.success("Worker count saved for later tasks");
       })
       .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
@@ -110,7 +120,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ python_interpreter: pyInterp.trim() })
       .then((settings) => {
-        apply(settings);
+        setPyInterp(settings.python_interpreter ?? "");
         toast.success("Python interpreter saved");
       })
       .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
@@ -122,7 +132,7 @@ export default function SystemSettingsPage() {
     api
       .detectPython()
       .then((result) => setPyInterp(result.python_interpreter))
-      .catch(() => undefined)
+      .catch((error) => toast.error(`Could not detect Python: ${(error as Error).message}`))
       .finally(() => setSaving(false));
   }
 
@@ -131,8 +141,11 @@ export default function SystemSettingsPage() {
     setSaving(true);
     api
       .setSettings({ traffic_capture: value })
-      .then(apply)
-      .catch(() => setTrafficCapture(!value))
+      .then((settings) => setTrafficCapture(!!settings.traffic_capture))
+      .catch((error) => {
+        setTrafficCapture(!value);
+        toast.error(`Could not save: ${(error as Error).message}`);
+      })
       .finally(() => setSaving(false));
   }
 
@@ -142,7 +155,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ agent_traffic_binding: value })
       .then((settings) => {
-        apply(settings);
+        setAgentTrafficBinding(!!settings.agent_traffic_binding);
         toast.success(value ? "Automatic traffic binding on" : "Automatic traffic binding off");
       })
       .catch((error) => {
@@ -156,16 +169,22 @@ export default function SystemSettingsPage() {
     setInjectPlanner(value);
     api
       .setSettings({ constraints_inject_planner: value })
-      .then(apply)
-      .catch(() => setInjectPlanner(!value));
+      .then((settings) => setInjectPlanner(settings.constraints_inject_planner !== false))
+      .catch((error) => {
+        setInjectPlanner(!value);
+        toast.error(`Could not save: ${(error as Error).message}`);
+      });
   }
 
   function toggleInjectWorker(value: boolean) {
     setInjectWorker(value);
     api
       .setSettings({ constraints_inject_worker: value })
-      .then(apply)
-      .catch(() => setInjectWorker(!value));
+      .then((settings) => setInjectWorker(settings.constraints_inject_worker !== false))
+      .catch((error) => {
+        setInjectWorker(!value);
+        toast.error(`Could not save: ${(error as Error).message}`);
+      });
   }
 
   function toggleNoaCompaction(value: boolean) {
@@ -173,7 +192,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ noa_compaction: value })
       .then((settings) => {
-        apply(settings);
+        setNoaCompaction(!!settings.noa_compaction);
         toast.success(value ? "noa compaction on for later runs" : "noa compaction off; built-in compaction restored");
       })
       .catch((error) => {
@@ -187,15 +206,14 @@ export default function SystemSettingsPage() {
     api
       .setSettings(patch)
       .then((settings) => {
-        apply(settings);
+        if (patch.web_search_enabled !== undefined) setWebSearch(!!settings.web_search_enabled);
+        if (patch.web_search_backend !== undefined) setBackend(settings.web_search_backend || "ddgs");
         toast.success("Search settings saved");
       })
       .catch((error) => {
         toast.error(`Couldn't save: ${(error as Error).message}`);
-        api
-          .settings()
-          .then(apply)
-          .catch(() => undefined);
+        if (patch.web_search_enabled !== undefined) setWebSearch(webSearch);
+        if (patch.web_search_backend !== undefined) setBackend(backend);
       })
       .finally(() => setSaving(false));
   }
@@ -205,7 +223,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ brave_search_api_key: braveKeyInput })
       .then((settings) => {
-        apply(settings);
+        setBraveKeySet(!!settings.brave_key_set);
         setBraveKeyInput("");
         toast.success("Brave key saved");
       })
@@ -218,7 +236,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ tavily_search_api_key: tavilyKeyInput })
       .then((settings) => {
-        apply(settings);
+        setTavilyKeySet(!!settings.tavily_key_set);
         setTavilyKeyInput("");
         toast.success("Tavily key saved");
       })
@@ -231,7 +249,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ web_search_proxy: proxyInput.trim() })
       .then((settings) => {
-        apply(settings);
+        setProxyInput(settings.web_search_proxy ?? "");
         toast.success(proxyInput.trim() ? "Search proxy saved" : "Search proxy cleared");
       })
       .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
@@ -243,7 +261,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ global_proxy: globalProxyInput.trim() })
       .then((settings) => {
-        apply(settings);
+        setGlobalProxyInput(settings.global_proxy ?? "");
         toast.success(globalProxyInput.trim() ? "Global proxy saved" : "Global proxy cleared (direct connection)");
       })
       .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
@@ -272,445 +290,466 @@ export default function SystemSettingsPage() {
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">System settings</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">System settings</h1>
         <p className="text-muted-foreground text-sm">Global runtime switches</p>
       </div>
 
-      {/* Masonry columns balance card heights; the web-search card varies with
-          the chosen backend. Row spacing comes from each card's mb. */}
-      <OpsecCard
-        enabled={opsec}
-        pool={opsecPool}
-        onEnabled={(value) => void saveOpsec(value)}
-        onPool={setOpsecPool}
-        strict={opsecStrict}
-        vpn={opsecVpn}
-        onVpn={(value) => {
-          setOpsecVpn(value);
-          void api.setSettings({ opsec_vpn: value }).catch(() => setOpsecVpn(!value));
-        }}
-        onStrict={(value) => {
-          setOpsecStrict(value);
-          void api.setSettings({ opsec_strict: value }).catch(() => setOpsecStrict(!value));
-        }}
-      />
+      {state === "loading" ? (
+        <p className="p-4 text-sm">Loading system settings…</p>
+      ) : state === "unavailable" ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          Could not load system settings.{" "}
+          <Button type="button" variant="outline" size="sm" onClick={load}>
+            Retry
+          </Button>
+        </div>
+      ) : (
+        <OpsecCard
+          enabled={opsec}
+          pool={opsecPool}
+          onEnabled={(value) => void saveOpsec(value)}
+          onPool={setOpsecPool}
+          strict={opsecStrict}
+          vpn={opsecVpn}
+          onVpn={(value) => {
+            setOpsecVpn(value);
+            void api.setSettings({ opsec_vpn: value }).catch((error) => {
+              setOpsecVpn(!value);
+              toast.error(`Could not save: ${(error as Error).message}`);
+            });
+          }}
+          onStrict={(value) => {
+            setOpsecStrict(value);
+            void api.setSettings({ opsec_strict: value }).catch((error) => {
+              setOpsecStrict(!value);
+              toast.error(`Could not save: ${(error as Error).message}`);
+            });
+          }}
+        />
+      )}
       <TwoFactorCard />
       <UpdateCard />
 
       <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <RadioTowerIcon className="size-4" />
-              Traffic capture
-            </CardTitle>
-            <CardDescription>
-              When on, the recording proxy stores every agent&apos;s HTTP traffic in full, and agents get the
-              traffic_search and traffic_get tools plus proxy settings. When off (default), nothing is recorded and
-              agents get neither tools nor proxy settings. Changing this rebuilds agents immediately.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="traffic-capture" className="text-muted-foreground text-sm font-normal">
-              {trafficCapture ? "On, recording and injecting proxy" : "Off, no recording or proxy"}
-            </Label>
-            <Switch
-              id="traffic-capture"
-              checked={trafficCapture}
-              disabled={!loaded || saving}
-              onCheckedChange={toggleTraffic}
-            />
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <RadioTowerIcon className="size-4" />
-              Automatic agent traffic binding
-            </CardTitle>
-            <CardDescription id="agent-traffic-binding-description">
-              Off by default. When on, the report agent triggered by a new vulnerability reviews captured HTTP and links
-              matching traffic before writing the report. Reading traffic adds token cost.
-              <br />
-              Reports still work for TCP, uncaptured traffic, or when nothing matches. This switch does not affect
-              capture, manual binding, or saved evidence. It applies to the next agent round; once off, new automatic
-              bindings are rejected.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="agent-traffic-binding" className="text-muted-foreground text-sm font-normal">
-              {agentTrafficBinding ? "On, adds token cost" : "Off, manual binding available"}
-            </Label>
-            <Switch
-              id="agent-traffic-binding"
-              aria-describedby="agent-traffic-binding-description"
-              checked={agentTrafficBinding}
-              disabled={!loaded || saving}
-              onCheckedChange={toggleAgentTrafficBinding}
-            />
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <RadioTowerIcon className="size-4" />
-              Global proxy
-            </CardTitle>
-            <CardDescription>
-              All target traffic from agents leaves through this proxy, to hide the source IP or use a jump host.
-              Supports http, https, and socks5, with optional <code>user:pass</code>. Empty means direct.
-              <br />
-              With capture on, this is the recording proxy&apos;s upstream and traffic is still stored. With capture
-              off, it is injected into agent bash and WebFetch. It is separate from the search and LLM proxies.
-              <br />
-              With capture off, socks5 depends on each tool honoring <code>ALL_PROXY</code>. curl does; some tools do
-              not. Enable capture if you rely on socks5, because the MITM dials the proxy itself.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-2">
-            <Label htmlFor="global-proxy" className="text-muted-foreground text-sm font-normal">
-              Proxy address
-            </Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="global-proxy"
-                autoComplete="off"
-                placeholder="socks5://user:pass@host:1080 or http://host:port (empty = direct)"
-                value={globalProxyInput}
-                disabled={!loaded || savingGlobalProxy}
-                onChange={(event) => setGlobalProxyInput(event.target.value)}
-              />
-              <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
-                Save
-              </Button>
-            </div>
-            <p className="text-muted-foreground text-xs">
-              {globalProxyInput.trim()
-                ? "Configured. All target traffic uses this proxy."
-                : "Not configured. Traffic goes out directly."}
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <ShieldAlertIcon className="size-4" />
-              Operation constraint injection
-            </CardTitle>
-            <CardDescription>
-              When on, a task&apos;s operation constraints (the allow and deny entries in the task overview) are added
-              to the matching agent prompt to bound scope, for example &quot;only test this port&quot; or &quot;no brute
-              forcing&quot;.
-              <br />
-              Planner and worker are separate, and both default on. Changes apply on the next turn without rebuilding
-              agents. When off, the agent stops seeing the constraints.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="inject-planner" className="text-muted-foreground text-sm font-normal">
-                Inject into planner
-              </Label>
-              <Switch
-                id="inject-planner"
-                checked={injectPlanner}
-                disabled={!loaded}
-                onCheckedChange={toggleInjectPlanner}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="inject-worker" className="text-muted-foreground text-sm font-normal">
-                Inject into worker
-              </Label>
-              <Switch
-                id="inject-worker"
-                checked={injectWorker}
-                disabled={!loaded}
-                onCheckedChange={toggleInjectWorker}
-              />
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <FlaskConicalIcon className="size-4" />
-              Experimental features
-            </CardTitle>
-            <CardDescription>
-              Off by default; may change agent behavior or stability.
-              <br />
-              <b>noa context compaction</b>: the model compacts long history itself (norma v0.4.0). When on, planner,
-              worker, main agent, and chat use noa-managed context instead of built-in compaction, and pre-compaction
-              originals are archived in the task directory. Applies to later runs; off restores built-in compaction
-              immediately.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="noa-compaction" className="text-muted-foreground text-sm font-normal">
-              noa context compaction
-            </Label>
-            <Switch
-              id="noa-compaction"
-              checked={noaCompaction}
-              disabled={!loaded}
-              onCheckedChange={toggleNoaCompaction}
-            />
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <SearchIcon className="size-4" />
-              Web search
-            </CardTitle>
-            <CardDescription>
-              Master switch and source config. Agents can enable web_search only while this is on. Search returns
-              titles, links, and snippets; WebFetch fetches page bodies. Search does not use the recording proxy.
-              <br />
-              Sources: <b>DuckDuckGo (ddgs)</b>, no key; <b>Brave free tier</b>, key required; <b>Tavily</b>, key
-              required; <b>DeepSeek</b>, reuses the active LLM config. With the master switch off, per-agent search
-              switches are unavailable.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="web-search" className="text-muted-foreground text-sm font-normal">
-                {webSearch ? "On, agents may enable search" : "Off, agents cannot enable search"}
-              </Label>
-              <Switch
-                id="web-search"
-                checked={webSearch}
-                disabled={!loaded || saving}
-                onCheckedChange={(value) => {
-                  setWebSearch(value);
-                  saveWebSearch({ web_search_enabled: value });
-                }}
-              />
-            </div>
-
-            {webSearch && (
-              <div className="flex items-center justify-between gap-4">
-                <Label htmlFor="search-source" className="text-muted-foreground text-sm font-normal">
-                  Search source
+        {loaded && (
+          <>
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <RadioTowerIcon className="size-4" />
+                  Traffic capture
+                </CardTitle>
+                <CardDescription>
+                  When on, the recording proxy stores every agent&apos;s HTTP traffic in full, and agents get the
+                  traffic_search and traffic_get tools plus proxy settings. When off (default), nothing is recorded and
+                  agents get neither tools nor proxy settings. Changing this rebuilds agents immediately.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex items-center justify-between gap-4">
+                <Label htmlFor="traffic-capture" className="text-muted-foreground text-sm font-normal">
+                  {trafficCapture ? "On, recording and injecting proxy" : "Off, no recording or proxy"}
                 </Label>
-                <Select
-                  value={backend}
+                <Switch
+                  id="traffic-capture"
+                  checked={trafficCapture}
                   disabled={!loaded || saving}
-                  onValueChange={(value) => {
-                    setBackend(value);
-                    saveWebSearch({ web_search_backend: value });
-                  }}
-                >
-                  <SelectTrigger id="search-source" aria-label="Search source" className="w-48 shrink-0">
-                    <SelectValue placeholder="Choose a source" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="ddgs">DuckDuckGo (ddgs · free, no key)</SelectItem>
-                    <SelectItem value="brave-free">Brave (free tier · requires key)</SelectItem>
-                    <SelectItem value="tavily">Tavily (requires key)</SelectItem>
-                    <SelectItem value="deepseek">DeepSeek (official)</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
+                  onCheckedChange={toggleTraffic}
+                />
+              </CardContent>
+            </Card>
 
-            {webSearch && backend === "deepseek" && (
-              <div className="border-border/60 bg-muted/30 flex flex-col gap-2 rounded-md border p-3">
-                <p className="text-sm font-medium">DeepSeek official search</p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  This source reuses the <b>active LLM config</b>, so it supports official DeepSeek models only and that
-                  config must use the <b>anthropic protocol</b>; the OpenAI-protocol endpoint has no server-side search.
-                  It can stop working after an LLM switch.
-                </p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  Search runs on DeepSeek&apos;s side: each query is an extra model call with token cost. Requests
-                  bypass the proxy above and are not recorded as traffic. Results contain titles and links, no snippets;
-                  use WebFetch for page bodies.
-                </p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  The system does not enforce these conditions. Use <b>Test search</b> to check a real query.
-                </p>
-              </div>
-            )}
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <RadioTowerIcon className="size-4" />
+                  Automatic agent traffic binding
+                </CardTitle>
+                <CardDescription id="agent-traffic-binding-description">
+                  Off by default. When on, the report agent triggered by a new vulnerability reviews captured HTTP and
+                  links matching traffic before writing the report. Reading traffic adds token cost.
+                  <br />
+                  Reports still work for TCP, uncaptured traffic, or when nothing matches. This switch does not affect
+                  capture, manual binding, or saved evidence. It applies to the next agent round; once off, new
+                  automatic bindings are rejected.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex items-center justify-between gap-4">
+                <Label htmlFor="agent-traffic-binding" className="text-muted-foreground text-sm font-normal">
+                  {agentTrafficBinding ? "On, adds token cost" : "Off, manual binding available"}
+                </Label>
+                <Switch
+                  id="agent-traffic-binding"
+                  aria-describedby="agent-traffic-binding-description"
+                  checked={agentTrafficBinding}
+                  disabled={!loaded || saving}
+                  onCheckedChange={toggleAgentTrafficBinding}
+                />
+              </CardContent>
+            </Card>
 
-            {webSearch && backend === "brave-free" && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="brave-key" className="text-muted-foreground text-sm font-normal">
-                  Brave Search API Key
-                  {braveKeySet && <span className="ml-2 text-xs text-emerald-500">Configured</span>}
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <RadioTowerIcon className="size-4" />
+                  Global proxy
+                </CardTitle>
+                <CardDescription>
+                  All target traffic from agents leaves through this proxy, to hide the source IP or use a jump host.
+                  Supports http, https, and socks5, with optional <code>user:pass</code>. Empty means direct.
+                  <br />
+                  With capture on, this is the recording proxy&apos;s upstream and traffic is still stored. With capture
+                  off, it is injected into agent bash and WebFetch. It is separate from the search and LLM proxies.
+                  <br />
+                  With capture off, socks5 depends on each tool honoring <code>ALL_PROXY</code>. curl does; some tools
+                  do not. Enable capture if you rely on socks5, because the MITM dials the proxy itself.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-2">
+                <Label htmlFor="global-proxy" className="text-muted-foreground text-sm font-normal">
+                  Proxy address
                 </Label>
                 <div className="flex items-center gap-2">
                   <Input
-                    id="brave-key"
-                    type="password"
+                    id="global-proxy"
                     autoComplete="off"
-                    placeholder={braveKeySet ? "Configured (leave empty to keep)" : "Enter Brave API Key"}
-                    value={braveKeyInput}
-                    disabled={!loaded || savingKey}
-                    onChange={(event) => setBraveKeyInput(event.target.value)}
+                    placeholder="socks5://user:pass@host:1080 or http://host:port (empty = direct)"
+                    value={globalProxyInput}
+                    disabled={!loaded || savingGlobalProxy}
+                    onChange={(event) => setGlobalProxyInput(event.target.value)}
                   />
-                  <Button
-                    type="button"
-                    onClick={saveBraveKey}
-                    disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
-                  >
+                  <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
                     Save
                   </Button>
                 </div>
-                {braveNeedsKey && (
-                  <p className="text-xs text-amber-500">
-                    Brave is selected but has no key. Search stays off until you save one.
-                  </p>
+                <p className="text-muted-foreground text-xs">
+                  {globalProxyInput.trim()
+                    ? "Configured. All target traffic uses this proxy."
+                    : "Not configured. Traffic goes out directly."}
+                </p>
+              </CardContent>
+            </Card>
+
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <ShieldAlertIcon className="size-4" />
+                  Operation constraint injection
+                </CardTitle>
+                <CardDescription>
+                  When on, a task&apos;s operation constraints (the allow and deny entries in the task overview) are
+                  added to the matching agent prompt to bound scope, for example &quot;only test this port&quot; or
+                  &quot;no brute forcing&quot;.
+                  <br />
+                  Planner and worker are separate, and both default on. Changes apply on the next turn without
+                  rebuilding agents. When off, the agent stops seeing the constraints.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-4">
+                <div className="flex items-center justify-between gap-4">
+                  <Label htmlFor="inject-planner" className="text-muted-foreground text-sm font-normal">
+                    Inject into planner
+                  </Label>
+                  <Switch
+                    id="inject-planner"
+                    checked={injectPlanner}
+                    disabled={!loaded}
+                    onCheckedChange={toggleInjectPlanner}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <Label htmlFor="inject-worker" className="text-muted-foreground text-sm font-normal">
+                    Inject into worker
+                  </Label>
+                  <Switch
+                    id="inject-worker"
+                    checked={injectWorker}
+                    disabled={!loaded}
+                    onCheckedChange={toggleInjectWorker}
+                  />
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <FlaskConicalIcon className="size-4" />
+                  Experimental features
+                </CardTitle>
+                <CardDescription>
+                  Off by default; may change agent behavior or stability.
+                  <br />
+                  <b>noa context compaction</b>: the model compacts long history itself (norma v0.4.0). When on,
+                  planner, worker, main agent, and chat use noa-managed context instead of built-in compaction, and
+                  pre-compaction originals are archived in the task directory. Applies to later runs; off restores
+                  built-in compaction immediately.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex items-center justify-between gap-4">
+                <Label htmlFor="noa-compaction" className="text-muted-foreground text-sm font-normal">
+                  noa context compaction
+                </Label>
+                <Switch
+                  id="noa-compaction"
+                  checked={noaCompaction}
+                  disabled={!loaded}
+                  onCheckedChange={toggleNoaCompaction}
+                />
+              </CardContent>
+            </Card>
+
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <SearchIcon className="size-4" />
+                  Web search
+                </CardTitle>
+                <CardDescription>
+                  Master switch and source config. Agents can enable web_search only while this is on. Search returns
+                  titles, links, and snippets; WebFetch fetches page bodies. Search does not use the recording proxy.
+                  <br />
+                  Sources: <b>DuckDuckGo (ddgs)</b>, no key; <b>Brave free tier</b>, key required; <b>Tavily</b>, key
+                  required; <b>DeepSeek</b>, reuses the active LLM config. With the master switch off, per-agent search
+                  switches are unavailable.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-4">
+                <div className="flex items-center justify-between gap-4">
+                  <Label htmlFor="web-search" className="text-muted-foreground text-sm font-normal">
+                    {webSearch ? "On, agents may enable search" : "Off, agents cannot enable search"}
+                  </Label>
+                  <Switch
+                    id="web-search"
+                    checked={webSearch}
+                    disabled={!loaded || saving}
+                    onCheckedChange={(value) => {
+                      setWebSearch(value);
+                      saveWebSearch({ web_search_enabled: value });
+                    }}
+                  />
+                </div>
+
+                {webSearch && (
+                  <div className="flex items-center justify-between gap-4">
+                    <Label htmlFor="search-source" className="text-muted-foreground text-sm font-normal">
+                      Search source
+                    </Label>
+                    <Select
+                      value={backend}
+                      disabled={!loaded || saving}
+                      onValueChange={(value) => {
+                        setBackend(value);
+                        saveWebSearch({ web_search_backend: value });
+                      }}
+                    >
+                      <SelectTrigger id="search-source" aria-label="Search source" className="w-48 shrink-0">
+                        <SelectValue placeholder="Choose a source" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ddgs">DuckDuckGo (ddgs · free, no key)</SelectItem>
+                        <SelectItem value="brave-free">Brave (free tier · requires key)</SelectItem>
+                        <SelectItem value="tavily">Tavily (requires key)</SelectItem>
+                        <SelectItem value="deepseek">DeepSeek (official)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 )}
-                <p className="text-muted-foreground text-xs">
-                  The free tier allows about 2,000 queries a month. Get a key at https://brave.com/search/api/.
-                </p>
-              </div>
-            )}
 
-            {webSearch && backend === "tavily" && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="tavily-key" className="text-muted-foreground text-sm font-normal">
-                  Tavily Search API Key
-                  {tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">Configured</span>}
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="tavily-key"
-                    type="password"
-                    autoComplete="off"
-                    placeholder={tavilyKeySet ? "Configured (leave empty to keep)" : "Enter Tavily API Key (tvly-…)"}
-                    value={tavilyKeyInput}
-                    disabled={!loaded || savingTavilyKey}
-                    onChange={(event) => setTavilyKeyInput(event.target.value)}
-                  />
-                  <Button
-                    type="button"
-                    onClick={saveTavilyKey}
-                    disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
-                  >
-                    Save
-                  </Button>
-                </div>
-                {!tavilyKeySet && (
-                  <p className="text-xs text-amber-500">
-                    Tavily is selected but has no key. Search stays off until you save one.
-                  </p>
+                {webSearch && backend === "deepseek" && (
+                  <div className="border-border/60 bg-muted/30 flex flex-col gap-2 rounded-md border p-3">
+                    <p className="text-sm font-medium">DeepSeek official search</p>
+                    <p className="text-muted-foreground text-xs leading-relaxed">
+                      This source reuses the <b>active LLM config</b>, so it supports official DeepSeek models only and
+                      that config must use the <b>anthropic protocol</b>; the OpenAI-protocol endpoint has no
+                      server-side search. It can stop working after an LLM switch.
+                    </p>
+                    <p className="text-muted-foreground text-xs leading-relaxed">
+                      Search runs on DeepSeek&apos;s side: each query is an extra model call with token cost. Requests
+                      bypass the proxy above and are not recorded as traffic. Results contain titles and links, no
+                      snippets; use WebFetch for page bodies.
+                    </p>
+                    <p className="text-muted-foreground text-xs leading-relaxed">
+                      The system does not enforce these conditions. Use <b>Test search</b> to check a real query.
+                    </p>
+                  </div>
                 )}
-                <p className="text-muted-foreground text-xs">Register for a key at https://tavily.com.</p>
-              </div>
-            )}
 
-            {webSearch && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="ws-proxy" className="text-muted-foreground text-sm font-normal">
-                  Egress proxy (optional)
-                </Label>
+                {webSearch && backend === "brave-free" && (
+                  <div className="flex flex-col gap-2">
+                    <Label htmlFor="brave-key" className="text-muted-foreground text-sm font-normal">
+                      Brave Search API Key
+                      {braveKeySet && <span className="ml-2 text-xs text-emerald-500">Configured</span>}
+                    </Label>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="brave-key"
+                        type="password"
+                        autoComplete="off"
+                        placeholder={braveKeySet ? "Configured (leave empty to keep)" : "Enter Brave API Key"}
+                        value={braveKeyInput}
+                        disabled={!loaded || savingKey}
+                        onChange={(event) => setBraveKeyInput(event.target.value)}
+                      />
+                      <Button
+                        type="button"
+                        onClick={saveBraveKey}
+                        disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
+                      >
+                        Save
+                      </Button>
+                    </div>
+                    {braveNeedsKey && (
+                      <p className="text-xs text-amber-500">
+                        Brave is selected but has no key. Search stays off until you save one.
+                      </p>
+                    )}
+                    <p className="text-muted-foreground text-xs">
+                      The free tier allows about 2,000 queries a month. Get a key at https://brave.com/search/api/.
+                    </p>
+                  </div>
+                )}
+
+                {webSearch && backend === "tavily" && (
+                  <div className="flex flex-col gap-2">
+                    <Label htmlFor="tavily-key" className="text-muted-foreground text-sm font-normal">
+                      Tavily Search API Key
+                      {tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">Configured</span>}
+                    </Label>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="tavily-key"
+                        type="password"
+                        autoComplete="off"
+                        placeholder={
+                          tavilyKeySet ? "Configured (leave empty to keep)" : "Enter Tavily API Key (tvly-…)"
+                        }
+                        value={tavilyKeyInput}
+                        disabled={!loaded || savingTavilyKey}
+                        onChange={(event) => setTavilyKeyInput(event.target.value)}
+                      />
+                      <Button
+                        type="button"
+                        onClick={saveTavilyKey}
+                        disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
+                      >
+                        Save
+                      </Button>
+                    </div>
+                    {!tavilyKeySet && (
+                      <p className="text-xs text-amber-500">
+                        Tavily is selected but has no key. Search stays off until you save one.
+                      </p>
+                    )}
+                    <p className="text-muted-foreground text-xs">Register for a key at https://tavily.com.</p>
+                  </div>
+                )}
+
+                {webSearch && (
+                  <div className="flex flex-col gap-2">
+                    <Label htmlFor="ws-proxy" className="text-muted-foreground text-sm font-normal">
+                      Egress proxy (optional)
+                    </Label>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="ws-proxy"
+                        autoComplete="off"
+                        placeholder="http://host:port or socks5://host:port (empty = direct)"
+                        value={proxyInput}
+                        disabled={!loaded || savingProxy}
+                        onChange={(event) => setProxyInput(event.target.value)}
+                      />
+                      <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
+                        Save
+                      </Button>
+                    </div>
+                    <p className="text-muted-foreground text-xs">
+                      Used only to reach search endpoints, for example through a VPN or SOCKS proxy. Unrelated to the
+                      recording proxy.
+                    </p>
+                  </div>
+                )}
+
+                {webSearch && (
+                  <div className="flex items-center justify-between gap-4 border-t pt-4">
+                    <p className="text-muted-foreground text-xs">
+                      Run a real search with the current source, proxy, and key.
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={runTest}
+                      disabled={!loaded || testing}
+                      className="shrink-0"
+                    >
+                      {testing ? "Testing…" : "Test search"}
+                    </Button>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <RadioTowerIcon className="size-4" />
+                  Python interpreter
+                </CardTitle>
+                <CardDescription>
+                  Custom script tools run Python with this interpreter. It is detected at startup (python3 first). Enter
+                  an absolute venv or version path, or leave empty to detect at runtime.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-3">
                 <div className="flex items-center gap-2">
                   <Input
-                    id="ws-proxy"
-                    autoComplete="off"
-                    placeholder="http://host:port or socks5://host:port (empty = direct)"
-                    value={proxyInput}
-                    disabled={!loaded || savingProxy}
-                    onChange={(event) => setProxyInput(event.target.value)}
+                    aria-label="Python interpreter path"
+                    className="font-mono text-sm"
+                    placeholder="/usr/bin/python3 (empty = auto-detect)"
+                    value={pyInterp}
+                    disabled={!loaded || saving}
+                    onChange={(event) => setPyInterp(event.target.value)}
                   />
-                  <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
+                  <Button variant="outline" onClick={detectPython} disabled={!loaded || saving}>
+                    Re-detect
+                  </Button>
+                  <Button onClick={savePython} disabled={!loaded || saving}>
                     Save
                   </Button>
                 </div>
-                <p className="text-muted-foreground text-xs">
-                  Used only to reach search endpoints, for example through a VPN or SOCKS proxy. Unrelated to the
-                  recording proxy.
-                </p>
-              </div>
-            )}
+              </CardContent>
+            </Card>
 
-            {webSearch && (
-              <div className="flex items-center justify-between gap-4 border-t pt-4">
-                <p className="text-muted-foreground text-xs">
-                  Run a real search with the current source, proxy, and key.
-                </p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={runTest}
-                  disabled={!loaded || testing}
-                  className="shrink-0"
-                >
-                  {testing ? "Testing…" : "Test search"}
-                </Button>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <RadioTowerIcon className="size-4" />
-              Python interpreter
-            </CardTitle>
-            <CardDescription>
-              Custom script tools run Python with this interpreter. It is detected at startup (python3 first). Enter an
-              absolute venv or version path, or leave empty to detect at runtime.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <div className="flex items-center gap-2">
-              <Input
-                aria-label="Python interpreter path"
-                className="font-mono text-sm"
-                placeholder="/usr/bin/python3 (empty = auto-detect)"
-                value={pyInterp}
-                disabled={!loaded || saving}
-                onChange={(event) => setPyInterp(event.target.value)}
-              />
-              <Button variant="outline" onClick={detectPython} disabled={!loaded || saving}>
-                Re-detect
-              </Button>
-              <Button onClick={savePython} disabled={!loaded || saving}>
-                Save
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <CpuIcon className="size-4" />
-              Worker concurrency
-            </CardTitle>
-            <CardDescription>
-              Worker agents running at once per task (default 3). More workers mean more parallel probing and higher
-              token use. Applies to tasks started afterwards.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <div className="flex items-center gap-2">
-              <Input
-                type="number"
-                min={1}
-                aria-label="Worker agents per task"
-                className="w-32 font-mono text-sm"
-                placeholder="3"
-                value={workers}
-                disabled={!loaded || savingWorkers}
-                onChange={(event) => setWorkers(event.target.value)}
-              />
-              <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
-                Save
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <CpuIcon className="size-4" />
+                  Worker concurrency
+                </CardTitle>
+                <CardDescription>
+                  Worker agents running at once per task (default 3). More workers mean more parallel probing and higher
+                  token use. Applies to tasks started afterwards.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-3">
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="number"
+                    min={1}
+                    aria-label="Worker agents per task"
+                    className="w-32 font-mono text-sm"
+                    placeholder="3"
+                    value={workers}
+                    disabled={!loaded || savingWorkers}
+                    onChange={(event) => setWorkers(event.target.value)}
+                  />
+                  <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
+                    Save
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          </>
+        )}
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
@@ -724,12 +763,12 @@ export default function SystemSettingsPage() {
               Stored in this browser only. Set it again after switching browsers or clearing site data.
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
+          <CardContent className="flex flex-wrap items-center justify-between gap-4">
             <Label htmlFor="chat-send-mode" className="text-muted-foreground text-sm font-normal">
               Send mode
             </Label>
             <Select value={sendMode} onValueChange={(value) => setChatSendMode(value as ChatSendMode)}>
-              <SelectTrigger id="chat-send-mode" className="w-72">
+              <SelectTrigger id="chat-send-mode" className="w-full sm:w-72">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

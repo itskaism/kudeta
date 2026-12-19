@@ -52,7 +52,7 @@ function AgentTile({ agent, onOpen, onChanged }: { agent: Agent; onOpen: () => v
 
   return (
     <div className="hover:border-primary/50 group relative flex flex-col gap-2 rounded-lg border p-4 transition-colors">
-      <button type="button" onClick={onOpen} className="flex flex-col gap-2 text-left">
+      <button type="button" onClick={onOpen} className="flex flex-col gap-2 pr-8 break-all text-left">
         <div className="flex flex-wrap items-center gap-2">
           <Bot className="text-muted-foreground size-4" />
           <span className="text-sm font-medium">{agent.name}</span>
@@ -83,7 +83,7 @@ function AgentTile({ agent, onOpen, onChanged }: { agent: Agent; onOpen: () => v
               variant="ghost"
               size="icon-sm"
               aria-label={`Delete ${agent.name}`}
-              className="text-muted-foreground hover:text-destructive absolute top-2 right-2 opacity-0 transition-opacity group-hover:opacity-100"
+              className="text-muted-foreground hover:text-destructive absolute top-2 right-2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
             >
               <Trash2Icon className="size-3.5" />
             </Button>
@@ -203,43 +203,62 @@ export default function AgentsPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [editingKey, setEditingKey] = React.useState<string | null>(null);
 
-  const load = React.useCallback(() => {
-    api
-      .agents()
-      .then(setAgents)
-      .catch(() => setAgents([]));
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
+    try {
+      const result = await api.agents();
+      if (id !== request.current) return;
+      setAgents(result);
+      setState("ready");
+    } catch {
+      if (id === request.current) setState("unavailable");
+    }
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   const editing = agents.find((agent) => agent.key === editingKey) ?? null;
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Agent</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Agent</h1>
           <p className="text-muted-foreground text-sm">
             Prompts/configs for built-in agents, plus creating and managing custom conversational agents
           </p>
         </div>
-        <CreateAgentDialog
-          onCreated={(key) => {
-            load();
-            setEditingKey(key);
-          }}
-        />
+        {state === "ready" && (
+          <CreateAgentDialog
+            onCreated={(key) => {
+              void load();
+              setEditingKey(key);
+            }}
+          />
+        )}
       </div>
 
       <Card>
         <CardHeader>
           <CardTitle>Agent list</CardTitle>
-          <CardDescription>{agents.length} total</CardDescription>
+          {state === "ready" && <CardDescription>{agents.length} total</CardDescription>}
         </CardHeader>
         <CardContent>
-          {agents.length === 0 ? (
+          {state === "loading" ? (
+            <p className="p-4 text-sm">Loading agents…</p>
+          ) : state === "unavailable" ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+              Could not load agents.{" "}
+              <Button type="button" variant="outline" size="sm" onClick={load}>
+                Retry
+              </Button>
+            </div>
+          ) : agents.length === 0 ? (
             <p className="text-muted-foreground py-6 text-center text-sm">(no agents)</p>
           ) : (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -252,14 +271,11 @@ export default function AgentsPage() {
       </Card>
 
       <Sheet open={!!editing} onOpenChange={(open) => !open && setEditingKey(null)}>
-        <SheetContent
-          side="right"
-          className="flex flex-col gap-0 p-0 data-[side=right]:w-[45vw] data-[side=right]:sm:max-w-[45vw]"
-        >
+        <SheetContent side="right" className="flex flex-col gap-0 p-0 w-full! sm:max-w-2xl!">
           {editing && (
             <>
               <SheetHeader className="px-4">
-                <SheetTitle className="flex items-center gap-2">
+                <SheetTitle className="flex flex-wrap break-all items-center gap-2">
                   {editing.name}
                   <span className="text-muted-foreground font-mono text-xs">{editing.key}</span>
                   {!editing.builtin && (
@@ -272,7 +288,7 @@ export default function AgentsPage() {
                   {editing.description || "Prompt, config, visible resources and tool bindings"}
                 </SheetDescription>
               </SheetHeader>
-              <AgentEditor agentKey={editing.key} onSaved={load} />
+              <AgentEditor key={editing.key} agentKey={editing.key} onSaved={load} />
             </>
           )}
         </SheetContent>

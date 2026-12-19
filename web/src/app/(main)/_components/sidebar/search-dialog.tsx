@@ -11,7 +11,6 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import {
   Command,
-  CommandDialog,
   CommandEmpty,
   CommandGroup,
   CommandInput,
@@ -19,6 +18,7 @@ import {
   CommandList,
   CommandSeparator,
 } from "@/components/ui/command";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
@@ -81,8 +81,40 @@ function groupByHeading(entries: SearchEntry[]) {
   }));
 }
 
-export function SearchDialog() {
+export function SearchTrigger({ compact = false }: { compact?: boolean }) {
+  const t = useTranslations("search");
+  const [shortcut, setShortcut] = React.useState("Ctrl+J");
+  React.useEffect(() => {
+    if (/Mac|iPhone|iPad|iPod/.test(navigator.platform)) setShortcut("⌘J");
+  }, []);
+
+  return (
+    <DialogTrigger asChild>
+      <Button
+        variant={compact ? "ghost" : "link"}
+        size={compact ? "icon" : "default"}
+        className={compact ? undefined : "px-0! font-normal text-muted-foreground hover:no-underline"}
+        aria-label={t("button")}
+        aria-keyshortcuts="Control+J Meta+J Control+K Meta+K"
+        title={compact ? `${t("button")} (${shortcut})` : undefined}
+      >
+        <Search data-icon={compact ? undefined : "inline-start"} />
+        {!compact && (
+          <>
+            {t("button")}
+            <kbd className="hidden h-5 select-none items-center rounded border bg-muted px-1.5 font-medium text-xs sm:inline-flex">
+              {shortcut}
+            </kbd>
+          </>
+        )}
+      </Button>
+    </DialogTrigger>
+  );
+}
+
+export function SearchDialog({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = React.useState(false);
+  const shortcutOrigin = React.useRef<HTMLElement | null>(null);
   const [query, setQuery] = React.useState("");
   const router = useRouter();
   const currentUser = useCurrentUser();
@@ -92,21 +124,26 @@ export function SearchDialog() {
   const tNav = useTranslations("nav");
   const labelOf = (entry: SearchEntry) => (tNav.has(entry.labelKey) ? tNav(entry.labelKey) : entry.fallbackLabel);
 
+  const changeOpen = React.useCallback((value: boolean) => {
+    setOpen(value);
+    if (!value) setQuery("");
+  }, []);
+
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "j" && (event.metaKey || event.ctrlKey)) {
-        event.preventDefault();
-        setOpen((previous) => !previous);
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.isComposing) return;
+      const key = event.key.toLowerCase();
+      if (key !== "j" && key !== "k") return;
+      event.preventDefault();
+      if (event.repeat) return;
+      if (!open && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+        shortcutOrigin.current = document.activeElement;
       }
+      changeOpen(!open);
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  function changeOpen(value: boolean) {
-    setOpen(value);
-    if (!value) setQuery("");
-  }
+  }, [open, changeOpen]);
 
   function select(entry: SearchEntry) {
     if (entry.disabled) return;
@@ -142,32 +179,29 @@ export function SearchDialog() {
   }
 
   return (
-    <>
-      <Button
-        onClick={() => changeOpen(true)}
-        variant="link"
-        className="px-0! font-normal text-muted-foreground hover:no-underline"
+    <Dialog open={open} onOpenChange={changeOpen}>
+      {children}
+      <DialogContent
+        aria-describedby={undefined}
+        showCloseButton={false}
+        className="top-4 max-h-[calc(100dvh-2rem)] translate-y-0 overflow-hidden p-0 sm:top-1/2 sm:-translate-y-1/2"
+        onCloseAutoFocus={(event) => {
+          const origin = shortcutOrigin.current;
+          shortcutOrigin.current = null;
+          if (!origin?.isConnected) return;
+          event.preventDefault();
+          origin.focus({ preventScroll: true });
+        }}
       >
-        <Search data-icon="inline-start" />
-        {t("button")}
-        <kbd className="hidden h-5 select-none items-center gap-1 rounded border bg-muted px-1.5 font-medium text-[10px] sm:inline-flex">
-          <span className="text-xs">⌘</span>J
-        </kbd>
-      </Button>
-      <CommandDialog
-        open={open}
-        onOpenChange={changeOpen}
-        className="top-4! translate-y-0! sm:top-1/2! sm:-translate-y-1/2!"
-      >
-        <Command label="Search navigation" className="max-h-[calc(100dvh-2rem)]">
-          <p className="px-2 pt-2 text-xs font-medium">Search navigation</p>
+        <Command label="Search navigation" vimBindings={false} className="max-h-[calc(100dvh-2rem)]">
+          <DialogTitle className="px-2 pt-2 text-xs font-medium">Search navigation</DialogTitle>
           <CommandInput placeholder={t("placeholder")} value={query} onValueChange={setQuery} />
           <CommandList>
             <CommandEmpty>{t("empty")}</CommandEmpty>
-            {renderGroups(visible(query ? searchEntries : recommendations))}
+            {open && renderGroups(visible(query ? searchEntries : recommendations))}
           </CommandList>
         </Command>
-      </CommandDialog>
-    </>
+      </DialogContent>
+    </Dialog>
   );
 }

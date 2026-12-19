@@ -64,6 +64,8 @@ import { parseCompanyScopeText } from "@/lib/company-scope";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { ReadStatus, useResource } from "../tasks/detail/resource";
+
 const METHOD_CLASS: Record<string, string> = {
   GET: "bg-emerald-100 text-emerald-700",
   POST: "bg-blue-100 text-blue-700",
@@ -109,20 +111,10 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
 ];
 
 export default function AssetsPage() {
-  const [rows, setRows] = React.useState<Asset[]>([]);
-  const [rowsTab, setRowsTab] = React.useState("");
-  const [total, setTotal] = React.useState(0);
-  const [companies, setCompanies] = React.useState<Company[]>([]);
-  const [counts, setCounts] = React.useState<Record<string, number>>({});
   const [tab, setTab] = React.useState("company");
   const [query, setQuery] = React.useState("");
-  const [loaded, setLoaded] = React.useState(false);
-  const [loading, setLoading] = React.useState(false);
   const [page, setPage] = React.useState(0);
   const [size, setSize] = React.useState(50);
-  const [dslError, setDslError] = React.useState("");
-  const [refreshKey, setRefreshKey] = React.useState(0);
-  const requestRef = React.useRef(0);
 
   const [selected, setSelected] = React.useState<Set<number>>(new Set());
   const [deleteIds, setDeleteIds] = React.useState<number[]>([]);
@@ -133,26 +125,27 @@ export default function AssetsPage() {
   const [companyDeleteAssets, setCompanyDeleteAssets] = React.useState(false);
   const [companyDeleting, setCompanyDeleting] = React.useState(false);
 
-  const loadMeta = React.useCallback(() => {
-    api
-      .companies()
-      .then(setCompanies)
-      .catch(() => {
-        // Keep the last company snapshot on a transient failure.
-      });
-    api
-      .assetCounts()
-      .then(setCounts)
-      .catch(() => {
-        // Keep the last counters on a transient failure.
-      });
-  }, []);
-
-  const refresh = React.useCallback(() => {
-    loadMeta();
-    setRefreshKey((value) => value + 1);
+  const companyResult = useResource("companies", () => api.companies());
+  const countResult = useResource("asset-counts", () => api.assetCounts());
+  const companies = companyResult.data ?? [];
+  const counts = countResult.data ?? {};
+  const dsl = query.trim();
+  const list = useResource(
+    tab === "company" ? null : JSON.stringify([tab, page, size, dsl]),
+    () => (dsl ? api.searchAssets(dsl, tab, size, page * size) : api.assets(tab, size, page * size)),
+    0,
+    dsl ? 400 : 0,
+  );
+  const currentRows = list.data?.assets ?? [];
+  const total = list.data?.total ?? 0;
+  const loaded = Boolean(list.data);
+  const loading = tab === "company" ? companyResult.loading : list.loading;
+  function refresh() {
+    companyResult.retry();
+    countResult.retry();
+    list.retry();
     setSelected(new Set());
-  }, [loadMeta]);
+  }
 
   const toggleSelect = (id: number) => {
     setSelected((previous) => {
@@ -216,67 +209,10 @@ export default function AssetsPage() {
   };
 
   React.useEffect(() => {
-    loadMeta();
-  }, [loadMeta]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a tab switch resets its local controls.
-  React.useEffect(() => {
-    setQuery("");
-    setDslError("");
-    setSelected(new Set());
-    setRows([]);
-    setRowsTab("");
-    setTotal(0);
-    setLoaded(false);
-  }, [tab]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these controls restart server paging.
-  React.useEffect(() => {
-    setPage(0);
-  }, [tab, size, query]);
-
-  const dslMode = query.trim() !== "";
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is the manual reload trigger.
-  React.useEffect(() => {
-    if (tab === "company") return;
-    const request = ++requestRef.current;
-    const dsl = query.trim();
-    setLoading(true);
-    const offset = page * size;
-    const run = async () => {
-      try {
-        const result = dsl ? await api.searchAssets(dsl, tab, size, offset) : await api.assets(tab, size, offset);
-        if (requestRef.current !== request) return;
-        setRows(result.assets);
-        setRowsTab(tab);
-        setTotal(result.total);
-        setDslError("");
-      } catch (cause) {
-        if (requestRef.current !== request) return;
-        setDslError(String((cause as Error)?.message ?? cause));
-        setRows([]);
-        setRowsTab(tab);
-        setTotal(0);
-      } finally {
-        if (requestRef.current === request) {
-          setLoading(false);
-          setLoaded(true);
-        }
-      }
-    };
-    const timer = setTimeout(run, dsl ? 400 : 0);
-    return () => {
-      clearTimeout(timer);
-      if (requestRef.current === request) requestRef.current++;
-    };
-  }, [tab, page, size, query, refreshKey]);
-
-  React.useEffect(() => {
-    if (tab === "company") return;
+    if (!loaded) return;
     const lastPage = Math.max(0, Math.ceil(total / size) - 1);
     if (page > lastPage) setPage(lastPage);
-  }, [page, size, tab, total]);
+  }, [page, size, loaded, total]);
 
   const companyById = React.useMemo(() => {
     const map = new Map<number, string>();
@@ -286,30 +222,35 @@ export default function AssetsPage() {
 
   const companyName = (id?: number) => (id ? (companyById.get(id) ?? "") : "");
 
-  const tabCounts: Record<string, number> = { ...counts, company: companies.length };
+  const tabCounts: Record<string, number | undefined> = { ...counts, company: companyResult.data?.length };
   const totalAssets = Object.values(counts).reduce((sum, value) => sum + value, 0);
-  const currentRows = rowsTab === tab ? rows : [];
 
   const searchBox = (
     <AssetDslSearch
       query={query}
-      onChange={setQuery}
+      onChange={(value) => {
+        setPage(0);
+        setQuery(value);
+        setSelected(new Set());
+      }}
       loading={loading}
-      error={dslError}
-      count={dslMode ? total : undefined}
+      error={dsl ? (list.error?.message ?? "") : ""}
+      count={dsl && loaded ? total : undefined}
     />
   );
 
   return (
     <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Assets</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Assets</h1>
         </div>
-        <div className="flex items-center gap-3">
-          <span className="text-sm text-muted-foreground">
-            <span className="tabular-nums">{totalAssets}</span> assets in total
-          </span>
+        <div className="flex max-w-full flex-wrap items-center gap-2">
+          {countResult.data && (
+            <span className="text-sm text-muted-foreground">
+              <span className="tabular-nums">{totalAssets}</span> assets in total
+            </span>
+          )}
           {selected.size > 0 ? (
             <Button variant="destructive" size="sm" onClick={() => openDelete(Array.from(selected))}>
               <Trash2Icon className="size-3.5" /> Delete selected ({selected.size})
@@ -322,14 +263,25 @@ export default function AssetsPage() {
         </div>
       </div>
 
-      <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
+      <ReadStatus resource={companyResult} label="companies" />
+      <ReadStatus resource={countResult} label="asset totals" />
+      <Tabs
+        value={tab}
+        onValueChange={(value) => {
+          setTab(value);
+          setPage(0);
+          setQuery("");
+          setSelected(new Set());
+        }}
+        className="flex min-h-0 flex-1 flex-col gap-4"
+      >
         <div className="overflow-x-auto overflow-y-hidden">
           <TabsList variant="default">
             {TABS.map((entry) => (
               <TabsTrigger key={entry.key} value={entry.key}>
                 <entry.icon className="size-3.5" />
                 {entry.label}
-                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[entry.key]}</span>
+                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[entry.key] ?? "—"}</span>
               </TabsTrigger>
             ))}
           </TabsList>
@@ -338,7 +290,7 @@ export default function AssetsPage() {
         <TabsContent value="company" className="mt-0 flex min-h-0 flex-1 flex-col">
           <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
             <div className="min-h-0 flex-1 overflow-auto">
-              <Table>
+              <Table aria-label="Companies">
                 <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
                     <TableHead>Company</TableHead>
@@ -390,7 +342,7 @@ export default function AssetsPage() {
                       </TableCell>
                     </TableRow>
                   ))}
-                  {companies.length === 0 ? (
+                  {companyResult.data && companies.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
                         No companies yet. Click "Add company" in the top-right corner and fill in the asset scope; the
@@ -404,11 +356,13 @@ export default function AssetsPage() {
           </Card>
         </TabsContent>
 
+        {list.error && <ReadStatus resource={list} label="assets" />}
         <TabsContent value="root_domain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
             cols={["", "Domain", "ICP filing", "Company", ""]}
             loaded={loaded}
+            unavailable={Boolean(list.error)}
             total={total}
             page={page}
             size={size}
@@ -421,7 +375,11 @@ export default function AssetsPage() {
             {currentRows.map((asset) => (
               <TableRow key={asset.id} className={selected.has(asset.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
+                  <Checkbox
+                    aria-label={`Select asset ${asset.domain || asset.id}`}
+                    checked={selected.has(asset.id)}
+                    onCheckedChange={() => toggleSelect(asset.id)}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{asset.domain}</TableCell>
                 <TableCell className="text-xs">{asset.icp || "-"}</TableCell>
@@ -449,6 +407,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "IP", "C-segment", "Bound domains", "Open ports", ""]}
             loaded={loaded}
+            unavailable={Boolean(list.error)}
             total={total}
             page={page}
             size={size}
@@ -461,7 +420,11 @@ export default function AssetsPage() {
             {currentRows.map((asset) => (
               <TableRow key={asset.id} className={selected.has(asset.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
+                  <Checkbox
+                    aria-label={`Select asset ${asset.ip || asset.id}`}
+                    checked={selected.has(asset.id)}
+                    onCheckedChange={() => toggleSelect(asset.id)}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{asset.ip}</TableCell>
                 <TableCell className="font-mono text-xs">{asset.c_segment || "-"}</TableCell>
@@ -497,6 +460,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "Domain", "Root domain", "Record type", "Record value", ""]}
             loaded={loaded}
+            unavailable={Boolean(list.error)}
             total={total}
             page={page}
             size={size}
@@ -509,7 +473,11 @@ export default function AssetsPage() {
             {currentRows.map((asset) => (
               <TableRow key={asset.id} className={selected.has(asset.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
+                  <Checkbox
+                    aria-label={`Select asset ${asset.domain || asset.id}`}
+                    checked={selected.has(asset.id)}
+                    onCheckedChange={() => toggleSelect(asset.id)}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{asset.domain}</TableCell>
                 <TableCell className="font-mono text-xs">{asset.root_domain || "-"}</TableCell>
@@ -538,6 +506,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "App name", "Bundle ID", "Category", "ICP filing", ""]}
             loaded={loaded}
+            unavailable={Boolean(list.error)}
             total={total}
             page={page}
             size={size}
@@ -550,7 +519,11 @@ export default function AssetsPage() {
             {currentRows.map((asset) => (
               <TableRow key={asset.id} className={selected.has(asset.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
+                  <Checkbox
+                    aria-label={`Select asset ${asset.app_name || asset.id}`}
+                    checked={selected.has(asset.id)}
+                    onCheckedChange={() => toggleSelect(asset.id)}
+                  />
                 </TableCell>
                 <TableCell className="text-xs font-medium">{asset.app_name || "-"}</TableCell>
                 <TableCell className="font-mono text-xs">{asset.bundle_id || "-"}</TableCell>
@@ -577,6 +550,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "Service", "Domain", "IP", "Port", "Status", "Title", "Fingerprint", "Auth", ""]}
             loaded={loaded}
+            unavailable={Boolean(list.error)}
             total={total}
             page={page}
             size={size}
@@ -607,7 +581,11 @@ export default function AssetsPage() {
               return (
                 <TableRow key={asset.id} className={selected.has(asset.id) ? "bg-muted/40" : undefined}>
                   <TableCell className="w-8 pr-0">
-                    <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
+                    <Checkbox
+                      aria-label={`Select asset ${asset.url || asset.id}`}
+                      checked={selected.has(asset.id)}
+                      onCheckedChange={() => toggleSelect(asset.id)}
+                    />
                   </TableCell>
                   <TableCell className="text-xs">
                     <Badge variant={isHttp ? "default" : "secondary"} className="font-mono text-[10px]">
@@ -673,6 +651,7 @@ export default function AssetsPage() {
           <AssetCard
             cols={["", "Method", "Full URL", "Params", ""]}
             loaded={loaded}
+            unavailable={Boolean(list.error)}
             total={total}
             page={page}
             size={size}
@@ -685,7 +664,11 @@ export default function AssetsPage() {
             {currentRows.map((asset) => (
               <TableRow key={asset.id} className={selected.has(asset.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(asset.id)} onCheckedChange={() => toggleSelect(asset.id)} />
+                  <Checkbox
+                    aria-label={`Select asset ${asset.url || asset.id}`}
+                    checked={selected.has(asset.id)}
+                    onCheckedChange={() => toggleSelect(asset.id)}
+                  />
                 </TableCell>
                 <TableCell className="w-16">
                   <MethodBadge method={asset.method || ""} />
@@ -802,6 +785,7 @@ export default function AssetsPage() {
 function AssetCard({
   cols,
   loaded,
+  unavailable,
   total,
   page,
   size,
@@ -814,6 +798,7 @@ function AssetCard({
 }: {
   cols: string[];
   loaded: boolean;
+  unavailable: boolean;
   total: number;
   page: number;
   size: number;
@@ -835,13 +820,14 @@ function AssetCard({
   return (
     <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
       <div className="min-h-0 flex-1 overflow-auto scrollbar-thin scrollbar-track-transparent">
-        <Table>
+        <Table aria-label={`Assets by ${cols[1]}`}>
           <TableHeader className="sticky top-0 z-10 bg-card">
             <TableRow>
               {cols.map((column, index) =>
                 column === "" && index === 0 && onToggleAll ? (
                   <TableHead key={index} className="w-8 pr-0">
                     <Checkbox
+                      aria-label="Select all assets on this page"
                       checked={allSelected ? true : someSelected ? "indeterminate" : false}
                       onCheckedChange={() => onToggleAll(pageIds)}
                     />
@@ -858,7 +844,7 @@ function AssetCard({
             ) : (
               <TableRow>
                 <TableCell colSpan={cols.length} className="py-12 text-center text-sm text-muted-foreground">
-                  {loaded ? "No data." : "Loading…"}
+                  {loaded ? "No data." : unavailable ? "Assets unavailable." : "Loading…"}
                 </TableCell>
               </TableRow>
             )}
@@ -867,7 +853,13 @@ function AssetCard({
       </div>
       {total > 0 ? (
         <div className="flex shrink-0 items-center gap-2 border-t px-3 py-1.5 text-xs text-muted-foreground">
-          <Select value={String(size)} onValueChange={(value) => onSize(Number(value))}>
+          <Select
+            value={String(size)}
+            onValueChange={(value) => {
+              onPage(0);
+              onSize(Number(value));
+            }}
+          >
             <SelectTrigger size="sm" className="h-7 w-24">
               <SelectValue />
             </SelectTrigger>
@@ -887,6 +879,7 @@ function AssetCard({
           {pageCount > 1 ? (
             <div className="flex items-center gap-2">
               <Button
+                aria-label="Previous assets page"
                 variant="outline"
                 size="icon"
                 className="size-7"
@@ -899,6 +892,7 @@ function AssetCard({
                 {page + 1} / {pageCount}
               </span>
               <Button
+                aria-label="Next assets page"
                 variant="outline"
                 size="icon"
                 className="size-7"

@@ -11,7 +11,6 @@ import {
   EraserIcon,
   FilterXIcon,
   ListChecksIcon,
-  Loader2Icon,
   RadioTowerIcon,
   SearchIcon,
   Trash2Icon,
@@ -44,8 +43,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
+import type { TrafficExchange } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { ReadStatus, useResource } from "../tasks/detail/resource";
 
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("en-US", {
@@ -131,19 +132,18 @@ export default function TrafficPage() {
   const [respMaxSettled, setRespMaxSettled] = React.useState("");
   const [sort, setSort] = useStoredSortPreference<SortField>("traffic-sort", SORT_FIELDS, "ts", "desc");
 
-  const [traffic, setTraffic] = React.useState<TrafficResp | null>(null);
+  const opener = React.useRef<HTMLButtonElement>(null);
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
-  const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
-  const [detailLoading, setDetailLoading] = React.useState(false);
-
-  const [hosts, setHosts] = React.useState<TrafficHost[]>([]);
+  const details = useResource(selected ? String(selected.id) : null, () => api.trafficExchange(selected!.id));
+  const detail = details.data;
+  const targets = useResource("traffic-hosts", () => api.trafficHosts(), 15000);
+  const hosts = targets.data?.hosts ?? [];
   const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]);
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const [hostCountDirection, setHostCountDirection] = React.useState<"asc" | "desc">("desc");
 
   const [deleteMode, setDeleteMode] = React.useState<DeleteMode>(null);
   const [deleting, setDeleting] = React.useState(false);
-  const [reloadTick, setReloadTick] = React.useState(0);
 
   React.useEffect(() => debounce(setHostQuery, host), [host]);
   React.useEffect(() => debounce(setQuerySettled, query), [query]);
@@ -183,59 +183,21 @@ export default function TrafficPage() {
     sort,
   ]);
 
-  // Only the newest page auto-refreshes, so paging through history is stable.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is the manual refetch trigger.
-  React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .traffic(page, size, hostQuery, method, querySettled, {
-          body: bodySettled,
-          path: pathSettled,
-          status: statusFilter,
-          respMin: respMinSettled,
-          respMax: respMaxSettled,
-          sort: sort.field,
-          order: sort.direction,
-        })
-        .then((result) => {
-          if (alive) setTraffic(result);
-        })
-        .catch(() => {
-          // Keep the last good snapshot during transient failures.
-        });
-      api
-        .trafficHosts()
-        .then((result) => {
-          if (alive) setHosts(result.hosts ?? []);
-        })
-        .catch(() => {
-          // Keep the last good host list.
-        });
-    };
-    load();
-    const timer = setInterval(() => {
-      if (page !== 0) return;
-      load();
-    }, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [
-    page,
-    size,
-    hostQuery,
-    method,
-    querySettled,
-    bodySettled,
-    pathSettled,
-    statusFilter,
-    respMinSettled,
-    respMaxSettled,
-    sort,
-    reloadTick,
-  ]);
+  const filters = {
+    body: bodySettled,
+    path: pathSettled,
+    status: statusFilter,
+    respMin: respMinSettled,
+    respMax: respMaxSettled,
+    sort: sort.field,
+    order: sort.direction,
+  };
+  const list = useResource(
+    JSON.stringify([page, size, hostQuery, method, querySettled, filters]),
+    () => api.traffic(page, size, hostQuery, method, querySettled, filters),
+    5000,
+  );
+  const traffic = list.data;
 
   const allHostsSelected = hosts.length > 0 && hosts.every((entry) => selectedHosts.includes(entry.host));
   const sortedHosts = React.useMemo(
@@ -270,7 +232,6 @@ export default function TrafficPage() {
       .then((result) => {
         setDeleteMode(null);
         setSelected(null);
-        setDetail(null);
         if (mode !== "filter") {
           setSelectedHosts([]);
           setPickerOpen(false);
@@ -281,7 +242,8 @@ export default function TrafficPage() {
           toast.success(`Purged ${result.deleted} traffic records${freed}`);
         }
         setPage(0);
-        setReloadTick((value) => value + 1);
+        if (page === 0) list.retry();
+        targets.retry();
       })
       .catch((cause) => {
         // Keep the confirmation open for a retry.
@@ -289,30 +251,6 @@ export default function TrafficPage() {
       })
       .finally(() => setDeleting(false));
   };
-
-  React.useEffect(() => {
-    if (!selected) {
-      setDetail(null);
-      return;
-    }
-    let alive = true;
-    setDetailLoading(true);
-    setDetail(null);
-    api
-      .trafficExchange(selected.id)
-      .then((result) => {
-        if (alive) setDetail(result);
-      })
-      .catch(() => {
-        if (alive) setDetail({ req: "(failed to load the messages)", resp: "" });
-      })
-      .finally(() => {
-        if (alive) setDetailLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [selected]);
 
   const toggleSort = (field: SortField) =>
     setSort((previous) =>
@@ -329,28 +267,30 @@ export default function TrafficPage() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Traffic</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Traffic</h1>
           <p className="text-muted-foreground text-sm">Global recording proxy · all HTTP traffic</p>
         </div>
-        <div className="flex items-center gap-4 text-sm">
-          <span
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium",
-              traffic?.enabled
-                ? "border-emerald-500/20 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                : "border-transparent bg-muted text-muted-foreground",
-            )}
-          >
-            <RadioTowerIcon className="size-3.5" />
-            {traffic?.enabled ? "Recording" : "Disabled"}
-          </span>
-          {traffic?.proxy ? <span className="font-mono text-xs text-muted-foreground">{traffic.proxy}</span> : null}
-          <span className="text-xs text-muted-foreground">
-            <span className="tabular-nums">{traffic?.count ?? 0}</span> records
-          </span>
-        </div>
+        {traffic && (
+          <div className="flex flex-wrap items-center gap-4 text-sm">
+            <span
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium",
+                traffic?.enabled
+                  ? "bg-muted text-status-success-fg"
+                  : "border-transparent bg-muted text-muted-foreground",
+              )}
+            >
+              <RadioTowerIcon className="size-3.5" />
+              {traffic?.enabled ? "Recording" : "Disabled"}
+            </span>
+            {traffic?.proxy ? <span className="font-mono text-xs text-muted-foreground">{traffic.proxy}</span> : null}
+            <span className="text-xs text-muted-foreground">
+              <span className="tabular-nums">{traffic?.count ?? 0}</span> records
+            </span>
+          </div>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -403,7 +343,8 @@ export default function TrafficPage() {
               </div>
             </div>
             <div className="max-h-64 overflow-y-auto">
-              {hosts.length === 0 ? (
+              <ReadStatus resource={targets} label="traffic hosts" />
+              {targets.data && hosts.length === 0 ? (
                 <div className="px-3 py-6 text-center text-xs text-muted-foreground">No traffic records</div>
               ) : (
                 sortedHosts.map((entry, index) => (
@@ -446,7 +387,13 @@ export default function TrafficPage() {
           </PopoverContent>
         </Popover>
         <div className="relative w-48">
-          <Input placeholder="host…" value={host} onChange={(event) => setHost(event.target.value)} className="h-8" />
+          <Input
+            aria-label="Traffic host"
+            placeholder="host…"
+            value={host}
+            onChange={(event) => setHost(event.target.value)}
+            className="h-8"
+          />
         </div>
         <Button
           variant="destructive"
@@ -466,7 +413,13 @@ export default function TrafficPage() {
           size="sm"
           className="h-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
           disabled={!traffic?.count || deleting}
-          title={traffic?.count ? "Delete all traffic and compact storage" : "No traffic records yet"}
+          title={
+            !traffic
+              ? "Traffic count unavailable"
+              : traffic.count
+                ? "Delete all traffic and compact storage"
+                : "No traffic records yet"
+          }
           onClick={() => setDeleteMode("all")}
         >
           <EraserIcon className="size-3.5" />
@@ -475,6 +428,7 @@ export default function TrafficPage() {
         <div className="relative max-w-sm flex-1">
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
+            aria-label="Search traffic"
             placeholder="Search everything (URL / method / type / status…)"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -482,7 +436,7 @@ export default function TrafficPage() {
           />
         </div>
         <Select value={method} onValueChange={setMethod}>
-          <SelectTrigger size="sm" className="w-32">
+          <SelectTrigger aria-label="HTTP method" size="sm" className="w-32">
             <SelectValue placeholder="Method" />
           </SelectTrigger>
           <SelectContent>
@@ -495,7 +449,7 @@ export default function TrafficPage() {
           </SelectContent>
         </Select>
         <Select value={String(size)} onValueChange={(value) => setSize(Number(value))}>
-          <SelectTrigger size="sm" className="w-28">
+          <SelectTrigger aria-label="Traffic rows per page" size="sm" className="w-28">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -508,10 +462,13 @@ export default function TrafficPage() {
         </Select>
 
         <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            {rangeStart}-{rangeEnd} / {total}
-          </span>
+          {traffic && (
+            <span className="tabular-nums">
+              {rangeStart}-{rangeEnd} / {total}
+            </span>
+          )}
           <Button
+            aria-label="Previous traffic page"
             variant="outline"
             size="icon"
             className="size-8"
@@ -520,10 +477,13 @@ export default function TrafficPage() {
           >
             <ChevronLeftIcon />
           </Button>
-          <span className="tabular-nums">
-            {page + 1} / {pageCount}
-          </span>
+          {traffic && (
+            <span className="tabular-nums">
+              {page + 1} / {pageCount}
+            </span>
+          )}
           <Button
+            aria-label="Next traffic page"
             variant="outline"
             size="icon"
             className="size-8"
@@ -539,6 +499,7 @@ export default function TrafficPage() {
         <span className="pl-1 text-xs font-medium text-muted-foreground">Advanced filters</span>
         <div className="relative w-56">
           <Input
+            aria-label="Response body"
             placeholder="Response content (body keyword, ≥3 chars)"
             value={body}
             onChange={(event) => setBody(event.target.value)}
@@ -547,6 +508,7 @@ export default function TrafficPage() {
         </div>
         <div className="relative w-52">
           <Input
+            aria-label="URL path"
             placeholder="Path (e.g. /api/user/…)"
             value={path}
             onChange={(event) => setPath(event.target.value)}
@@ -554,7 +516,7 @@ export default function TrafficPage() {
           />
         </div>
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger size="sm" className="w-28">
+          <SelectTrigger aria-label="HTTP status" size="sm" className="w-28">
             <SelectValue placeholder="Status" />
           </SelectTrigger>
           <SelectContent>
@@ -566,9 +528,10 @@ export default function TrafficPage() {
             ))}
           </SelectContent>
         </Select>
-        <div className="flex items-center gap-1 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
           <span>Response size</span>
           <Input
+            aria-label="Minimum response bytes"
             type="number"
             min={0}
             placeholder="Min (B)"
@@ -578,6 +541,7 @@ export default function TrafficPage() {
           />
           <span>-</span>
           <Input
+            aria-label="Maximum response bytes"
             type="number"
             min={0}
             placeholder="Max (B)"
@@ -594,6 +558,7 @@ export default function TrafficPage() {
         ) : null}
       </div>
 
+      <ReadStatus resource={list} label="traffic records" />
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm text-muted-foreground">{selectedFlows.size} flows selected</span>
         <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
@@ -609,7 +574,7 @@ export default function TrafficPage() {
       <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
           <div className="min-h-0 flex-1 overflow-auto">
-            <Table>
+            <Table aria-label="HTTP traffic">
               <TableHeader className="sticky top-0 z-10 bg-card">
                 <TableRow>
                   <TableHead className="w-10">
@@ -663,14 +628,12 @@ export default function TrafficPage() {
                 {exchanges.map((exchange) => (
                   <TableRow
                     key={exchange.id}
-                    className={cn("cursor-pointer", selected?.id === exchange.id && "bg-accent hover:bg-accent")}
-                    onClick={() => setSelected(exchange)}
+                    className={cn(selected?.id === exchange.id && "bg-accent hover:bg-accent")}
                   >
                     <TableCell>
                       <Checkbox
                         aria-label={`Select traffic ${exchange.id}`}
                         checked={selectedFlows.has(exchange.id)}
-                        onClick={(event) => event.stopPropagation()}
                         onCheckedChange={(checked) =>
                           setSelectedFlows((previous) => {
                             const next = new Set(previous);
@@ -686,8 +649,18 @@ export default function TrafficPage() {
                     <TableCell>
                       <MethodBadge method={exchange.method} />
                     </TableCell>
-                    <TableCell className="max-w-0">
-                      <span className="block truncate font-mono text-xs">{exchange.url}</span>
+                    <TableCell className="max-w-0 min-w-52">
+                      <button
+                        type="button"
+                        className="block max-w-full truncate rounded font-mono text-xs underline-offset-4 hover:underline focus-visible:ring-2"
+                        aria-label={`View ${exchange.method} ${exchange.url} exchange #${exchange.id}`}
+                        onClick={(event) => {
+                          opener.current = event.currentTarget;
+                          setSelected(exchange);
+                        }}
+                      >
+                        {exchange.url || exchange.host}
+                      </button>
                     </TableCell>
                     <TableCell>
                       <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(exchange.status))}>
@@ -698,10 +671,10 @@ export default function TrafficPage() {
                     <TableCell className="text-right text-xs tabular-nums">{fmtBytes(exchange.resp_len)}</TableCell>
                   </TableRow>
                 ))}
-                {exchanges.length === 0 ? (
+                {traffic && exchanges.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
-                      {traffic === null ? "Loading…" : "No matching traffic."}
+                      No matching traffic.
                     </TableCell>
                   </TableRow>
                 ) : null}
@@ -720,7 +693,15 @@ export default function TrafficPage() {
       ) : null}
 
       <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
-        <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
+        <SheetContent
+          className="w-full! gap-0 p-0 sm:max-w-3xl!"
+          onCloseAutoFocus={(event) => {
+            if (opener.current?.isConnected) {
+              event.preventDefault();
+              opener.current.focus();
+            }
+          }}
+        >
           {selected ? (
             <>
               <SheetHeader className="border-b px-5 py-4">
@@ -734,32 +715,21 @@ export default function TrafficPage() {
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
               </SheetHeader>
-              <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
-                <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
-                  <TabsTrigger value="request">Request</TabsTrigger>
-                  <TabsTrigger value="response">Response</TabsTrigger>
-                </TabsList>
-                <TabsContent value="request" className="min-h-0 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      Loading messages…
-                    </div>
-                  ) : (
+              <ReadStatus resource={details} label="HTTP messages" />
+              {detail && (
+                <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
+                  <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
+                    <TabsTrigger value="request">Request</TabsTrigger>
+                    <TabsTrigger value="response">Response</TabsTrigger>
+                  </TabsList>
+                  <TabsContent value="request" className="min-h-0 overflow-auto">
                     <HttpCodeBlock raw={requestWithHost(detail?.req ?? "", selected)} />
-                  )}
-                </TabsContent>
-                <TabsContent value="response" className="min-h-0 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      Loading messages…
-                    </div>
-                  ) : (
+                  </TabsContent>
+                  <TabsContent value="response" className="min-h-0 overflow-auto">
                     <HttpCodeBlock raw={detail?.resp ?? ""} />
-                  )}
-                </TabsContent>
-              </Tabs>
+                  </TabsContent>
+                </Tabs>
+              )}
             </>
           ) : null}
         </SheetContent>

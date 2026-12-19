@@ -159,62 +159,94 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 
 const FOLLOW_ACTIVE = "0";
 
-const defaultJudge = (): JudgeConfig => ({
-  enabled: false,
-  profile_id: 0,
-  prompt: "",
-  timeout_seconds: 15,
-  fail_action: "allow",
-  ask_timeout_seconds: 300,
-  ask_timeout_action: "deny",
-});
-
 function JudgeCard() {
-  const [config, setConfig] = React.useState<JudgeConfig>(defaultJudge());
+  const [config, setConfig] = React.useState<JudgeConfig | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
-  const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
   const [usage, setUsage] = React.useState<JudgeUsage | null>(null);
 
-  const loadUsage = React.useCallback(async () => {
+  const [judgeState, setJudgeState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const judgeRequest = React.useRef(0);
+  const loadJudge = React.useCallback(async () => {
+    const id = ++judgeRequest.current;
+    setJudgeState("loading");
     try {
-      setUsage(await api.interceptJudgeUsage(30));
+      const result = await api.interceptGetJudgeConfig();
+      if (id !== judgeRequest.current) return;
+      setConfig(result);
+      setJudgeState("ready");
     } catch {
-      // Stats are non-critical.
+      if (id === judgeRequest.current) setJudgeState("unavailable");
     }
   }, []);
-
-  const load = React.useCallback(async () => {
-    setLoading(true);
+  const [profilesState, setProfilesState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const profilesRequest = React.useRef(0);
+  const loadProfiles = React.useCallback(async () => {
+    const id = ++profilesRequest.current;
+    setProfilesState("loading");
     try {
-      const [judge, allProfiles] = await Promise.all([api.interceptGetJudgeConfig(), api.llmProfiles()]);
-      setConfig(judge);
-      setProfiles(allProfiles);
-    } catch (error) {
-      toast.error(`Failed to load model fallback config: ${(error as Error).message}`);
-    } finally {
-      setLoading(false);
+      const result = await api.llmProfiles();
+      if (id !== profilesRequest.current) return;
+      setProfiles(result);
+      setProfilesState("ready");
+    } catch {
+      if (id === profilesRequest.current) setProfilesState("unavailable");
     }
   }, []);
+  const [usageState, setUsageState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const usageRequest = React.useRef(0);
+  const loadUsage = React.useCallback(async () => {
+    const id = ++usageRequest.current;
+    setUsageState("loading");
+    try {
+      const result = await api.interceptJudgeUsage(30);
+      if (id !== usageRequest.current) return;
+      setUsage(result);
+      setUsageState("ready");
+    } catch {
+      if (id === usageRequest.current) setUsageState("unavailable");
+    }
+  }, []);
+  React.useEffect(() => {
+    void loadJudge();
+    void loadProfiles();
+  }, [loadJudge, loadProfiles]);
 
   React.useEffect(() => {
-    void load();
-  }, [load]);
-
-  React.useEffect(() => {
-    if (config.enabled) void loadUsage();
-  }, [config.enabled, loadUsage]);
+    if (config?.enabled) void loadUsage();
+  }, [config?.enabled, loadUsage]);
+  if (judgeState === "unavailable")
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+        Could not load model fallback settings.{" "}
+        <Button type="button" variant="outline" size="sm" onClick={loadJudge}>
+          Retry
+        </Button>
+      </div>
+    );
+  if (judgeState === "loading" || !config) return <p>Loading model fallback settings…</p>;
+  if (profilesState === "unavailable")
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+        Could not load approval models.{" "}
+        <Button type="button" variant="outline" size="sm" onClick={loadProfiles}>
+          Retry
+        </Button>
+      </div>
+    );
+  if (profilesState === "loading") return <p>Loading approval models…</p>;
 
   function patch(next: Partial<JudgeConfig>) {
-    setConfig((current) => ({ ...current, ...next }));
+    setConfig((current) => current && { ...current, ...next });
   }
 
   async function save() {
+    if (!config || saving) return;
     setSaving(true);
     try {
       await api.interceptSetJudgeConfig(config);
       toast.success("Model fallback config saved");
-      await load(); // clearing the prompt makes the backend refill the template
+      await loadJudge();
     } catch (error) {
       toast.error(`Save failed: ${(error as Error).message}`);
     } finally {
@@ -223,11 +255,11 @@ function JudgeCard() {
   }
 
   async function restorePrompt() {
+    if (!config || saving) return;
     setSaving(true);
     try {
       await api.interceptSetJudgeConfig({ ...config, prompt: "" });
-      setConfig(await api.interceptGetJudgeConfig());
-      toast.success("Built-in default template restored");
+      await loadJudge();
     } catch (error) {
       toast.error(`Restore failed: ${(error as Error).message}`);
     } finally {
@@ -236,7 +268,7 @@ function JudgeCard() {
   }
 
   return (
-    <div className="space-y-4">
+    <div inert={saving} className="space-y-4">
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
           config.enabled ? "border-violet-400/50 bg-violet-50/40 dark:bg-violet-950/20" : "bg-muted/40"
@@ -255,10 +287,24 @@ function JudgeCard() {
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="text-muted-foreground text-xs">{config.enabled ? "Enabled" : "Disabled"}</span>
-          <Switch checked={config.enabled} disabled={loading} onCheckedChange={(value) => patch({ enabled: value })} />
+          <Switch
+            checked={config.enabled}
+            aria-label="Model fallback approval"
+            disabled={saving}
+            onCheckedChange={(value) => patch({ enabled: value })}
+          />
         </div>
       </div>
 
+      {config.enabled && usageState === "unavailable" && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          Could not load approval usage.{" "}
+          <Button type="button" variant="outline" size="sm" onClick={loadUsage}>
+            Retry
+          </Button>
+        </div>
+      )}
+      {config.enabled && usageState === "loading" && !usage && <p>Loading approval usage…</p>}
       {config.enabled && usage && (
         <Card>
           <CardContent className="p-4">
@@ -409,7 +455,7 @@ function JudgeCard() {
       )}
 
       <div className="flex justify-end">
-        <Button size="sm" onClick={save} disabled={saving || loading}>
+        <Button size="sm" onClick={save} disabled={saving}>
           {saving ? "Saving…" : "Save config"}
         </Button>
       </div>
@@ -421,7 +467,6 @@ function JudgeCard() {
 
 export default function InterceptPage() {
   const [rules, setRules] = React.useState<InterceptRule[]>([]);
-  const [loading, setLoading] = React.useState(true);
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<InterceptRule | null>(null);
   const [form, setForm] = React.useState<RuleForm>(defaultForm());
@@ -432,25 +477,49 @@ export default function InterceptPage() {
   const [scopeOpen, setScopeOpen] = React.useState(false);
   const [allTools, setAllTools] = React.useState<Tool[]>([]);
   const [enabledTools, setEnabledTools] = React.useState<Set<string>>(new Set());
-  const [scopeLoading, setScopeLoading] = React.useState(false);
   const [scopeSaving, setScopeSaving] = React.useState(false);
   const [scopeTools, setScopeTools] = React.useState<string[]>([]);
 
+  const [scopeState, setScopeState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const scopeRequest = React.useRef(0);
   const loadScope = React.useCallback(async () => {
+    const id = ++scopeRequest.current;
+    setScopeState("loading");
     try {
-      setScopeTools((await api.interceptGetToolConfig()).enabled_tools);
+      const result = await api.interceptGetToolConfig();
+      if (id !== scopeRequest.current) return;
+      setScopeTools(result.enabled_tools);
+      setScopeState("ready");
     } catch {
-      // The info bar is non-critical.
+      if (id === scopeRequest.current) setScopeState("unavailable");
     }
   }, []);
-
-  const load = React.useCallback(async () => {
+  const [toolsState, setToolsState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const toolsRequest = React.useRef(0);
+  const loadTools = React.useCallback(async () => {
+    const id = ++toolsRequest.current;
+    setToolsState("loading");
     try {
-      setRules(await api.interceptRules());
+      const result = await api.tools();
+      if (id !== toolsRequest.current) return;
+      setAllTools(result);
+      setToolsState("ready");
     } catch {
-      toast.error("Failed to load interception rules");
-    } finally {
-      setLoading(false);
+      if (id === toolsRequest.current) setToolsState("unavailable");
+    }
+  }, []);
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
+    try {
+      const result = await api.interceptRules();
+      if (id !== request.current) return;
+      setRules(result);
+      setState("ready");
+    } catch {
+      if (id === request.current) setState("unavailable");
     }
   }, []);
 
@@ -556,18 +625,11 @@ export default function InterceptPage() {
     }
   }
 
-  async function openScope() {
+  function openScope() {
+    if (scopeState !== "ready") return;
+    setEnabledTools(new Set(scopeTools));
     setScopeOpen(true);
-    setScopeLoading(true);
-    try {
-      const [tools, config] = await Promise.all([api.tools(), api.interceptGetToolConfig()]);
-      setAllTools(tools);
-      setEnabledTools(new Set(config.enabled_tools));
-    } catch (error) {
-      toast.error(`Load failed: ${(error as Error).message}`);
-    } finally {
-      setScopeLoading(false);
-    }
+    void loadTools();
   }
 
   function toggleTool(key: string, value: boolean) {
@@ -580,6 +642,7 @@ export default function InterceptPage() {
   }
 
   async function saveScope() {
+    if (scopeState !== "ready" || toolsState !== "ready" || scopeSaving) return;
     setScopeSaving(true);
     try {
       await api.interceptSetToolConfig([...enabledTools]);
@@ -600,7 +663,7 @@ export default function InterceptPage() {
       <div className="flex items-center gap-2.5">
         <ShieldAlertIcon className="h-5 w-5 shrink-0" />
         <div>
-          <h1 className="text-lg font-semibold leading-tight">Command interception</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Command interception</h1>
           <p className="text-muted-foreground mt-0.5 text-sm">
             Tools are matched against interception rules before execution; unmatched commands can be judged by the model
             fallback
@@ -608,39 +671,50 @@ export default function InterceptPage() {
         </div>
       </div>
 
-      <div
-        className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
-          scopeTools.length === 0 ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20" : "bg-muted/40"
-        }`}
-      >
-        <div className="flex min-w-0 items-center gap-2 text-sm">
-          <ListFilterIcon className="text-muted-foreground h-4 w-4 shrink-0" />
-          <span className="shrink-0 font-medium">Interception scope</span>
-          {scopeTools.length === 0 ? (
-            <span className="text-amber-700 dark:text-amber-500">
-              No tools enabled. Neither interception rules nor the model fallback take effect
-            </span>
-          ) : (
-            <>
-              <Badge variant="secondary" className="shrink-0">
-                {scopeTools.length} tools
-              </Badge>
-              <span className="text-muted-foreground truncate" title={scopeTools.join(", ")}>
-                {scopeTools.join(", ")}
-              </span>
-            </>
-          )}
+      {scopeState === "unavailable" ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+          Could not load the interception scope.{" "}
+          <Button type="button" variant="outline" size="sm" onClick={loadScope}>
+            Retry
+          </Button>
         </div>
-        <Button
-          variant={scopeTools.length === 0 ? "default" : "outline"}
-          size="sm"
-          className="shrink-0"
-          onClick={openScope}
+      ) : scopeState === "loading" ? (
+        <p>Loading interception scope…</p>
+      ) : (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
+            scopeTools.length === 0 ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20" : "bg-muted/40"
+          }`}
         >
-          <ListFilterIcon className="h-4 w-4" />
-          Adjust scope
-        </Button>
-      </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+            <ListFilterIcon className="text-muted-foreground h-4 w-4 shrink-0" />
+            <span className="shrink-0 font-medium">Interception scope</span>
+            {scopeTools.length === 0 ? (
+              <span className="text-amber-700 dark:text-amber-500">
+                No tools enabled. Neither interception rules nor the model fallback take effect
+              </span>
+            ) : (
+              <>
+                <Badge variant="secondary" className="shrink-0">
+                  {scopeTools.length} tools
+                </Badge>
+                <span className="text-muted-foreground truncate" title={scopeTools.join(", ")}>
+                  {scopeTools.join(", ")}
+                </span>
+              </>
+            )}
+          </div>
+          <Button
+            variant={scopeTools.length === 0 ? "default" : "outline"}
+            size="sm"
+            className="shrink-0"
+            onClick={openScope}
+          >
+            <ListFilterIcon className="h-4 w-4" />
+            Adjust scope
+          </Button>
+        </div>
+      )}
 
       <Tabs defaultValue="rules" className="flex-1">
         <TabsList>
@@ -649,11 +723,11 @@ export default function InterceptPage() {
         </TabsList>
 
         <TabsContent value="rules" className="mt-4 flex flex-col gap-4">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-muted-foreground text-xs">
               Rules are matched one by one in priority order (higher numbers first); the first match wins
             </p>
-            <Button onClick={openNew} size="sm" className="shrink-0">
+            <Button disabled={state !== "ready"} onClick={openNew} size="sm" className="shrink-0">
               <PlusIcon className="h-4 w-4" />
               Create rule
             </Button>
@@ -661,8 +735,15 @@ export default function InterceptPage() {
 
           <Card>
             <CardContent className="p-0">
-              {loading ? (
-                <p className="text-muted-foreground p-6 text-sm">Loading…</p>
+              {state === "loading" ? (
+                <p className="p-4 text-sm">Loading interception rules…</p>
+              ) : state === "unavailable" ? (
+                <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+                  Could not load interception rules.{" "}
+                  <Button type="button" variant="outline" size="sm" onClick={load}>
+                    Retry
+                  </Button>
+                </div>
               ) : rules.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
                   <ShieldAlertIcon className="text-muted-foreground/40 h-8 w-8" />
@@ -745,13 +826,13 @@ export default function InterceptPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="judge" className="mt-4">
+        <TabsContent value="judge" forceMount className="mt-4 data-[state=inactive]:hidden">
           <JudgeCard />
         </TabsContent>
       </Tabs>
 
       <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent side="right" className="flex flex-col gap-0 p-0 sm:max-w-md">
+        <SheetContent side="right" className="flex w-full! flex-col gap-0 p-0 sm:max-w-md">
           <SheetHeader className="border-b px-6 py-4">
             <SheetTitle>{editing ? "Edit rule" : "Create rule"}</SheetTitle>
             <SheetDescription className="text-xs">
@@ -926,7 +1007,7 @@ export default function InterceptPage() {
         </SheetContent>
       </Sheet>
 
-      <Dialog open={scopeOpen} onOpenChange={setScopeOpen}>
+      <Dialog open={scopeOpen} onOpenChange={(next) => !scopeSaving && setScopeOpen(next)}>
         <DialogContent
           className="flex flex-col gap-0 overflow-hidden p-0 sm:max-w-lg"
           style={{ maxHeight: "min(80vh, 560px)" }}
@@ -942,8 +1023,15 @@ export default function InterceptPage() {
           </DialogHeader>
 
           <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-4">
-            {scopeLoading ? (
-              <p className="text-muted-foreground py-4 text-sm">Loading…</p>
+            {toolsState === "unavailable" ? (
+              <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+                Could not load tools.{" "}
+                <Button type="button" variant="outline" size="sm" onClick={loadTools}>
+                  Retry
+                </Button>
+              </div>
+            ) : toolsState === "loading" ? (
+              <p>Loading tools…</p>
             ) : (
               toolGroups.map((group, groupIndex) => (
                 <div key={group.label}>
@@ -956,6 +1044,7 @@ export default function InterceptPage() {
                       <div key={tool.key} className="hover:bg-muted/50 flex items-center gap-3 rounded-md px-2 py-1.5">
                         <Switch
                           id={`scope-${tool.key}`}
+                          disabled={scopeSaving}
                           checked={enabledTools.has(tool.key)}
                           onCheckedChange={(value) => toggleTool(tool.key, value)}
                         />
@@ -981,10 +1070,14 @@ export default function InterceptPage() {
           </div>
 
           <div className="flex shrink-0 justify-end gap-2 border-t px-6 py-3">
-            <Button variant="outline" size="sm" onClick={() => setScopeOpen(false)}>
+            <Button variant="outline" size="sm" disabled={scopeSaving} onClick={() => setScopeOpen(false)}>
               Cancel
             </Button>
-            <Button size="sm" onClick={saveScope} disabled={scopeSaving || scopeLoading}>
+            <Button
+              size="sm"
+              onClick={saveScope}
+              disabled={scopeSaving || toolsState !== "ready" || scopeState !== "ready"}
+            >
               {scopeSaving ? "Saving…" : "Save"}
             </Button>
           </div>

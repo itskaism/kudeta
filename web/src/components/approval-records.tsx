@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { usePoll } from "@/app/(main)/function/tasks/detail/resource";
 import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -335,33 +336,29 @@ export function ApprovalDetail({
 }) {
   const [detail, setDetail] = React.useState<InterceptDetail | null>(null);
   const [error, setError] = React.useState("");
-  const [retry, setRetry] = React.useState(0);
   const [more, setMore] = React.useState(defaultExpanded);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: status/revision/retry refresh details in place.
-  React.useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    async function load() {
+  const [settled, setSettled] = React.useState<string | null>(null);
+  const detailKey = JSON.stringify([row.id, row.status, revision]);
+  const retry = usePoll(
+    settled === detailKey ? null : detailKey,
+    async (signal) => {
       try {
         const next = await api.interceptDetail(row.id);
-        if (cancelled) return;
+        if (signal.aborted) return false;
         setDetail(next);
         setError("");
-        if (next.status !== "pending") onResolved?.(next.status);
-        if (next.status === "pending" || next.audit?.execution_status === "awaiting_result") {
-          timer = setTimeout(() => void load(), 5000);
+        if (next.status !== "pending") {
+          onResolved?.(next.status);
+          if (next.audit?.execution_status !== "awaiting_result") setSettled(detailKey);
         }
+        return true;
       } catch (cause) {
-        if (!cancelled) setError((cause as Error).message || "Failed to load details");
+        if (!signal.aborted) setError((cause as Error).message || "Failed to load details");
+        return false;
       }
-    }
-    void load();
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [row.id, row.status, revision, retry, onResolved]);
+    },
+    5000,
+  );
 
   // The list row wins until a detail response catches up with its status.
   const current = detail?.status === row.status ? detail : row;
@@ -449,7 +446,7 @@ export function ApprovalDetail({
           <AlertDescription>
             <div className="flex flex-wrap items-center gap-2">
               <span>Failed to load details: {error}</span>
-              <Button variant="outline" size="sm" onClick={() => setRetry((value) => value + 1)}>
+              <Button variant="outline" size="sm" onClick={retry}>
                 Retry
               </Button>
             </div>
@@ -729,10 +726,10 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     setPage(1);
   }, [taskId]);
 
-  const load = React.useCallback(
-    async (manual = false) => {
+  const poll = usePoll(
+    JSON.stringify([taskId, page, pageSize, filter]),
+    async (signal) => {
       const id = ++request.current;
-      if (manual) setRefreshing(true);
       try {
         // The queue is independent of the history page and filter: older approvals
         // must stay actionable even when newer decisions fill the page.
@@ -742,7 +739,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
             : api.interceptHistoryPage(page, pageSize, filter),
           api.interceptPending(),
         ]);
-        if (id !== request.current) return;
+        if (signal.aborted || id !== request.current) return false;
         if (history.status === "fulfilled") {
           setRows(history.value.items);
           setTotal(history.value.total);
@@ -756,29 +753,26 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
         } else {
           setPendingError((pending.reason as Error).message || "Failed to load");
         }
-        if (manual) setRevision((value) => value + 1);
+        return history.status === "fulfilled" && pending.status === "fulfilled";
       } catch (cause) {
-        if (id === request.current) setError((cause as Error).message || "Failed to load");
+        if (!signal.aborted && id === request.current) setError((cause as Error).message || "Failed to load");
+        return false;
       } finally {
-        if (id === request.current) {
+        if (!signal.aborted && id === request.current) {
           setLoading(false);
           setRefreshing(false);
         }
       }
     },
-    [taskId, page, pageSize, filter],
+    5000,
   );
-  const latestLoad = React.useRef(load);
-  latestLoad.current = load;
 
-  React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 5000);
-    return () => {
-      request.current++;
-      clearInterval(timer);
-    };
-  }, [load]);
+  const refresh = () => {
+    request.current++;
+    setRefreshing(true);
+    setRevision((value) => value + 1);
+    poll();
+  };
 
   const changeFilter = (next: InterceptApprovalFilter) => {
     // Invalidate any response for the previous filter before it can repopulate.
@@ -797,20 +791,17 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     setDeciding(true);
     try {
       await api.interceptDecide(id, decision);
-      request.current++;
       setRows((previous) =>
         previous.map((row) =>
           row.id === id ? { ...row, status: decision, decided_at: new Date().toISOString() } : row,
         ),
       );
       setPendingRows((previous) => previous.filter((row) => row.id !== id));
-      setRevision((value) => value + 1);
       toast.success(decision === "allowed" ? "Execution allowed" : "Execution denied");
-      await latestLoad.current(true);
     } catch (cause) {
       toast.error((cause as Error).message);
-      await latestLoad.current(true);
     } finally {
+      refresh();
       decisionLock.current = false;
       setDeciding(false);
     }
@@ -835,7 +826,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           <h1 className="font-semibold text-xl">{taskId ? "Interception approval" : "Approval records"}</h1>
           {pending.length > 0 ? <Badge variant="secondary">{pending.length} pending</Badge> : null}
         </div>
-        <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading || refreshing}>
+        <Button variant="outline" size="sm" onClick={refresh} disabled={loading || refreshing}>
           <RefreshCwIcon data-icon="inline-start" className={cn(refreshing && "animate-spin")} />
           Refresh
         </Button>

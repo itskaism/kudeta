@@ -51,7 +51,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
   const [skills, setSkills] = React.useState<SkillItem[]>([]);
   const [tools, setTools] = React.useState<Tool[]>([]);
-  const [loaded, setLoaded] = React.useState(false);
+  const [state, setState] = React.useState<"loading" | "ready" | "missing" | "unavailable">("loading");
+  const request = React.useRef(0);
   const [viewVersion, setViewVersion] = React.useState<PromptVersion | null>(null);
   const [diffVersion, setDiffVersion] = React.useState<PromptVersion | null>(null);
 
@@ -76,32 +77,40 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [taskTimeoutTurnsDefault, setTaskTimeoutTurnsDefault] = React.useState(5);
   const [settings, setSettings] = React.useState<Settings | null>(null);
 
-  React.useEffect(() => {
-    api
-      .mcpServers()
-      .then(setMcpServers)
-      .catch((error: Error) => toast.error(`Failed to load MCP servers: ${error.message}`));
-    api
-      .skills()
-      .then(setSkills)
-      .catch((error: Error) => toast.error(`Failed to load skills: ${error.message}`));
-    api
-      .tools()
-      .then(setTools)
-      .catch((error: Error) => toast.error(`Failed to load tools: ${error.message}`));
-    api
-      .settings()
-      .then(setSettings)
-      .catch((error: Error) => toast.error(`Failed to load settings: ${error.message}`));
+  const [resources, setResources] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const loadResources = React.useCallback(async () => {
+    setResources("loading");
+    try {
+      const [servers, library, available, config] = await Promise.all([
+        api.mcpServers(),
+        api.skills(),
+        api.tools(),
+        api.settings(),
+      ]);
+      setMcpServers(servers);
+      setSkills(library);
+      setTools(available);
+      setSettings(config);
+      setResources("ready");
+    } catch {
+      setResources("unavailable");
+    }
   }, []);
+  React.useEffect(() => {
+    void loadResources();
+  }, [loadResources]);
 
   const captureOn = !!settings?.traffic_capture;
   const webSearchGlobalOn = !!settings?.web_search_enabled;
 
   const reload = React.useCallback(() => {
+    const id = ++request.current;
+    setState((previous) => (previous === "ready" ? previous : "loading"));
     api
       .getAgent(agentKey)
       .then((data) => {
+        if (id !== request.current) return;
+        setState("ready");
         setDetail(data);
         setPrompt(data.prompt ?? "");
         setVariables(data.variables ?? []);
@@ -124,12 +133,16 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setTaskTimeoutTurns(String(data.task_timeout_wrapup_max_turns ?? 0));
         setTaskTimeoutTurnsDefault(data.task_timeout_wrapup_max_turns_default ?? 5);
       })
-      .catch(() => setDetail(null))
-      .finally(() => setLoaded(true));
+      .catch((cause: { status?: number }) => {
+        if (id === request.current) setState(cause.status === 404 ? "missing" : "unavailable");
+      });
   }, [agentKey]);
 
   React.useEffect(() => {
     reload();
+    return () => {
+      request.current++;
+    };
   }, [reload]);
 
   async function doPreview() {
@@ -287,9 +300,26 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     }
   }
 
-  if (loaded && !detail) {
-    return <div className="text-muted-foreground p-6 text-center text-sm">Agent not found: {agentKey}</div>;
-  }
+  if (state === "missing") return <p className="p-4 text-sm">Agent not found: {agentKey}</p>;
+  if (state === "unavailable")
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+        Could not load agent {agentKey}.{" "}
+        <Button type="button" variant="outline" size="sm" onClick={reload}>
+          Retry
+        </Button>
+      </div>
+    );
+  if (resources === "unavailable")
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+        Could not load agent resources.{" "}
+        <Button type="button" variant="outline" size="sm" onClick={loadResources}>
+          Retry
+        </Button>
+      </div>
+    );
+  if (!detail || state === "loading" || resources === "loading") return <p className="p-4 text-sm">Loading agent…</p>;
 
   // Config is meaningless for the conversational main agent and the fixed-budget
   // goals decomposer; every other agent honours it.
@@ -299,15 +329,17 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const isCustom = !!detail && !detail.agent?.builtin;
 
   return (
-    <Tabs defaultValue="prompt" className="flex min-h-0 flex-1 flex-col">
-      <TabsList className="mx-4 mt-2 w-fit">
-        <TabsTrigger value="prompt">Config &amp; Prompt</TabsTrigger>
-        <TabsTrigger value="wrapup">Wrap-up Prompt</TabsTrigger>
-        <TabsTrigger value="mcp">MCP</TabsTrigger>
-        <TabsTrigger value="skill">Skill</TabsTrigger>
-        <TabsTrigger value="tools">Tools</TabsTrigger>
-        {isCustom && <TabsTrigger value="triggers">Triggers</TabsTrigger>}
-      </TabsList>
+    <Tabs defaultValue="prompt" className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="mx-4 mt-2 shrink-0 overflow-x-auto py-1">
+        <TabsList className="h-auto w-max">
+          <TabsTrigger value="prompt">Config &amp; Prompt</TabsTrigger>
+          <TabsTrigger value="wrapup">Wrap-up Prompt</TabsTrigger>
+          <TabsTrigger value="mcp">MCP</TabsTrigger>
+          <TabsTrigger value="skill">Skill</TabsTrigger>
+          <TabsTrigger value="tools">Tools</TabsTrigger>
+          {isCustom && <TabsTrigger value="triggers">Triggers</TabsTrigger>}
+        </TabsList>
+      </div>
 
       <TabsContent value="prompt" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
         <div className="grid gap-4">

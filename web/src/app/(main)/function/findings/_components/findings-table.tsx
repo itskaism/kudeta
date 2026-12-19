@@ -135,7 +135,7 @@ export function FindingsTable({
   else if (selectedOnPage > 0) headerChecked = "indeterminate";
 
   return (
-    <Table className="min-w-[60rem] table-fixed">
+    <Table aria-label="Findings" className="min-w-[60rem] table-fixed">
       <TableHeader>
         <TableRow>
           <TableHead className="w-8">
@@ -162,31 +162,28 @@ export function FindingsTable({
           const retest = finding.finding_id ? activeRetests[finding.finding_id] : undefined;
           return (
             <React.Fragment key={rowKey}>
-              <TableRow
-                className="cursor-pointer"
-                role="button"
-                tabIndex={0}
-                aria-expanded={open}
-                onClick={() => onToggleRow(finding)}
-                onKeyDown={(event) => {
-                  if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
-                  event.preventDefault();
-                  onToggleRow(finding);
-                }}
-              >
-                <TableCell onClick={(event) => event.stopPropagation()}>
+              <TableRow>
+                <TableCell>
                   {finding.finding_id ? (
                     <Checkbox
                       checked={selectedIds.has(finding.finding_id)}
                       onCheckedChange={(checked) => onToggleSelected(finding.finding_id as string, checked === true)}
-                      aria-label="Select this vulnerability"
+                      aria-label={`Select ${finding.name || finding.vulnclass || rowKey}`}
                     />
                   ) : null}
                 </TableCell>
                 <TableCell>
-                  <ChevronRightIcon
-                    className={cn("size-4 text-muted-foreground transition-transform", open && "rotate-90")}
-                  />
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-expanded={open}
+                    aria-label={`${open ? "Collapse" : "Expand"} ${finding.name || finding.vulnclass || rowKey}`}
+                    onClick={() => onToggleRow(finding)}
+                  >
+                    <ChevronRightIcon
+                      className={cn("size-4 text-muted-foreground transition-transform", open && "rotate-90")}
+                    />
+                  </Button>
                 </TableCell>
                 <TableCell>
                   <StatusBadge domain="severity" value={finding.severity} dot />
@@ -196,7 +193,6 @@ export function FindingsTable({
                     {finding.finding_id ? (
                       <Link
                         href={`/function/findings/detail?id=${finding.finding_id}`}
-                        onClick={(event) => event.stopPropagation()}
                         className="truncate font-medium hover:text-primary hover:underline"
                         title="View finding details"
                       >
@@ -231,7 +227,7 @@ export function FindingsTable({
                     <span className="text-muted-foreground">-</span>
                   )}
                 </TableCell>
-                <TableCell onClick={(event) => event.stopPropagation()}>
+                <TableCell>
                   {finding.finding_id ? (
                     <Select
                       value={finding.status}
@@ -256,7 +252,6 @@ export function FindingsTable({
                   {finding.task_id ? (
                     <Link
                       href={`/function/tasks/detail?id=${finding.task_id}`}
-                      onClick={(event) => event.stopPropagation()}
                       className="inline-flex max-w-full items-center gap-1 text-primary hover:underline"
                       title={finding.task_description}
                     >
@@ -268,7 +263,7 @@ export function FindingsTable({
                   )}
                 </TableCell>
                 <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(finding.ts)}</TableCell>
-                <TableCell onClick={(event) => event.stopPropagation()}>
+                <TableCell>
                   <div className="flex items-center gap-1">
                     {retest ? (
                       <Button asChild size="sm" variant="ghost">

@@ -34,6 +34,9 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-status-success-fg: var(--status-success-fg);
+  --color-status-warning-fg: var(--status-warning-fg);
+  --color-status-error-fg: var(--status-error-fg);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -69,7 +72,10 @@
   --muted-foreground: oklch(0.49 0 0);
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
+  --status-success-fg: #05603f;
+  --status-warning-fg: #854500;
+  --status-error-fg: #b42127;
+  --destructive: var(--status-error-fg);
   --border: oklch(0.922 0 0);
   --input: oklch(0.65 0 0);
   /* Focus tokens account for the 50%-alpha ring used by form controls. */
@@ -108,7 +114,10 @@
   --muted-foreground: oklch(0.75 0 0);
   --accent: oklch(0.269 0 0);
   --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
+  --status-success-fg: #6ee7b7;
+  --status-warning-fg: #fcd378;
+  --status-error-fg: #ffa3a3;
+  --destructive: var(--status-error-fg);
   --border: oklch(1 0 0 / 10%);
   --input: oklch(0.55 0 0);
   --ring: oklch(0.8 0 0);
@@ -185,76 +194,13 @@
     box-shadow: var(--shadow-2xl);
   }
 
-  html[data-font="inter"] body {
-    --font-sans: var(--font-inter);
-  }
-
-  html[data-font="notoSans"] body {
-    --font-sans: var(--font-noto-sans);
-  }
-
-  html[data-font="nunitoSans"] body {
-    --font-sans: var(--font-nunito-sans);
-  }
-
-  html[data-font="figtree"] body {
-    --font-sans: var(--font-figtree);
-  }
-
-  html[data-font="roboto"] body {
-    --font-sans: var(--font-roboto);
-  }
-
-  html[data-font="geist"] body {
-    --font-sans: var(--font-geist);
-  }
-
-  html[data-font="raleway"] body {
-    --font-sans: var(--font-raleway);
-  }
-
-  html[data-font="dmSans"] body {
-    --font-sans: var(--font-dm-sans);
-  }
-
-  html[data-font="publicSans"] body {
-    --font-sans: var(--font-public-sans);
-  }
-
-  html[data-font="outfit"] body {
-    --font-sans: var(--font-outfit);
-  }
-
-  html[data-font="geistMono"] body {
+  html[data-font="geistMono"] body,
+  html[data-font="jetBrainsMono"] body {
     --font-sans: var(--font-geist-mono);
   }
 
   html[data-font="geistPixelSquare"] body {
     --font-sans: var(--font-geist-pixel-square);
-  }
-
-  html[data-font="jetBrainsMono"] body {
-    --font-sans: var(--font-jetbrains-mono);
-  }
-
-  html[data-font="notoSerif"] body {
-    --font-sans: var(--font-noto-serif);
-  }
-
-  html[data-font="robotoSlab"] body {
-    --font-sans: var(--font-roboto-slab);
-  }
-
-  html[data-font="merriweather"] body {
-    --font-sans: var(--font-merriweather);
-  }
-
-  html[data-font="lora"] body {
-    --font-sans: var(--font-lora);
-  }
-
-  html[data-font="playfairDisplay"] body {
-    --font-sans: var(--font-playfair-display);
   }
 }
 
@@ -273,10 +219,6 @@ html {
   [data-slot="input"] {
     min-height: 2.75rem;
     min-width: 2.75rem;
-  }
-
-  [data-slot="tabs-list"] {
-    height: auto;
   }
 }
 

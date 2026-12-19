@@ -85,13 +85,29 @@ function TaskTemplateManager({
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const wasOpen = React.useRef(false);
 
-  React.useEffect(() => {
+  const [categoryState, setCategoryState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const retryGeneration = React.useRef(0);
+  const retry = React.useCallback(() => {
     if (!open) return;
+    const generation = ++retryGeneration.current;
+    setCategoryState("loading");
     api
       .taskCategories()
-      .then(setCategories)
-      .catch(() => setCategories([]));
+      .then((rows) => {
+        if (generation !== retryGeneration.current) return;
+        setCategories(rows);
+        setCategoryState("ready");
+      })
+      .catch(() => {
+        if (generation === retryGeneration.current) setCategoryState("unavailable");
+      });
   }, [open]);
+  React.useEffect(() => {
+    retry();
+    return () => {
+      retryGeneration.current++;
+    };
+  }, [retry]);
 
   React.useEffect(() => {
     if (open && !wasOpen.current) {
@@ -194,7 +210,7 @@ function TaskTemplateManager({
   return (
     <>
       <Sheet open={open} onOpenChange={onOpenChange}>
-        <SheetContent className="grid h-full w-full! max-w-none! grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
+        <SheetContent className="grid h-full w-full! grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:max-w-3xl!">
           <SheetHeader className="border-b px-6 py-5">
             <SheetTitle>Task template management</SheetTitle>
             <SheetDescription>
@@ -264,21 +280,32 @@ function TaskTemplateManager({
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="task-template-category">Task category</FieldLabel>
-                  <NativeSelect
-                    id="task-template-category"
-                    className="w-full"
-                    value={draft.categoryID == null ? "" : String(draft.categoryID)}
-                    onChange={(event) =>
-                      patchDraft({ categoryID: event.target.value === "" ? null : Number(event.target.value) })
-                    }
-                  >
-                    <NativeSelectOption value="">Uncategorized</NativeSelectOption>
-                    {categories.map((category) => (
-                      <NativeSelectOption key={category.id} value={String(category.id)}>
-                        {category.name}
-                      </NativeSelectOption>
-                    ))}
-                  </NativeSelect>
+                  {categoryState === "unavailable" ? (
+                    <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+                      Could not load categories.{" "}
+                      <Button type="button" variant="outline" size="sm" onClick={retry}>
+                        Retry
+                      </Button>
+                    </div>
+                  ) : categoryState === "loading" ? (
+                    <p>Loading categories…</p>
+                  ) : (
+                    <NativeSelect
+                      id="task-template-category"
+                      className="w-full"
+                      value={draft.categoryID == null ? "" : String(draft.categoryID)}
+                      onChange={(event) =>
+                        patchDraft({ categoryID: event.target.value === "" ? null : Number(event.target.value) })
+                      }
+                    >
+                      <NativeSelectOption value="">Uncategorized</NativeSelectOption>
+                      {categories.map((category) => (
+                        <NativeSelectOption key={category.id} value={String(category.id)}>
+                          {category.name}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  )}
                   <FieldDescription>
                     This category is prefilled when the template is applied (still editable).
                   </FieldDescription>
@@ -307,7 +334,7 @@ function TaskTemplateManager({
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Close
             </Button>
-            <Button type="button" disabled={saving} onClick={() => void save()}>
+            <Button type="button" disabled={saving || categoryState !== "ready"} onClick={() => void save()}>
               {saving ? <Spinner data-icon="inline-start" /> : <SaveIcon data-icon="inline-start" />}
               {saving ? "Saving" : selectedID == null ? "Create template" : "Save changes"}
             </Button>
@@ -363,6 +390,7 @@ export function TaskTemplateControls({
 }: TaskTemplateControlsProps) {
   const [templates, setTemplates] = React.useState<TaskTemplate[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [failed, setFailed] = React.useState(false);
   const [inputValue, setInputValue] = React.useState("");
   const [pendingTemplate, setPendingTemplate] = React.useState<TaskTemplate | null>(null);
   const [managerOpen, setManagerOpen] = React.useState(false);
@@ -370,11 +398,11 @@ export function TaskTemplateControls({
 
   const loadTemplates = React.useCallback(async () => {
     setLoading(true);
+    setFailed(false);
     try {
       setTemplates(await api.taskTemplates());
-    } catch (error) {
-      setTemplates([]);
-      toast.error(`Failed to load templates: ${(error as Error).message}`);
+    } catch {
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -438,7 +466,13 @@ export function TaskTemplateControls({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <FieldLabel htmlFor="task-template-picker">Task template</FieldLabel>
           <div className="flex flex-wrap gap-2">
-            <Button type="button" variant="ghost" size="sm" onClick={() => openManager(null)}>
+            <Button
+              type="button"
+              disabled={loading || failed}
+              variant="ghost"
+              size="sm"
+              onClick={() => openManager(null)}
+            >
               <Settings2Icon data-icon="inline-start" />
               Manage templates
             </Button>
@@ -446,7 +480,7 @@ export function TaskTemplateControls({
               type="button"
               variant="ghost"
               size="sm"
-              disabled={!description.trim() || !goal.trim()}
+              disabled={loading || failed || !description.trim() || !goal.trim()}
               onClick={() =>
                 openManager({
                   description,
@@ -461,39 +495,48 @@ export function TaskTemplateControls({
             </Button>
           </div>
         </div>
-        <Combobox
-          items={templates}
-          itemToStringLabel={(template) => template.name}
-          itemToStringValue={(template) => String(template.id)}
-          inputValue={inputValue}
-          onInputValueChange={setInputValue}
-          value={selectedTemplate}
-          onValueChange={chooseTemplate}
-        >
-          <ComboboxInput
-            id="task-template-picker"
-            className="w-full"
-            placeholder={placeholder}
-            disabled={loading || templates.length === 0}
-            showClear
-          />
-          <ComboboxContent portalContainer={portalContainer}>
-            <ComboboxEmpty>No matching templates</ComboboxEmpty>
-            <ComboboxList>
-              {(template) => (
-                <ComboboxItem key={template.id} value={template}>
-                  <LibraryIcon />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-medium text-sm">{template.name}</p>
-                    {template.description && (
-                      <p className="truncate text-muted-foreground text-xs">{template.description}</p>
-                    )}
-                  </div>
-                </ComboboxItem>
-              )}
-            </ComboboxList>
-          </ComboboxContent>
-        </Combobox>
+        {failed ? (
+          <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+            Could not load task templates.{" "}
+            <Button type="button" variant="outline" size="sm" onClick={loadTemplates}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <Combobox
+            items={templates}
+            itemToStringLabel={(template) => template.name}
+            itemToStringValue={(template) => String(template.id)}
+            inputValue={inputValue}
+            onInputValueChange={setInputValue}
+            value={selectedTemplate}
+            onValueChange={chooseTemplate}
+          >
+            <ComboboxInput
+              id="task-template-picker"
+              className="w-full"
+              placeholder={placeholder}
+              disabled={loading || templates.length === 0}
+              showClear
+            />
+            <ComboboxContent portalContainer={portalContainer}>
+              <ComboboxEmpty>No matching templates</ComboboxEmpty>
+              <ComboboxList>
+                {(template) => (
+                  <ComboboxItem key={template.id} value={template}>
+                    <LibraryIcon />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium text-sm">{template.name}</p>
+                      {template.description && (
+                        <p className="truncate text-muted-foreground text-xs">{template.description}</p>
+                      )}
+                    </div>
+                  </ComboboxItem>
+                )}
+              </ComboboxList>
+            </ComboboxContent>
+          </Combobox>
+        )}
         <FieldDescription>
           Selecting copies the template's description, goal, category, and task-level rules; no link to the template is
           kept.

@@ -10,9 +10,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
-import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { TaskCredential } from "@/lib/types";
+
+import { ReadStatus, useResource } from "../resource";
 
 const POLL_MS = 15_000;
 
@@ -75,7 +76,8 @@ function CredentialRow({
 }
 
 export function CredentialsTab({ taskId }: { taskId: string }) {
-  const [items, setItems] = React.useState<TaskCredential[] | null>(null);
+  const credentials = useResource(taskId, () => api.taskCredentials(taskId), POLL_MS);
+  const { data: items, retry: load } = credentials;
   const [error, setError] = React.useState("");
   const [revealed, setRevealed] = React.useState<Set<number>>(() => new Set());
   const [domain, setDomain] = React.useState("");
@@ -84,26 +86,10 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
   const [note, setNote] = React.useState("");
   const [adding, setAdding] = React.useState(false);
 
-  const load = React.useCallback(() => {
-    api
-      .taskCredentials(taskId)
-      .then((rows) => {
-        setItems(rows);
-        setError("");
-      })
-      .catch((reason) => setError((reason as Error).message));
-  }, [taskId]);
-
-  React.useEffect(() => {
-    load();
-    // Workers can record accounts mid-task; a light poll keeps the tab current.
-    const timer = setInterval(load, POLL_MS);
-    return () => clearInterval(timer);
-  }, [load]);
-
   async function add() {
     if (!domain.trim() || !username.trim()) return;
     setAdding(true);
+    setError("");
     try {
       await api.addTaskCredential(taskId, {
         domain: domain.trim(),
@@ -124,6 +110,7 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
   }
 
   async function remove(id: number) {
+    setError("");
     try {
       await api.deleteTaskCredential(taskId, id);
       load();
@@ -142,8 +129,8 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
   }
 
   let list: React.ReactNode;
-  if (items === null) {
-    list = <Skeleton className="h-24 w-full" />;
+  if (!items) {
+    list = null;
   } else if (items.length === 0) {
     list = (
       <Empty>
@@ -181,22 +168,27 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        <ReadStatus resource={credentials} label="test accounts" />
         {error ? <p className="text-destructive text-sm">{error}</p> : null}
         {list}
         <div className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
           <Input
+            aria-label="Account domain"
             placeholder="domain (e.g. target.example.com)"
             value={domain}
             onChange={(event) => setDomain(event.target.value)}
           />
           <Input
+            aria-label="Email or username"
             placeholder="email or username"
             value={username}
             onChange={(event) => setUsername(event.target.value)}
           />
           <Input
+            aria-label="Account password (leave empty to generate)"
             placeholder="password (empty = agent generates)"
-            type="text"
+            type="password"
+            autoComplete="new-password"
             value={password}
             onChange={(event) => setPassword(event.target.value)}
           />
@@ -205,6 +197,7 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
           </Button>
           <Input
             className="sm:col-span-4"
+            aria-label="Account note"
             placeholder="note (optional, e.g. program alias account)"
             value={note}
             onChange={(event) => setNote(event.target.value)}

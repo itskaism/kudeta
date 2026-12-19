@@ -84,19 +84,23 @@ function frontValidate(form: RuleForm): string | null {
 
 export default function AssetInterceptPage() {
   const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
-  const [loading, setLoading] = React.useState(true);
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<AssetInterceptRule | null>(null);
   const [form, setForm] = React.useState<RuleForm>(defaultForm());
   const [saving, setSaving] = React.useState(false);
 
+  const [state, setState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const request = React.useRef(0);
   const load = React.useCallback(async () => {
+    const id = ++request.current;
+    setState("loading");
     try {
-      setRules(await api.assetInterceptRules());
+      const result = await api.assetInterceptRules();
+      if (id !== request.current) return;
+      setRules(result);
+      setState("ready");
     } catch {
-      toast.error("Failed to load asset interception rules");
-    } finally {
-      setLoading(false);
+      if (id === request.current) setState("unavailable");
     }
   }, []);
 
@@ -172,7 +176,7 @@ export default function AssetInterceptPage() {
       <div className="flex items-center gap-2.5">
         <BanIcon className="h-5 w-5 shrink-0" />
         <div>
-          <h1 className="text-lg font-semibold leading-tight">Asset interception</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Asset interception</h1>
           <p className="text-muted-foreground mt-0.5 text-sm">
             Global asset blocklist: matching domains / IPs / URLs / networks are intercepted; no operations run against
             them
@@ -180,12 +184,12 @@ export default function AssetInterceptPage() {
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-muted-foreground text-xs">
           Supports exact and fuzzy matching for domains / IPs / URLs, plus CIDR networks; ships with built-in fuzzy
           blocks for government (.gov / .gov.cn) and education (.edu / .edu.cn) sites
         </p>
-        <Button onClick={openNew} size="sm" className="shrink-0">
+        <Button disabled={state !== "ready"} onClick={openNew} size="sm" className="shrink-0">
           <PlusIcon className="h-4 w-4" />
           Create rule
         </Button>
@@ -193,8 +197,15 @@ export default function AssetInterceptPage() {
 
       <Card>
         <CardContent className="p-0">
-          {loading ? (
-            <p className="text-muted-foreground p-6 text-sm">Loading…</p>
+          {state === "loading" ? (
+            <p className="p-4 text-sm">Loading asset interception rules…</p>
+          ) : state === "unavailable" ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
+              Could not load asset interception rules.{" "}
+              <Button type="button" variant="outline" size="sm" onClick={load}>
+                Retry
+              </Button>
+            </div>
           ) : rules.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
               <BanIcon className="text-muted-foreground/40 h-8 w-8" />

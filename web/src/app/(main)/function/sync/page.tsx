@@ -17,6 +17,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { SSProject, SSTask } from "@/lib/types";
 
+import { ReadStatus, useResource } from "../tasks/detail/resource";
+
 type SourceStatus = {
   exists: boolean;
   configured: boolean;
@@ -40,7 +42,7 @@ export default function AssetSyncPage() {
   return (
     <div className="p-4 md:p-6">
       <div className="mb-4">
-        <h1 className="font-semibold text-xl">Asset sync</h1>
+        <h1 className="font-semibold text-2xl tracking-tight">Asset sync</h1>
         <p className="text-muted-foreground text-sm">Sync assets into the store from external data sources</p>
       </div>
       <Tabs defaultValue="scopesentry">
@@ -56,26 +58,16 @@ export default function AssetSyncPage() {
 }
 
 function ScopeSentryPanel() {
-  const [status, setStatus] = React.useState<SourceStatus | null>(null);
-  const [loading, setLoading] = React.useState(true);
+  const source = useResource("scopesentry", () => api.ssStatus());
+  const { data: status, loading, retry: loadStatus } = source;
+  if (!status) return <ReadStatus resource={source} label="ScopeSentry status" />;
 
-  const loadStatus = React.useCallback(() => {
-    setLoading(true);
-    api
-      .ssStatus()
-      .then(setStatus)
-      .catch((cause) => toast.error(`Failed to read data source status: ${cause.message}`))
-      .finally(() => setLoading(false));
-  }, []);
-
-  React.useEffect(() => {
-    loadStatus();
-  }, [loadStatus]);
-
+  if (source.error && !status.exists) return <ReadStatus resource={source} label="ScopeSentry status" />;
   const ready = Boolean(status?.exists && status.configured && status.enabled);
 
   return (
     <div className="space-y-4">
+      <ReadStatus resource={source} label="ScopeSentry status" />
       <DataSourceCard status={status} loading={loading} onChanged={loadStatus} />
       {ready ? (
         <SyncWorkbench />
@@ -95,13 +87,14 @@ function DataSourceCard({
   loading,
   onChanged,
 }: {
-  status: SourceStatus | null;
+  status: SourceStatus;
   loading: boolean;
   onChanged: () => void;
 }) {
   const [url, setUrl] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [created, setCreated] = React.useState(false);
 
   React.useEffect(() => {
     if (status?.url) setUrl(status.url);
@@ -111,6 +104,7 @@ function DataSourceCard({
     setBusy(true);
     try {
       await api.ssDatasource({});
+      setCreated(true);
       toast.success("ScopeSentry data source created; fill in the URL and key");
       onChanged();
     } catch (cause) {
@@ -150,8 +144,10 @@ function DataSourceCard({
         </Button>
       </CardHeader>
       <CardContent className="space-y-3">
-        {!status?.exists ? (
-          <div className="flex items-center justify-between gap-4">
+        {!status.exists && created ? (
+          <p role="status">Checking the new data source…</p>
+        ) : !status.exists ? (
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <p className="text-muted-foreground text-sm">
               No ScopeSentry data source yet. Creating one adds a placeholder MCP (empty URL/key, disabled).
             </p>
@@ -173,16 +169,18 @@ function DataSourceCard({
             ) : null}
             <div className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>MCP URL</Label>
+                <Label htmlFor="ss-url">MCP URL</Label>
                 <Input
+                  id="ss-url"
                   placeholder="http://<host>:8082/mcp"
                   value={url}
                   onChange={(event) => setUrl(event.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>API Key (X-API-Key; leave empty to keep the current value)</Label>
+                <Label htmlFor="ss-key">API Key (X-API-Key; leave empty to keep the current value)</Label>
                 <Input
+                  id="ss-key"
                   type="password"
                   placeholder="ssk_..."
                   value={apiKey}
@@ -233,9 +231,7 @@ function SyncWorkbench() {
   });
   const [createCompany, setCreateCompany] = React.useState(true);
 
-  const [projects, setProjects] = React.useState<SSProject[]>([]);
-  const [tasks, setTasks] = React.useState<SSTask[]>([]);
-  const [loading, setLoading] = React.useState(false);
+  const [query, setQuery] = React.useState("");
   const [search, setSearch] = React.useState("");
   const [page, setPage] = React.useState(1);
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
@@ -243,20 +239,23 @@ function SyncWorkbench() {
   const [syncing, setSyncing] = React.useState(false);
   const [result, setResult] = React.useState<Awaited<ReturnType<typeof api.ssSync>> | null>(null);
 
-  const load = React.useCallback(() => {
-    setLoading(true);
+  const commitSearch = React.useCallback(() => {
+    setQuery(search.trim());
+    setPage(1);
     setSelected(new Set());
-    const request =
-      dimension === "project"
-        ? api.ssProjects(page, PAGE_SIZE, search).then((response) => setProjects(response.projects))
-        : api.ssTasks(page, PAGE_SIZE, search).then(setTasks);
-    request.catch((cause) => toast.error(`Failed to load the list: ${cause.message}`)).finally(() => setLoading(false));
-  }, [dimension, page, search]);
-
+  }, [search]);
   React.useEffect(() => {
-    load();
-  }, [load]);
-
+    if (query === search.trim()) return;
+    const timer = setTimeout(commitSearch, 300);
+    return () => clearTimeout(timer);
+  }, [commitSearch, query, search]);
+  const list = useResource(JSON.stringify([dimension, query, page]), async () =>
+    dimension === "project"
+      ? { projects: (await api.ssProjects(page, PAGE_SIZE, query)).projects, tasks: [] }
+      : { projects: [], tasks: await api.ssTasks(page, PAGE_SIZE, query) },
+  );
+  const { projects = [], tasks = [] } = list.data ?? {};
+  const loading = list.loading;
   const rows = dimension === "project" ? projects : tasks;
   const idOf = (row: SSProject | SSTask) => (dimension === "project" ? (row as SSProject).id : (row as SSTask).name);
 
@@ -304,15 +303,7 @@ function SyncWorkbench() {
   };
 
   const renderRows = () => {
-    if (loading) {
-      return (
-        <TableRow>
-          <TableCell colSpan={4} className="py-8 text-center text-muted-foreground text-sm">
-            Loading…
-          </TableCell>
-        </TableRow>
-      );
-    }
+    if (!list.data) return null;
     if (rows.length === 0) {
       return (
         <TableRow>
@@ -326,7 +317,11 @@ function SyncWorkbench() {
       return projects.map((project) => (
         <TableRow key={project.id} className="cursor-pointer" onClick={() => toggle(project.id)}>
           <TableCell onClick={(event) => event.stopPropagation()}>
-            <Checkbox checked={selected.has(project.id)} onCheckedChange={() => toggle(project.id)} />
+            <Checkbox
+              aria-label={`Select project ${project.name}`}
+              checked={selected.has(project.id)}
+              onCheckedChange={() => toggle(project.id)}
+            />
           </TableCell>
           <TableCell className="font-medium">{project.name}</TableCell>
           <TableCell>{project.tag ? <Badge variant="secondary">{project.tag}</Badge> : "-"}</TableCell>
@@ -337,7 +332,11 @@ function SyncWorkbench() {
     return tasks.map((task) => (
       <TableRow key={task.id} className="cursor-pointer" onClick={() => toggle(task.name)}>
         <TableCell onClick={(event) => event.stopPropagation()}>
-          <Checkbox checked={selected.has(task.name)} onCheckedChange={() => toggle(task.name)} />
+          <Checkbox
+            aria-label={`Select task ${task.name}`}
+            checked={selected.has(task.name)}
+            onCheckedChange={() => toggle(task.name)}
+          />
         </TableCell>
         <TableCell className="font-medium">{task.name}</TableCell>
         <TableCell>
@@ -360,7 +359,7 @@ function SyncWorkbench() {
           value={dimension}
           onValueChange={(value) => {
             setDimension(value as Dimension);
-            setPage(1);
+            commitSearch();
           }}
         >
           <TabsList>
@@ -395,38 +394,54 @@ function SyncWorkbench() {
           ) : null}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative max-w-xs flex-1">
             <SearchIcon className="absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
+              aria-label={`Search ${dimension} names`}
               className="pl-8"
               placeholder={dimension === "project" ? "Search project names" : "Search task names"}
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  setPage(1);
-                  load();
-                }
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) commitSearch();
               }}
             />
           </div>
-          <Button variant="outline" size="sm" onClick={load} disabled={loading}>
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label={`Refresh ${dimension}s`}
+            onClick={() => {
+              setSelected(new Set());
+              if (query !== search.trim()) commitSearch();
+              else list.retry();
+            }}
+            disabled={loading}
+          >
             <RefreshCwIcon className={loading ? "size-4 animate-spin" : "size-4"} />
           </Button>
           <div className="flex-1" />
           <span className="text-muted-foreground text-xs">{selected.size} selected</span>
-          <Button onClick={runSync} disabled={syncing || selected.size === 0}>
+          <Button
+            onClick={runSync}
+            disabled={loading || query !== search.trim() || !list.data || syncing || selected.size === 0}
+          >
             <DownloadIcon className={syncing ? "size-4 animate-pulse" : "size-4"} /> Sync selected
           </Button>
         </div>
 
+        <ReadStatus resource={list} label={`ScopeSentry ${dimension}s`} />
         <div className="rounded-md border">
-          <Table>
+          <Table aria-label={`ScopeSentry ${dimension}s`}>
             <TableHeader>
               <TableRow>
                 <TableHead className="w-10">
-                  <Checkbox checked={rows.length > 0 && selected.size === rows.length} onCheckedChange={toggleAll} />
+                  <Checkbox
+                    aria-label={`Select all ${dimension}s on this page`}
+                    checked={rows.length > 0 && selected.size === rows.length}
+                    onCheckedChange={toggleAll}
+                  />
                 </TableHead>
                 <TableHead>{dimension === "project" ? "Project name" : "Task name"}</TableHead>
                 {dimension === "project" ? (
@@ -451,7 +466,10 @@ function SyncWorkbench() {
             variant="outline"
             size="sm"
             disabled={page <= 1 || loading}
-            onClick={() => setPage((value) => value - 1)}
+            onClick={() => {
+              setSelected(new Set());
+              setPage((value) => value - 1);
+            }}
           >
             Previous
           </Button>
@@ -460,7 +478,10 @@ function SyncWorkbench() {
             variant="outline"
             size="sm"
             disabled={rows.length < PAGE_SIZE || loading}
-            onClick={() => setPage((value) => value + 1)}
+            onClick={() => {
+              setSelected(new Set());
+              setPage((value) => value + 1);
+            }}
           >
             Next
           </Button>

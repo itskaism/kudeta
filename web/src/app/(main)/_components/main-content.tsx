@@ -13,7 +13,7 @@ import { cn } from "@/lib/utils";
 
 import { AccountSwitcher } from "./sidebar/account-switcher";
 import { LayoutControls } from "./sidebar/layout-controls";
-import { SearchDialog } from "./sidebar/search-dialog";
+import { SearchDialog, SearchTrigger } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
 
 // Task detail pages provide their own header, tabs and padding, so the global
@@ -29,8 +29,12 @@ function isTaskDetail(pathname: string) {
 }
 
 export function MainContent({ children }: { children: ReactNode }) {
-  const currentUser = useCurrentUser();
   const pathname = usePathname();
+  return <SearchDialog>{isTaskDetail(pathname) ? children : <MainChrome>{children}</MainChrome>}</SearchDialog>;
+}
+
+function MainChrome({ children }: { children: ReactNode }) {
+  const currentUser = useCurrentUser();
   const [version, setVersion] = useState("");
 
   useEffect(() => {
@@ -39,8 +43,6 @@ export function MainContent({ children }: { children: ReactNode }) {
       .then((health) => setVersion((health.version ?? "").replace(/^v(?=\d)/, "")))
       .catch(() => setVersion(""));
   }, []);
-
-  if (isTaskDetail(pathname)) return <>{children}</>;
 
   return (
     <>
@@ -57,7 +59,7 @@ export function MainContent({ children }: { children: ReactNode }) {
               orientation="vertical"
               className="mx-2 data-[orientation=vertical]:h-4 data-[orientation=vertical]:self-center"
             />
-            <SearchDialog />
+            <SearchTrigger />
           </div>
           <div className="flex items-center gap-2">
             {version && (

@@ -20,12 +20,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { FindingStatus, Severity } from "@/lib/types";
 
+import { ReadStatus, useResource } from "../../tasks/detail/resource";
 import { FindingLineageView } from "./lineage";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
@@ -54,25 +54,11 @@ function FindingDetailInner() {
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
   const contextTask = searchParams.get("context_task") ?? "";
-  const [finding, setFinding] = React.useState<Finding | null>(null);
-  const [loaded, setLoaded] = React.useState(false);
+  const result = useResource(id ? JSON.stringify([id, contextTask]) : null, () =>
+    api.getFinding(id, contextTask || undefined),
+  );
+  const { data: finding, update: setFinding, retry: load } = result;
   const [tab, setTab] = React.useState("overview");
-
-  const load = React.useCallback(() => {
-    if (!id) {
-      setLoaded(true);
-      return;
-    }
-    api
-      .getFinding(id, contextTask || undefined)
-      .then(setFinding)
-      .catch(() => setFinding(null))
-      .finally(() => setLoaded(true));
-  }, [contextTask, id]);
-
-  React.useEffect(() => {
-    load();
-  }, [load]);
 
   const changeSeverity = React.useCallback(
     async (next: Severity) => {
@@ -87,7 +73,7 @@ function FindingDetailInner() {
         toast.error("Update failed: " + (cause as Error).message);
       }
     },
-    [finding, id],
+    [finding, id, setFinding],
   );
 
   const changeStatus = React.useCallback(
@@ -103,14 +89,14 @@ function FindingDetailInner() {
         toast.error("Update failed: " + (cause as Error).message);
       }
     },
-    [finding, id],
+    [finding, id, setFinding],
   );
 
   if (!finding) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-        <p className="text-muted-foreground">{loaded ? `Finding ${id} not found` : "Loading…"}</p>
-        {loaded ? (
+        {id ? <ReadStatus resource={result} label={`Finding ${id}`} /> : <p>Missing finding ID.</p>}
+        {!result.loading ? (
           <Button asChild variant="outline">
             <Link href="/function/findings">
               <ArrowLeftIcon /> Back to findings
@@ -125,11 +111,10 @@ function FindingDetailInner() {
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background px-4 py-2.5 lg:px-6">
         <div className="flex flex-wrap items-center gap-2">
-          <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href="/function/findings">
+            <Link aria-label="Back to findings" href="/function/findings">
               <ArrowLeftIcon />
             </Link>
           </Button>
@@ -152,6 +137,7 @@ function FindingDetailInner() {
       </header>
 
       <div className="flex-1 p-4 lg:p-6">
+        <ReadStatus resource={result} label={`Finding ${id}`} />
         <TabsContent value="overview" className="mt-0">
           <div className="grid gap-4 lg:grid-cols-3">
             <div className="flex flex-col gap-4 lg:col-span-2">
