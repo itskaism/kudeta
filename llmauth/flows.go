@@ -59,6 +59,15 @@ type PendingPKCE struct {
 	ExpiresAt    time.Time
 }
 
+// LoopbackTarget returns the loopback listen address and callback path when
+// this PKCE session's redirect URI points to an HTTP loopback endpoint.
+func (p *PendingPKCE) LoopbackTarget() (listenAddr, callbackPath string, ok bool) {
+	if p == nil {
+		return "", "", false
+	}
+	return ParseLoopbackRedirectURI(p.RedirectURI)
+}
+
 // PendingDevice holds server-side state for an in-progress device-code login.
 type PendingDevice struct {
 	SessionID               string

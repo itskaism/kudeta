@@ -109,3 +109,106 @@ func TestLLMOAuthAccountEncryptedAtRestAndProfileJoin(t *testing.T) {
 		t.Fatalf("expected nil after delete, got %+v err=%v", after, err)
 	}
 }
+
+func TestLLMOAuthPoolAccountsEncryptedCRUD(t *testing.T) {
+	pg, _ := openExploration(t, "oauth-pool-test", "goal")
+	profID, err := pg.SaveProfile(&LLMProfile{
+		Name:      "Claude Multi Pool Test",
+		Format:    "anthropic",
+		BaseURL:   "https://api.anthropic.com",
+		Model:     "claude-sonnet-4-5",
+		Streaming: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteProfile(profID) })
+
+	ctx := context.Background()
+	exp := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	id1, err := pg.AddLLMOAuthPoolAccount(ctx, LLMOAuthPoolAccount{
+		ProfileID:    profID,
+		ProviderID:   "anthropic",
+		AuthMode:     "oauth_pkce",
+		AccessToken:  "pool-access-1",
+		RefreshToken: "pool-refresh-1",
+		ExpiresAt:    &exp,
+		AccountID:    "acct-pool-1",
+		Email:        "p1@example.com",
+		ExtraJSON:    `{"tier":"max"}`,
+	})
+	if err != nil || id1 <= 0 {
+		t.Fatalf("AddLLMOAuthPoolAccount #1 id=%d err=%v", id1, err)
+	}
+	id2, err := pg.AddLLMOAuthPoolAccount(ctx, LLMOAuthPoolAccount{
+		ProfileID:    profID,
+		ProviderID:   "anthropic",
+		AuthMode:     "oauth_pkce",
+		AccessToken:  "pool-access-2",
+		RefreshToken: "pool-refresh-2",
+		AccountID:    "acct-pool-2",
+		Email:        "p2@example.com",
+	})
+	if err != nil || id2 <= id1 {
+		t.Fatalf("AddLLMOAuthPoolAccount #2 id=%d err=%v", id2, err)
+	}
+
+	// Verify encryption at rest on llm_oauth_pool_accounts.
+	var rawAccess, rawRefresh, rawExtra string
+	if err := pg.QueryRow(`SELECT access_token, refresh_token, extra_json FROM llm_oauth_pool_accounts WHERE id=$1`, id1).
+		Scan(&rawAccess, &rawRefresh, &rawExtra); err != nil {
+		t.Fatal(err)
+	}
+	for label, raw := range map[string]string{"access": rawAccess, "refresh": rawRefresh, "extra": rawExtra} {
+		if !strings.HasPrefix(raw, secretPrefix) {
+			t.Fatalf("raw pool %s column is not encrypted: %q", label, raw)
+		}
+		if strings.Contains(raw, "pool-access") || strings.Contains(raw, "pool-refresh") || strings.Contains(raw, "max") {
+			t.Fatalf("plaintext leaked in raw pool %s column", label)
+		}
+	}
+
+	// List returns both in creation order with decrypted secrets.
+	list, err := pg.ListLLMOAuthPoolAccounts(ctx, profID)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListLLMOAuthPoolAccounts len=%d err=%v", len(list), err)
+	}
+	if list[0].AccessToken != "pool-access-1" || list[1].AccessToken != "pool-access-2" {
+		t.Fatalf("unexpected decrypted pool list: %+v", list)
+	}
+
+	// Update rotates tokens and persists cooldown metadata.
+	if err := pg.UpdateLLMOAuthPoolAccount(ctx, LLMOAuthPoolAccount{
+		ID:           id1,
+		ProfileID:    profID,
+		ProviderID:   "anthropic",
+		AuthMode:     "oauth_pkce",
+		AccessToken:  "pool-access-1-rotated",
+		RefreshToken: "pool-refresh-1-rotated",
+		AccountID:    "acct-pool-1",
+		Email:        "p1@example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cd := time.Now().UTC().Add(2 * time.Minute).Truncate(time.Second)
+	if err := pg.SetLLMOAuthPoolCooldown(ctx, profID, id1, &cd, "HTTP 429"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := pg.GetLLMOAuthPoolAccount(ctx, profID, id1)
+	if err != nil || got == nil {
+		t.Fatalf("GetLLMOAuthPoolAccount got=%+v err=%v", got, err)
+	}
+	if got.AccessToken != "pool-access-1-rotated" || got.CooldownUntil == nil || got.LastError != "HTTP 429" {
+		t.Fatalf("unexpected updated pool account: %+v", got)
+	}
+
+	// Delete removes only the targeted secondary row.
+	deleted, err := pg.DeleteLLMOAuthPoolAccount(ctx, profID, id1)
+	if err != nil || !deleted {
+		t.Fatalf("DeleteLLMOAuthPoolAccount deleted=%v err=%v", deleted, err)
+	}
+	after, err := pg.ListLLMOAuthPoolAccounts(ctx, profID)
+	if err != nil || len(after) != 1 || after[0].ID != id2 {
+		t.Fatalf("expected only id2 remaining, got %+v err=%v", after, err)
+	}
+}

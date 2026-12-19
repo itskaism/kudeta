@@ -501,6 +501,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				}
 			}
 		}
+		if scopeRows, err := t.as.ListTaskScopeWithSources(t.taskID); err == nil && len(scopeRows) > 0 {
+			coverage["scope"] = t.expandTaskScopeOverview(scopeRows)
+		}
 		if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
 			coverage["host_count"] = len(hosts)
 		}
@@ -520,6 +523,79 @@ func inheritedMap(m map[string]any, sourceTaskID int64) map[string]any {
 	m["source_task_id"] = sourceTaskID
 	m["inherited"] = true
 	return m
+}
+
+// expandTaskScopeOverview renders task_scope rows for graphOverviewData,
+// expanding company rows into their company_scope rules and company_keywords.
+func (t *ToolSet) expandTaskScopeOverview(rows []db.TaskScope) []map[string]any {
+	cs := t.cs
+	if cs == nil && t.as != nil {
+		cs = t.as.Companies()
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		entry := map[string]any{
+			"id":     row.ID,
+			"kind":   row.Kind,
+			"source": row.Source,
+		}
+		if row.Reason != "" {
+			entry["reason"] = row.Reason
+		}
+		if row.TaskID > 0 && row.TaskID != t.taskID {
+			entry["inherited"] = true
+			entry["source_task_id"] = row.TaskID
+		}
+		switch {
+		case row.Domain != "":
+			entry["value"] = row.Domain
+		case row.Net != "":
+			entry["value"] = row.Net
+		case row.Value != "":
+			entry["value"] = row.Value
+		case row.CompanyID != nil && *row.CompanyID > 0:
+			entry["company_id"] = *row.CompanyID
+			if row.CompanyName != "" {
+				entry["company_name"] = row.CompanyName
+			}
+			if cs != nil {
+				if rules, err := cs.GetScope(*row.CompanyID); err == nil && len(rules) > 0 {
+					companyScope := make([]map[string]any, 0, len(rules))
+					var keywords []string
+					for _, rule := range rules {
+						val := strings.TrimSpace(rule.Raw)
+						if val == "" {
+							switch {
+							case rule.Domain != "":
+								val = rule.Domain
+							case rule.Net != "":
+								val = rule.Net
+							default:
+								val = rule.Value
+							}
+						}
+						ruleEntry := map[string]any{
+							"kind":  rule.Kind,
+							"value": val,
+						}
+						if rule.Reason != "" {
+							ruleEntry["reason"] = rule.Reason
+						}
+						companyScope = append(companyScope, ruleEntry)
+						if rule.Kind == "keyword" && val != "" {
+							keywords = append(keywords, val)
+						}
+					}
+					entry["company_scope"] = companyScope
+					if len(keywords) > 0 {
+						entry["company_keywords"] = keywords
+					}
+				}
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 const (

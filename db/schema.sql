@@ -1570,3 +1570,33 @@ CREATE TABLE IF NOT EXISTS llm_oauth_accounts (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Y. Multi-account OAuth credential pool (secondary accounts per profile) --
+CREATE TABLE IF NOT EXISTS llm_oauth_pool_accounts (
+    id              BIGSERIAL PRIMARY KEY,
+    profile_id      BIGINT NOT NULL REFERENCES llm_profiles(id) ON DELETE CASCADE,
+    provider_id     TEXT NOT NULL,
+    auth_mode       TEXT NOT NULL CHECK (auth_mode IN ('oauth_pkce','device_code')),
+    access_token    TEXT NOT NULL DEFAULT '',
+    refresh_token   TEXT NOT NULL DEFAULT '',
+    expires_at      TIMESTAMPTZ,
+    account_id      TEXT NOT NULL DEFAULT '',
+    email           TEXT NOT NULL DEFAULT '',
+    enterprise_url  TEXT NOT NULL DEFAULT '',
+    api_endpoint    TEXT NOT NULL DEFAULT '',
+    extra_json      TEXT NOT NULL DEFAULT '',
+    cooldown_until  TIMESTAMPTZ,
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_llm_oauth_pool_profile
+    ON llm_oauth_pool_accounts(profile_id, id);
+
+-- Z. Per-task cost and token budget ceilings -------------------------------
+CREATE TABLE IF NOT EXISTS task_budgets (
+    exploration_id    BIGINT PRIMARY KEY REFERENCES explorations(id) ON DELETE CASCADE,
+    max_cost_usd      DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (max_cost_usd >= 0),
+    max_total_tokens  BIGINT NOT NULL DEFAULT 0 CHECK (max_total_tokens >= 0),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+

@@ -868,6 +868,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.stampFirstRun(t)
 		e.touch(t.ID)
 
+		if exceeded, _, _ := e.checkTaskBudget(ctx, t.ID); exceeded {
+			return
+		}
+
 		emit := func(activity db.Activity) { e.emitActivity(t, activity) }
 		roundCtx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false)
 		if roundCtx.Err() != nil || e.IsDeleting(t.ID) {
@@ -897,6 +901,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			log.Printf("[planner] task %s planning finished", t.ID)
 		}
 
+		if !met {
+			_, _, _ = e.checkTaskBudget(ctx, t.ID)
+		}
 		if fingerprint, err := t.Store.OpenGoalFingerprint(); err == nil {
 			e.goalFP.Store(t.ID, fingerprint)
 		}
@@ -953,6 +960,13 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 
 		if !e.beginTaskOperation(t.ID) {
 			return
+		}
+		if exceeded, _, _ := e.checkTaskBudget(ctx, t.ID); exceeded {
+			e.decInflight(t.ID)
+			if sleepCtx(ctx, time.Second) {
+				return
+			}
+			continue
 		}
 		claimed := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
@@ -1078,6 +1092,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	for attempt := 1; attempt <= retries &&
 		retryableWorkerModelError(reason, err) &&
 		workCtx.Err() == nil && taskCtx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
+		if exceeded, _, _ := e.checkTaskBudget(ctx, t.ID); exceeded {
+			break
+		}
 		log.Printf("[worker %s] task %s intent #%d finished with model_error, retrying after %v (%d/%d)",
 			name, t.ID, intent.ID, backoff, attempt, retries)
 		if sleepCtx(workCtx, backoff) {
@@ -1180,7 +1197,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	log.Printf("[worker %s] task %s intent #%d finished: %s (wrote back %s)", agentName, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
-	t.NotifyDone(intent.ID)
+	if exceeded, _, _ := e.checkTaskBudget(ctx, t.ID); !exceeded {
+		t.NotifyDone(intent.ID)
+	}
 	return true
 }
 
@@ -1210,7 +1229,7 @@ func taskExecutionPaused(cause error) bool {
 	}
 	switch abort.Code {
 	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
-		"queued_for_admission", "llm_unavailable_queued", "task_deleted":
+		"queued_for_admission", "llm_unavailable_queued", "task_deleted", "budget_exceeded":
 		return true
 	default:
 		return false

@@ -124,3 +124,230 @@ func (d *DB) DeleteLLMOAuthAccount(ctx context.Context, profileID int64) error {
 	_, err := d.ExecContext(ctx, `DELETE FROM llm_oauth_accounts WHERE profile_id=$1`, profileID)
 	return err
 }
+
+// LLMOAuthPoolAccount stores one secondary encrypted OAuth credential belonging
+// to an llm_profiles row's failover pool. Secret fields never serialize to JSON.
+type LLMOAuthPoolAccount struct {
+	ID            int64      `json:"id"`
+	ProfileID     int64      `json:"profile_id"`
+	ProviderID    string     `json:"provider_id"`
+	AuthMode      string     `json:"auth_mode"`
+	AccessToken   string     `json:"-"`
+	RefreshToken  string     `json:"-"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	AccountID     string     `json:"account_id,omitempty"`
+	Email         string     `json:"email,omitempty"`
+	EnterpriseURL string     `json:"enterprise_url,omitempty"`
+	APIEndpoint   string     `json:"api_endpoint,omitempty"`
+	ExtraJSON     string     `json:"-"`
+	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
+	LastError     string     `json:"last_error,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// AddLLMOAuthPoolAccount encrypts token material with AES-256-GCM and appends a
+// secondary OAuth account to acc.ProfileID's credential pool.
+func (d *DB) AddLLMOAuthPoolAccount(ctx context.Context, acc LLMOAuthPoolAccount) (int64, error) {
+	if acc.ProfileID <= 0 {
+		return 0, errors.New("profile_id is required")
+	}
+	if strings.TrimSpace(acc.ProviderID) == "" {
+		return 0, errors.New("provider_id is required")
+	}
+	encAccess, err := encryptSecret(strings.TrimSpace(acc.AccessToken))
+	if err != nil {
+		return 0, fmt.Errorf("encrypt oauth pool access token: %w", err)
+	}
+	encRefresh, err := encryptSecret(strings.TrimSpace(acc.RefreshToken))
+	if err != nil {
+		return 0, fmt.Errorf("encrypt oauth pool refresh token: %w", err)
+	}
+	encExtra, err := encryptSecret(strings.TrimSpace(acc.ExtraJSON))
+	if err != nil {
+		return 0, fmt.Errorf("encrypt oauth pool extra metadata: %w", err)
+	}
+	var exp, cd sql.NullTime
+	if acc.ExpiresAt != nil && !acc.ExpiresAt.IsZero() {
+		exp = sql.NullTime{Time: acc.ExpiresAt.UTC(), Valid: true}
+	}
+	if acc.CooldownUntil != nil && !acc.CooldownUntil.IsZero() {
+		cd = sql.NullTime{Time: acc.CooldownUntil.UTC(), Valid: true}
+	}
+	var id int64
+	err = d.QueryRowContext(ctx, `
+INSERT INTO llm_oauth_pool_accounts(
+  profile_id, provider_id, auth_mode, access_token, refresh_token, expires_at,
+  account_id, email, enterprise_url, api_endpoint, extra_json, cooldown_until, last_error, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now())
+RETURNING id`,
+		acc.ProfileID, strings.TrimSpace(acc.ProviderID), strings.TrimSpace(acc.AuthMode),
+		encAccess, encRefresh, exp,
+		strings.TrimSpace(acc.AccountID), strings.TrimSpace(acc.Email),
+		strings.TrimSpace(acc.EnterpriseURL), strings.TrimSpace(acc.APIEndpoint),
+		encExtra, cd, strings.TrimSpace(acc.LastError),
+	).Scan(&id)
+	return id, err
+}
+
+// UpdateLLMOAuthPoolAccount encrypts and updates refreshed token material for
+// an existing secondary pool account.
+func (d *DB) UpdateLLMOAuthPoolAccount(ctx context.Context, acc LLMOAuthPoolAccount) error {
+	if acc.ID <= 0 || acc.ProfileID <= 0 {
+		return errors.New("pool account id and profile_id are required")
+	}
+	encAccess, err := encryptSecret(strings.TrimSpace(acc.AccessToken))
+	if err != nil {
+		return fmt.Errorf("encrypt oauth pool access token: %w", err)
+	}
+	encRefresh, err := encryptSecret(strings.TrimSpace(acc.RefreshToken))
+	if err != nil {
+		return fmt.Errorf("encrypt oauth pool refresh token: %w", err)
+	}
+	encExtra, err := encryptSecret(strings.TrimSpace(acc.ExtraJSON))
+	if err != nil {
+		return fmt.Errorf("encrypt oauth pool extra metadata: %w", err)
+	}
+	var exp sql.NullTime
+	if acc.ExpiresAt != nil && !acc.ExpiresAt.IsZero() {
+		exp = sql.NullTime{Time: acc.ExpiresAt.UTC(), Valid: true}
+	}
+	res, err := d.ExecContext(ctx, `
+UPDATE llm_oauth_pool_accounts SET
+  provider_id    = $3,
+  auth_mode      = $4,
+  access_token   = $5,
+  refresh_token  = $6,
+  expires_at     = $7,
+  account_id     = $8,
+  email          = $9,
+  enterprise_url = $10,
+  api_endpoint   = $11,
+  extra_json     = $12,
+  updated_at     = now()
+WHERE id = $1 AND profile_id = $2`,
+		acc.ID, acc.ProfileID,
+		strings.TrimSpace(acc.ProviderID), strings.TrimSpace(acc.AuthMode),
+		encAccess, encRefresh, exp,
+		strings.TrimSpace(acc.AccountID), strings.TrimSpace(acc.Email),
+		strings.TrimSpace(acc.EnterpriseURL), strings.TrimSpace(acc.APIEndpoint), encExtra,
+	)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// ListLLMOAuthPoolAccounts loads and decrypts all secondary pool accounts bound
+// to profileID in deterministic creation order.
+func (d *DB) ListLLMOAuthPoolAccounts(ctx context.Context, profileID int64) ([]LLMOAuthPoolAccount, error) {
+	if profileID <= 0 {
+		return nil, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT id, profile_id, provider_id, auth_mode, access_token, refresh_token, expires_at,
+       account_id, email, enterprise_url, api_endpoint, extra_json,
+       cooldown_until, last_error, created_at, updated_at
+FROM llm_oauth_pool_accounts
+WHERE profile_id=$1
+ORDER BY id ASC`, profileID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []LLMOAuthPoolAccount
+	for rows.Next() {
+		acc, err := scanLLMOAuthPoolAccount(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, acc)
+	}
+	return out, rows.Err()
+}
+
+// GetLLMOAuthPoolAccount loads and decrypts one secondary pool account.
+func (d *DB) GetLLMOAuthPoolAccount(ctx context.Context, profileID, poolID int64) (*LLMOAuthPoolAccount, error) {
+	if profileID <= 0 || poolID <= 0 {
+		return nil, nil
+	}
+	row := d.QueryRowContext(ctx, `
+SELECT id, profile_id, provider_id, auth_mode, access_token, refresh_token, expires_at,
+       account_id, email, enterprise_url, api_endpoint, extra_json,
+       cooldown_until, last_error, created_at, updated_at
+FROM llm_oauth_pool_accounts
+WHERE id=$1 AND profile_id=$2`, poolID, profileID)
+	acc, err := scanLLMOAuthPoolAccount(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &acc, nil
+}
+
+func scanLLMOAuthPoolAccount(sc interface{ Scan(...any) error }) (LLMOAuthPoolAccount, error) {
+	var acc LLMOAuthPoolAccount
+	var encAccess, encRefresh, encExtra string
+	var exp, cd sql.NullTime
+	err := sc.Scan(
+		&acc.ID, &acc.ProfileID, &acc.ProviderID, &acc.AuthMode,
+		&encAccess, &encRefresh, &exp,
+		&acc.AccountID, &acc.Email, &acc.EnterpriseURL, &acc.APIEndpoint,
+		&encExtra, &cd, &acc.LastError, &acc.CreatedAt, &acc.UpdatedAt,
+	)
+	if err != nil {
+		return LLMOAuthPoolAccount{}, err
+	}
+	if exp.Valid {
+		t := exp.Time.UTC()
+		acc.ExpiresAt = &t
+	}
+	if cd.Valid {
+		t := cd.Time.UTC()
+		acc.CooldownUntil = &t
+	}
+	if acc.AccessToken, err = decryptSecret(encAccess); err != nil {
+		return LLMOAuthPoolAccount{}, fmt.Errorf("pool account %d oauth access token: %w", acc.ID, err)
+	}
+	if acc.RefreshToken, err = decryptSecret(encRefresh); err != nil {
+		return LLMOAuthPoolAccount{}, fmt.Errorf("pool account %d oauth refresh token: %w", acc.ID, err)
+	}
+	if acc.ExtraJSON, err = decryptSecret(encExtra); err != nil {
+		return LLMOAuthPoolAccount{}, fmt.Errorf("pool account %d oauth extra metadata: %w", acc.ID, err)
+	}
+	return acc, nil
+}
+
+// DeleteLLMOAuthPoolAccount removes a secondary pool account for profileID and
+// reports whether a row was deleted.
+func (d *DB) DeleteLLMOAuthPoolAccount(ctx context.Context, profileID, poolID int64) (bool, error) {
+	res, err := d.ExecContext(ctx, `DELETE FROM llm_oauth_pool_accounts WHERE id=$1 AND profile_id=$2`, poolID, profileID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// SetLLMOAuthPoolCooldown records or clears cooldown metadata for one secondary
+// pool account.
+func (d *DB) SetLLMOAuthPoolCooldown(ctx context.Context, profileID, poolID int64, until *time.Time, lastErr string) error {
+	var cd sql.NullTime
+	if until != nil && !until.IsZero() {
+		cd = sql.NullTime{Time: until.UTC(), Valid: true}
+	}
+	_, err := d.ExecContext(ctx, `
+UPDATE llm_oauth_pool_accounts
+SET cooldown_until = $3, last_error = $4, updated_at = now()
+WHERE id = $1 AND profile_id = $2`, poolID, profileID, cd, strings.TrimSpace(lastErr))
+	return err
+}
