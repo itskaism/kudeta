@@ -84,7 +84,7 @@ func (s *Server) authorizeTaskRequest(w http.ResponseWriter, r *http.Request, id
 		return s.authorizeAssets(w, r, identity)
 	case "/api/assets/counts":
 		return s.injectOwnedQuery(w, r, identity, "task_id")
-	case "/api/chat/upload":
+	case "/api/chat/upload", "/api/chat/attachment":
 		return s.authorizeChatUpload(w, r, identity)
 	}
 	if id, ok := pathSegment(path, "/api/tasks/"); ok {
