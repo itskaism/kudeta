@@ -122,6 +122,9 @@ type Engine struct {
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
 
+	claimLimitMu  sync.Mutex
+	claimLimitLog map[string]time.Time
+
 	plannerRound sync.Map // task id -> round counter
 
 	// Timeout settlement state. settling is the gate read by both loops;
@@ -968,40 +971,71 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			}
 			continue
 		}
-		claimed := e.runWorkerStep(ctx, t, name, worker)
+		claimed, limited := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
-		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
-			return
+		if !claimed {
+			delay := 800 * time.Millisecond
+			if limited {
+				// Back off when all runtime slots are occupied (e.g. paused
+				// workers awaiting operator input) instead of spinning.
+				delay = 5 * time.Second
+			}
+			if sleepCtx(ctx, delay) {
+				return
+			}
 		}
 	}
 }
 
-func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker *agent.Worker) bool {
-	claim := e.claimNext(t, name)
-	if claim == nil {
+func (e *Engine) shouldLogClaimLimit(taskID string, intentID int64) bool {
+	key := fmt.Sprintf("%s:%d", taskID, intentID)
+	now := time.Now()
+	e.claimLimitMu.Lock()
+	defer e.claimLimitMu.Unlock()
+	if e.claimLimitLog == nil {
+		e.claimLimitLog = make(map[string]time.Time)
+	}
+	if prev, ok := e.claimLimitLog[key]; ok && now.Sub(prev) < 30*time.Second {
 		return false
+	}
+	e.claimLimitLog[key] = now
+	return true
+}
+
+func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker *agent.Worker) (claimed bool, limited bool) {
+	claim, limited := e.claimNext(t, name)
+	if claim == nil {
+		return false, limited
 	}
 	log.Printf("[worker %s] task %s claimed intent #%d as agent %q generation %d",
 		name, t.ID, claim.Intent.ID, claim.Agent.Name, claim.Agent.Generation)
-	return e.runIntent(ctx, t, name, worker, claim)
+	return e.runIntent(ctx, t, name, worker, claim), false
 }
 
 // claimNext takes the first frontier intent the registry admits. A generation
-// cap (ErrRuntimeLimit) leaves the intent open for the caller to see; another
-// intent may still be claimable.
-func (e *Engine) claimNext(t *Task, name string) *db.RuntimeIntentClaim {
+// or concurrency cap (ErrRuntimeLimit) leaves the intent open for the caller to
+// see; limit failures are rate-logged and signal the worker loop to back off.
+func (e *Engine) claimNext(t *Task, name string) (*db.RuntimeIntentClaim, bool) {
 	frontier, _ := t.Store.Frontier(20)
+	sawLimit := false
 	for _, intent := range frontier {
 		claim, err := t.Store.ClaimIntent(intent.ID, name)
 		if err != nil {
+			if errors.Is(err, db.ErrRuntimeLimit) {
+				sawLimit = true
+				if e.shouldLogClaimLimit(t.ID, intent.ID) {
+					log.Printf("[worker %s] task %s intent #%d waiting on runtime slot cap: %v", name, t.ID, intent.ID, err)
+				}
+				continue
+			}
 			log.Printf("[worker %s] task %s intent #%d claim failed: %v", name, t.ID, intent.ID, err)
 			continue
 		}
 		if claim != nil {
-			return claim
+			return claim, false
 		}
 	}
-	return nil
+	return nil, sawLimit
 }
 
 // runIntent executes and settles one claimed intent. The caller holds one task

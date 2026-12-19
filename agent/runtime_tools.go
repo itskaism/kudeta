@@ -55,11 +55,71 @@ func runtimeResult(v any) (actool.Result, error) { return jsonResult(v) }
 // spawnAgent creates the actual intent and its named instance atomically. The
 // parent is always the calling agent.
 // Host-side accessors keep runtime tools usable outside prompt assembly.
+func (t *ToolSet) ListAgentsTool() actool.CoreTool       { return t.listAgents() }
 func (t *ToolSet) SpawnAgentTool() actool.CoreTool       { return t.spawnAgent() }
 func (t *ToolSet) SendAgentMessageTool() actool.CoreTool { return t.sendAgentMessage() }
 func (t *ToolSet) AwaitAgentTool() actool.CoreTool       { return t.awaitAgent() }
 func (t *ToolSet) AwaitAgentsTool() actool.CoreTool      { return t.awaitAgents() }
 func (t *ToolSet) AckAgentMessagesTool() actool.CoreTool { return t.ackAgentMessages() }
+
+// listAgents returns every runtime agent in this engagement so parents,
+// children, and sibling workers can discover peer names, ids, states, and
+// briefs before sending IRC messages or delegating work.
+func (t *ToolSet) listAgents() actool.CoreTool {
+	return t.readExpTool("list_agents",
+		"List all agents in this task (MainAgent, Coordinator, and workers/subagents) with their id, name, role, state, parent, depth, brief, and unread message counts. Call this before coordinating with peers or checking who is already covering a slice.",
+		obj(map[string]any{}),
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			actor, _ := runtimeActor(ctx)
+			roster, err := t.ts.ListRuntimeAgents()
+			if err != nil {
+				return actool.Errorf(runtimeToolError(err)), nil
+			}
+			nameByID := make(map[int64]string, len(roster))
+			for _, ag := range roster {
+				nameByID[ag.ID] = ag.Name
+			}
+			out := make([]map[string]any, 0, len(roster))
+			for _, ag := range roster {
+				entry := map[string]any{
+					"id":                 ag.ID,
+					"name":               ag.Name,
+					"address":            "agent://" + ag.Name,
+					"role":               ag.AgentKey,
+					"state":              ag.State,
+					"depth":              ag.Depth,
+					"generation":         ag.Generation,
+					"queued_messages":    ag.QueuedMessages,
+					"delivered_messages": ag.DeliveredMessages,
+					"is_self":            actor.AgentID > 0 && ag.ID == actor.AgentID,
+				}
+				if ag.ParentID > 0 {
+					entry["parent_id"] = ag.ParentID
+					if pn := nameByID[ag.ParentID]; pn != "" {
+						entry["parent_name"] = pn
+					}
+				}
+				if ag.IntentID > 0 {
+					entry["intent_id"] = ag.IntentID
+				}
+				if ag.Brief != "" {
+					entry["brief"] = truncRuntimeText(ag.Brief, 240)
+				}
+				if ag.ReasoningEffort != "" {
+					entry["effort"] = ag.ReasoningEffort
+				}
+				if ag.Result != "" {
+					entry["result_preview"] = truncRuntimeText(ag.Result, 240)
+				}
+				out = append(out, entry)
+			}
+			return runtimeResult(map[string]any{
+				"self_id": actor.AgentID,
+				"agents":  out,
+				"limits":  db.DefaultRuntimeLimits(),
+			})
+		})
+}
 
 func (t *ToolSet) spawnAgent() actool.CoreTool {
 	return t.writeExpTool("spawn_agent",
@@ -164,23 +224,27 @@ func runtimeAgentSummary(ag db.RuntimeAgent, created bool) map[string]any {
 }
 
 // sendAgentMessage posts into the durable mailbox. The actor is the sender.
+// Recipients can be addressed by numeric recipient_id or by name / "agent://<name>"
+// (or "all" / "agent://all" to broadcast to every live peer agent).
 func (t *ToolSet) sendAgentMessage() actool.CoreTool {
 	return t.writeExpTool("send_agent_message",
-		"Send a durable message to your parent, a peer worker, or one of your children. Use recipient agent id from spawn_agent or read_agent_messages. The recipient gets it on its next step; a paused recipient needs resume=true. Reuse client_id on retry so a duplicate is not delivered twice.",
+		"Send a durable IRC message to your parent, a peer subagent, or a child. Address by recipient name (e.g. 'recon-http', 'agent://recon-http', 'Coordinator', 'MainAgent', or 'all' to broadcast to active peers) or numeric recipient_id from list_agents/spawn_agent. A paused recipient needs resume=true. Reuse client_id on retry.",
 		obj(map[string]any{
-			"recipient_id": intp("recipient runtime agent id; 0 only as the operator when replying (then reply_to_id is required)"),
+			"recipient":    str("recipient agent name ('recon-http', 'agent://recon-http', 'Coordinator', 'MainAgent', or 'all' for active peers); alternative to recipient_id"),
+			"recipient_id": intp("numeric recipient runtime agent id; 0 only when replying to operator (reply_to_id required)"),
 			"body":         str("message body (max 8 KiB UTF-8)"),
 			"client_id":    str("optional idempotency id"),
 			"reply_to_id":  idp("optional message id you are replying to"),
 			"resume":       map[string]any{"type": "boolean", "description": "explicitly requeue and resume a paused recipient"},
-		}, "recipient_id", "body"),
+		}, "body"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			actor, ok := runtimeActor(ctx)
 			if !ok {
 				return runtimeActorError()
 			}
 			var input struct {
-				RecipientID int64  `json:"recipient_id"`
+				Recipient   string `json:"recipient"`
+				RecipientID *int64 `json:"recipient_id"`
 				Body        string `json:"body"`
 				ClientID    string `json:"client_id"`
 				ReplyToID   int64  `json:"reply_to_id"`
@@ -188,24 +252,81 @@ func (t *ToolSet) sendAgentMessage() actool.CoreTool {
 			}
 			_ = json.Unmarshal(in, &input)
 			body := strings.TrimSpace(input.Body)
-			if input.RecipientID < 0 || body == "" {
-				return actool.Errorf("recipient_id and body are required"), nil
-			}
-			if input.RecipientID == 0 && input.ReplyToID == 0 {
-				return actool.Errorf("recipient_id 0 addresses the operator and requires reply_to_id"), nil
+			if body == "" {
+				return actool.Errorf("body is required"), nil
 			}
 			clientID := strings.TrimSpace(input.ClientID)
 			if clientID == "" {
 				clientID = runtimeClientID()
 			}
-			msg, created, err := t.ts.SendRuntimeMessage(actor, input.RecipientID, clientID, body, input.ReplyToID, input.Resume)
+
+			recipientName := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(input.Recipient), "agent://"))
+			if strings.EqualFold(recipientName, "all") {
+				roster, err := t.ts.ListRuntimeAgents()
+				if err != nil {
+					return actool.Errorf(runtimeToolError(err)), nil
+				}
+				sent := make([]map[string]any, 0, len(roster))
+				skipped := make([]map[string]any, 0)
+				anyCreated := false
+				for _, peer := range roster {
+					if peer.ID == actor.AgentID || peer.State == db.RuntimeStateStopped {
+						continue
+					}
+					if peer.State == db.RuntimeStatePaused && !input.Resume {
+						skipped = append(skipped, map[string]any{"recipient_id": peer.ID, "recipient_name": peer.Name, "reason": "paused"})
+						continue
+					}
+					msg, created, err := t.ts.SendRuntimeMessage(actor, peer.ID, fmt.Sprintf("%s:%d", clientID, peer.ID), body, 0, input.Resume)
+					if err != nil {
+						skipped = append(skipped, map[string]any{"recipient_id": peer.ID, "recipient_name": peer.Name, "reason": runtimeToolError(err)})
+						continue
+					}
+					if created {
+						anyCreated = true
+					}
+					sent = append(sent, map[string]any{"id": msg.ID, "recipient_id": peer.ID, "recipient_name": peer.Name, "created": created, "state": msg.State})
+				}
+				if anyCreated && t.notify != nil {
+					t.notify()
+				}
+				return runtimeResult(map[string]any{"broadcast": true, "sent": sent, "skipped": skipped})
+			}
+
+			var recipientID int64
+			hasID := input.RecipientID != nil
+			if recipientName != "" {
+				target, err := t.ts.RuntimeAgentByName(recipientName)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("recipient %q not found: %s", recipientName, runtimeToolError(err))), nil
+				}
+				recipientID = target.ID
+			} else if hasID {
+				recipientID = *input.RecipientID
+			} else {
+				return actool.Errorf("recipient or recipient_id is required"), nil
+			}
+			if recipientID < 0 {
+				return actool.Errorf("recipient_id must be non-negative"), nil
+			}
+			if recipientID == 0 && input.ReplyToID == 0 {
+				return actool.Errorf("recipient_id 0 addresses the operator and requires reply_to_id"), nil
+			}
+			msg, created, err := t.ts.SendRuntimeMessage(actor, recipientID, clientID, body, input.ReplyToID, input.Resume)
 			if err != nil {
 				return actool.Errorf(runtimeToolError(err)), nil
 			}
 			if created && t.notify != nil {
 				t.notify()
 			}
-			return runtimeResult(map[string]any{"id": msg.ID, "created": created, "state": msg.State, "delivery_generation": msg.DeliveryGeneration})
+			return runtimeResult(map[string]any{
+				"id":                  msg.ID,
+				"recipient_id":        msg.RecipientID,
+				"recipient_name":      msg.RecipientName,
+				"created":             created,
+				"state":               msg.State,
+				"delivery_generation": msg.DeliveryGeneration,
+			})
 		})
 }
 
@@ -309,25 +430,34 @@ func (t *ToolSet) ackAgentMessages() actool.CoreTool {
 // state.
 func (t *ToolSet) awaitAgent() actool.CoreTool {
 	return t.readExpTool("await_agent",
-		"Wait a bounded time for a child agent's completion receipt. Returns state=pending with no receipt on timeout or cancellation; then continue your own work and read_agent_messages later. Does not acknowledge anything.",
+		"Wait a bounded time for a child agent's completion receipt by agent_id or agent_name ('agent://name'). Returns state=pending with no receipt on timeout or cancellation; then continue your own work and read_agent_messages later. Does not acknowledge anything.",
 		obj(map[string]any{
 			"agent_id":        idp("child runtime agent id"),
+			"agent_name":      str("optional child agent name or 'agent://name' (alternative to agent_id)"),
 			"after":           idp("only accept a receipt with message id greater than this (0 = any unread)"),
 			"timeout_seconds": intp("wait budget, default 30, max 120"),
-		}, "agent_id"),
+		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			actor, ok := runtimeActor(ctx)
 			if !ok {
 				return runtimeActorError()
 			}
 			var input struct {
-				AgentID        int64 `json:"agent_id"`
-				After          int64 `json:"after"`
-				TimeoutSeconds int   `json:"timeout_seconds"`
+				AgentID        int64  `json:"agent_id"`
+				AgentName      string `json:"agent_name"`
+				After          int64  `json:"after"`
+				TimeoutSeconds int    `json:"timeout_seconds"`
 			}
 			_ = json.Unmarshal(in, &input)
+			if input.AgentID <= 0 && strings.TrimSpace(input.AgentName) != "" {
+				ag, err := t.ts.RuntimeAgentByName(input.AgentName)
+				if err != nil {
+					return actool.Errorf(runtimeToolError(err)), nil
+				}
+				input.AgentID = ag.ID
+			}
 			if input.AgentID <= 0 {
-				return actool.Errorf("agent_id is required"), nil
+				return actool.Errorf("agent_id or agent_name is required"), nil
 			}
 			if _, err := t.ts.RuntimeAgentByID(input.AgentID); err != nil {
 				return actool.Errorf(runtimeToolError(err)), nil
@@ -387,28 +517,38 @@ const runtimeAwaitBatchMaxIDs = 16
 // mode="all" waits until every child yields a receipt or reaches a resting state).
 func (t *ToolSet) awaitAgents() actool.CoreTool {
 	return t.readExpTool("await_agents",
-		"Wait a bounded time for completion receipts from multiple child agents in one call. mode='any' returns as soon as the first child delivers a receipt; mode='all' (default) waits until every requested child delivers a receipt or settles into a non-running state. Timeout/cancel returns partial receipts truthfully without pretending pending children finished.",
+		"Wait a bounded time for completion receipts from multiple child agents in one call by agent_ids or agent_names. mode='any' returns as soon as the first child delivers a receipt; mode='all' (default) waits until every requested child delivers a receipt or settles into a non-running state. Timeout/cancel returns partial receipts truthfully without pretending pending children finished.",
 		obj(map[string]any{
 			"agent_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "1 to 16 child runtime agent ids to wait on"},
+			"agent_names":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional 1 to 16 child agent names ('agent://name') to wait on"},
 			"mode":            map[string]any{"type": "string", "enum": []string{"all", "any"}, "description": "barrier mode: 'all' (default) or 'any'"},
 			"after":           idp("only accept receipts with message id greater than this (0 = any unread)"),
 			"timeout_seconds": intp("wait budget, default 30, max 120"),
-		}, "agent_ids"),
+		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			actor, ok := runtimeActor(ctx)
 			if !ok {
 				return runtimeActorError()
 			}
 			var input struct {
-				AgentIDs       []int64 `json:"agent_ids"`
-				Mode           string  `json:"mode"`
-				After          int64   `json:"after"`
-				TimeoutSeconds int     `json:"timeout_seconds"`
+				AgentIDs       []int64  `json:"agent_ids"`
+				AgentNames     []string `json:"agent_names"`
+				Mode           string   `json:"mode"`
+				After          int64    `json:"after"`
+				TimeoutSeconds int      `json:"timeout_seconds"`
 			}
 			if err := json.Unmarshal(in, &input); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			ids, err := cleanBatchAgentIDs(input.AgentIDs)
+			rawIDs := append([]int64(nil), input.AgentIDs...)
+			for _, name := range input.AgentNames {
+				ag, err := t.ts.RuntimeAgentByName(name)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("agent_name %q: %s", name, runtimeToolError(err))), nil
+				}
+				rawIDs = append(rawIDs, ag.ID)
+			}
+			ids, err := cleanBatchAgentIDs(rawIDs)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -610,15 +750,19 @@ func truncRuntimeText(s string, n int) string {
 // prompt edits cannot drop it.
 const workerRuntimeBlock = `
 
-**Durable agent mailbox**: you have a stable agent identity. ` + "`send_agent_message`" + ` posts to your parent, peers or children; ` + "`read_agent_messages`" + ` reads your own mailbox; ` + "`ack_agent_messages`" + ` confirms consumption. Messages can arrive as a mailbox turn between steps. ` + "`spawn_agent`" + ` delegates one separate direction to a new named child (optionally setting ` + "`effort`" + ` to low/medium/high/max) when depth and limits allow; ` + "`await_agent`" + ` or batch ` + "`await_agents`" + ` waits briefly for child receipts without polling. Reply to your parent before finishing when it asked a question, and include the intent id in conclusions as usual.`
+**Durable agent IRC and delegation**: you have a stable runtime identity. Call ` + "`list_agents`" + ` to see all peers, parents, and children (names, states, briefs) so you never duplicate peer work. Use ` + "`send_agent_message`" + ` with ` + "`recipient`" + ` ('agent://<name>', 'Coordinator', 'MainAgent', or 'all') or ` + "`recipient_id`" + ` to coordinate directly with peers, report blockers immediately, or answer questions; use ` + "`read_agent_messages`" + ` and ` + "`ack_agent_messages`" + ` to consume your inbox. Use ` + "`spawn_agent`" + ` (with optional ` + "`effort`" + ` low/medium/high/max) for genuinely separate parallel slices and ` + "`await_agent`" + ` / ` + "`await_agents`" + ` to wait cleanly for receipts.`
 
 const plannerRuntimeBlock = `
 
-**Durable delegation**: you are the Coordinator. Prefer ` + "`spawn_agent`" + ` for genuinely new parallel directions that need their own run (set ` + "`effort`" + ` low/medium/high/max to match slice complexity); it creates the real intent + named instance atomically. Monitor with ` + "`read_agent_messages`" + ` / ` + "`await_agent`" + ` / batch ` + "`await_agents`" + `, steer with ` + "`send_agent_message`" + `, and ack what you consumed. Completion receipts arrive in your mailbox and wake this planner. Depth two, four concurrent workers. add_intent still works for unnamed queue work.`
+**Durable delegation and peer IRC**: you are the Coordinator. Call ` + "`list_agents`" + ` to inspect every active, paused, or idle agent before spawning work. Prefer ` + "`spawn_agent`" + ` for parallel slices (set ` + "`effort`" + ` low/medium/high/max); steer or coordinate with any peer via ` + "`send_agent_message`" + ` (by name, 'agent://<name>', or 'all'); wait cleanly with ` + "`await_agent`" + ` / ` + "`await_agents`" + ` and consume inbox receipts with ` + "`read_agent_messages`" + ` + ` + "`ack_agent_messages`" + `. Do not spawn duplicate workers when an engagement-wide blocker (such as missing operator-pinned authorized_scope) is unresolved.`
+
+const mainAgentRuntimeBlock = `
+
+**Direct subagent delegation and IRC**: you are MainAgent, the operator's single conversational point of contact. Call ` + "`list_agents`" + ` to see every active or paused subagent and peer status; delegate parallel work directly with ` + "`spawn_agent`" + ` (optional ` + "`effort`" + ` low/medium/high/max); talk to or steer any subagent or Coordinator with ` + "`send_agent_message`" + ` (by ` + "`recipient`" + ` name, 'agent://<name>', 'all', or ` + "`recipient_id`" + `); wait for completion receipts with ` + "`await_agent`" + ` / ` + "`await_agents`" + `; and read/ack inbox replies with ` + "`read_agent_messages`" + ` / ` + "`ack_agent_messages`" + `. Keep the operator informed in one place instead of sending them to hunt across separate tabs.`
 
 // runtimeAlwaysTools stay callable even when spawn_agent requested a subset.
 var runtimeAlwaysTools = map[string]bool{
-	"spawn_agent": true, "send_agent_message": true, "read_agent_messages": true,
+	"list_agents": true, "spawn_agent": true, "send_agent_message": true, "read_agent_messages": true,
 	"ack_agent_messages": true, "await_agent": true, "await_agents": true,
 }
 

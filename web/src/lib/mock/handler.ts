@@ -37,6 +37,7 @@ import type {
   TaskTemplate,
   TrafficEvidenceRole,
   TrafficEvidenceSnapshot,
+  UnifiedSessionItem,
 } from "../types";
 import * as D from "./data";
 
@@ -422,6 +423,85 @@ function mockAgentMessages(agentID: number, after: number, limit: number) {
   );
   const page = matches.slice(0, limit);
   return { messages: page, next_after: page.length ? page[page.length - 1].id : after };
+}
+
+function mockTaskRuntimeMessages(after: number, limit: number) {
+  const matches = mockRuntimeMessages.filter((message) => message.id > after);
+  const page = matches.slice(0, limit);
+  return { messages: page, next_after: page.length ? page[page.length - 1].id : after };
+}
+
+function mockUnifiedSessions(): { sessions: UnifiedSessionItem[] } {
+  const activeWorkers = mockRuntimeAgents.filter(
+    (agent) => agent.agent_key === "worker" && (agent.state === "running" || agent.state === "queued"),
+  ).length;
+  const sessions: UnifiedSessionItem[] = [];
+
+  for (const task of mockTasks) {
+    const view = publicMockTask(task);
+    const findings = view.findings;
+    const findingsCount =
+      (findings?.critical ?? 0) + (findings?.high ?? 0) + (findings?.medium ?? 0) + (findings?.low ?? 0);
+    const pendingApprovals = mockInterceptPending.filter(
+      (item) => item.status === "pending" && item.task_id === task.id,
+    ).length;
+    const title = view.name?.trim() || view.description?.trim() || view.goal?.trim() || `Task #${task.id}`;
+    const hasScope = (mockTaskScopes.get(task.id) ?? []).length > 0;
+    sessions.push({
+      key: `task:${task.id}`,
+      kind: "task",
+      id: task.id,
+      title,
+      status: view.status,
+      pinned: Boolean(view.pinned),
+      archived: false,
+      running: view.status === "running",
+      active_agents: view.status === "running" ? Math.max(activeWorkers, view.in_flight ?? 0) : 0,
+      pending_approvals: pendingApprovals,
+      pending_questions: 0,
+      findings_count: findingsCount,
+      authorized_scope_configured: hasScope,
+      updated_at: view.last_activity?.trim()
+        ? view.last_activity
+        : view.last_activity_unix
+          ? new Date(view.last_activity_unix * 1000).toISOString()
+          : view.created_at,
+      created_at: view.created_at,
+    });
+  }
+
+  for (const conversation of mockConversations) {
+    const id = String(conversation.id);
+    const running = Boolean(conversation.running);
+    const pendingApprovals = mockInterceptPending.filter(
+      (item) => item.status === "pending" && item.conversation_id === conversation.id,
+    ).length;
+    sessions.push({
+      key: `conversation:${id}`,
+      kind: "conversation",
+      id,
+      title: conversation.title?.trim() || `Conversation #${id}`,
+      status: running ? "running" : "idle",
+      agent_key: conversation.agent_key,
+      pinned: Boolean(conversation.pinned),
+      archived: false,
+      running,
+      active_agents: running ? 1 : 0,
+      pending_approvals: pendingApprovals,
+      pending_questions: 0,
+      findings_count: 0,
+      updated_at: conversation.updated_at || conversation.created_at,
+      created_at: conversation.created_at,
+    });
+  }
+
+  sessions.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.updated_at !== b.updated_at) return a.updated_at > b.updated_at ? -1 : 1;
+    return a.key.localeCompare(b.key);
+  });
+
+  return { sessions };
 }
 
 function sendMockRuntimeMessage(
@@ -1306,6 +1386,7 @@ function route(
   }
 
   if (path === "/auth/status") return { initialized: true, setup_token_required: false };
+  if (path === "/sessions" && method === "GET") return mockUnifiedSessions();
   if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
   if (path === "/auth/change-password") return { ok: true };
 
@@ -1743,6 +1824,11 @@ function route(
   if (segments[0] === "tasks" && segments[2] === "agents" && segments.length === 3) {
     if (method === "GET") return runtimeRoster();
     if (method === "POST") return spawnMockRuntimeAgent(segments[1], body);
+  }
+  if (segments[0] === "tasks" && segments.length === 3 && segments[2] === "messages" && method === "GET") {
+    const after = Math.max(0, Number(query.get("after") ?? 0));
+    const limit = Math.min(200, Math.max(1, Number(query.get("limit") ?? 100)));
+    return mockTaskRuntimeMessages(after, limit);
   }
   if (segments[0] === "tasks" && segments.length === 3 && segments[2] === "control" && method === "POST") {
     const action = body.action === "resume" ? "resume" : "pause";

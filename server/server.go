@@ -739,6 +739,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)
 
+	mux.HandleFunc("GET /api/sessions", s.listUnifiedSessions)
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	mux.HandleFunc("POST /api/tasks", s.createTaskAttributed)
 	mux.HandleFunc("GET /api/skill-gaps", s.skillGaps)

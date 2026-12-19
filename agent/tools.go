@@ -1716,7 +1716,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addCompanyScope(),
 		t.addTaskScope(),
 		t.listUntestedAssets(),
-		t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
+		t.listAgents(), t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
 	}
 }
 

@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import "@testing-library/jest-dom/vitest";
+
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { RuntimeAgentRosterEntry, RuntimeMessage, RuntimeRoster, Task } from "@/lib/types";
+
+import { LEGACY_TASK_TABS, legacyTabForInspector, resolveLegacyTaskTab, SessionInspector } from "./session-inspector";
+
+const mockApi = vi.hoisted(() => ({
+  taskAgents: vi.fn(),
+  taskRuntimeMessages: vi.fn(),
+  taskAgentMessages: vi.fn(),
+}));
+
+vi.mock("@/lib/api", () => ({
+  api: mockApi,
+}));
+
+// Stub heavy sub-tab components so inspector routing/section switching tests stay fast and isolated.
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/findings-tab", () => ({
+  FindingsTab: ({ taskId }: { taskId: string }) => <div data-testid="findings-tab">Findings:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/report-tab", () => ({
+  ReportTab: ({ taskId }: { taskId: string }) => <div data-testid="report-tab">Report:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/retests-tab", () => ({
+  RetestsTab: ({ taskId }: { taskId: string }) => <div data-testid="retests-tab">Retests:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/intercept-tab", () => ({
+  InterceptTab: ({ taskId }: { taskId: string }) => <div data-testid="intercept-tab">Reviews:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/overview-tab", () => ({
+  OverviewTab: ({ taskId }: { taskId: string }) => <div data-testid="overview-tab">Summary:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/broadcast-tab", () => ({
+  BroadcastTab: ({ taskId }: { taskId: string }) => <div data-testid="broadcast-tab">Activity:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/graph-tab", () => ({
+  GraphTab: ({ taskId }: { taskId: string }) => <div data-testid="graph-tab">Relationships:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/assets-tab", () => ({
+  AssetsTab: ({ taskId }: { taskId: string }) => <div data-testid="assets-tab">Assets:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/coverage-graph-tab", () => ({
+  CoverageGraphTab: ({ taskId }: { taskId: string }) => <div data-testid="coverage-tab">Coverage:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/credentials-tab", () => ({
+  CredentialsTab: ({ taskId }: { taskId: string }) => <div data-testid="credentials-tab">Credentials:{taskId}</div>,
+}));
+vi.mock("@/app/(main)/function/tasks/detail/_tabs/agent-spawn-dialog", () => ({
+  AgentSpawnDialog: ({ open }: { open: boolean }) => (open ? <div data-testid="spawn-dialog">Spawn dialog</div> : null),
+}));
+
+const sampleTask: Task = {
+  id: "task-7",
+  name: "External API review",
+  description: "Review API endpoints",
+  goal: "Identify authorization issues",
+  status: "running",
+  created_at: "2026-12-20T00:00:00Z",
+};
+
+const sampleAgents: RuntimeAgentRosterEntry[] = [
+  {
+    id: 1,
+    exploration_id: 7,
+    name: "coordinator",
+    agent_key: "planner",
+    state: "running",
+    generation: 1,
+    depth: 0,
+    brief: "Coordinate task execution",
+    context: "",
+    context_node_ids: [],
+    tool_names: [],
+    max_turns: 12,
+    reasoning_effort: "high",
+    result: "",
+    created_at: "2026-12-20T00:00:00Z",
+    updated_at: "2026-12-20T00:01:00Z",
+    message_summary: { queued: 0, delivered: 0, acknowledged: 2 },
+    last_message_at: "2026-12-20T00:01:00Z",
+  },
+  {
+    id: 2,
+    exploration_id: 7,
+    parent_id: 1,
+    intent_id: 101,
+    name: "recon-alpha",
+    agent_key: "worker",
+    state: "paused",
+    generation: 1,
+    depth: 1,
+    brief: "Enumerate API routes",
+    context: "",
+    context_node_ids: [],
+    tool_names: [],
+    max_turns: 12,
+    reasoning_effort: "medium",
+    result: "",
+    created_at: "2026-12-20T00:01:00Z",
+    updated_at: "2026-12-20T00:02:00Z",
+    message_summary: { queued: 1, delivered: 1, acknowledged: 0 },
+    last_message_at: "2026-12-20T00:02:00Z",
+  },
+];
+
+const sampleRoster: RuntimeRoster = {
+  agents: sampleAgents,
+  limits: {
+    max_concurrent_workers: 4,
+    max_depth: 2,
+    max_lifetime_instances: 32,
+    max_turns: 12,
+    max_generations: 4,
+    max_message_bytes: 8192,
+    max_context_bytes: 16384,
+    max_admitted_messages: 200,
+    max_reply_hops: 8,
+  },
+  spawn_tools: [],
+};
+
+const sampleMessages: RuntimeMessage[] = [
+  {
+    id: 10,
+    exploration_id: 7,
+    sender_id: 0,
+    recipient_id: 1,
+    sender_generation: 1,
+    delivery_generation: 1,
+    client_id: "c1",
+    body: "Prioritize auth endpoints first",
+    kind: "message",
+    state: "acknowledged",
+    sender_name: "Operator",
+    recipient_name: "coordinator",
+    created_at: "2026-12-20T00:01:00Z",
+  },
+  {
+    id: 11,
+    exploration_id: 7,
+    sender_id: 1,
+    recipient_id: 2,
+    sender_generation: 1,
+    delivery_generation: 1,
+    client_id: "c2",
+    body: "Check /v1/tokens pagination",
+    kind: "message",
+    state: "delivered",
+    sender_name: "coordinator",
+    recipient_name: "recon-alpha",
+    created_at: "2026-12-20T00:01:30Z",
+  },
+  {
+    id: 12,
+    exploration_id: 7,
+    sender_id: 2,
+    recipient_id: 1,
+    sender_generation: 1,
+    delivery_generation: 1,
+    client_id: "c3",
+    body: "Found unauthenticated listing on /v1/tokens",
+    kind: "result",
+    state: "queued",
+    sender_name: "recon-alpha",
+    recipient_name: "coordinator",
+    created_at: "2026-12-20T00:02:00Z",
+  },
+];
+
+function stubDesktopViewport(width = 1440) {
+  Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: width });
+  vi.stubGlobal("matchMedia", (query: string) => {
+    const matches = width < 1280 && query.includes("max-width");
+    return Object.assign(new EventTarget(), {
+      matches,
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+  });
+}
+
+async function flushTimers(ms = 0) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  stubDesktopViewport(1440);
+  mockApi.taskAgents.mockReset().mockResolvedValue(sampleRoster);
+  mockApi.taskRuntimeMessages.mockReset().mockResolvedValue({
+    messages: sampleMessages,
+    next_after: 12,
+  });
+  mockApi.taskAgentMessages.mockReset().mockResolvedValue({
+    messages: [],
+    next_after: 0,
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("SessionInspector", () => {
+  it("stays closed by default and does not poll when closed", async () => {
+    render(
+      <SessionInspector
+        taskId="task-7"
+        task={sampleTask}
+        open={false}
+        onOpenChange={vi.fn()}
+        section="agents"
+        onTaskUpdated={vi.fn()}
+      />,
+    );
+
+    await flushTimers(6000);
+    expect(screen.queryByRole("complementary", { name: "Task inspector" })).not.toBeInTheDocument();
+    expect(mockApi.taskAgents).not.toHaveBeenCalled();
+    expect(mockApi.taskRuntimeMessages).not.toHaveBeenCalled();
+  });
+
+  it("renders hierarchical subagent roster, chronological IRC states, drill-down back nav, and Escape-to-close", async () => {
+    const onOpenChange = vi.fn();
+    render(
+      <SessionInspector
+        taskId="task-7"
+        task={sampleTask}
+        open={true}
+        onOpenChange={onOpenChange}
+        section="agents"
+        onTaskUpdated={vi.fn()}
+      />,
+    );
+
+    await flushTimers(0);
+
+    // Roster entries with agent:// notation, state, effort, depth, and unread badge
+    expect(screen.getByText("agent://coordinator")).toBeVisible();
+    expect(screen.getByText("agent://recon-alpha")).toBeVisible();
+    expect(screen.getByText("Running")).toBeVisible();
+    expect(screen.getByText("Paused")).toBeVisible();
+    expect(screen.getByText("effort:high")).toBeVisible();
+    expect(screen.getByText("effort:medium")).toBeVisible();
+    expect(screen.getByText("d0")).toBeVisible();
+    expect(screen.getByText("d1")).toBeVisible();
+    expect(screen.getByText("2 unread")).toBeVisible();
+
+    // Chronological IRC messages distinguishing queued, delivered, acknowledged, and result
+    expect(screen.getByText("Prioritize auth endpoints first")).toBeVisible();
+    expect(screen.getByText("Check /v1/tokens pagination")).toBeVisible();
+    expect(screen.getByText("Found unauthenticated listing on /v1/tokens")).toBeVisible();
+    expect(screen.getByText("Acknowledged")).toBeVisible();
+    expect(screen.getByText("Delivered")).toBeVisible();
+    expect(screen.getByText("Queued")).toBeVisible();
+    expect(screen.getByText("Result")).toBeVisible();
+
+    // Drill down into one member's mailbox inline (no nested sheet) and navigate back
+    fireEvent.click(screen.getByRole("button", { name: /agent:\/\/recon-alpha/ }));
+    await flushTimers(0);
+    expect(screen.getByRole("button", { name: /Back to agents/ })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: /Back to agents/ }));
+    expect(screen.getByText("Agents in this session")).toBeVisible();
+
+    // Escape closes the desktop drawer
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("preserves reading position when scrolled up and reveals a New messages pill for incoming IRC traffic", async () => {
+    render(
+      <SessionInspector
+        taskId="task-7"
+        task={sampleTask}
+        open={true}
+        onOpenChange={vi.fn()}
+        section="agents"
+        onTaskUpdated={vi.fn()}
+      />,
+    );
+
+    await flushTimers(0);
+
+    const log = screen.getByRole("log", { name: "Chronological inter-agent messages" });
+    let currentScrollTop = 0;
+    let currentScrollHeight = 800;
+    Object.defineProperty(log, "clientHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(log, "scrollHeight", { configurable: true, get: () => currentScrollHeight });
+    Object.defineProperty(log, "scrollTop", {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (value: number) => {
+        currentScrollTop = value;
+      },
+    });
+
+    // User scrolls up into older IRC history
+    currentScrollTop = 40;
+    fireEvent.scroll(log);
+
+    // Next poll delivers a brand-new message while user is reading history
+    const incoming: RuntimeMessage = {
+      id: 13,
+      exploration_id: 7,
+      sender_id: 1,
+      recipient_id: 0,
+      sender_generation: 1,
+      delivery_generation: 1,
+      client_id: "c4",
+      body: "Summary ready for operator review",
+      kind: "result",
+      state: "queued",
+      sender_name: "coordinator",
+      recipient_name: "Operator",
+      created_at: "2026-12-20T00:02:30Z",
+    };
+    currentScrollHeight = 960;
+    mockApi.taskRuntimeMessages.mockResolvedValueOnce({
+      messages: [...sampleMessages, incoming],
+      next_after: 13,
+    });
+
+    await flushTimers(3000);
+
+    expect(screen.getByText("Summary ready for operator review")).toBeVisible();
+    // Scroll position must remain untouched while reading history
+    expect(currentScrollTop).toBe(40);
+    const pill = screen.getByRole("button", { name: /New messages/ });
+    expect(pill).toBeVisible();
+
+    // Clicking the pill jumps back to latest and clears the indicator
+    fireEvent.click(pill);
+    expect(currentScrollTop).toBe(960);
+    expect(screen.queryByRole("button", { name: /New messages/ })).not.toBeInTheDocument();
+  });
+
+  it("maps all 11 legacy ?tab= values accurately and round-trips cleanly", () => {
+    expect(LEGACY_TASK_TABS).toHaveLength(11);
+
+    const expectations: Record<(typeof LEGACY_TASK_TABS)[number], { open: boolean; section: string; subTab?: string }> =
+      {
+        sessions: { open: false, section: "agents" },
+        overview: { open: true, section: "context", subTab: "summary" },
+        graph: { open: true, section: "context", subTab: "relationships" },
+        broadcast: { open: true, section: "context", subTab: "activity" },
+        findings: { open: true, section: "evidence", subTab: "findings" },
+        retests: { open: true, section: "evidence", subTab: "retests" },
+        assets: { open: true, section: "context", subTab: "assets" },
+        credentials: { open: true, section: "context", subTab: "credentials" },
+        coverage: { open: true, section: "context", subTab: "coverage" },
+        intercept: { open: true, section: "evidence", subTab: "reviews" },
+        report: { open: true, section: "evidence", subTab: "report" },
+      };
+
+    for (const tab of LEGACY_TASK_TABS) {
+      const resolved = resolveLegacyTaskTab(tab);
+      expect(resolved).toEqual(expectations[tab]);
+      expect(legacyTabForInspector(resolved.open, resolved.section, resolved.subTab)).toBe(tab);
+    }
+
+    // Unknown or missing tab defaults to closed primary conversation stage
+    expect(resolveLegacyTaskTab(null)).toEqual({ open: false, section: "agents" });
+    expect(resolveLegacyTaskTab("nonexistent")).toEqual({ open: false, section: "agents" });
+  });
+
+  it("switches Evidence and Context sub-tabs cleanly and invokes onSubTabChange", async () => {
+    const onSubTabChange = vi.fn();
+    render(
+      <SessionInspector
+        taskId="task-7"
+        task={sampleTask}
+        open={true}
+        onOpenChange={vi.fn()}
+        section="evidence"
+        subTab="findings"
+        onSubTabChange={onSubTabChange}
+        onTaskUpdated={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("findings-tab")).toHaveTextContent("Findings:task-7");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Reviews" }));
+    expect(onSubTabChange).toHaveBeenCalledWith("reviews");
+    expect(screen.getByTestId("intercept-tab")).toHaveTextContent("Reviews:task-7");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    expect(screen.getByTestId("overview-tab")).toHaveTextContent("Summary:task-7");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Session assets" }));
+    expect(onSubTabChange).toHaveBeenCalledWith("assets");
+    expect(screen.getByTestId("assets-tab")).toHaveTextContent("Assets:task-7");
+  });
+});

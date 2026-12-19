@@ -25,8 +25,9 @@ const (
 	RuntimeStateBlocked = "blocked"
 	RuntimeStateStopped = "stopped"
 
-	RuntimeKeyPlanner = "planner"
-	RuntimeKeyWorker  = "worker"
+	RuntimeKeyPlanner   = "planner"
+	RuntimeKeyMainAgent = "mainagent"
+	RuntimeKeyWorker    = "worker"
 
 	RuntimeKindMessage = "message"
 	RuntimeKindResult  = "result"
@@ -61,6 +62,7 @@ const (
 	runtimeLeaseTTL = 15 * time.Minute
 
 	runtimeCoordinatorName = "Coordinator"
+	runtimeMainAgentName   = "MainAgent"
 )
 
 // runtimeAutoNamePattern is the deterministic implicit-claim namespace. Named
@@ -285,6 +287,59 @@ WHERE a.exploration_id=$1 AND a.agent_key=$2`, s.expID, RuntimeKeyPlanner))
 	return a, nil
 }
 
+// EnsureRuntimeMainAgent returns the engagement's MainAgent identity, creating
+// it queued on first conversational turn so MainAgent can delegate and exchange
+// durable messages with subagents directly.
+func (s *ExplorationStore) EnsureRuntimeMainAgent() (RuntimeAgent, error) {
+	if _, err := s.db.Exec(`INSERT INTO runtime_agents
+(exploration_id, name, agent_key, state, depth, max_turns)
+VALUES($1,$2,$3,$4,0,0)
+ON CONFLICT (exploration_id) WHERE agent_key='mainagent' DO NOTHING`,
+		s.expID, runtimeMainAgentName, RuntimeKeyMainAgent, RuntimeStateQueued); err != nil {
+		return RuntimeAgent{}, err
+	}
+	a, err := scanRuntimeAgent(s.db.QueryRow(`SELECT `+runtimeAgentCols+` FROM runtime_agents a
+WHERE a.exploration_id=$1 AND a.agent_key=$2`, s.expID, RuntimeKeyMainAgent))
+	if err != nil {
+		return RuntimeAgent{}, err
+	}
+	return a, nil
+}
+
+// ClaimRuntimeMainAgent starts or renews a MainAgent conversation turn.
+// Generation increments on every claim and has no cap.
+func (s *ExplorationStore) ClaimRuntimeMainAgent(runner string) (RuntimeAgent, error) {
+	if strings.TrimSpace(runner) == "" {
+		return RuntimeAgent{}, fmt.Errorf("%w: missing runner", ErrRuntimeInvalid)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return RuntimeAgent{}, err
+	}
+	defer tx.Rollback()
+
+	a, err := scanRuntimeAgent(tx.QueryRow(`SELECT `+runtimeAgentCols+` FROM runtime_agents a
+WHERE a.exploration_id=$1 AND a.agent_key=$2 FOR UPDATE OF a`, s.expID, RuntimeKeyMainAgent))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RuntimeAgent{}, fmt.Errorf("%w: mainagent not ensured", sql.ErrNoRows)
+		}
+		return RuntimeAgent{}, err
+	}
+	if a.LeaseOwner != "" && a.LeaseOwner != runner && a.LeaseExpiresAt != nil && a.LeaseExpiresAt.After(time.Now()) {
+		return RuntimeAgent{}, fmt.Errorf("%w: mainagent leased by %s", ErrRuntimeLease, a.LeaseOwner)
+	}
+	a, err = scanRuntimeAgent(tx.QueryRow(`UPDATE runtime_agents a
+SET generation=a.generation+1, state=$3, lease_owner=$4,
+    lease_expires_at=now()+make_interval(secs => $5)
+WHERE a.exploration_id=$1 AND a.id=$2
+RETURNING `+runtimeAgentCols, s.expID, a.ID, RuntimeStateRunning, runner, runtimeLeaseTTL.Seconds()))
+	if err != nil {
+		return RuntimeAgent{}, err
+	}
+	return a, tx.Commit()
+}
+
 // ClaimRuntimeCoordinator starts or renews a planner run. Generation increments
 // on every claim and has no cap; a live foreign lease loses.
 func (s *ExplorationStore) ClaimRuntimeCoordinator(runner string) (RuntimeAgent, error) {
@@ -333,7 +388,7 @@ LEFT JOIN (
     FROM runtime_agent_messages WHERE exploration_id=$1 GROUP BY recipient_id
 ) m ON m.recipient_id = a.id
 WHERE a.exploration_id=$1
-ORDER BY CASE WHEN a.agent_key=$2 THEN 0 ELSE 1 END, a.id`, s.expID, RuntimeKeyPlanner)
+ORDER BY CASE a.agent_key WHEN 'mainagent' THEN 0 WHEN $2 THEN 1 ELSE 2 END, a.id`, s.expID, RuntimeKeyPlanner)
 	if err != nil {
 		return nil, err
 	}
@@ -370,6 +425,19 @@ ORDER BY CASE WHEN a.agent_key=$2 THEN 0 ELSE 1 END, a.id`, s.expID, RuntimeKeyP
 // RuntimeAgentByID returns one engagement-scoped identity.
 func (s *ExplorationStore) RuntimeAgentByID(id int64) (RuntimeAgent, error) {
 	return s.loadRuntimeAgent(s.db, id, false)
+}
+
+// RuntimeAgentByName resolves one engagement-scoped identity by case-insensitive
+// name, tolerating an optional OMP-style "agent://" prefix.
+func (s *ExplorationStore) RuntimeAgentByName(name string) (RuntimeAgent, error) {
+	clean := strings.TrimSpace(name)
+	clean = strings.TrimPrefix(clean, "agent://")
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return RuntimeAgent{}, sql.ErrNoRows
+	}
+	return scanRuntimeAgent(s.db.QueryRow(`SELECT `+runtimeAgentCols+` FROM runtime_agents a
+WHERE a.exploration_id=$1 AND LOWER(a.name)=LOWER($2) LIMIT 1`, s.expID, clean))
 }
 
 // SpawnRuntimeAgent atomically creates a work intent and its worker identity.

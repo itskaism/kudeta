@@ -172,7 +172,7 @@ describe("first password", () => {
     expect(JSON.parse(String(init?.body))).toEqual({ password, setup_token: "setup-key" });
     expectNoSession();
     pending.resolve(Response.json({ token: "session.jwt.value" }));
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/function/tasks"));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/chat"));
     expect(screen.getByRole("status")).toHaveTextContent("Redirecting");
     expect(localStorage.getItem("kudeta_token")).toBe("session.jwt.value");
     expect(document.cookie).toContain("kudeta_token=session.jwt.value");

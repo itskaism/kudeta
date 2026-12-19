@@ -1,15 +1,19 @@
 {
   "nav": {
     "group": {
+      "administration": "Administration",
       "function": "Function",
+      "integrations": "Integrations",
+      "models-agents": "Models & agents",
+      "policy-review": "Policy & review",
       "system": "System"
     },
     "item": {
-      "agents": "Agents",
+      "agents": "Agent definitions",
       "approvals": "Approvals",
       "asset-intercept": "Asset blocking",
       "assets": "Assets",
-      "chat": "Chat",
+      "chat": "Sessions",
       "commands": "Tool runs",
       "dashboard": "Dashboard",
       "findings": "Findings",
@@ -19,14 +23,17 @@
       "logs": "Logs",
       "mcp": "MCP",
       "notify": "Notifications",
-      "settings": "System settings",
       "operators": "Operators",
+      "records": "All records",
+      "sessions": "Sessions",
+      "settings": "System settings",
+      "settings-hub": "Settings",
       "skills": "Skills",
       "sync": "Asset sync",
       "tasks": "Tasks",
       "tools": "Tools",
       "traffic": "Traffic",
-      "workspace": "Workspace"
+      "workspace": "Files"
     }
   },
   "search": {
@@ -42,7 +49,7 @@
   "notFound": {
     "title": "Page not found",
     "description": "This page does not exist.",
-    "back": "Back to tasks"
+    "back": "Back to sessions"
   },
   "status": {
     "audit": {

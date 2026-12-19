@@ -17,6 +17,21 @@ import { APP_CONFIG } from "@/config/app-config";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
+function resolveNextDestination(): string {
+  if (typeof window === "undefined") return "/chat";
+  const next = new URLSearchParams(window.location.search).get("next");
+  if (
+    !next ||
+    !next.startsWith("/") ||
+    next.startsWith("//") ||
+    next.startsWith("/login") ||
+    next.startsWith("/setup")
+  ) {
+    return "/chat";
+  }
+  return next;
+}
+
 export default function LoginPage() {
   const router = useRouter();
   const [username, setUsername] = useState("KUDETA");
@@ -51,7 +66,7 @@ export default function LoginPage() {
       // The cookie can trail storage after an upgrade; sync it, then hard
       // navigate so a stale guard or route cache cannot bounce back here.
       auth.setToken(token);
-      window.location.replace("/function/tasks");
+      window.location.replace(resolveNextDestination());
       return;
     }
     api
@@ -74,7 +89,7 @@ export default function LoginPage() {
     try {
       const { token } = await api.login(username.trim() || "KUDETA", password, needTotp ? totp : undefined);
       auth.setToken(token);
-      window.location.replace("/function/tasks");
+      window.location.replace(resolveNextDestination());
     } catch (reason) {
       if (reason instanceof Error && (reason as Error & { totpRequired?: boolean }).totpRequired) {
         setNeedTotp(true);

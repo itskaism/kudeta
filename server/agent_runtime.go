@@ -55,6 +55,7 @@ func (s *Server) registerAgentRuntimeRoutes(mux *http.ServeMux) {
 	agent.RuntimeToolCatalogue = func(context.Context) map[string]bool { return s.runtimeToolCatalogue() }
 	mux.HandleFunc("GET /api/tasks/{id}/agents", s.listRuntimeAgents)
 	mux.HandleFunc("POST /api/tasks/{id}/agents", s.spawnRuntimeAgent)
+	mux.HandleFunc("GET /api/tasks/{id}/messages", s.listTaskRuntimeMessages)
 	mux.HandleFunc("GET /api/tasks/{id}/agents/{agentID}/messages", s.listRuntimeAgentMessages)
 	mux.HandleFunc("POST /api/tasks/{id}/agents/{agentID}/messages", s.sendRuntimeAgentMessage)
 }
@@ -311,6 +312,39 @@ func (s *Server) reviveAfterMessage(t *Task) {
 	if !lifecycle.Paused && !s.engine.IsPaused(t.ID) {
 		t.Notify()
 	}
+}
+
+// listTaskRuntimeMessages returns the chronological engagement-wide IRC
+// timeline across every runtime agent in the task (MainAgent, Coordinator,
+// workers/subagents, and operator messages).
+func (s *Server) listTaskRuntimeMessages(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.runtimeTask(w, r)
+	if !ok {
+		return
+	}
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	if after < 0 {
+		after = 0
+	}
+	limit := atoiDefault(r.URL.Query().Get("limit"), 100)
+	if limit <= 0 || limit > runtimeRosterPage {
+		limit = 100
+	}
+	msgs, err := t.Store.RuntimeMessages(db.RuntimeActor{Operator: operatorNameFrom(r)}, after, limit)
+	if err != nil {
+		aerr(w, err)
+		return
+	}
+	if msgs == nil {
+		msgs = []db.RuntimeMessage{}
+	}
+	next := after
+	for _, m := range msgs {
+		if m.ID > next {
+			next = m.ID
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "next_after": next})
 }
 
 func (s *Server) listRuntimeAgentMessages(w http.ResponseWriter, r *http.Request) {

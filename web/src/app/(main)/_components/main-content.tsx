@@ -7,35 +7,37 @@ import { usePathname } from "next/navigation";
 
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
-import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { normalizePathname } from "@/navigation/sidebar/sidebar-items";
 
-import { AccountSwitcher } from "./sidebar/account-switcher";
+import { RecordsHubNav } from "./records-hub-nav";
+import { SettingsHubNav } from "./settings-hub-nav";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog, SearchTrigger } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
 
-// Task detail pages provide their own header, tabs and padding, so the global
-// chrome is skipped there. Trailing slashes come from static-export routing.
+// Task detail pages provide their own workspace header and layout, so the
+// global chrome is skipped there. Trailing slashes come from static-export routing.
 function isTaskDetail(pathname: string) {
-  let decoded = pathname;
-  try {
-    decoded = decodeURIComponent(pathname);
-  } catch {
-    /* keep the encoded form */
-  }
-  return decoded.replace(/\/+$/, "").startsWith("/function/tasks/");
+  return normalizePathname(pathname).startsWith("/function/tasks/");
 }
 
 export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  return <SearchDialog>{isTaskDetail(pathname) ? children : <MainChrome>{children}</MainChrome>}</SearchDialog>;
+  return (
+    <SearchDialog>
+      {isTaskDetail(pathname) ? children : <MainChrome pathname={pathname}>{children}</MainChrome>}
+    </SearchDialog>
+  );
 }
 
-function MainChrome({ children }: { children: ReactNode }) {
-  const currentUser = useCurrentUser();
+function MainChrome({ children, pathname }: { children: ReactNode; pathname: string }) {
   const [version, setVersion] = useState("");
+  const normalizedPath = normalizePathname(pathname);
+  const showSettingsHub = normalizedPath.startsWith("/system/");
+  const showRecordsHub =
+    normalizedPath === "/dashboard" || (normalizedPath.startsWith("/function/") && !isTaskDetail(pathname));
 
   useEffect(() => {
     api
@@ -72,10 +74,11 @@ function MainChrome({ children }: { children: ReactNode }) {
             )}
             <LayoutControls />
             <ThemeSwitcher />
-            <AccountSwitcher users={[currentUser]} />
           </div>
         </div>
       </header>
+      {showSettingsHub && <SettingsHubNav />}
+      {showRecordsHub && <RecordsHubNav />}
       <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
         {children}
       </div>

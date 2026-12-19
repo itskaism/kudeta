@@ -172,17 +172,26 @@ tool execution and consumption of its result as a separate smoke.
 ## Agent coordination
 
 The existing graph remains the scheduler: goals and constraints feed the
-planner; worker intents write facts/findings back. The planner is a durable
-`Coordinator`, and every worker intent has a stable named identity rather than
-a reused `work#N` slot. `runtime_agents` and `runtime_agent_messages` are
-PostgreSQL-backed and bound to one engagement.
+planner; worker intents write facts/findings back. Both `MainAgent` (the
+operator's primary conversational point of contact) and the planner
+`Coordinator` hold durable depth-0 runtime identities, and every worker intent
+has a stable named identity rather than a reused `work#N` slot.
+`runtime_agents` and `runtime_agent_messages` are PostgreSQL-backed and bound
+to one engagement.
 
+`list_agents` exposes the live engagement roster (names, `agent://<name>`
+addresses, states, briefs, parent linkage, and unread counts) to `MainAgent`,
+`Coordinator`, and every worker so peers never duplicate work blindly.
 `spawn_agent` creates a real child intent and identity atomically, with an
 optional `effort` override (`low`, `medium`, `high`, `max`) that selects a
 cached derived provider without changing profile ownership.
-`send_agent_message`, `read_agent_messages`, `ack_agent_messages`,
-`await_agent` and batch `await_agents` (`all`/`any` barrier) exchange scoped
-messages and actual completion receipts. Planner `TodoStore` scratchpads persist
+`send_agent_message` accepts numeric `recipient_id` or name/prefix addressing
+(`agent://<name>`, `Coordinator`, `MainAgent`, or `all` for active peer
+broadcast); `read_agent_messages`, `ack_agent_messages`, `await_agent` and
+batch `await_agents` (`all`/`any` barrier, by id or name) exchange scoped
+messages and actual completion receipts. Read-only console projections sit at
+`GET /api/sessions` (owner-scoped unified conversation + task index) and
+`GET /api/tasks/{id}/messages` (chronological task-wide IRC timeline). Planner `TodoStore` scratchpads persist
 in PostgreSQL (`planner_todos`) across restarts. Sender
 identity comes from the running lease, never a model-supplied sender field.
 Identical `client_id` retries return the existing row; conflicting replays are

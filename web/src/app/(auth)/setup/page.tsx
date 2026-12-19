@@ -53,6 +53,21 @@ function setupFailure(status: number | undefined, message: string): SetupError {
   }
 }
 
+function resolveNextDestination(): string {
+  if (typeof window === "undefined") return "/chat";
+  const next = new URLSearchParams(window.location.search).get("next");
+  if (
+    !next ||
+    !next.startsWith("/") ||
+    next.startsWith("//") ||
+    next.startsWith("/login") ||
+    next.startsWith("/setup")
+  ) {
+    return "/chat";
+  }
+  return next;
+}
+
 export default function SetupPage() {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>("checking");
@@ -120,7 +135,7 @@ export default function SetupPage() {
       }
       auth.setToken(result.token.trim());
       setPhase("redirecting");
-      router.replace("/function/tasks");
+      router.replace(resolveNextDestination());
     } catch (reason) {
       if (!submitting.current) return;
       const status = (reason as { status?: number } | null)?.status;

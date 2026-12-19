@@ -550,7 +550,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.saveTaskCredential(), t.listTaskCredentials(),
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		t.nodeDetail(),
-		t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
+		t.listAgents(), t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
 	}
 }
 
@@ -568,6 +568,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.addFinding(), t.recordFact(),
 		t.addTaskScope(),
 		t.listUntestedAssets(),
+		t.listAgents(), t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
 	}
 }
 

@@ -7,15 +7,12 @@ import {
   ArrowUpIcon,
   Bot,
   ChevronDownIcon,
-  ChevronRightIcon,
-  ListChecksIcon,
   Loader2Icon,
   MoreHorizontalIcon,
   PaperclipIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
-  PlusIcon,
   Square,
   Trash2Icon,
   XIcon,
@@ -39,7 +36,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -51,16 +47,16 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Sheet, SheetClose, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { Spinner } from "@/components/ui/spinner";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
-import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { clearDraft, getDraft, sessionKey, setDraft } from "../_components/session-location";
+import { SessionRail, SessionRailSheet } from "../_components/session-rail";
 
 function fmtBytes(size: number): string {
   if (size >= 1 << 20) return `${(size / (1 << 20)).toFixed(1)} MB`;
@@ -76,8 +72,7 @@ function fmtTokens(count: number): string {
 
 // One history page; the latest page opens first, older pages load on scroll-up.
 const HISTORY_PAGE = 200;
-const CONVERSATION_LIST_PAGE = 100;
-const COLLAPSED_AGENTS_KEY = "kudeta.chat.collapsed-agents";
+const DRAFT_SCOPE_KEY = "draft";
 
 function conversationIsPinned(conversation: Conversation): boolean {
   return conversation.pinned ?? Boolean(conversation.pinned_at);
@@ -109,41 +104,23 @@ function reconcileConversations(previous: Conversation[], incoming: Conversation
   });
 }
 
-interface AgentGroup {
-  key: string;
-  name: string;
-  conversations: Conversation[];
-  runningCount: number;
-}
-
-// Preserve incoming order; the server sorts by updated_at DESC, so the first
-// appearance is already the most recently active group.
-function groupByAgent(conversations: Conversation[], agentByKey: Map<string, Agent>): AgentGroup[] {
-  const groups = new Map<string, AgentGroup>();
-  for (const conversation of conversations) {
-    let group = groups.get(conversation.agent_key);
-    if (!group) {
-      group = {
-        key: conversation.agent_key,
-        name: agentByKey.get(conversation.agent_key)?.name || conversation.agent_key,
-        conversations: [],
-        runningCount: 0,
-      };
-      groups.set(conversation.agent_key, group);
-    }
-    group.conversations.push(conversation);
-    if (conversation.running) group.runningCount++;
-  }
-  return [...groups.values()];
-}
-
-function LiveBadge() {
+function RunningBadge() {
   return (
     <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
-      <span aria-hidden className="size-1 rounded-full bg-blue-700 dark:bg-blue-300" />
-      Live
+      <span aria-hidden className="size-1.5 rounded-full bg-blue-700 dark:bg-blue-300" />
+      Running
     </span>
   );
+}
+
+function parseRequestedConversationId(search: string): { id: number | null; invalid: boolean } {
+  const params = new URLSearchParams(search);
+  if (!params.has("c")) return { id: null, invalid: false };
+  const raw = params.get("c")?.trim() ?? "";
+  if (!raw || !/^\d+$/.test(raw)) return { id: null, invalid: true };
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return { id: null, invalid: true };
+  return { id: parsed, invalid: false };
 }
 
 function Composer({
@@ -387,19 +364,28 @@ function LLMProfileRow({
 // A draft has no conversation yet; one is created on the first send or upload.
 function DraftChat({
   agents,
+  agentsError,
+  onRetryAgents,
   profiles,
   onStarted,
 }: {
   agents: Agent[];
+  agentsError: boolean;
+  onRetryAgents: () => void;
   profiles: LLMProfile[];
   onStarted: (conversation: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState("");
   const agentPickerLabelId = React.useId();
   const [llmProfileId, setLlmProfileId] = React.useState<number | null>(null);
-  const [input, setInput] = React.useState("");
+  const [input, setInput] = React.useState(() => getDraft(DRAFT_SCOPE_KEY));
   const [sending, setSending] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
+
+  const handleInputChange = React.useCallback((nextValue: string) => {
+    setInput(nextValue);
+    setDraft(DRAFT_SCOPE_KEY, nextValue);
+  }, []);
 
   React.useEffect(() => {
     if (!agentKey && agents.some((agent) => agent.key === "auto")) setAgentKey("auto");
@@ -414,6 +400,8 @@ function DraftChat({
     try {
       const conversation = await api.createConversation(agentKey, "", llmProfileId);
       await api.sendConversationMessage(conversation.id, message);
+      clearDraft(DRAFT_SCOPE_KEY);
+      setInput("");
       onStarted(conversation);
     } catch (error) {
       toast.error("Send failed: " + (error as Error).message);
@@ -429,7 +417,10 @@ function DraftChat({
     try {
       const conversation = await api.createConversation(agentKey, "", llmProfileId);
       const result = await api.chatUpload("session", `conv-${conversation.id}`, files);
-      onStarted(conversation, { input, attachments: result.attachments });
+      const draftText = input;
+      clearDraft(DRAFT_SCOPE_KEY);
+      setInput("");
+      onStarted(conversation, { input: draftText, attachments: result.attachments });
     } catch (error) {
       toast.error("Upload failed: " + (error as Error).message);
       setUploading(false);
@@ -443,7 +434,7 @@ function DraftChat({
       </span>
       <Select value={agentKey} onValueChange={setAgentKey}>
         <SelectTrigger aria-labelledby={agentPickerLabelId} className="w-full sm:w-40">
-          <SelectValue placeholder="Select an agent…" />
+          <SelectValue placeholder="Select an agent..." />
         </SelectTrigger>
         <SelectContent>
           <SelectGroup>
@@ -470,15 +461,26 @@ function DraftChat({
     <>
       <div className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 py-6 sm:justify-center sm:px-10">
         <p className="text-xs font-medium text-muted-foreground">{agent?.name ?? "Choose an agent"}</p>
-        <h2 className="text-xl font-semibold tracking-tight">New conversation</h2>
+        <h2 className="text-xl font-semibold tracking-tight">New session</h2>
         <p className="max-w-lg text-sm leading-6 text-muted-foreground">
           {agent?.description || "Choose an agent below, then send a message to begin."}
         </p>
+        {agentsError && agents.length === 0 && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-3 rounded-md border bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-200"
+          >
+            <span>Could not load available agents.</span>
+            <Button type="button" variant="outline" size="sm" onClick={onRetryAgents}>
+              Retry
+            </Button>
+          </div>
+        )}
       </div>
 
       <Composer
         value={input}
-        onChange={setInput}
+        onChange={handleInputChange}
         onSend={send}
         disabled={sending || uploading || !agentKey}
         placeholder="Type a message, @ to reference records"
@@ -503,6 +505,9 @@ function ChatView({
   initial,
   onConsumeDraft,
   onConvUpdated,
+  onRename,
+  onTogglePinned,
+  onDelete,
 }: {
   conv: Conversation;
   agents: Agent[];
@@ -510,15 +515,58 @@ function ChatView({
   initial?: { input?: string; attachments?: ChatAttachment[] };
   onConsumeDraft: (id: number, remaining?: ChatAttachment[], input?: string) => void;
   onConvUpdated: () => void;
+  onRename: (id: number, title: string) => Promise<void>;
+  onTogglePinned: (conversation: Conversation) => Promise<void>;
+  onDelete: (id: number) => Promise<void>;
 }) {
+  const draftKey = sessionKey({ kind: "conversation", id: String(conv.id) });
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [running, setRunning] = React.useState(false);
-  const [input, setInput] = React.useState(initial?.input ?? "");
+  const [input, setInput] = React.useState(() => {
+    if (initial?.input !== undefined && initial.input !== "") {
+      setDraft(draftKey, initial.input);
+      return initial.input;
+    }
+    return getDraft(draftKey);
+  });
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
   const [uploading, setUploading] = React.useState(false);
+  const [renaming, setRenaming] = React.useState(false);
+  const [renameText, setRenameText] = React.useState("");
+  const [deleteOpen, setDeleteOpen] = React.useState(false);
+  const renameInputRef = React.useRef<HTMLInputElement>(null);
+  const cancelRenameRef = React.useRef(false);
+  const pinned = conversationIsPinned(conv);
+
+  const handleInputChange = React.useCallback(
+    (nextValue: string) => {
+      setInput(nextValue);
+      setDraft(draftKey, nextValue);
+    },
+    [draftKey],
+  );
+
+  React.useEffect(() => {
+    if (!renaming) return;
+    cancelRenameRef.current = false;
+    renameInputRef.current?.focus();
+    renameInputRef.current?.select();
+  }, [renaming]);
+
+  const startRename = React.useCallback(() => {
+    setRenameText(conv.title || "");
+    setRenaming(true);
+  }, [conv.title]);
+
+  const commitRename = React.useCallback(() => {
+    const trimmed = renameText.trim();
+    setRenaming(false);
+    if (!trimmed || trimmed === conv.title) return;
+    void onRename(conv.id, trimmed);
+  }, [conv.id, conv.title, onRename, renameText]);
   const cursorRef = React.useRef(0);
   const earliestRef = React.useRef(0);
   const hasMoreRef = React.useRef(false);
@@ -750,11 +798,19 @@ function ChatView({
     if (uploading) return;
     const message = input.trim();
     const atts = attachments;
-    if (side.handleCommand(message, () => setInput(""))) return;
+    if (
+      side.handleCommand(message, () => {
+        setInput("");
+        clearDraft(draftKey);
+      })
+    ) {
+      return;
+    }
     if (!historyLoaded || (!message && atts.length === 0) || sending || running) return;
     setSending(true);
     if (initial) onConsumeDraft(conv.id);
     setInput("");
+    clearDraft(draftKey);
     setAttachments([]);
     try {
       await api.sendConversationMessage(conv.id, message, atts.length ? atts : undefined);
@@ -763,6 +819,7 @@ function ChatView({
     } catch (error) {
       toast.error("Send failed: " + (error as Error).message);
       setInput(message);
+      setDraft(draftKey, message);
       setAttachments(atts);
     } finally {
       setSending(false);
@@ -784,20 +841,43 @@ function ChatView({
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
       <div className="flex min-w-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
-        <Bot className="text-muted-foreground size-4 shrink-0" />
-        <span className="min-w-0 max-w-48 truncate text-sm font-medium">{agent?.name ?? conv.agent_key}</span>
-        <span className="text-muted-foreground hidden shrink-0 font-mono text-xs sm:inline">{conv.agent_key}</span>
+        {renaming ? (
+          <input
+            ref={renameInputRef}
+            aria-label="Conversation title"
+            value={renameText}
+            onChange={(event) => setRenameText(event.target.value)}
+            onBlur={() => {
+              if (!cancelRenameRef.current) commitRename();
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") commitRename();
+              if (event.key === "Escape") {
+                event.preventDefault();
+                cancelRenameRef.current = true;
+                setRenaming(false);
+              }
+            }}
+            className="border-input bg-background min-w-0 max-w-64 flex-1 rounded-md border px-2 py-1 text-sm"
+          />
+        ) : (
+          <div className="flex min-w-0 items-center gap-1.5">
+            {pinned && <PinIcon className="text-primary size-3.5 shrink-0" aria-label="Pinned" />}
+            <h2 className="min-w-0 max-w-64 truncate text-sm font-semibold">{conv.title || "New conversation"}</h2>
+          </div>
+        )}
+        <span className="text-muted-foreground inline-flex shrink-0 items-center gap-1 text-xs">
+          <Bot className="size-3.5 shrink-0" aria-hidden />
+          <span className="max-w-36 truncate">{agent?.name ?? conv.agent_key}</span>
+        </span>
         {agent && !agent.builtin && (
           <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-xs">
             Custom
           </Badge>
         )}
-        {agent?.description && (
-          <span className="text-muted-foreground min-w-0 truncate text-xs">{agent.description}</span>
-        )}
-        {running && <LiveBadge />}
+        {running && <RunningBadge />}
         <SideQuestionButton side={side} />
-        <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
+        <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-2 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title="Agent loop turns (model calls)" className="tabular-nums">
               {tokenTotal.turns} turns
@@ -809,8 +889,53 @@ function ChatView({
               {fmtTokens(tokenTotal.output)}
             </span>
           )}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="text-muted-foreground shrink-0"
+                aria-label={`Manage conversation "${conv.title || "New conversation"}"`}
+              >
+                <MoreHorizontalIcon aria-hidden />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuGroup>
+                <DropdownMenuItem onSelect={startRename}>
+                  <PencilIcon />
+                  Rename
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => void onTogglePinned(conv)}>
+                  {pinned ? <PinOffIcon /> : <PinIcon />}
+                  {pinned ? "Unpin" : "Pin"}
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup>
+                <DropdownMenuItem variant="destructive" onSelect={() => setDeleteOpen(true)}>
+                  <Trash2Icon />
+                  Delete
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
+
+      <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete conversation "{conv.title || "New conversation"}"?</AlertDialogTitle>
+            <AlertDialogDescription>This action cannot be undone.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void onDelete(conv.id)}>Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
@@ -869,7 +994,7 @@ function ChatView({
 
       <Composer
         value={input}
-        onChange={setInput}
+        onChange={handleInputChange}
         onSend={send}
         disabled={!historyLoaded || running || sending}
         allowBtw
@@ -899,230 +1024,57 @@ function ChatView({
   );
 }
 
-const ConversationItem = React.memo(function ConversationItem({
-  conv,
-  agent,
-  showAgent = true,
-  active,
-  renaming,
-  renameText,
-  onSelect,
-  onStartRename,
-  onRenameText,
-  onCommitRename,
-  onCancelRename,
-  onTogglePinned,
-  onDelete,
-  selectionMode,
-  selectedForDelete,
-  onSelectedForDeleteChange,
+function SessionUnavailablePanel({
+  loadFailed,
+  onRetry,
+  onBack,
 }: {
-  conv: Conversation;
-  agent?: Agent;
-  showAgent?: boolean;
-  active: boolean;
-  renaming: boolean;
-  renameText: string;
-  onSelect: (id: number) => void;
-  onStartRename: (conversation: Conversation) => void;
-  onRenameText: (value: string) => void;
-  onCommitRename: (id: number, title: string) => void;
-  onCancelRename: () => void;
-  onTogglePinned: (conversation: Conversation) => void;
-  onDelete: (id: number) => void;
-  selectionMode: boolean;
-  selectedForDelete: boolean;
-  onSelectedForDeleteChange: (id: number, checked: boolean) => void;
+  loadFailed: boolean;
+  onRetry: () => void;
+  onBack: () => void;
 }) {
-  const [deleteOpen, setDeleteOpen] = React.useState(false);
-  const renameInput = React.useRef<HTMLInputElement>(null);
-  const cancelRenameRef = React.useRef(false);
-  const pinned = conversationIsPinned(conv);
-
-  React.useEffect(() => {
-    if (!renaming) return;
-    cancelRenameRef.current = false;
-    renameInput.current?.focus();
-    renameInput.current?.select();
-  }, [renaming]);
-
   return (
     <div
-      className={cn(
-        "group flex min-w-0 items-center gap-1 rounded-md pr-1 transition-colors",
-        active ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
-      )}
+      role={loadFailed ? "alert" : "status"}
+      className="flex min-h-0 flex-1 flex-col items-start justify-center gap-3 px-6 py-10 sm:px-10"
     >
-      {selectionMode && (
-        <Checkbox
-          checked={selectedForDelete}
-          onCheckedChange={(checked) => onSelectedForDeleteChange(conv.id, checked === true)}
-          aria-label={`Select conversation "${conv.title || "New conversation"}"`}
-          className="ml-1 shrink-0"
-        />
-      )}
-      {renaming ? (
-        <input
-          ref={renameInput}
-          aria-label="Conversation title"
-          value={renameText}
-          onChange={(event) => onRenameText(event.target.value)}
-          onBlur={() => {
-            if (!cancelRenameRef.current) onCommitRename(conv.id, renameText);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") onCommitRename(conv.id, renameText);
-            if (event.key === "Escape") {
-              event.preventDefault();
-              cancelRenameRef.current = true;
-              onCancelRename();
-            }
-          }}
-          className="border-input bg-background min-w-0 flex-1 rounded-md border px-2 py-1 text-sm"
-        />
-      ) : (
-        <button
-          type="button"
-          onClick={() => onSelect(conv.id)}
-          onDoubleClick={() => onStartRename(conv)}
-          title="Double-click to rename"
-          className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left"
-        >
-          <div className="flex min-w-0 items-center gap-1.5">
-            {pinned && <PinIcon className="text-primary size-3 shrink-0" aria-label="Pinned" />}
-            <div className="truncate text-sm">{conv.title || "New conversation"}</div>
-            {conv.running ? (
-              <Badge variant="secondary" className="shrink-0 gap-1" title="Agent is running">
-                <Spinner className="size-3" aria-hidden="true" />
-                Running
-              </Badge>
-            ) : null}
-          </div>
-          <div className="text-muted-foreground flex min-w-0 items-center gap-1 text-xs">
-            {showAgent && (
-              <>
-                <Bot className="size-3 shrink-0" />
-                <span className="min-w-0 truncate">{agent?.name ?? conv.agent_key}</span>
-                <span className="shrink-0">·</span>
-              </>
-            )}
-            <span className="shrink-0">
-              {new Date(conv.created_at).toLocaleDateString("en-US", {
-                month: "numeric",
-                day: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
-            </span>
-            <span className="shrink-0">#{conv.id}</span>
-          </div>
-        </button>
-      )}
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="text-muted-foreground shrink-0"
-            aria-label={`Manage conversation "${conv.title || "New conversation"}"`}
-          >
-            <MoreHorizontalIcon />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuGroup>
-            <DropdownMenuItem onSelect={() => onStartRename(conv)}>
-              <PencilIcon />
-              Rename
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => onTogglePinned(conv)}>
-              {pinned ? <PinOffIcon /> : <PinIcon />}
-              {pinned ? "Unpin" : "Pin"}
-            </DropdownMenuItem>
-          </DropdownMenuGroup>
-          <DropdownMenuSeparator />
-          <DropdownMenuGroup>
-            <DropdownMenuItem variant="destructive" onSelect={() => setDeleteOpen(true)}>
-              <Trash2Icon />
-              Delete
-            </DropdownMenuItem>
-          </DropdownMenuGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
-      <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete conversation "{conv.title || "New conversation"}"?</AlertDialogTitle>
-            <AlertDialogDescription>This action cannot be undone.</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => onDelete(conv.id)}>Delete</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <h2 className="text-xl font-semibold tracking-tight">Session unavailable</h2>
+      <p className="max-w-md text-sm leading-6 text-muted-foreground">
+        {loadFailed
+          ? "Could not load this session right now. Check your connection and try again."
+          : "This session could not be opened. It may have been removed or you may not have access to it."}
+      </p>
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          Retry
+        </Button>
+        <Button type="button" size="sm" onClick={onBack}>
+          Back to sessions
+        </Button>
+      </div>
     </div>
-  );
-});
-
-function AgentGroupHeader({
-  group,
-  collapsed,
-  hasActive,
-  onToggle,
-}: {
-  group: AgentGroup;
-  collapsed: boolean;
-  hasActive: boolean;
-  onToggle: (key: string) => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={() => onToggle(group.key)}
-      aria-expanded={!collapsed}
-      title={collapsed ? `Expand "${group.name}"` : `Collapse "${group.name}"`}
-      className={cn(
-        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card px-1.5 py-1 text-left font-medium text-xs transition-colors hover:bg-accent/50",
-        collapsed && hasActive ? "text-foreground" : "text-muted-foreground",
-      )}
-    >
-      <ChevronRightIcon className={cn("size-3 shrink-0 transition-transform", !collapsed && "rotate-90")} />
-      <Bot className="size-3 shrink-0" />
-      <span className="min-w-0 flex-1 truncate">{group.name}</span>
-      {collapsed && hasActive && (
-        <span className="size-1.5 shrink-0 rounded-full bg-primary" title="The current conversation is in this group" />
-      )}
-      {group.runningCount > 0 && (
-        <Spinner className="size-3 shrink-0" aria-label={`${group.runningCount} conversations running`} />
-      )}
-      <span className="shrink-0 tabular-nums">{group.conversations.length}</span>
-    </button>
   );
 }
 
 export default function ChatPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
+  const [agentsError, setAgentsError] = React.useState(false);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
-  const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
-  const [conversationsOpen, setConversationsOpen] = React.useState(false);
-  const [sourceRequested, setSourceRequested] = React.useState(false);
+  const [invalidRequested, setInvalidRequested] = React.useState(false);
+  const [locationReady, setLocationReady] = React.useState(false);
   const [convsLoaded, setConvsLoaded] = React.useState(false);
   const [convsLoadError, setConvsLoadError] = React.useState(false);
-  const [renamingId, setRenamingId] = React.useState<number | null>(null);
-  const [renameText, setRenameText] = React.useState("");
-  const [selectedConversationIds, setSelectedConversationIds] = React.useState<Set<number>>(() => new Set());
-  const [selectionMode, setSelectionMode] = React.useState(false);
-  const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
-  const [bulkDeleting, setBulkDeleting] = React.useState(false);
-  const [visibleConversationCount, setVisibleConversationCount] = React.useState(CONVERSATION_LIST_PAGE);
-  const [collapsedAgents, setCollapsedAgents] = React.useState<Set<string>>(() => new Set());
+  const [railRefreshNonce, setRailRefreshNonce] = React.useState(0);
   const [pendingByConv, setPendingByConv] = React.useState<
     Record<number, { input?: string; attachments?: ChatAttachment[] }>
   >({});
   const conversationListSeq = React.useRef(0);
+
+  const bumpRail = React.useCallback(() => {
+    setRailRefreshNonce((value) => value + 1);
+  }, []);
 
   const consumeDraft = React.useCallback((id: number, remaining?: ChatAttachment[], input?: string) => {
     setPendingByConv((previous) => {
@@ -1134,28 +1086,53 @@ export default function ChatPage() {
     });
   }, []);
 
-  React.useEffect(() => {
-    const desktop = window.matchMedia("(min-width: 1024px)");
-    const closeOnDesktop = () => {
-      if (desktop.matches) setConversationsOpen(false);
-    };
-    desktop.addEventListener("change", closeOnDesktop);
-    return () => desktop.removeEventListener("change", closeOnDesktop);
+  const syncConversationUrl = React.useCallback((id: number | null, mode: "push" | "replace" = "push") => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("approval");
+    if (id !== null) url.searchParams.set("c", String(id));
+    else url.searchParams.delete("c");
+    if (mode === "push") window.history.pushState(null, "", url);
+    else window.history.replaceState(null, "", url);
   }, []);
 
   const selectConversation = React.useCallback(
     (id: number | null) => {
-      if (id !== selectedId) {
-        const url = new URL(window.location.href);
-        url.searchParams.delete("approval");
-        setSourceRequested(false);
-        window.history.replaceState(null, "", url);
-      }
+      setInvalidRequested(false);
       setSelectedId(id);
-      setConversationsOpen(false);
+      syncConversationUrl(id, "push");
     },
-    [selectedId],
+    [syncConversationUrl],
   );
+
+  const handleSelectConversationId = React.useCallback(
+    (rawId: string) => {
+      const parsed = Number(rawId);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        setSelectedId(null);
+        setInvalidRequested(true);
+        return;
+      }
+      selectConversation(parsed);
+    },
+    [selectConversation],
+  );
+
+  const handleNewSession = React.useCallback(() => {
+    selectConversation(null);
+  }, [selectConversation]);
+
+  const reloadAgents = React.useCallback(() => {
+    api
+      .agents()
+      .then((list) => {
+        setAgents(list);
+        setAgentsError(false);
+      })
+      .catch(() => {
+        setAgentsError(true);
+      });
+  }, []);
 
   const reloadConvs = React.useCallback(async () => {
     const seq = ++conversationListSeq.current;
@@ -1171,221 +1148,80 @@ export default function ChatPage() {
     }
   }, []);
 
+  const handleConvUpdated = React.useCallback(() => {
+    void reloadConvs();
+    bumpRail();
+  }, [reloadConvs, bumpRail]);
+
   React.useEffect(() => {
-    api
-      .agents()
-      .then(setAgents)
-      .catch(() => {
-        /* metadata is optional for existing conversations */
-      });
+    reloadAgents();
     api
       .llmProfiles()
       .then(setProfiles)
       .catch(() => {
         /* conversations still work without profile labels */
       });
-  }, []);
+  }, [reloadAgents]);
 
   React.useEffect(() => {
     let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: number | undefined;
     async function poll() {
       await reloadConvs();
-      if (!disposed) timer = setTimeout(() => void poll(), 2000);
+      if (!disposed) timer = window.setTimeout(() => void poll(), 2000);
     }
     void poll();
     return () => {
       disposed = true;
       conversationListSeq.current++;
-      clearTimeout(timer);
+      window.clearTimeout(timer);
     };
   }, [reloadConvs]);
 
   React.useEffect(() => {
-    setSelectedConversationIds((current) => {
-      if (current.size === 0) return current;
-      const live = new Set(convs.map((conversation) => conversation.id));
-      const next = new Set([...current].filter((id) => live.has(id)));
-      return next.size === current.size ? current : next;
-    });
-  }, [convs]);
-
-  React.useEffect(() => {
-    const raw = getLocalStorageValue(COLLAPSED_AGENTS_KEY);
-    if (!raw) return;
-    try {
-      const keys = JSON.parse(raw);
-      if (Array.isArray(keys)) {
-        setCollapsedAgents(new Set(keys.filter((key): key is string => typeof key === "string")));
-      }
-    } catch {
-      /* corrupted entry → everything expanded */
-    }
+    const syncFromLocation = () => {
+      const { id, invalid } = parseRequestedConversationId(window.location.search);
+      setSelectedId(id);
+      setInvalidRequested(invalid);
+      setLocationReady(true);
+    };
+    syncFromLocation();
+    window.addEventListener("popstate", syncFromLocation);
+    return () => window.removeEventListener("popstate", syncFromLocation);
   }, []);
-
-  const toggleAgentCollapsed = React.useCallback((key: string) => {
-    setCollapsedAgents((current) => {
-      const next = new Set(current);
-      if (!next.delete(key)) next.add(key);
-      setLocalStorageValue(COLLAPSED_AGENTS_KEY, JSON.stringify([...next]));
-      return next;
-    });
-  }, []);
-
-  React.useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    setSourceRequested(params.has("approval"));
-    const rawId = params.get("c");
-    const id = rawId ? Number(rawId) : Number.NaN;
-    if (Number.isFinite(id)) setSelectedId(id);
-  }, []);
-
-  React.useEffect(() => {
-    const url = new URL(window.location.href);
-    if (selectedId != null) url.searchParams.set("c", String(selectedId));
-    else url.searchParams.delete("c");
-    window.history.replaceState(null, "", url);
-  }, [selectedId]);
 
   const selected = React.useMemo(
     () => convs.find((conversation) => conversation.id === selectedId) ?? null,
     [convs, selectedId],
   );
-  const agentByKey = React.useMemo(() => new Map(agents.map((agent) => [agent.key, agent])), [agents]);
-  const filteredConversations = React.useMemo(
-    () => (agentFilter === null ? convs : convs.filter((conversation) => conversation.agent_key === agentFilter)),
-    [convs, agentFilter],
-  );
-  const visibleConversations = React.useMemo(
-    () => filteredConversations.slice(0, visibleConversationCount),
-    [filteredConversations, visibleConversationCount],
-  );
-  const pinnedConversations = React.useMemo(
-    () => visibleConversations.filter(conversationIsPinned),
-    [visibleConversations],
-  );
-  const agentGroups = React.useMemo(
-    () =>
-      groupByAgent(
-        visibleConversations.filter((conversation) => !conversationIsPinned(conversation)),
-        agentByKey,
-      ),
-    [visibleConversations, agentByKey],
-  );
+
   // Only custom agents and conversational built-ins belong in chat; the
   // orchestration built-ins are task-specific.
   const chatAgents = React.useMemo(
     () => agents.filter((agent) => !agent.builtin || agent.role === "assistant"),
     [agents],
   );
-  const agentFilterOptions = React.useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const conversation of convs) counts.set(conversation.agent_key, (counts.get(conversation.agent_key) ?? 0) + 1);
-    // Keep historical sources whose agent was disabled or deleted.
-    const keys = new Set([...chatAgents.map((agent) => agent.key), ...counts.keys()]);
-    if (agentFilter !== null) keys.add(agentFilter);
-    return [...keys]
-      .map((key) => ({ key, name: agentByKey.get(key)?.name || key, count: counts.get(key) ?? 0 }))
-      .sort((left, right) => left.name.localeCompare(right.name, "en-US"));
-  }, [convs, chatAgents, agentByKey, agentFilter]);
-  const conversationCountLabel =
-    agentFilter === null ? `${convs.length} total` : `${filteredConversations.length} / ${convs.length}`;
-
-  function changeAgentFilter(key: string | null) {
-    setAgentFilter(key);
-    setVisibleConversationCount(CONVERSATION_LIST_PAGE);
-    setSelectedConversationIds(new Set());
-    setBulkDeleteOpen(false);
-    setRenamingId(null);
-  }
-
-  const selectedConversationCount = selectedConversationIds.size;
-  const allConversationsSelected =
-    filteredConversations.length > 0 && selectedConversationCount === filteredConversations.length;
-  const someConversationsSelected = selectedConversationCount > 0 && !allConversationsSelected;
-  let conversationHeaderChecked: boolean | "indeterminate" = false;
-  if (allConversationsSelected) conversationHeaderChecked = true;
-  else if (someConversationsSelected) conversationHeaderChecked = "indeterminate";
-
-  const toggleConversationSelected = React.useCallback((id: number, checked: boolean) => {
-    setSelectedConversationIds((current) => {
-      const next = new Set(current);
-      if (checked) next.add(id);
-      else next.delete(id);
-      return next;
-    });
-  }, []);
-
-  function toggleAllConversations(checked: boolean) {
-    setSelectedConversationIds(
-      checked ? new Set(filteredConversations.map((conversation) => conversation.id)) : new Set(),
-    );
-  }
-
-  function exitSelectionMode() {
-    setSelectionMode(false);
-    setSelectedConversationIds(new Set());
-  }
 
   const removeConversation = React.useCallback(
     async (id: number) => {
       try {
         await api.deleteConversation(id);
-        setSelectedId((current) => (current === id ? null : current));
-        setSelectedConversationIds((current) => {
-          if (!current.has(id)) return current;
-          const next = new Set(current);
-          next.delete(id);
-          return next;
+        clearDraft(sessionKey({ kind: "conversation", id: String(id) }));
+        setSelectedId((current) => {
+          if (current === id) {
+            syncConversationUrl(null, "replace");
+            return null;
+          }
+          return current;
         });
         void reloadConvs();
+        bumpRail();
       } catch (error) {
         toast.error("Delete failed: " + (error as Error).message);
       }
     },
-    [reloadConvs],
+    [reloadConvs, bumpRail, syncConversationUrl],
   );
-
-  async function deleteSelectedConversations() {
-    const ids = [...selectedConversationIds];
-    if (ids.length === 0 || bulkDeleting) return;
-    setBulkDeleting(true);
-    const deleted = new Set<number>();
-    const failed: { id: number; error: string }[] = [];
-    try {
-      // The batch endpoint caps at 100 ids.
-      for (let offset = 0; offset < ids.length; offset += 100) {
-        const result = await api.deleteConversations(ids.slice(offset, offset + 100));
-        for (const item of result.items) {
-          if (item.ok) deleted.add(item.id);
-          else failed.push({ id: item.id, error: item.error ?? "conversation not found" });
-        }
-      }
-      if (deleted.has(selectedId ?? -1)) selectConversation(null);
-      setSelectedConversationIds((current) => {
-        const next = new Set(current);
-        for (const id of deleted) next.delete(id);
-        return next;
-      });
-      if (deleted.size > 0) toast.success(`Deleted ${deleted.size} conversations`);
-      if (failed.length > 0) {
-        const details = failed
-          .slice(0, 3)
-          .map((item) => `#${item.id} (${item.error})`)
-          .join("; ");
-        toast.error(`Failed to delete ${failed.length} conversations: ${details}${failed.length > 3 ? " etc." : ""}`);
-      }
-      setBulkDeleteOpen(false);
-      // Keep selection mode after partial failure so the rest can be retried.
-      if (failed.length === 0) setSelectionMode(false);
-      void reloadConvs();
-    } catch (error) {
-      toast.error(`Bulk delete failed: ${(error as Error).message}`);
-      void reloadConvs();
-    } finally {
-      setBulkDeleting(false);
-    }
-  }
 
   const togglePinned = React.useCallback(
     async (conversation: Conversation) => {
@@ -1393,290 +1229,144 @@ export default function ChatPage() {
       try {
         await api.pinConversation(conversation.id, !pinned);
         void reloadConvs();
+        bumpRail();
       } catch (error) {
         toast.error(`Failed to ${pinned ? "unpin" : "pin"}: ${(error as Error).message}`);
       }
     },
-    [reloadConvs],
+    [reloadConvs, bumpRail],
   );
-
-  const startRename = React.useCallback((conversation: Conversation) => {
-    setRenamingId(conversation.id);
-    setRenameText(conversation.title || "");
-  }, []);
 
   const commitRename = React.useCallback(
     async (id: number, value: string) => {
       const title = value.trim();
-      setRenamingId(null);
       if (!title) return;
       try {
         await api.renameConversation(id, title);
         void reloadConvs();
+        bumpRail();
       } catch (error) {
         toast.error("Rename failed: " + (error as Error).message);
       }
     },
-    [reloadConvs],
+    [reloadConvs, bumpRail],
   );
 
-  const cancelRename = React.useCallback(() => setRenamingId(null), []);
+  const activeKey = selectedId !== null ? sessionKey({ kind: "conversation", id: String(selectedId) }) : undefined;
 
-  const navigationPanel = (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-muted/30">
-      <div className="flex flex-col gap-2 border-b p-3">
-        <div className="flex items-center justify-between gap-2">
-          <h1 className="text-base font-semibold tracking-tight">Conversations</h1>
-          <Button size="sm" variant="outline" aria-label="New conversation" onClick={() => selectConversation(null)}>
-            <PlusIcon aria-hidden /> New
-          </Button>
-          <SheetClose asChild>
-            <Button variant="ghost" size="icon-sm" className="lg:hidden" aria-label="Close conversations">
-              <XIcon aria-hidden />
-            </Button>
-          </SheetClose>
-        </div>
-        <Select
-          value={agentFilter === null ? "all" : `agent:${agentFilter}`}
-          onValueChange={(value) => changeAgentFilter(value === "all" ? null : value.slice(6))}
-          disabled={bulkDeleting}
-        >
-          <span className="text-xs font-medium text-muted-foreground">Agent</span>
-          <SelectTrigger size="sm" className="w-full min-w-0" aria-label="Filter conversations by agent">
-            <Bot />
-            <SelectValue placeholder="All agents" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectGroup>
-              <SelectItem value="all">All agents</SelectItem>
-              {agentFilterOptions.map((agent) => (
-                <SelectItem key={agent.key} value={`agent:${agent.key}`}>
-                  {agent.name} ({agent.count})
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-        {convs.length > 0 &&
-          (selectionMode ? (
-            <div className="flex items-center gap-2 px-1">
-              <Checkbox
-                checked={conversationHeaderChecked}
-                onCheckedChange={(checked) => toggleAllConversations(checked === true)}
-                aria-label="Select all conversations matching the current filter"
-                disabled={filteredConversations.length === 0 || bulkDeleting}
-              />
-              <span className="text-muted-foreground min-w-0 flex-1 text-xs tabular-nums">
-                {selectedConversationCount > 0 ? `${selectedConversationCount} selected` : conversationCountLabel}
-              </span>
-              {selectedConversationCount > 0 && (
-                <Button size="sm" variant="destructive" disabled={bulkDeleting} onClick={() => setBulkDeleteOpen(true)}>
-                  <Trash2Icon data-icon="inline-start" />
-                  Delete
-                </Button>
-              )}
-              <Button size="sm" variant="ghost" onClick={exitSelectionMode}>
-                Done
-              </Button>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 px-1">
-              <span className="text-muted-foreground min-w-0 flex-1 text-xs tabular-nums">
-                {conversationCountLabel}
-              </span>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="text-muted-foreground"
-                onClick={() => setSelectionMode(true)}
-                disabled={filteredConversations.length === 0}
-              >
-                <ListChecksIcon data-icon="inline-start" />
-                Select
-              </Button>
-            </div>
-          ))}
+  const handleRetryUnavailable = React.useCallback(() => {
+    if (!convsLoaded) setConvsLoadError(false);
+    void reloadConvs();
+    bumpRail();
+  }, [convsLoaded, reloadConvs, bumpRail]);
+
+  const handleBackToSessions = React.useCallback(() => {
+    setInvalidRequested(false);
+    setSelectedId(null);
+    syncConversationUrl(null, "replace");
+  }, [syncConversationUrl]);
+
+  let stage: React.ReactNode;
+  if (!locationReady) {
+    stage = (
+      <div role="status" className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
+        Loading session...
       </div>
-      {convsLoadError && (
-        <p role="status" className="border-b px-3 py-3 text-xs">
-          Conversation updates unavailable. Retrying automatically.
-        </p>
-      )}
-      <ScrollArea
-        key={agentFilter === null ? "all" : `agent:${agentFilter}`}
-        type="auto"
-        className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!"
-      >
-        <div className="flex min-w-0 flex-col gap-0.5 p-2">
-          {filteredConversations.length === 0 && (
-            <p className="text-muted-foreground px-2 py-6 text-center text-xs">
-              {!convsLoaded
-                ? convsLoadError
-                  ? "Conversation list unavailable."
-                  : "Loading conversations…"
-                : agentFilter === null
-                  ? "No conversations yet"
-                  : "No conversations for this agent"}
-            </p>
-          )}
-          {pinnedConversations.map((conversation) => (
-            <ConversationItem
-              key={conversation.id}
-              conv={conversation}
-              agent={agentByKey.get(conversation.agent_key)}
-              active={selectedId === conversation.id}
-              renaming={renamingId === conversation.id}
-              renameText={renamingId === conversation.id ? renameText : ""}
-              onSelect={selectConversation}
-              onStartRename={startRename}
-              onRenameText={setRenameText}
-              onCommitRename={commitRename}
-              onCancelRename={cancelRename}
-              onTogglePinned={togglePinned}
-              onDelete={removeConversation}
-              selectionMode={selectionMode}
-              selectedForDelete={selectedConversationIds.has(conversation.id)}
-              onSelectedForDeleteChange={toggleConversationSelected}
-            />
-          ))}
-          {agentGroups.map((group) => {
-            const collapsed = collapsedAgents.has(group.key);
-            return (
-              <React.Fragment key={group.key}>
-                <AgentGroupHeader
-                  group={group}
-                  collapsed={collapsed}
-                  hasActive={group.conversations.some((conversation) => conversation.id === selectedId)}
-                  onToggle={toggleAgentCollapsed}
-                />
-                {!collapsed &&
-                  group.conversations.map((conversation) => (
-                    <ConversationItem
-                      key={conversation.id}
-                      conv={conversation}
-                      agent={agentByKey.get(conversation.agent_key)}
-                      showAgent={false}
-                      active={selectedId === conversation.id}
-                      renaming={renamingId === conversation.id}
-                      renameText={renamingId === conversation.id ? renameText : ""}
-                      onSelect={selectConversation}
-                      onStartRename={startRename}
-                      onRenameText={setRenameText}
-                      onCommitRename={commitRename}
-                      onCancelRename={cancelRename}
-                      onTogglePinned={togglePinned}
-                      onDelete={removeConversation}
-                      selectionMode={selectionMode}
-                      selectedForDelete={selectedConversationIds.has(conversation.id)}
-                      onSelectedForDeleteChange={toggleConversationSelected}
-                    />
-                  ))}
-              </React.Fragment>
-            );
-          })}
-          {visibleConversationCount < filteredConversations.length && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="mt-1 w-full"
-              onClick={() => setVisibleConversationCount((count) => count + CONVERSATION_LIST_PAGE)}
-            >
-              Load more
-            </Button>
-          )}
+    );
+  } else if (selected) {
+    stage = (
+      <ChatView
+        key={selected.id}
+        conv={selected}
+        agents={agents}
+        profiles={profiles}
+        initial={pendingByConv[selected.id]}
+        onConsumeDraft={consumeDraft}
+        onConvUpdated={handleConvUpdated}
+        onRename={commitRename}
+        onTogglePinned={togglePinned}
+        onDelete={removeConversation}
+      />
+    );
+  } else if (invalidRequested) {
+    stage = (
+      <SessionUnavailablePanel loadFailed={false} onRetry={handleRetryUnavailable} onBack={handleBackToSessions} />
+    );
+  } else if (selectedId !== null) {
+    if (!convsLoaded && !convsLoadError) {
+      stage = (
+        <div
+          role="status"
+          className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-muted-foreground"
+        >
+          Loading session...
         </div>
-      </ScrollArea>
-    </div>
-  );
+      );
+    } else {
+      stage = (
+        <SessionUnavailablePanel
+          loadFailed={convsLoadError}
+          onRetry={handleRetryUnavailable}
+          onBack={handleBackToSessions}
+        />
+      );
+    }
+  } else {
+    stage = (
+      <DraftChat
+        agents={chatAgents}
+        agentsError={agentsError}
+        onRetryAgents={reloadAgents}
+        profiles={profiles}
+        onStarted={(conversation, pending) => {
+          // Insert immediately so this render resolves ChatView; the reload
+          // afterwards reconciles the server title and ordering.
+          if (pending) setPendingByConv((previous) => ({ ...previous, [conversation.id]: pending }));
+          setConvs((previous) => {
+            if (previous.some((item) => item.id === conversation.id)) return previous;
+            const firstUnpinned = previous.findIndex((item) => !conversationIsPinned(item));
+            const insertAt = firstUnpinned < 0 ? previous.length : firstUnpinned;
+            return [...previous.slice(0, insertAt), conversation, ...previous.slice(insertAt)];
+          });
+          setInvalidRequested(false);
+          setSelectedId(conversation.id);
+          syncConversationUrl(conversation.id, "push");
+          void reloadConvs();
+          bumpRail();
+        }}
+      />
+    );
+  }
 
   return (
-    <Sheet open={conversationsOpen} onOpenChange={setConversationsOpen}>
-      <div
-        data-content-padding="false"
-        className="flex h-[calc(100dvh-3rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:h-[calc(100dvh-4rem)] md:p-6"
-      >
-        <div className="mb-3 flex shrink-0 items-center justify-between gap-3 lg:hidden">
-          <h1 className="text-xl font-semibold tracking-tight">Chat</h1>
-          <SheetTrigger asChild>
-            <Button variant="outline">Conversations</Button>
-          </SheetTrigger>
-        </div>
-        <SheetContent
-          side="left"
-          showCloseButton={false}
-          aria-describedby={undefined}
-          className="w-[min(24rem,calc(100vw-2rem))]! gap-0"
-        >
-          <SheetTitle className="sr-only">Conversations</SheetTitle>
-          {navigationPanel}
-        </SheetContent>
-        <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-lg border bg-card lg:grid-cols-[18rem_minmax(0,1fr)]">
-          <aside className="hidden min-h-0 border-r lg:flex">{navigationPanel}</aside>
-
-          <div className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto">
-            {selected ? (
-              <ChatView
-                key={selected.id}
-                conv={selected}
-                agents={agents}
-                profiles={profiles}
-                initial={pendingByConv[selected.id]}
-                onConsumeDraft={consumeDraft}
-                onConvUpdated={reloadConvs}
-              />
-            ) : sourceRequested ? (
-              <div role="status" className="p-6 text-sm text-muted-foreground">
-                {convsLoaded ? "The conversation has been deleted" : "Loading the conversation…"}
-              </div>
-            ) : (
-              <DraftChat
-                agents={chatAgents}
-                profiles={profiles}
-                onStarted={(conversation, pending) => {
-                  if (agentFilter !== null && agentFilter !== conversation.agent_key) changeAgentFilter(null);
-                  // Insert immediately so this render resolves ChatView; the reload
-                  // afterwards reconciles the server title and ordering.
-                  if (pending) setPendingByConv((previous) => ({ ...previous, [conversation.id]: pending }));
-                  setConvs((previous) => {
-                    if (previous.some((item) => item.id === conversation.id)) return previous;
-                    const firstUnpinned = previous.findIndex((item) => !conversationIsPinned(item));
-                    const insertAt = firstUnpinned < 0 ? previous.length : firstUnpinned;
-                    return [...previous.slice(0, insertAt), conversation, ...previous.slice(insertAt)];
-                  });
-                  setSelectedId(conversation.id);
-                  void reloadConvs();
-                }}
-              />
-            )}
-          </div>
-        </div>
-
-        <AlertDialog open={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen}>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Delete {selectedConversationCount} selected conversations?</AlertDialogTitle>
-              <AlertDialogDescription>
-                Conversation messages and execution records will be deleted with them. This action cannot be undone.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel disabled={bulkDeleting}>Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                variant="destructive"
-                disabled={bulkDeleting || selectedConversationCount === 0}
-                onClick={(event) => {
-                  event.preventDefault();
-                  void deleteSelectedConversations();
-                }}
-              >
-                {bulkDeleting && <Loader2Icon data-icon="inline-start" className="animate-spin" />}
-                {bulkDeleting ? "Deleting" : "Confirm delete"}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+    <div
+      data-content-padding="false"
+      className="flex h-[calc(100dvh-3rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:h-[calc(100dvh-4rem)] md:p-6"
+    >
+      <div className="mb-3 flex shrink-0 items-center justify-between gap-3 lg:hidden">
+        <h1 className="truncate text-xl font-semibold tracking-tight">{selected?.title || "Sessions"}</h1>
+        <SessionRailSheet
+          activeKey={activeKey}
+          onSelectConversation={handleSelectConversationId}
+          onNewSession={handleNewSession}
+          refreshNonce={railRefreshNonce}
+          triggerLabel="Sessions"
+        />
       </div>
-    </Sheet>
+
+      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-lg border bg-card lg:grid-cols-[16rem_minmax(0,1fr)]">
+        <aside className="hidden min-h-0 border-r lg:flex">
+          <SessionRail
+            activeKey={activeKey}
+            onSelectConversation={handleSelectConversationId}
+            onNewSession={handleNewSession}
+            refreshNonce={railRefreshNonce}
+            className="w-full"
+          />
+        </aside>
+
+        <div className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto">{stage}</div>
+      </div>
+    </div>
   );
 }

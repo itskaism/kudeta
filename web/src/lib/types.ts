@@ -812,6 +812,35 @@ export interface RuntimeMessagePage {
   next_after: number;
 }
 
+export interface UnifiedSessionItem {
+  key: string; // "conversation:<id>" | "task:<id>"
+  kind: "conversation" | "task";
+  id: string;
+  title: string;
+  status: string;
+  agent_key?: string;
+  pinned: boolean;
+  archived: boolean;
+  running: boolean;
+  active_agents: number;
+  pending_approvals: number;
+  pending_questions: number;
+  findings_count: number;
+  authorized_scope_configured?: boolean;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface UnifiedSessionsResponse {
+  sessions: UnifiedSessionItem[];
+  degraded?: string[];
+}
+
+export interface TaskRuntimeTimelineResponse {
+  messages: RuntimeMessage[];
+  next_after: number;
+}
+
 export interface SpawnRuntimeAgentInput {
   client_id: string;
   name: string;

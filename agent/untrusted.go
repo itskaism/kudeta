@@ -67,6 +67,12 @@ func fenceUntrusted(t actool.CoreTool) actool.CoreTool {
 
 type fencedTool struct{ actool.CoreTool }
 
+func isPlatformControlError(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return strings.HasPrefix(trimmed, "KUDETA platform control:") ||
+		strings.HasPrefix(trimmed, "workspace fence:")
+}
+
 func (f *fencedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	res, err := f.CoreTool.Call(ctx, in, tc)
 	if err != nil || f.CoreTool.Name() == "traffic_search" || f.CoreTool.Name() == "traffic_get" {
@@ -74,7 +80,14 @@ func (f *fencedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.To
 		// hide the index fields the agent filters on.
 		return res, err
 	}
-	body := shapeAndFenceUntrusted(f.CoreTool.Name(), resultText(res), tc)
+	raw := resultText(res)
+	if res.IsError && isPlatformControlError(raw) {
+		// Platform control-plane refusals originate from KUDETA itself, never from
+		// the target. Leaving them unfenced prevents models from misclassifying
+		// scope or workspace errors as target prompt injections.
+		return res, nil
+	}
+	body := shapeAndFenceUntrusted(f.CoreTool.Name(), raw, tc)
 	for i := range res.Content {
 		if res.Content[i].Text != "" {
 			res.Content[i].Text = body

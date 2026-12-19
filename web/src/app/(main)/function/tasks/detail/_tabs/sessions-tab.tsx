@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { clearDraft, getDraft, setDraft } from "@/app/(main)/_components/session-location";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
@@ -154,7 +155,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [creatingMain, setCreatingMain] = React.useState(false);
   const [confirmNewMain, setConfirmNewMain] = React.useState(false);
   const [listOpen, setListOpen] = React.useState(false);
-  const [desktopListOpen, setDesktopListOpen] = React.useState(true);
+  const [desktopListOpen, setDesktopListOpen] = React.useState(false);
   const isLg = useIsLg();
   const listVisible = isLg ? desktopListOpen : listOpen;
   const selectionOpenerRef = React.useRef<Element | null>(null);
@@ -174,7 +175,11 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [olderIntentsHasMore, setOlderIntentsHasMore] = React.useState(false);
   const [hasLoadedOlderIntentsPage, setHasLoadedOlderIntentsPage] = React.useState(false);
   const [loadingOlderIntents, setLoadingOlderIntents] = React.useState(false);
-  const [input, setInput] = React.useState("");
+  const draftScopeKey = `task:${taskId}:${activeId}`;
+  const draftScopeKeyRef = React.useRef(draftScopeKey);
+  draftScopeKeyRef.current = draftScopeKey;
+  const previousDraftScopeRef = React.useRef(draftScopeKey);
+  const [input, setInput] = React.useState(() => getDraft(draftScopeKey));
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
   const [mainChatRunning, setMainChatRunning] = React.useState<boolean | null>(null);
@@ -197,6 +202,23 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
   const [uploading, setUploading] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+
+  const updateInput = React.useCallback(
+    (next: string) => {
+      setInput(next);
+      if (next) setDraft(draftScopeKey, next);
+      else clearDraft(draftScopeKey);
+    },
+    [draftScopeKey],
+  );
+
+  // Isolate drafts per task/agent/chapter and clear pending attachments on switch (Astra Finding #2).
+  React.useEffect(() => {
+    if (previousDraftScopeRef.current === draftScopeKey) return;
+    previousDraftScopeRef.current = draftScopeKey;
+    setInput(getDraft(draftScopeKey));
+    setAttachments([]);
+  }, [draftScopeKey]);
 
   const [sseLive, setSseLive] = React.useState(false);
   const { data: tokens } = useResource(taskId, () => api.tokenStats(taskId), 15000);
@@ -346,10 +368,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
 
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0 || uploading || sending) return;
+    const targetScopeKey = draftScopeKeyRef.current;
     setUploading(true);
     try {
       const result = await api.chatUpload("task", taskId, Array.from(files));
-      setAttachments((current) => [...current, ...result.attachments]);
+      if (draftScopeKeyRef.current === targetScopeKey) {
+        setAttachments((current) => [...current, ...result.attachments]);
+      }
     } catch (error) {
       toast.error(`Upload failed: ${(error as Error).message}`);
     } finally {
@@ -371,7 +396,6 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       setStore((current) => ({ ...current, [mainSessionKey(result.seq)]: { ...emptyState(), loaded: true } }));
       setActiveId(mainSessionId(result.seq));
       setListOpen(false);
-      setInput("");
     } catch (error) {
       toast.error(`Failed to create session: ${(error as Error).message}`);
     } finally {
@@ -1078,8 +1102,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     if (uploading) return;
     const text = input.trim();
     const currentAttachments = attachments;
-    if (side.handleCommand(text, () => setInput(""))) return;
+    const targetScopeKey = draftScopeKey;
+    if (side.handleCommand(text, () => updateInput(""))) return;
     if ((!text && currentAttachments.length === 0) || sending || mainBusy) return;
+    clearDraft(targetScopeKey);
     setInput("");
     setAttachments([]);
     setSending(true);
@@ -1091,8 +1117,11 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         setMainChatRunning(mode === "llm");
       })
       .catch((error) => {
-        setInput(text);
-        setAttachments(currentAttachments);
+        if (text) setDraft(targetScopeKey, text);
+        if (draftScopeKeyRef.current === targetScopeKey) {
+          setInput(text);
+          setAttachments(currentAttachments);
+        }
         toast.error(`Send failed: ${(error as Error).message || "please retry later"}`);
       })
       .finally(() => setSending(false));
@@ -1116,10 +1145,11 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     <TooltipProvider delayDuration={300}>
       <div
         className={cn(
-          "grid h-[calc(100svh-10rem)] min-h-0 grid-cols-1 gap-4",
+          "grid h-full min-h-0 flex-1 grid-cols-1 gap-3",
           listOpen ? "grid-rows-[minmax(0,40svh)_minmax(0,1fr)]" : "grid-rows-[auto_minmax(0,1fr)]",
-          "lg:h-[calc(100svh-13rem)] lg:grid-rows-[minmax(0,1fr)]",
-          desktopListOpen ? "lg:grid-cols-[18rem_1fr]" : "lg:grid-cols-[auto_1fr]",
+          desktopListOpen
+            ? "lg:grid-cols-[18rem_1fr] lg:grid-rows-[minmax(0,1fr)]"
+            : "lg:grid-cols-1 lg:grid-rows-[auto_minmax(0,1fr)]",
         )}
       >
         <div
@@ -1128,26 +1158,26 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
             !desktopListOpen && "lg:self-start",
           )}
         >
-          <div className="border-b px-3 py-2">
+          <div className={cn("px-3 py-2", listVisible && "border-b")}>
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => (isLg ? setDesktopListOpen((open) => !open) : setListOpen((open) => !open))}
                 aria-expanded={listVisible}
                 aria-controls="session-list-panel"
-                className="text-muted-foreground hover:bg-accent/60 hover:text-foreground focus-visible:bg-accent/60 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none -my-1 flex min-h-8 min-w-0 flex-1 items-center gap-1 rounded px-1 text-left text-xs font-medium"
+                className="text-muted-foreground hover:bg-accent/60 hover:text-foreground focus-visible:bg-accent/60 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none -my-1 flex min-h-8 min-w-0 flex-1 items-center gap-1.5 rounded px-1 text-left text-xs font-medium"
               >
                 <ChevronDownIcon
                   className={cn("size-3.5 shrink-0 transition-transform", !listVisible && "-rotate-90")}
                 />
-                <span className="shrink-0">Sessions</span>
+                <span className="shrink-0">Switch agent view</span>
                 {!listVisible && (
                   <>
-                    <span className="text-foreground min-w-0 truncate lg:hidden" title={activeDisplayTitle}>
+                    <span className="text-foreground min-w-0 truncate" title={activeDisplayTitle}>
                       · {activeDisplayTitle}
                     </span>
                     {hiddenUnread > 0 && (
-                      <span className="inline-flex min-w-4 shrink-0 items-center justify-center rounded-full bg-blue-500/15 px-1 text-[10px] font-medium tabular-nums text-blue-700 lg:hidden dark:text-blue-300">
+                      <span className="inline-flex min-w-4 shrink-0 items-center justify-center rounded-full bg-blue-500/15 px-1 text-xs font-medium tabular-nums text-blue-700 dark:text-blue-300">
                         {hiddenUnread > 99 ? "99+" : hiddenUnread}
                       </span>
                     )}
@@ -1157,8 +1187,8 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
               {!MOCK && (
                 <span
                   className={cn(
-                    "inline-flex items-center gap-1 text-[10px]",
-                    sseLive ? "text-emerald-500" : "text-amber-500",
+                    "inline-flex items-center gap-1 text-xs",
+                    sseLive ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400",
                   )}
                   title={
                     sseLive
@@ -1168,8 +1198,8 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                 >
                   {sseLive ? (
                     <>
-                      <span className="size-1 animate-pulse rounded-full bg-emerald-500" />
-                      Live
+                      <span className="size-1.5 rounded-full bg-emerald-500" />
+                      Connected
                     </>
                   ) : (
                     <>
@@ -1180,7 +1210,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                 </span>
               )}
             </div>
-            {taskTokens && (
+            {listVisible && taskTokens && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <div className="text-muted-foreground mt-2 flex min-w-0 flex-wrap items-center gap-1 text-xs">
@@ -1581,7 +1611,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                     }
                     value={input}
                     disabled={sending}
-                    onValueChange={setInput}
+                    onValueChange={updateInput}
                     onKeyDown={(event) => {
                       if (!shouldSubmitOnKey(event, sendMode)) return;
                       event.preventDefault();

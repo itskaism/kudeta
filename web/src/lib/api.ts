@@ -104,6 +104,7 @@ import type {
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
+  TaskRuntimeTimelineResponse,
   TaskScopeRow,
   TaskTemplate,
   TokenTotal,
@@ -115,6 +116,8 @@ import type {
   TrafficEvidenceRole,
   TrafficHost,
   TrafficResp,
+  UnifiedSessionItem,
+  UnifiedSessionsResponse,
   UpdateCheck,
   UsageStats,
   WorkspaceFile,
@@ -204,6 +207,18 @@ const del = <T>(path: string, body?: unknown) =>
 const arr = <T>(value: T[] | null | undefined): T[] => value ?? [];
 const taskQuery = (task?: string, separator: "?" | "&" = "?") =>
   task ? `${separator}task=${encodeURIComponent(task)}` : "";
+
+function normalizeSessionTimestamp(value?: string | null, fallbackUnix?: number, fallback?: string): string {
+  if (value?.trim()) return value;
+  if (fallbackUnix && fallbackUnix > 0) return new Date(fallbackUnix * 1000).toISOString();
+  return fallback ?? "";
+}
+
+function compareUnifiedSessions(a: UnifiedSessionItem, b: UnifiedSessionItem): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  if (a.updated_at !== b.updated_at) return a.updated_at > b.updated_at ? -1 : 1;
+  return a.key.localeCompare(b.key);
+}
 
 function findingFilterParams(query: Omit<FindingQuery, "page" | "pageSize">): URLSearchParams {
   const params = new URLSearchParams();
@@ -295,6 +310,83 @@ export const api = {
     }),
   revokeAPIToken: (id: number) => del<{ ok: boolean }>(`/auth/tokens/${id}`),
 
+  sessions: async (): Promise<UnifiedSessionsResponse> => {
+    try {
+      const response = await get<UnifiedSessionsResponse>("/sessions");
+      return {
+        sessions: arr(response.sessions),
+        ...(response.degraded?.length ? { degraded: response.degraded } : {}),
+      };
+    } catch (error) {
+      if ((error as { status?: number } | null)?.status !== 404) throw error;
+      const [conversationsResult, tasksResult] = await Promise.allSettled([api.conversations(), api.tasks()]);
+      if (conversationsResult.status === "rejected" && tasksResult.status === "rejected") {
+        throw tasksResult.reason ?? conversationsResult.reason;
+      }
+      const sessions: UnifiedSessionItem[] = [];
+      const degraded: string[] = [];
+
+      if (tasksResult.status === "fulfilled") {
+        for (const task of tasksResult.value.tasks) {
+          const findings = task.findings;
+          const findingsCount =
+            (findings?.critical ?? 0) + (findings?.high ?? 0) + (findings?.medium ?? 0) + (findings?.low ?? 0);
+          const title = task.name?.trim() || task.description?.trim() || task.goal?.trim() || `Task #${task.id}`;
+          sessions.push({
+            key: `task:${task.id}`,
+            kind: "task",
+            id: task.id,
+            title,
+            status: task.status,
+            pinned: Boolean(task.pinned),
+            archived: false,
+            running: task.status === "running",
+            active_agents: task.in_flight ?? 0,
+            pending_approvals: 0,
+            pending_questions: 0,
+            findings_count: findingsCount,
+            updated_at: normalizeSessionTimestamp(task.last_activity, task.last_activity_unix, task.created_at),
+            created_at: task.created_at,
+          });
+        }
+      } else {
+        degraded.push("tasks");
+      }
+
+      if (conversationsResult.status === "fulfilled") {
+        for (const conversation of conversationsResult.value) {
+          const id = String(conversation.id);
+          const running = Boolean(conversation.running);
+          const title = conversation.title?.trim() || `Conversation #${id}`;
+          sessions.push({
+            key: `conversation:${id}`,
+            kind: "conversation",
+            id,
+            title,
+            status: running ? "running" : "idle",
+            agent_key: conversation.agent_key,
+            pinned: Boolean(conversation.pinned),
+            archived: false,
+            running,
+            active_agents: running ? 1 : 0,
+            pending_approvals: 0,
+            pending_questions: 0,
+            findings_count: 0,
+            updated_at: conversation.updated_at || conversation.created_at,
+            created_at: conversation.created_at,
+          });
+        }
+      } else {
+        degraded.push("conversations");
+      }
+
+      sessions.sort(compareUnifiedSessions);
+      return {
+        sessions,
+        ...(degraded.length ? { degraded } : {}),
+      };
+    }
+  },
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((response) => ({
       tasks: arr(response.tasks),
@@ -417,6 +509,12 @@ export const api = {
     const query = new URLSearchParams({ after: String(after), limit: String(limit) });
     return get<RuntimeMessagePage>(`/tasks/${taskId}/agents/${agentId}/messages?${query.toString()}`).then(
       (response) => ({ messages: arr(response.messages), next_after: response.next_after ?? 0 }),
+    );
+  },
+  taskRuntimeMessages: (taskId: string, after = 0, limit = 100): Promise<TaskRuntimeTimelineResponse> => {
+    const query = new URLSearchParams({ after: String(after), limit: String(limit) });
+    return get<TaskRuntimeTimelineResponse>(`/tasks/${encodeURIComponent(taskId)}/messages?${query.toString()}`).then(
+      (response) => ({ messages: arr(response.messages), next_after: response.next_after ?? after }),
     );
   },
   sendTaskAgentMessage: (

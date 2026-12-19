@@ -346,7 +346,19 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					_ = s.m.PG().SetParentRef(id, args.ParentRef)
 				}
 			}
-			s.launchTask(t, args.Description+" "+args.Goal, args.SeedFirstIntent)
+			hasScope := false
+			if s.m != nil && s.m.pg != nil {
+				if src, _, scErr := s.m.pg.GetTaskScope(t.ExpID); scErr == nil && strings.TrimSpace(src) != "" {
+					hasScope = true
+				}
+			}
+			// Do not auto-seed an active worker intent into a guaranteed
+			// scope-gate failure when no operator-pinned authorized_scope exists.
+			seedNow := args.SeedFirstIntent && hasScope
+			s.launchTask(t, args.Description+" "+args.Goal, seedNow)
+			if !hasScope {
+				return actool.Text(fmt.Sprintf("task created: %s (authorized_scope not yet pinned: operator must save explicit scope in the UI/API before Bash or WebFetch can run)", t.ID)), nil
+			}
 			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
 		})
 }
@@ -371,10 +383,58 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 }
 
 func (s *Server) toolGetTaskGraph() actool.CoreTool {
-	return roTool("get_task_graph", "Read the exploration-graph overview of the given task (same as graph_overview: asset counts / frontier / findings / coverage etc.), selecting the task via task_id.",
+	return roTool("get_task_graph", "Read the exploration-graph overview of the given task (asset counts, frontier, findings, coverage, plus authorized_scope status, pending operator questions, and paused workers), selecting the task via task_id.",
 		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).GraphOverviewTool)
+			res, err := s.delegateToTask(ctx, in, (*agent.ToolSet).GraphOverviewTool)
+			if err != nil || res.IsError {
+				return res, err
+			}
+			var args struct {
+				TaskID string `json:"task_id"`
+			}
+			_ = json.Unmarshal(in, &args)
+			t, ok := s.m.Task(strings.TrimSpace(args.TaskID))
+			if !ok || s.m.pg == nil || len(res.Content) == 0 {
+				return res, nil
+			}
+			var overview map[string]any
+			if json.Unmarshal([]byte(res.Content[0].Text), &overview) != nil || overview == nil {
+				return res, nil
+			}
+			hasScope := false
+			if src, _, scErr := s.m.pg.GetTaskScope(t.ExpID); scErr == nil && strings.TrimSpace(src) != "" {
+				hasScope = true
+			}
+			overview["authorized_scope_configured"] = hasScope
+			if tid, pErr := strconv.ParseInt(t.ID, 10, 64); pErr == nil && tid > 0 {
+				if qs, qErr := s.m.pg.ListOperatorQuestions(ctx, tid, 0); qErr == nil {
+					pendingQ := 0
+					for _, q := range qs {
+						if q.State == "pending" {
+							pendingQ++
+						}
+					}
+					overview["pending_operator_questions"] = pendingQ
+				}
+			}
+			if roster, rErr := t.Store.ListRuntimeAgents(); rErr == nil {
+				pausedWorkers, runningWorkers := 0, 0
+				for _, ag := range roster {
+					if ag.AgentKey != db.RuntimeKeyWorker {
+						continue
+					}
+					switch ag.State {
+					case db.RuntimeStatePaused:
+						pausedWorkers++
+					case db.RuntimeStateRunning, db.RuntimeStateQueued:
+						runningWorkers++
+					}
+				}
+				overview["paused_workers"] = pausedWorkers
+				overview["active_workers"] = runningWorkers
+			}
+			return jsonResult(overview)
 		})
 }
 
@@ -521,6 +581,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedWorkerReadbackRebind()
 	s.seedTaskCredentialBindings()
 	s.seedWorkerWritebackBindings()
+	s.seedMainAgentRuntimeBindings()
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()
@@ -816,6 +877,31 @@ func (s *Server) seedWorkerWritebackBindings() {
 	if err := s.m.pg.AddAgentToToolBinding("worker", names); err != nil {
 		log.Printf("[worker] write-back binding failed: %v", err)
 		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedMainAgentRuntimeBindings grants MainAgent direct OMP-style subagent
+// delegation and IRC mailbox tools, and grants list_agents across MainAgent,
+// Planner, and Worker on existing databases.
+func (s *Server) seedMainAgentRuntimeBindings() {
+	const flag = "mainagent_runtime_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	runtimeTools := []string{
+		"list_agents", "spawn_agent", "send_agent_message",
+		"read_agent_messages", "ack_agent_messages", "await_agent", "await_agents",
+	}
+	if err := s.m.pg.AddAgentToToolBinding("mainagent", runtimeTools); err != nil {
+		log.Printf("[mainagent] runtime delegation binding failed: %v", err)
+		return
+	}
+	for _, role := range []string{"planner", "worker"} {
+		if err := s.m.pg.AddAgentToToolBinding(role, []string{"list_agents"}); err != nil {
+			log.Printf("[%s] list_agents binding failed: %v", role, err)
+			return
+		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 }

@@ -19,8 +19,12 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { SidebarMenuButton } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
+
+const OPEN_SEARCH_EVENT = "kudeta:open-search";
+const InsideSearchDialogContext = React.createContext(false);
 
 // Data keeps message keys, not display strings; labels are resolved at render.
 interface SearchEntry {
@@ -81,35 +85,61 @@ function groupByHeading(entries: SearchEntry[]) {
   }));
 }
 
-export function SearchTrigger({ compact = false }: { compact?: boolean }) {
+export function SearchTrigger({ compact = false, sidebar = false }: { compact?: boolean; sidebar?: boolean }) {
   const t = useTranslations("search");
+  const insideDialog = React.useContext(InsideSearchDialogContext);
   const [shortcut, setShortcut] = React.useState("Ctrl+J");
   React.useEffect(() => {
     if (/Mac|iPhone|iPad|iPod/.test(navigator.platform)) setShortcut("⌘J");
   }, []);
 
-  return (
-    <DialogTrigger asChild>
-      <Button
-        variant={compact ? "ghost" : "link"}
-        size={compact ? "icon" : "default"}
-        className={compact ? undefined : "px-0! font-normal text-muted-foreground hover:no-underline"}
+  const openExternal = (event: React.MouseEvent<HTMLButtonElement>) => {
+    window.dispatchEvent(new CustomEvent<HTMLElement | null>(OPEN_SEARCH_EVENT, { detail: event.currentTarget }));
+  };
+
+  if (sidebar) {
+    const button = (
+      <SidebarMenuButton
+        type="button"
+        tooltip={`${t("button")} (${shortcut})`}
         aria-label={t("button")}
         aria-keyshortcuts="Control+J Meta+J Control+K Meta+K"
-        title={compact ? `${t("button")} (${shortcut})` : undefined}
+        onClick={insideDialog ? undefined : openExternal}
       >
-        <Search data-icon={compact ? undefined : "inline-start"} />
-        {!compact && (
-          <>
-            {t("button")}
-            <kbd className="hidden h-5 select-none items-center rounded border bg-muted px-1.5 font-medium text-xs sm:inline-flex">
-              {shortcut}
-            </kbd>
-          </>
-        )}
-      </Button>
-    </DialogTrigger>
+        <Search />
+        <span>{t("button")}</span>
+        <kbd className="ml-auto hidden h-5 select-none items-center rounded border bg-muted px-1.5 font-medium text-xs text-muted-foreground group-data-[collapsible=icon]:hidden sm:inline-flex">
+          {shortcut}
+        </kbd>
+      </SidebarMenuButton>
+    );
+    return insideDialog ? <DialogTrigger asChild>{button}</DialogTrigger> : button;
+  }
+
+  const triggerButton = (
+    <Button
+      type="button"
+      variant={compact ? "ghost" : "link"}
+      size={compact ? "icon" : "default"}
+      className={compact ? undefined : "px-0! font-normal text-muted-foreground hover:no-underline"}
+      aria-label={t("button")}
+      aria-keyshortcuts="Control+J Meta+J Control+K Meta+K"
+      title={compact ? `${t("button")} (${shortcut})` : undefined}
+      onClick={insideDialog ? undefined : openExternal}
+    >
+      <Search data-icon={compact ? undefined : "inline-start"} />
+      {!compact && (
+        <>
+          {t("button")}
+          <kbd className="hidden h-5 select-none items-center rounded border bg-muted px-1.5 font-medium text-xs sm:inline-flex">
+            {shortcut}
+          </kbd>
+        </>
+      )}
+    </Button>
   );
+
+  return insideDialog ? <DialogTrigger asChild>{triggerButton}</DialogTrigger> : triggerButton;
 }
 
 export function SearchDialog({ children }: { children: React.ReactNode }) {
@@ -145,6 +175,18 @@ export function SearchDialog({ children }: { children: React.ReactNode }) {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [open, changeOpen]);
 
+  React.useEffect(() => {
+    const onOpenRequest = (event: Event) => {
+      const origin = (event as CustomEvent<HTMLElement | null>).detail;
+      if (origin instanceof HTMLElement && origin !== document.body) {
+        shortcutOrigin.current = origin;
+      }
+      changeOpen(true);
+    };
+    window.addEventListener(OPEN_SEARCH_EVENT, onOpenRequest);
+    return () => window.removeEventListener(OPEN_SEARCH_EVENT, onOpenRequest);
+  }, [changeOpen]);
+
   function select(entry: SearchEntry) {
     if (entry.disabled) return;
     changeOpen(false);
@@ -179,29 +221,31 @@ export function SearchDialog({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <Dialog open={open} onOpenChange={changeOpen}>
-      {children}
-      <DialogContent
-        aria-describedby={undefined}
-        showCloseButton={false}
-        className="top-4 max-h-[calc(100dvh-2rem)] translate-y-0 overflow-hidden p-0 sm:top-1/2 sm:-translate-y-1/2"
-        onCloseAutoFocus={(event) => {
-          const origin = shortcutOrigin.current;
-          shortcutOrigin.current = null;
-          if (!origin?.isConnected) return;
-          event.preventDefault();
-          origin.focus({ preventScroll: true });
-        }}
-      >
-        <Command label="Search navigation" vimBindings={false} className="max-h-[calc(100dvh-2rem)]">
-          <DialogTitle className="px-2 pt-2 text-xs font-medium">Search navigation</DialogTitle>
-          <CommandInput placeholder={t("placeholder")} value={query} onValueChange={setQuery} />
-          <CommandList>
-            <CommandEmpty>{t("empty")}</CommandEmpty>
-            {open && renderGroups(visible(query ? searchEntries : recommendations))}
-          </CommandList>
-        </Command>
-      </DialogContent>
-    </Dialog>
+    <InsideSearchDialogContext.Provider value={true}>
+      <Dialog open={open} onOpenChange={changeOpen}>
+        {children}
+        <DialogContent
+          aria-describedby={undefined}
+          showCloseButton={false}
+          className="top-4 max-h-[calc(100dvh-2rem)] translate-y-0 overflow-hidden p-0 sm:top-1/2 sm:-translate-y-1/2"
+          onCloseAutoFocus={(event) => {
+            const origin = shortcutOrigin.current;
+            shortcutOrigin.current = null;
+            if (!origin?.isConnected) return;
+            event.preventDefault();
+            origin.focus({ preventScroll: true });
+          }}
+        >
+          <Command label="Search navigation" vimBindings={false} className="max-h-[calc(100dvh-2rem)]">
+            <DialogTitle className="px-2 pt-2 text-xs font-medium">Search navigation</DialogTitle>
+            <CommandInput placeholder={t("placeholder")} value={query} onValueChange={setQuery} />
+            <CommandList>
+              <CommandEmpty>{t("empty")}</CommandEmpty>
+              {open && renderGroups(visible(query ? searchEntries : recommendations))}
+            </CommandList>
+          </Command>
+        </DialogContent>
+      </Dialog>
+    </InsideSearchDialogContext.Provider>
   );
 }

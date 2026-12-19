@@ -30,14 +30,14 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import type {
-  NavBadge,
-  NavGroup,
-  NavMainItem,
-  NavMainLinkItem,
-  NavMainParentItem,
+import {
+  isNavLinkActive,
+  type NavBadge,
+  type NavGroup,
+  type NavMainItem,
+  type NavMainLinkItem,
+  type NavMainParentItem,
 } from "@/navigation/sidebar/sidebar-items";
 
 interface NavMainProps {
@@ -79,20 +79,13 @@ export function NavMain({ items }: NavMainProps) {
     }
   }, [rawPath, setOpenMobile]);
 
-  // Route segments may be percent-encoded.
-  const path =
-    (() => {
-      try {
-        return decodeURIComponent(rawPath);
-      } catch {
-        return rawPath;
-      }
-    })().replace(/\/+$/, "") || "/";
-
   const isItemActive = (item: NavMainItem) =>
-    hasSubItems(item) ? item.subItems.some((sub) => path.startsWith(sub.url)) : path === item.url;
-  const isSubItemActive = (url: string) => path === url;
-  const isSubmenuOpen = (item: NavMainParentItem) => item.subItems.some((sub) => path.startsWith(sub.url));
+    hasSubItems(item)
+      ? item.subItems.some((sub) => isNavLinkActive({ id: sub.id, url: sub.url }, rawPath))
+      : isNavLinkActive(item, rawPath);
+  const isSubItemActive = (url: string) => isNavLinkActive({ id: "", url }, rawPath);
+  const isSubmenuOpen = (item: NavMainParentItem) =>
+    item.subItems.some((sub) => isNavLinkActive({ id: sub.id, url: sub.url }, rawPath));
 
   return (
     <>
@@ -142,36 +135,6 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
   );
 }
 
-// Pending approval count for the approvals row; poll failures are silent.
-function InterceptPendingBadge() {
-  const [count, setCount] = React.useState(0);
-
-  React.useEffect(() => {
-    let live = true;
-    const poll = async () => {
-      try {
-        const pending = await api.interceptPending();
-        if (live) setCount(pending.length);
-      } catch {
-        /* next tick retries */
-      }
-    };
-    void poll();
-    const timer = setInterval(poll, 5000);
-    return () => {
-      live = false;
-      clearInterval(timer);
-    };
-  }, []);
-
-  if (count === 0) return null;
-  return (
-    <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">
-      {count > 99 ? "99+" : count}
-    </SidebarMenuBadge>
-  );
-}
-
 function NavLinkItem({
   item,
   isActive,
@@ -182,7 +145,7 @@ function NavLinkItem({
   showIconFallback: boolean;
 }) {
   const t = useTranslations("nav");
-  const title = t(`item.${item.id}`);
+  const title = t.has(`item.${item.id}`) ? t(`item.${item.id}`) : item.title;
   const Icon = item.icon;
 
   return (
@@ -199,7 +162,7 @@ function NavLinkItem({
           <span>{title}</span>
         </Link>
       </SidebarMenuButton>
-      {item.id === "approvals" ? <InterceptPendingBadge /> : <NavItemBadge badge={item.badge} />}
+      <NavItemBadge badge={item.badge} />
     </SidebarMenuItem>
   );
 }

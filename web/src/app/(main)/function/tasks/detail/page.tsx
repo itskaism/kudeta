@@ -3,12 +3,28 @@
 
 import * as React from "react";
 
-import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  PanelRightIcon,
+  PauseIcon,
+  PlayIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  defaultSubTabForSection,
+  type InspectorSection,
+  legacyTabForInspector,
+  resolveLegacyTaskTab,
+  SessionInspector,
+} from "@/app/(main)/_components/session-inspector";
+import { SessionRail, SessionRailSheet } from "@/app/(main)/_components/session-rail";
 import { SearchTrigger } from "@/app/(main)/_components/sidebar/search-dialog";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
@@ -36,37 +52,14 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
-import { AssetsTab } from "./_tabs/assets-tab";
-import { BroadcastTab } from "./_tabs/broadcast-tab";
-import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
-import { CredentialsTab } from "./_tabs/credentials-tab";
-import { FindingsTab } from "./_tabs/findings-tab";
-import { GraphTab } from "./_tabs/graph-tab";
-import { InterceptTab } from "./_tabs/intercept-tab";
-import { OverviewTab } from "./_tabs/overview-tab";
-import { ReportTab } from "./_tabs/report-tab";
-import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { useResource } from "./resource";
 import { TaskLiveProvider, useLiveTask } from "./task-live";
-
-const TABS = [
-  { value: "sessions", label: "Sessions" },
-  { value: "overview", label: "Overview" },
-  { value: "graph", label: "Exploration graph" },
-  { value: "broadcast", label: "Broadcast" },
-  { value: "findings", label: "Findings" },
-  { value: "retests", label: "Retests" },
-  { value: "assets", label: "Test assets" },
-  { value: "credentials", label: "Credentials" },
-  { value: "coverage", label: "Asset coverage" },
-  { value: "intercept", label: "Interception approval" },
-  { value: "report", label: "Report" },
-] as const;
 
 const TERMINAL_STATUSES: Record<string, true> = { done: true, failed: true, timeout: true };
 
@@ -156,14 +149,14 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           title={currentTitle}
         >
           <BrainIcon data-icon="inline-start" />
-          <span className="hidden max-w-36 truncate lg:inline">{currentLabel}</span>
-          {backupCount > 0 && <span className="hidden text-muted-foreground xl:inline">+{backupCount}</span>}
+          <span className="hidden max-w-36 truncate xl:inline">{currentLabel}</span>
+          {backupCount > 0 && <span className="hidden text-muted-foreground 2xl:inline">+{backupCount}</span>}
         </Button>
       </PopoverTrigger>
       <PopoverContent
         ref={popoverContentRef}
         align="start"
-        className="w-[min(28rem,calc(100vw-2rem))] max-h-[var(--radix-popover-content-available-height)] gap-4 overflow-y-auto p-4"
+        className="max-h-[var(--radix-popover-content-available-height)] w-[min(28rem,calc(100vw-2rem))] gap-4 overflow-y-auto p-4"
       >
         <PopoverHeader>
           <PopoverTitle>Task LLM config chain</PopoverTitle>
@@ -208,7 +201,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
 
 function TaskDetailInner() {
   const id = useSearchParams().get("id");
-  if (!id) return <p className="p-4">Select a task to view its details.</p>;
+  if (!id) return <p className="p-4 text-sm text-muted-foreground">Select a task to view its details.</p>;
   return (
     <TaskLiveProvider key={id} id={id}>
       <TaskView id={id} />
@@ -219,14 +212,44 @@ function TaskDetailInner() {
 function TaskView({ id }: { id: string }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const tab = TABS.find((entry) => entry.value === searchParams.get("tab"))?.value ?? "sessions";
-  const setTab = (value: string) => {
+  const rawTab = searchParams.get("tab");
+  const initialTarget = React.useMemo(() => resolveLegacyTaskTab(rawTab), [rawTab]);
+
+  const [inspectorOpen, setInspectorOpen] = React.useState(initialTarget.open);
+  const [inspectorSection, setInspectorSection] = React.useState<InspectorSection>(initialTarget.section);
+  const [inspectorSubTab, setInspectorSubTab] = React.useState<string | undefined>(initialTarget.subTab);
+
+  // Sync deep-link ?tab= changes (including all 11 legacy task tabs).
+  React.useEffect(() => {
+    const resolved = resolveLegacyTaskTab(rawTab);
+    setInspectorOpen(resolved.open);
+    setInspectorSection(resolved.section);
+    setInspectorSubTab(resolved.subTab);
+  }, [rawTab]);
+
+  const syncTabParam = React.useCallback((open: boolean, section: InspectorSection, subTab?: string) => {
+    if (typeof window === "undefined") return;
     const url = new URL(window.location.href);
-    url.searchParams.set("tab", value);
+    if (!open) {
+      url.searchParams.delete("tab");
+    } else {
+      url.searchParams.set("tab", legacyTabForInspector(open, section, subTab));
+    }
     window.history.replaceState(null, "", url);
-  };
+  }, []);
+
   const { task, pending, retry: load } = useLiveTask();
+  const { data: authScope, retry: reloadAuthScope } = useResource(id, () => api.taskAuthorizedScope(id));
+  const missingAuthorizedScope = authScope !== undefined && (authScope.open || !(authScope.source ?? "").trim());
+
   const interceptPendingCount = pending.length;
+  const findingsCount =
+    (task.findings?.critical ?? 0) +
+    (task.findings?.high ?? 0) +
+    (task.findings?.medium ?? 0) +
+    (task.findings?.low ?? 0);
+  const attentionCount = interceptPendingCount + findingsCount;
+
   const paused = task.paused ?? task.status === "paused";
   const [controlling, setControlling] = React.useState(false);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
@@ -238,6 +261,54 @@ function TaskView({ id }: { id: string }) {
       .then(setProfiles)
       .catch(() => setProfiles([]));
   }, []);
+
+  const handleInspectorOpenChange = React.useCallback(
+    (nextOpen: boolean) => {
+      setInspectorOpen(nextOpen);
+      syncTabParam(nextOpen, inspectorSection, inspectorSubTab);
+      if (!nextOpen) reloadAuthScope();
+    },
+    [inspectorSection, inspectorSubTab, reloadAuthScope, syncTabParam],
+  );
+
+  const handleSectionChange = React.useCallback(
+    (nextSection: InspectorSection) => {
+      const nextSub = defaultSubTabForSection(nextSection);
+      setInspectorSection(nextSection);
+      setInspectorSubTab(nextSub);
+      syncTabParam(true, nextSection, nextSub);
+    },
+    [syncTabParam],
+  );
+
+  const handleSubTabChange = React.useCallback(
+    (nextSub: string) => {
+      setInspectorSubTab(nextSub);
+      syncTabParam(true, inspectorSection, nextSub);
+    },
+    [inspectorSection, syncTabParam],
+  );
+
+  const openScopeSettings = React.useCallback(() => {
+    setInspectorOpen(true);
+    setInspectorSection("context");
+    setInspectorSubTab("summary");
+    syncTabParam(true, "context", "summary");
+  }, [syncTabParam]);
+
+  const toggleInspector = React.useCallback(() => {
+    if (inspectorOpen) {
+      handleInspectorOpenChange(false);
+      return;
+    }
+    setInspectorOpen(true);
+    syncTabParam(true, inspectorSection, inspectorSubTab);
+  }, [handleInspectorOpenChange, inspectorOpen, inspectorSection, inspectorSubTab, syncTabParam]);
+
+  const handleTaskUpdated = React.useCallback(() => {
+    load();
+    reloadAuthScope();
+  }, [load, reloadAuthScope]);
 
   async function togglePause() {
     if (TERMINAL_STATUSES[task.status] || controlling) return;
@@ -255,7 +326,7 @@ function TaskView({ id }: { id: string }) {
   }
 
   async function archiveTask() {
-    if (!task || archiving) return;
+    if (archiving) return;
     setArchiving(true);
     try {
       await api.archiveTask(task.id);
@@ -301,25 +372,37 @@ function TaskView({ id }: { id: string }) {
     </Button>
   );
 
+  const inspectBreakdown = [
+    interceptPendingCount > 0 ? `${interceptPendingCount} pending reviews` : "",
+    findingsCount > 0 ? `${findingsCount} findings` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const inspectTitle = inspectBreakdown ? `Inspect (${inspectBreakdown})` : "Inspect agents, evidence, and context";
+
   return (
-    <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background px-4 py-2.5 lg:px-6">
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="flex h-[100dvh] min-h-0 w-full overflow-hidden bg-background">
+      {/* Unified Session Rail (desktop) */}
+      <aside aria-label="Sessions" className="hidden w-64 shrink-0 flex-col border-r bg-background lg:flex">
+        <SessionRail activeKey={`task:${id}`} className="h-full" />
+      </aside>
+
+      {/* Primary Conversation Stage */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-background px-3 py-2 lg:px-4">
           <SidebarTrigger className="-ml-1" />
+          <div className="lg:hidden">
+            <SessionRailSheet activeKey={`task:${id}`} triggerLabel="Sessions" />
+          </div>
           <SearchTrigger compact />
-          <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link aria-label="Back to tasks" href="/function/tasks">
-              <ArrowLeftIcon />
-            </Link>
-          </Button>
           <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={task.name || task.description}>
             {task.name || task.description}
           </h1>
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
-          <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
-          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 max-sm:w-full">
+          <Separator orientation="vertical" className="mx-0.5 hidden h-4 sm:block" />
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5 max-sm:w-full">
             <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
             <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
             {canArchive ? (
@@ -357,61 +440,75 @@ function TaskView({ id }: { id: string }) {
               {controlIcon}
               {controlLabel}
             </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={inspectorOpen ? "secondary" : "outline"}
+              aria-expanded={inspectorOpen}
+              aria-controls="task-session-inspector"
+              aria-label={inspectTitle}
+              title={inspectTitle}
+              onClick={toggleInspector}
+            >
+              <PanelRightIcon data-icon="inline-start" />
+              Inspect
+              {attentionCount > 0 && (
+                <span
+                  className={cn(
+                    "ml-1 inline-flex h-4 min-w-4 items-center justify-center rounded px-1 font-mono text-xs font-semibold tabular-nums",
+                    interceptPendingCount > 0
+                      ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                      : "bg-muted text-foreground",
+                  )}
+                >
+                  {attentionCount > 99 ? "99+" : attentionCount}
+                </span>
+              )}
+            </Button>
           </div>
-        </div>
-        <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
-        <div className="min-w-0 overflow-x-auto">
-          <TabsList variant="default" className="min-w-max">
-            {TABS.map((entry) => (
-              <TabsTrigger key={entry.value} value={entry.value}>
-                {entry.label}
-                {entry.value === "intercept" && interceptPendingCount > 0 && (
-                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded bg-muted px-1 text-xs font-semibold text-status-warning-fg">
-                    {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
-                  </span>
-                )}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </div>
-      </header>
+        </header>
 
-      <div className="flex-1 p-4 lg:p-6">
-        <TabsContent value="sessions" className="mt-0">
+        {missingAuthorizedScope && (
+          <div
+            role="status"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-950 lg:px-4 dark:text-amber-200"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <ShieldAlertIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-400" />
+              <span className="min-w-0">
+                Authorized scope is empty. Network execution is blocked until an allow rule is saved.
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent"
+              onClick={openScopeSettings}
+            >
+              Configure scope
+            </Button>
+          </div>
+        )}
+
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3 lg:p-4">
           <SessionsTab taskId={id} taskPaused={paused} />
-        </TabsContent>
-        <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="broadcast" className="mt-0">
-          <BroadcastTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="findings" className="mt-0">
-          <FindingsTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="retests" className="mt-0">
-          <RetestsTab key={id} taskId={id} />
-        </TabsContent>
-        <TabsContent value="assets" className="mt-0">
-          <AssetsTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="credentials" className="mt-0">
-          <CredentialsTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="coverage" className="mt-0">
-          <CoverageGraphTab taskId={id} coverageEnabled={task.coverage_enabled !== false} />
-        </TabsContent>
-        <TabsContent value="intercept" className="mt-0">
-          <InterceptTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="report" className="mt-0">
-          <ReportTab taskId={id} />
-        </TabsContent>
+        </div>
       </div>
-    </Tabs>
+
+      {/* Collapsible OMP Inspector (closed by default unless opened or ?tab= deep link) */}
+      <SessionInspector
+        taskId={id}
+        task={task}
+        open={inspectorOpen}
+        onOpenChange={handleInspectorOpenChange}
+        section={inspectorSection}
+        subTab={inspectorSubTab}
+        onSectionChange={handleSectionChange}
+        onSubTabChange={handleSubTabChange}
+        onTaskUpdated={handleTaskUpdated}
+      />
+    </div>
   );
 }
 

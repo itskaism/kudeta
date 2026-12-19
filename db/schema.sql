@@ -1319,9 +1319,16 @@ CREATE TABLE IF NOT EXISTS runtime_agents (
 
 DO $$
 BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid='runtime_agents'::regclass AND conname='ck_runtime_agent_key'
+          AND pg_get_constraintdef(oid) NOT LIKE '%mainagent%'
+    ) THEN
+        ALTER TABLE runtime_agents DROP CONSTRAINT ck_runtime_agent_key;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='runtime_agents'::regclass AND conname='ck_runtime_agent_key') THEN
         ALTER TABLE runtime_agents ADD CONSTRAINT ck_runtime_agent_key
-            CHECK (agent_key IN ('planner','worker'));
+            CHECK (agent_key IN ('planner','mainagent','worker'));
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='runtime_agents'::regclass AND conname='ck_runtime_agent_state') THEN
         ALTER TABLE runtime_agents ADD CONSTRAINT ck_runtime_agent_state
@@ -1349,9 +1356,16 @@ BEGIN
             CHECK (octet_length(context) <= 16384 AND octet_length(brief) <= 16384
                 AND jsonb_typeof(context_node_ids) = 'array' AND jsonb_typeof(tool_names) = 'array');
     END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid='runtime_agents'::regclass AND conname='ck_runtime_agent_shape'
+          AND pg_get_constraintdef(oid) NOT LIKE '%mainagent%'
+    ) THEN
+        ALTER TABLE runtime_agents DROP CONSTRAINT ck_runtime_agent_shape;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='runtime_agents'::regclass AND conname='ck_runtime_agent_shape') THEN
         ALTER TABLE runtime_agents ADD CONSTRAINT ck_runtime_agent_shape
-            CHECK ((agent_key = 'planner' AND intent_id IS NULL AND depth = 0)
+            CHECK ((agent_key IN ('planner','mainagent') AND intent_id IS NULL AND depth = 0)
                 OR (agent_key = 'worker' AND intent_id IS NOT NULL AND depth >= 1));
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='runtime_agents'::regclass AND conname='ck_runtime_agent_noself') THEN
@@ -1366,6 +1380,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_runtime_agents_intent
     ON runtime_agents(exploration_id, intent_id) WHERE intent_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_runtime_agents_coordinator
     ON runtime_agents(exploration_id) WHERE agent_key = 'planner';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_runtime_agents_mainagent
+    ON runtime_agents(exploration_id) WHERE agent_key = 'mainagent';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_runtime_agents_client
     ON runtime_agents(exploration_id, spawned_by, spawned_key, client_id) WHERE client_id <> '';
 CREATE INDEX IF NOT EXISTS idx_runtime_agents_state ON runtime_agents(exploration_id, state);
