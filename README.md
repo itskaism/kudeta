@@ -36,13 +36,13 @@ Run Kudeta only against systems you own or have written permission to test. The 
 
 ## Console preview
 
-| Login | Dashboard |
+| Login | Sessions workspace |
 | :---: | :---: |
-| ![Login](screenshots/login.png) | ![Dashboard](screenshots/dashboard.png) |
+| ![Login](screenshots/login.png) | ![Sessions workspace](screenshots/dashboard.png) |
 
-| Tasks | Settings |
+| Agent Hub and inter-agent IRC | AI providers and OAuth pool |
 | :---: | :---: |
-| ![Tasks](screenshots/tasks.png) | ![Settings](screenshots/settings.png) |
+| ![Agent Hub and inter-agent IRC](screenshots/tasks.png) | ![AI providers and OAuth pool](screenshots/settings.png) |
 
 ## Architecture
 
