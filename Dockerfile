@@ -14,16 +14,17 @@
 # sliver-client only: the server runs outside the box.
 # Base images are pinned by manifest-list digest so a retag cannot change the build;
 # the readable tag stays in the trailing comment. Bump deliberately:
-#   docker buildx imagetools inspect golang:1.26.10-bookworm
-# golang:1.26.10-bookworm
-FROM golang:1.26.10-bookworm@sha256:5de7c99eb78ca5e515a4c340235d0955ec5964a5071c492c15503d7c267da473 AS sliver
+#   docker buildx imagetools inspect golang:1.26.12-bookworm
+# golang:1.26.12-bookworm
+FROM golang:1.26.12-bookworm@sha256:894a46c48505f54cdf650e6dec666abde7098f90454bdeba9a7d2866d18f9870 AS sliver
 ARG SLIVER_TAG=v1.7.7
 RUN git clone --quiet --depth 1 --branch "$SLIVER_TAG" https://github.com/BishopFox/sliver /src \
  && cd /src && CGO_ENABLED=0 GOOS=linux go build -mod=vendor -trimpath -tags go_sqlite,client -o /sliver-client ./client
 
 # The small relay has no target-dialing interface; the private executor network
 # can reach only its engagement gateway's Unix socket.
-FROM golang:1.26.10-bookworm@sha256:5de7c99eb78ca5e515a4c340235d0955ec5964a5071c492c15503d7c267da473 AS executor-relay
+FROM golang:1.26.12-bookworm@sha256:894a46c48505f54cdf650e6dec666abde7098f90454bdeba9a7d2866d18f9870 AS executor-relay
+
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY scope/ ./scope/

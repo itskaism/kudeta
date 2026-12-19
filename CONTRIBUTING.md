@@ -67,7 +67,7 @@ binding, `report_finding`'s `traffic_refs`, and so on), read the
 
 ### Required versions
 
-- Go 1.26.10 or later (per `go.mod`)
+- Go 1.26.12 or later (per `go.mod`)
 - Node.js 22 or later (per the release workflow)
 - Docker and Docker Compose (for local runs and verification)
 
@@ -87,7 +87,7 @@ build caches in named volumes makes re-runs faster.
 ```bash
 docker run --rm -v "$PWD":/src -w /src \
   -v kudetako-gomod:/go/pkg/mod -v kudetako-gocache:/root/.cache/go-build \
-  golang:1.26.10 sh -c 'go build ./... && go vet ./agent/ && go test ./agent/'
+  golang:1.26.12 sh -c 'go build ./... && go vet ./agent/ && go test ./agent/'
 ```
 
 #### DB integration tests (postgres required)
@@ -117,7 +117,8 @@ until docker exec kudetako-pg pg_isready -U kudeta -d kudeta >/dev/null 2>&1; do
 docker run --rm --network kudetako-db -v "$PWD":/src -w /src \
   -v kudetako-gomod:/go/pkg/mod -v kudetako-gocache:/root/.cache/go-build \
   -e KUDETA_PG_DSN='postgres://kudeta:kudeta@kudetako-pg:5432/kudeta?sslmode=disable' \
-  golang:1.26.10 sh -c 'go test ./agent/ -count=1'
+  golang:1.26.12 sh -c 'go test ./agent/ -count=1'
+
 
 # 3) Clean up.
 docker rm -f kudetako-pg && docker network rm kudetako-db

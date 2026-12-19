@@ -10,7 +10,8 @@ Agent execution needs an operator-saved authorized scope and the isolated
 executor. When scope, sandbox permissions or a supported network adapter is
 missing, the run stops instead of falling back to the host.
 
-- Go 1.26.10 or later to build from source
+- Go 1.26.12 or later to build from source
+
 - PostgreSQL 16
 - An LLM API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) or a local Ollama
   endpoint

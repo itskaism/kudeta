@@ -115,7 +115,8 @@ docker run --rm -v "$PWD":/app -w /app \
   -e KUDETA_SKIP_FRONTEND=1 -e KUDETA_SKIP_NPM_CI=1 \
   -e KUDETA_COMPRESS=0 -e KUDETA_PACKAGE=1 -e KUDETA_PACKAGE_DIR=dist \
   -e KUDETA_BUILD_VERSION=v0.0.0-local \
-  golang:1.26.10 bash -c 'apt-get update && apt-get install -y zip && ./build.sh --target linux/amd64'
+  golang:1.26.12 bash -c 'apt-get update && apt-get install -y zip && ./build.sh --target linux/amd64'
+
 # expect dist/kudeta-linux-amd64/kudeta, one zip and SHA256SUMS
 ```
 
