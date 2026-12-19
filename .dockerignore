@@ -2,6 +2,7 @@
 # nothing secret may leak into a layer, and dist/<arch>/kudeta stays available for COPY.
 .git
 .github
+.agents
 **/node_modules
 web/.next
 web/out

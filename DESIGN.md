@@ -2,7 +2,7 @@
 
 ## Decision and reference
 
-Kai selected **Console tenang** (calm console), using the real [shadcn/ui reference](https://ui.shadcn.com/) from [Style](https://style.ai.id/ui-components). The reference informs component restraint, not a copied dashboard, financial demo content, or new library dependency. [Antislop](https://antislop.ai.id/) is the quality gate; this file supplies KUDETA's project-specific direction.
+The console follows the **calm console** direction informed by the [shadcn/ui reference](https://ui.shadcn.com/) from [Style](https://style.ai.id/ui-components). The reference informs component restraint, not a copied dashboard, financial demo content, or new library dependency. [Antislop](https://antislop.ai.id/) (`v4.1.2`, bundled under [`.agents/skills/antislop/`](.agents/skills/antislop/SKILL.md) and linked in [`AGENTS.md`](AGENTS.md)) is the quality gate; this file supplies Kudeta's project-specific direction.
 
 Design Read: an operator needs to identify a task, understand its current state, inspect evidence, and respond without losing context. **ENERGY 1 / RHYTHM 2 / MOTION 1.** Quiet surfaces; a strong working section followed by smaller supporting sections; motion only for direct interaction and genuine loading.
 

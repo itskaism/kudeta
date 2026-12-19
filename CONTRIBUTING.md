@@ -140,6 +140,8 @@ docker run --rm -v "$PWD":/src -w /src/web \
 
 `lint-staged` automatically runs `biome check --write` on staged web files at commit time.
 
+For UI, user-facing copy, accessibility, responsive layout, or code-comment changes, follow [`DESIGN.md`](DESIGN.md) together with the bundled Anti Slop v4.1.2 skill suite under [`.agents/skills/`](.agents/skills/antislop/SKILL.md) (referenced in [`AGENTS.md`](AGENTS.md); update with `npx antislop-ai --update`).
+
 ### Full stack (Docker Compose)
 
 ```bash
