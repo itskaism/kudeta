@@ -13,6 +13,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -135,15 +136,11 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 	if err != nil {
 		return
 	}
-	g, nodeByID, err := loadColdGraph(ts)
+	g, nodeByID, versions, err := loadCompressionGraph(ts)
 	if err != nil {
 		return
 	}
 	stamps, err := ts.ColdStamps()
-	if err != nil {
-		return
-	}
-	versions, err := ts.ContentVersions()
 	if err != nil {
 		return
 	}
@@ -177,15 +174,11 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	if err != nil {
 		return
 	}
-	g, nodeByID, err := loadColdGraph(ts)
+	g, nodeByID, versions, err := loadCompressionGraph(ts)
 	if err != nil {
 		return
 	}
 	stamps, err := ts.ColdStamps()
-	if err != nil {
-		return
-	}
-	versions, err := ts.ContentVersions()
 	if err != nil {
 		return
 	}
@@ -224,31 +217,26 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 	}
 }
 
-// foldBlock compresses one block, drops members revived during the call, and
-// writes the digest when at least K members remain.
+// Read versions first so a concurrent edit cannot pair an old body with its
+// newer version and pass the publication check.
+func loadCompressionGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, map[int64]int, error) {
+	versions, err := ts.ContentVersions()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	g, nodes, err := loadColdGraph(ts)
+	return g, nodes, versions, err
+}
+
+// foldBlock publishes only the exact block the model saw.
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, versions map[int64]int, generation int) {
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
 		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
 		return
 	}
-	fresh, _, err := loadColdGraph(ts)
-	if err != nil {
-		return
-	}
-	freshHot := fresh.hotSet()
-	members := make([]int64, 0, len(b.Members))
-	for _, id := range b.Members {
-		if !freshHot[id] {
-			members = append(members, id)
-		}
-	}
-	if len(members) < c.params.K {
-		return
-	}
-	final := block{Members: members, Anchors: b.Anchors}
-	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, versions))
-	if _, err := ts.AddDigest(payload, members); err != nil {
+	payload := digestPayload(body, b, nodeByID, generation, blockSignature(b, versions))
+	if _, err := ts.AddDigestChecked(payload, b.Members, versions); err != nil && !errors.Is(err, db.ErrDigestStale) {
 		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
 	}
 }

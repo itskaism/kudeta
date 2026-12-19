@@ -99,8 +99,16 @@ func (d *DB) GetExecutionJob(ctx context.Context, id, workspaceKey string) (*Exe
 	return scanExecutionJob(d.QueryRowContext(ctx, `SELECT record FROM execution_jobs WHERE id=$1 AND workspace_key=$2`, id, workspaceKey))
 }
 
+const maxExecutionJobs = 50
+
 func (d *DB) ListExecutionJobs(ctx context.Context, workspaceKey string) ([]ExecutionJob, error) {
-	rows, err := d.QueryContext(ctx, `SELECT record FROM execution_jobs WHERE workspace_key=$1 ORDER BY (state='running') DESC,created_at DESC LIMIT 50`, workspaceKey)
+	return d.ListRecentExecutionJobs(ctx, workspaceKey, maxExecutionJobs)
+}
+
+// ListRecentExecutionJobs puts running jobs first, newest first within each group.
+func (d *DB) ListRecentExecutionJobs(ctx context.Context, workspaceKey string, limit int) ([]ExecutionJob, error) {
+	limit = min(max(limit, 0), maxExecutionJobs)
+	rows, err := d.QueryContext(ctx, `SELECT record FROM execution_jobs WHERE workspace_key=$1 ORDER BY (state='running') DESC,created_at DESC LIMIT $2`, workspaceKey, limit)
 	if err != nil {
 		return nil, err
 	}

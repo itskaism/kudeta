@@ -9,21 +9,20 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// deferredSystem appends the finding guidance and, when globally available MCP
-// names exist, a final <available-deferred-tools> segment. That segment is part
-// of the session-fixed system prompt, so the boundary covers the whole prompt
-// and the block is cached with it. Skill-gated names stay out; they surface
-// when their skill is unlocked. With no block the prompt stays one segment and
-// the boundary is zero.
+// deferredSystem marks the whole session-fixed prefix for caching. Per-turn
+// runtime context comes after this boundary; skill-gated names stay out.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
-	if block == "" {
-		return []string{sysText}, 0
+	switch {
+	case block != "":
+		system = []string{sysText, block}
+	case sysText != "":
+		system = []string{sysText}
+	default:
+		return []string{""}, 0
 	}
-	system = []string{sysText, block}
-	boundary = len(system)
-	return system, boundary
+	return system, len(system)
 }
 
 // seedUnlockFromHistory replays Skill uses from prior messages so a fresh

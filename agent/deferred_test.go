@@ -13,8 +13,8 @@ import (
 
 func TestDeferredSystemWithoutGlobalBlock(t *testing.T) {
 	system, boundary := deferredSystem("SYS", DeferredInfo{})
-	if len(system) != 1 || system[0] != "SYS" || boundary != 0 {
-		t.Fatalf("system=%v boundary=%d, want one plain segment and 0", system, boundary)
+	if len(system) != 1 || system[0] != "SYS" || boundary != 1 {
+		t.Fatalf("system=%v boundary=%d, want one cached segment and 1", system, boundary)
 	}
 }
 

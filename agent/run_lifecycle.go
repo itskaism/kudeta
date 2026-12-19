@@ -147,12 +147,10 @@ type processObservation struct {
 }
 
 func (r *runLifecycle) processObservations(ctx context.Context, store *db.DB) ([]processObservation, error) {
-	records, err := store.ListExecutionJobs(ctx, r.info.WorkspaceKey())
+	const recentProcesses = 10
+	records, err := store.ListRecentExecutionJobs(ctx, r.info.WorkspaceKey(), recentProcesses)
 	if err != nil {
 		return nil, err
-	}
-	if len(records) > 10 {
-		records = records[:10]
 	}
 	observations := make([]processObservation, 0, len(records))
 	jobs := r.jobs()

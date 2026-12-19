@@ -9,6 +9,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -121,12 +122,91 @@ func (s *ExplorationStore) ActiveDigests() ([]*Node, error) {
 // transaction and returns the new digest id. The payload carries the digest
 // body, member ids, generation and signature.
 func (s *ExplorationStore) AddDigest(payload map[string]any, memberIDs []int64) (int64, error) {
-	raw, _ := json.Marshal(payload)
+	return s.addDigest(payload, memberIDs, nil)
+}
+
+var ErrDigestStale = errors.New("digest members changed during compression")
+
+// AddDigestChecked rejects the whole fold if a member is missing, hot or changed.
+func (s *ExplorationStore) AddDigestChecked(payload map[string]any, memberIDs []int64, versions map[int64]int) (int64, error) {
+	if len(memberIDs) == 0 || len(versions) == 0 {
+		return 0, ErrDigestStale
+	}
+	return s.addDigest(payload, memberIDs, versions)
+}
+
+func (s *ExplorationStore) checkDigestMembers(tx *sql.Tx, memberIDs []int64, versions map[int64]int) error {
+	// New edges need a foreign-key lock on this exploration. Take the lock
+	// before reading the graph so the next statement sees committed links.
+	if _, err := tx.Exec(`SELECT id FROM explorations WHERE id=$1 FOR UPDATE`, s.expID); err != nil {
+		return err
+	}
+	// A live intent makes its ancestors and immediate children hot. Lock just
+	// the members, their descendants and their direct parents against updates.
+	rows, err := tx.Query(`
+WITH RECURSIVE descendants(id) AS (
+    SELECT unnest($2::bigint[])
+    UNION
+    SELECT e.dst_id FROM exploration_edges e JOIN descendants d ON d.id=e.src_id
+    WHERE e.exploration_id=$1 AND e.rel<>$3
+), relevant(id) AS (
+    SELECT id FROM descendants
+    UNION
+    SELECT src_id FROM exploration_edges
+    WHERE exploration_id=$1 AND rel<>$3 AND dst_id=ANY($2::bigint[])
+), locked AS (
+    SELECT n.id, n.content_version, n.kind='intent' AND n.state IN ('open','running','paused') AS live
+    FROM exploration_nodes n JOIN relevant r ON r.id=n.id
+    WHERE n.exploration_id=$1 AND (n.kind='intent' OR (n.kind='fact' AND n.id=ANY($2::bigint[])))
+    ORDER BY n.id FOR SHARE OF n
+)
+SELECT id, content_version, live FROM locked WHERE id=ANY($2::bigint[]) OR live`,
+		s.expID, memberIDs, RelCovers)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	return matchDigestMembers(rows, len(memberIDs), versions)
+}
+
+func matchDigestMembers(rows *sql.Rows, memberCount int, versions map[int64]int) error {
+	seen := 0
+	for rows.Next() {
+		var id int64
+		var version int
+		var live bool
+		if err := rows.Scan(&id, &version, &live); err != nil {
+			return err
+		}
+		if expected, ok := versions[id]; live || !ok || version != expected {
+			return ErrDigestStale
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if seen != memberCount {
+		return ErrDigestStale
+	}
+	return nil
+}
+
+func (s *ExplorationStore) addDigest(payload map[string]any, memberIDs []int64, versions map[int64]int) (int64, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	if versions != nil {
+		if err := s.checkDigestMembers(tx, memberIDs, versions); err != nil {
+			return 0, err
+		}
+	}
 	var id int64
 	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
@@ -134,15 +214,11 @@ VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`,
 		s.expID, KindDigest, string(raw), StateDigestActive).Scan(&id); err != nil {
 		return 0, err
 	}
-	for _, member := range memberIDs {
-		if member == id {
-			continue
-		}
-		if _, err := tx.Exec(`
-INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, member); err != nil {
-			return 0, err
-		}
+	if _, err := tx.Exec(`
+INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id)
+SELECT $1, $2, $3, member FROM unnest($4::bigint[]) AS members(member) WHERE member<>$2
+ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, memberIDs); err != nil {
+		return 0, err
 	}
 	return id, tx.Commit()
 }
