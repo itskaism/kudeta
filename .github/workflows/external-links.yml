@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # python3 is preinstalled and the script uses the standard library only.
       - name: Check external link liveness (browser UA, GET, redirects, allowlist, non-blocking)
         run: python3 -I scripts/check-external-links.py --strict

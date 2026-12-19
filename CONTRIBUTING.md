@@ -62,7 +62,7 @@ Design documents live under `docs/`. Before editing finding-to-traffic evidence 
 ### Required versions
 
 - Go 1.26.12 or later (per `go.mod`)
-- Node.js 22 or later (per CI)
+- Node.js 22.12+ or 24 LTS (CI runs Node 24)
 - Python 3.12 or later (for `deploy/arsenal`, `scripts/benchmark`, and doc checks)
 - PostgreSQL 16 (local or Docker) for database integration tests
 - Linux `bubblewrap` for sandbox execution tests (or Docker for containerized builds)
@@ -130,12 +130,12 @@ npx vitest run       # unit and component tests (CI gate)
 npm run build:static # static export into web/out/ (CI gate)
 ```
 
-Using Docker when local Node 22 is unavailable (named `node_modules` volume prevents host native binary clashes):
+Using Docker when local Node 22.12+/24 is unavailable (named `node_modules` volume prevents host native binary clashes):
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src/web \
   -v kudeta-web-nm:/src/web/node_modules \
-  node:22 bash -c 'npm ci && npm run check && npx tsc --noEmit && npx vitest run && npm run build:static'
+  node:24 bash -c 'npm ci && npm audit --audit-level=high && npm run check && npx tsc --noEmit && npx vitest run && npm run build:static'
 ```
 
 `lint-staged` automatically runs `biome check --write` on staged web files at commit time.

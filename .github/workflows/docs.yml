@@ -23,7 +23,7 @@ jobs:
   links:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # python3 is preinstalled on ubuntu-latest and the script needs the standard
       # library only. -I isolates user site packages and the environment.
       - name: Check in-repo links, images and anchors

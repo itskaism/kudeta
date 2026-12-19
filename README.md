@@ -104,7 +104,7 @@ Findings and tool behaviors map to Sigma rules, Suricata signatures, a MITRE ATT
 |---|---|---|
 | Go | 1.26.12+ | Backend build and tests |
 | PostgreSQL | 16 | Exploration graph, evidence, secrets |
-| Node.js | 22+ | Static Next.js console build |
+| Node.js | 22.12+ / 24 LTS | Static Next.js console build (CI runs Node 24) |
 | Docker / Linux `bubblewrap` | Current | Container deployment or native isolated executor |
 
 This repository is currently private with no published release tag or public GHCR image yet. Options 1 and 2 below work directly from source today.

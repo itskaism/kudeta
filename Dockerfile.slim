@@ -34,7 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget git jq unzip \
       dnsutils iputils-ping netcat-openbsd whois nmap \
       bubblewrap procps sqlite3 libnss3-tools \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && npm install -g @playwright/mcp@0.0.84 patchright@1.64.2 \
     && patchright install --with-deps chromium \

@@ -56,7 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Harness registry sync (run-all.sh, CI and directories)
         run: detections/tests/check-harness-sync.sh
       - name: Host triage self-test (kudeta_host_triage.py --self-test, non-rule gate)
