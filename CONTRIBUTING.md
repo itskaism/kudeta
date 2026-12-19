@@ -1,80 +1,73 @@
 # Contributing
 
-Thanks for contributing. This document sets out the scope, policies and procedures
-that apply before you send a change. Read [Authorized use and legal
-responsibility](#authorized-use-and-legal-responsibility) and
-[Language](#language) first.
+Thanks for contributing to Kudeta. Read [Authorized use and legal responsibility](#authorized-use-and-legal-responsibility) and [Language](#language) before sending a pull request.
 
-- To report a bug or suggest a feature, use the [issue templates](https://github.com/itskaism/kudeta/issues/new/choose).
-- Report incorrect English copy through the issue templates, with the screen or file and the proposed wording.
-- If you find a security vulnerability, do not open a public issue; follow [SECURITY.md](SECURITY.md).
-- Everyone who takes part must follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+- Report bugs or propose features through the [issue templates](https://github.com/itskaism/kudeta/issues/new/choose).
+- Report incorrect English copy through an issue naming the screen or file and the proposed wording.
+- Report security vulnerabilities privately via [SECURITY.md](SECURITY.md), never in a public issue.
+- Follow the [Code of Conduct](CODE_OF_CONDUCT.md) in all interactions.
 
----
+## Quickstart for contributors
+
+You do **not** need to build the full runtime Docker image to contribute to Go packages, the Next.js console, detection rules, arsenal parsers, or benchmark fixtures.
+
+1. Fork the repository and create a topic branch (`feat/...`, `fix/...`, `docs/...`, `refactor/...`, `test/...`).
+2. Check the repository map below to locate your area and its local verification command.
+3. For interactive UI work without running Go or PostgreSQL, run `cd web && npm ci && NEXT_PUBLIC_MOCK=1 npm run dev`.
+4. For full-stack local development, run `./dev.sh` (backend `:8787`, traffic proxy `:8788`, frontend `:5173`).
+5. Run the checks for your changed areas, update `CHANGELOG.md` under `## Unreleased` for user-facing changes, and open a PR using [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
+
+### Repository map
+
+| Area | Path | PostgreSQL needed? | Fast local check |
+|---|---|---|---|
+| Agent runtime & vision | `agent/`, `sidequestion/` | Partial (`KUDETA_PG_DSN`) | `go test -race ./agent ./sidequestion` |
+| LLM auth & pools | `llmauth/`, `llmpool/` | No | `go test -race ./llmauth ./llmpool` |
+| Scope & egress isolation | `scope/`, `egress/`, `guard/`, `workspacepath/` | Partial (`guard`) | `go test -race ./scope ./egress ./guard` |
+| API server & persistence | `server/`, `db/`, `config/`, `evidence/`, `llmrec/` | Yes | `KUDETA_PG_DSN=... go test -p 1 ./db ./server` |
+| Operator console UI | `web/` | No | `cd web && npm run check && npx tsc --noEmit && npx vitest run` |
+| Detection pack | `detections/` | No (Docker) | `detections/tests/run-all.sh` |
+| Arsenal & benchmarks | `deploy/arsenal/`, `scripts/benchmark/` | No | `python3 -m unittest discover -s deploy/arsenal -q` |
+| Documentation | `README.md`, `docs/`, `*.md` | No | `python3 -I scripts/check-doc-links.py` |
+
+Changes touching security-critical paths (`scope/`, `egress/`, `guard/`, `cmd/kudeta-files/`, `deploy/opsec/`, `server/auth.go`, `.github/`) require review from the owners listed in [`.github/CODEOWNERS`](.github/CODEOWNERS).
 
 ## Authorized use and legal responsibility
 
-Kudeta is an offensive-security tool in which an LLM multi-agent system performs penetration
-testing **autonomously**. Contributors are bound by the same scope limits as users.
+Kudeta is an offensive-security tool in which an LLM multi-agent system performs penetration testing **autonomously**. Contributors are bound by the same scope limits as users.
 
-- When you verify code, run the tool only against **a target you own or have explicit written
-  authorization for**, or against a **locally isolated environment** (for example an
-  intentionally vulnerable target you own, such as OWASP Juice Shop or DVWA launched with Docker).
-- We do not accept code that scans, probes, or exploits real, production, or remote systems
-  outside the authorized scope, nor changes that encourage such use.
-- In the Republic of Korea, intruding into another party's information and communications
-  network without authorization, or causing a disruption to it, violates the Act on Promotion
-  of Information and Communications Network Utilization and Information Protection; and any
-  personal data collected or exposed falls under the Personal Information Protection Act. The
-  full notice is in the [README](README.md#authorized-use-and-legal-notice).
+- When you verify code, run the tool only against a target you own or have explicit written authorization for, or against a locally isolated environment (such as OWASP Juice Shop or DVWA launched in local Docker).
+- Do not submit code that scans, probes, or exploits real, production, or remote systems outside the authorized scope, or changes that encourage such use.
+- In the Republic of Korea, intruding into another party's information and communications network without authorization, or disrupting it, violates the Act on Promotion of Information and Communications Network Utilization and Information Protection, and personal data falls under the Personal Information Protection Act. The full notice is in the [README](README.md#authorized-use-and-legal-notice).
 
-Legal responsibility for how the code or documentation you contribute is used rests with the
-user who runs it. This repository is provided "AS IS."
-
----
+Legal responsibility for how contributed code or documentation is used rests with the operator who runs it. This repository is provided "AS IS."
 
 ## Language
 
-The repository is English. Documentation, UI strings and user-facing agent output
-all use it.
+The repository is English. Documentation, UI strings, and user-facing agent output all use English.
 
-- **Prompts are English.** Treat changes to `agent/promptcatalog.go` and the
-  `agent_prompts` seed as behavior changes, and verify the affected workflow.
-- **User-facing output is forced to English.** This covers finding records
-  (`report_finding`), fact summaries (`record_fact`), reports and chat replies.
-  `langDirective()` in `agent/outputlang.go` appends the rule to every role's
-  system prompt.
-- **Commands, payloads, code, URLs and log text stay verbatim.** They are the
-  originals needed to reproduce a result.
-- **Shared UI labels live in `web/messages/en.json`.** Page-specific copy may
-  stay beside its component. Follow the existing pattern; do not add another locale.
-- **The directive is a prompt instruction, not a hard lock.** Model choice still
-  affects fidelity; verify with a frontier-class model.
-- **The original sync procedure is in the maintainer guide.**
-  [MAINTAINING.md](MAINTAINING.md) covers preserved assets and drift checks.
-
----
+- Prompts stay in English. Treat changes to `agent/promptcatalog.go` and the `agent_prompts` seed as behavior changes and verify the affected workflow.
+- User-facing output is forced to English (`report_finding`, `record_fact`, reports, and chat replies) via `langDirective()` in `agent/outputlang.go`.
+- Commands, payloads, code, URLs, and log text remain verbatim so results stay reproducible.
+- Shared UI labels live in `web/messages/en.json`. Page-specific copy may stay beside its component. Do not add another locale.
+- Confirm exported HTML stays English-only with `python3 scripts/check-web-english.py` after `npm run build:static`.
+- Original sync procedures and drift checks live in [MAINTAINING.md](MAINTAINING.md).
 
 ## Development environment
 
-This project consists of a **Go backend** (with the frontend embedded in a single binary) plus
-a **Next.js frontend**.
+Kudeta combines a Go backend (which embeds the exported frontend via `-tags embedui`) with a Next.js 16 static-export console and PostgreSQL 16.
 
-The design intent of the main features is documented in the design docs under `docs/`. When you
-work on the feature that links vulnerabilities to traffic evidence (the report agent's automatic
-binding, `report_finding`'s `traffic_refs`, and so on), read the
-[vulnerability multi-traffic-evidence design doc](docs/finding-traffic-evidence.md) first.
+Design documents live under `docs/`. Before editing finding-to-traffic evidence binding (`report_finding`, `traffic_refs`, report generation), read [`docs/finding-traffic-evidence.md`](docs/finding-traffic-evidence.md). For UI work, read [`DESIGN.md`](DESIGN.md) first (Calm Console direction, WCAG AA contrast >= 4.5:1, responsive 320-1440 px).
 
 ### Required versions
 
 - Go 1.26.12 or later (per `go.mod`)
-- Node.js 22 or later (per the release workflow)
-- Python 3.12+ (for `deploy/arsenal` and `scripts/benchmark` unit/fixture checks)
-- Docker and Docker Compose (optional for unit/UI/fixture work; required for full image builds)
+- Node.js 22 or later (per CI)
+- Python 3.12 or later (for `deploy/arsenal`, `scripts/benchmark`, and doc checks)
+- PostgreSQL 16 (local or Docker) for database integration tests
+- Linux `bubblewrap` for sandbox execution tests (or Docker for containerized builds)
 
-You do **not** need to build the full runtime container image to contribute to
-Go packages, the Next.js console, detection rules, arsenal parsers, or
-benchmark fixtures. Run the model-free fixture controls anytime with:
+Run the model-free Python fixture and benchmark checks anytime without Docker or LLM keys:
 
 ```bash
 python3 -m unittest discover -s deploy/arsenal -q
@@ -84,232 +77,145 @@ python3 scripts/benchmark/pair_bench.py --runs 2
 
 ### Backend (Go)
 
-If Go is installed locally, run the following from the repository root.
+From the repository root:
 
 ```bash
 go build ./...
-go vet ./agent/
-go test ./agent/
+go vet ./...
+go test ./llmauth ./llmpool ./scope ./egress
 ```
 
-If you do not have Go locally, you can verify the same way with Docker. Keeping the module and
-build caches in named volumes makes re-runs faster.
+If Go is not installed locally, run the same checks in Docker with persistent module caches:
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src \
-  -v kudetako-gomod:/go/pkg/mod -v kudetako-gocache:/root/.cache/go-build \
-  golang:1.26.12 sh -c 'go build ./... && go vet ./agent/ && go test ./agent/'
+  -v kudeta-gomod:/go/pkg/mod -v kudeta-gocache:/root/.cache/go-build \
+  golang:1.26.12 sh -c 'go build ./... && go vet ./... && go test ./agent/'
 ```
 
 #### DB integration tests (postgres required)
 
-The `go test ./agent/` above **quietly skips the DB integration tests** that only run when
-connected to PostgreSQL. Six packages (`agent`, `config`, `db`, `evidence`, `llmrec`,
-`server`) contain tests that require a real database; if there is no `KUDETA_PG_DSN`
-environment variable and no `database` entry in the config file, those tests are skipped with
-`--- SKIP` and the package still ends in `ok`. As a result, if you fix one of these six
-packages and verify without a DSN, **it can pass locally (ok) while the PR's `go-db` job
-fails.**
+Running `go test ./agent/` without a PostgreSQL connection skips DB integration tests across `agent`, `config`, `db`, `evidence`, `guard`, `llmrec`, and `server` with `--- SKIP`, so a broken query can appear green locally and fail CI's `go` job.
 
-To run these tests locally, bring up PostgreSQL and pass `KUDETA_PG_DSN`. The example below
-launches the same `postgres:16-alpine` as CI on an isolated network, reusing the named volumes
-from above.
+To run the full database suite locally against the same `postgres:16-alpine` image used in CI:
 
 ```bash
-# 1) Bring up an isolated network and an empty postgres (same image and account as CI).
-docker network create kudetako-db 2>/dev/null || true
-docker run -d --name kudetako-pg --network kudetako-db \
-  -e POSTGRES_USER=kudeta -e POSTGRES_PASSWORD=kudeta -e POSTGRES_DB=kudeta \
+# 1) Start an isolated PostgreSQL 16 container
+docker network create kudeta-db 2>/dev/null || true
+docker run -d --name kudeta-pg --network kudeta-db \
+  -e POSTGRES_USER=kudeta -e POSTGRES_PASSWORD=kudeta -e POSTGRES_DB=kudetatest \
   postgres:16-alpine
-until docker exec kudetako-pg pg_isready -U kudeta -d kudeta >/dev/null 2>&1; do sleep 1; done
+until docker exec kudeta-pg pg_isready -U kudeta -d kudetatest >/dev/null 2>&1; do sleep 1; done
 
-# 2) Pass the DSN to run the DB integration packages (the DSN host is the container name).
-#    To run only the package you fixed, replace ./agent/ with config, db, evidence, llmrec, or server.
-docker run --rm --network kudetako-db -v "$PWD":/src -w /src \
-  -v kudetako-gomod:/go/pkg/mod -v kudetako-gocache:/root/.cache/go-build \
-  -e KUDETA_PG_DSN='postgres://kudeta:kudeta@kudetako-pg:5432/kudeta?sslmode=disable' \
-  golang:1.26.12 sh -c 'go test ./agent/ -count=1'
+# 2) Run the Go test suite serially (-p 1 keeps shared DB state deterministic)
+docker run --rm --network kudeta-db -v "$PWD":/src -w /src \
+  -v kudeta-gomod:/go/pkg/mod -v kudeta-gocache:/root/.cache/go-build \
+  -e KUDETA_PG_DSN='postgres://kudeta:kudeta@kudeta-pg:5432/kudetatest?sslmode=disable' \
+  golang:1.26.12 sh -c 'go test -p 1 ./... && go test -race -p 1 -count=1 ./llmauth ./llmpool ./scope ./egress ./guard ./sidequestion ./agent'
 
-
-# 3) Clean up.
-docker rm -f kudetako-pg && docker network rm kudetako-db
+# 3) Clean up
+docker rm -f kudeta-pg && docker network rm kudeta-db
 ```
-
-CI's `go-db` job **isolates each of these six packages with its own postgres** and forces them
-to run before merge (`.github/workflows/ci.yml`). If you changed a DB integration package, we
-recommend verifying that package directly with the method above before you open the PR.
 
 ### Frontend (web)
 
 ```bash
 cd web
 npm ci
-npm run dev          # dev server
-npm run build        # production build
-npm run build:static # static-export build (merge gate; includes TypeScript type checking)
-npm run check        # Biome lint/format check (merge gate)
-npm run check:fix    # auto-fix
+npm run dev          # live dev server (add NEXT_PUBLIC_MOCK=1 for backend-free preview)
+npm run check        # Biome lint and format check (CI gate)
+npm run check:fix    # Biome auto-fix
+npx tsc --noEmit     # TypeScript check (CI gate)
+npx vitest run       # unit and component tests (CI gate)
+npm run build:static # static export into web/out/ (CI gate)
 ```
 
-If you do not have Node 22 or later locally, or the installed native dependencies do not
-match your platform, you can verify the same way with Docker. Keeping `node_modules` in a named
-volume avoids clashing with your host's platform binaries (for example `@parcel/watcher` and
-Biome) and makes re-runs faster. This repository verifies web the same way as CI.
+Using Docker when local Node 22 is unavailable (named `node_modules` volume prevents host native binary clashes):
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src/web \
-  -v kudetako-web-nm:/src/web/node_modules \
-  node:22 bash -c 'npm ci && npm run build:static'
+  -v kudeta-web-nm:/src/web/node_modules \
+  node:22 bash -c 'npm ci && npm run check && npx tsc --noEmit && npx vitest run && npm run build:static'
 ```
 
-Formatting and linting before commit are managed with Biome. `lint-staged` automatically runs
-`biome check --write` on staged files.
+`lint-staged` automatically runs `biome check --write` on staged web files at commit time.
 
-### Full run (Docker Compose)
+### Full stack (Docker Compose)
 
 ```bash
 cp .env.example .env     # set POSTGRES_PASSWORD
-docker compose up -d     # start kudeta + postgres → http://localhost:8787
+docker compose up -d     # starts kudeta + postgres on http://localhost:8787
 ```
 
----
+For fast local image iterations without the 64-binary arsenal, build with `Dockerfile.slim`:
+
+```bash
+docker build -f Dockerfile.slim -t kudeta:slim .
+KUDETA_IMAGE=kudeta:slim docker compose up -d
+```
 
 ## Contribution process
 
-1. **Open an issue first.** For large changes it is better to align on direction via an issue
-   before you start. For small fixes (typos, links, obvious bugs) you can send a PR directly.
-2. **Fork** the repository and create a topic branch. Prefix the branch name with the nature of
-   the change, as in `feat/...`, `fix/...`, `docs/...`, `i18n/...`.
-3. Write the change and **run the relevant verification yourself.** For a Go change, make the
-   `build`/`vet`/`test` above pass. For a web change, make `npm run build:static` pass (it also
-   performs the merge gate and the TypeScript type checking). `npm run check` (Biome) and
-   `npm run test -- --run` are merge gates as well. `lint-staged` runs
-   `biome check --write` on staged files when you commit. If you changed
-   documentation (`.md`), run `python3 -I scripts/check-doc-links.py` to confirm that in-repo
-   link/image references and document anchor (`#heading`) links are not broken. Anchors are built
-   from headings into slugs with the same rule as GitHub and matched, so if you change a heading's
-   text without also fixing the anchor links that pointed to it, it is caught here (CI's `docs`
-   workflow enforces the same check as a merge gate). This check is also wired as the `docs` hook in
-   the repository root's [`.pre-commit-config.yaml`](.pre-commit-config.yaml), so if you run
-   `pre-commit install` it runs automatically on every commit (it uses only the Python standard
-   library and no network, so it finishes without Docker).
-4. **Open a PR.** Follow the [PR template](.github/PULL_REQUEST_TEMPLATE.md) for the title and
-   description, and write what you changed, why, and how you verified it. If you changed the UI,
-   attach screenshots.
-5. For a user-facing change (feature, UI text, documentation, detection rule, and so on),
-   add one line to the `[Unreleased]` section of the [changelog (CHANGELOG.md)](CHANGELOG.md).
-   Internal refactoring or test-only changes may be omitted.
+1. **Align early on large changes.** Open an issue before starting architectural or schema work. Small bug fixes, typo fixes, and targeted tests can go straight to a PR.
+2. **Keep commits scoped.** Split unrelated changes into separate commits or PRs.
+3. **Run local verification and CI gates.** Every push and PR runs six CI jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml), plus `docs` and `detections`:
+
+| CI job | Checks enforced |
+|---|---|
+| `go` | `go build ./...`, `go vet ./...`, `go test -p 1 ./...` (PostgreSQL 16 + `bubblewrap`), targeted `go test -race` |
+| `web` | `biome check`, `tsc --noEmit`, `vitest run`, `npm run build:static`, `scripts/check-web-english.py` |
+| `python` | `deploy/arsenal` unit tests, `scripts/benchmark` unit tests |
+| `gitleaks` | Full-history secret scan (`gitleaks 8.30.1`); never commit real keys, tokens, or scan logs |
+| `govulncheck` | Reachable Go vulnerability scan on source and built binary |
+| `image-pins` | Verifies every `FROM` in `Dockerfile` and `Dockerfile.slim` carries an `@sha256:` digest |
+| `docs` | `python3 -I scripts/check-doc-links.py` on every tracked Markdown link, image, and heading anchor |
+| `detections` | Eight Sigma, Suricata, ATT&CK, indicator, and MISP test suites |
+
+Install the local pre-commit hooks (`pip install pre-commit && pre-commit install`) defined in [`.pre-commit-config.yaml`](.pre-commit-config.yaml) to catch broken doc links and stale detection indicators before pushing.
+4. **Open a pull request.** Follow [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) with what changed, why, and the exact commands you verified. Attach screenshots for UI updates.
+5. **Update the changelog.** Add one bullet under `## Unreleased` in [`CHANGELOG.md`](CHANGELOG.md) for any user-facing change.
 
 ### Commit messages
 
-Follow the existing convention: `type(scope): description`, in English.
+Use `type(scope): description` in English:
 
-- `type`: `feat` · `fix` · `docs` · `chore` · `refactor` · `test` · `i18n`, and so on
-- `scope`: the changed area (`agent` · `web` · `server`, and so on); optional
+- `type`: `feat`, `fix`, `docs`, `perf`, `refactor`, `test`, `chore`, `ci`
+- `scope`: changed package or subsystem (`agent`, `llmauth`, `server`, `db`, `web`, `detections`), optional
 
-Examples.
-
+```text
+feat(llmauth): add loopback auto-callback capture for PKCE flows
+fix(web): reset credentials state after creating a task
+docs(contributing): document local PostgreSQL and slim Docker workflows
 ```
-feat(agent): force English for user-facing output (langDirective)
-docs: add the executor boundary section
-i18n(web): align dashboard labels with the English source
-```
-
----
 
 ## Contributing detection rules and detection tests
 
-This repository also keeps, in [`detections/`](detections/), rules for **defending against and
-detecting** autonomous AI attacks like Kudeta. It consists of deployable [Sigma](https://sigmahq.io)
-rules ([`detections/sigma/`](detections/sigma/)), network [Suricata](https://suricata.io) rules
-([`detections/suricata/`](detections/suricata/)), a [MITRE ATT&CK](https://attack.mitre.org/)
-coverage layer ([`detections/attack/`](detections/attack/)), and tests that reproducibly prove
-these rules actually fire ([`detections/tests/`](detections/tests/)). When you add or change a
-detection rule, please honor the contract below. Seven test suites mechanically enforce much of
-this contract, so if you change only a rule and do not update the tests/layer, the tests fail.
+[`detections/`](detections/) holds defensive rules for detecting autonomous AI attacks: [Sigma](https://sigmahq.io) rules ([`detections/sigma/`](detections/sigma/)), [Suricata](https://suricata.io) network rules ([`detections/suricata/`](detections/suricata/)), a [MITRE ATT&CK](https://attack.mitre.org/) navigator layer ([`detections/attack/`](detections/attack/)), and reproducible tests ([`detections/tests/`](detections/tests/)). Eight automated suites enforce the rules below.
 
-- **Ground every indicator in an observable fact.** The strings, User-Agents, and behavioral
-  thresholds a rule uses must be ones actually found in this repository's source, and must not be
-  inferred. State the source file that is the basis for the rule (for example, the `kudeta-enrich/1.0`
-  indicator is confirmed in `enrich/enrich.go`). The indicator-match tests
-  ([`detections/tests/indicators/`](detections/tests/indicators/)) check that each indicator is
-  still present in both the upstream source and the rule, so if an upstream resync changes a source
-  string, the test fails unless you fix the rule along with it. If you change the machine-readable
-  indicator list ([`detections/indicators/kudeta_indicators.csv`](detections/indicators/kudeta_indicators.csv)),
-  also update the MISP event that carries those same indicators
-  ([`detections/indicators/kudeta_indicators.misp.json`](detections/indicators/kudeta_indicators.misp.json)).
-  The MISP export test ([`detections/tests/misp/`](detections/tests/misp/)) enforces that the two
-  files match row by row and that the event is a valid MISP document loadable by pymisp.
-- **State limitations honestly.** Write what a rule cannot catch and its false-positive potential
-  in the Sigma rule's `description` and in the Suricata rule's comments. If something is a general
-  hunting lead (for example, a destructive command) rather than a Kudeta-specific signature, say so,
-  so that a single hit does not get used to conclude the attacker is Kudeta.
-- **Pass static validation.** A Sigma rule must pass the SigmaHQ validator criteria with zero issues
-  (`sigma check --validation-config detections/tests/sigma_lint/validators.yml`). Plain `sigma check`
-  runs only pySigma's core validators, so SigmaHQ conventions such as title casing, field/logsource
-  classification, and reference links are filtered only by this config. The four exceptions are
-  SigmaHQ monorepo conventions that do not fit a standalone rule set, and their rationale is recorded
-  in [`detections/tests/sigma_lint/validators.yml`](detections/tests/sigma_lint/validators.yml). A
-  Suricata rule must load cleanly with `suricata -T`.
-- **Ship a reproducible test with it.** Prove that the rule fires (or that its structure is valid)
-  with a test under [`detections/tests/`](detections/tests/). Generate the input deterministically
-  each time rather than committing binaries to the repository; assert properties that are independent
-  of the engine version (firing exists, no false positives) exactly; and for figures that fluctuate
-  with the version, assert a lower bound and record the baseline separately. If you add or change a
-  Sigma correlation rule, the backend portability test
-  ([`detections/tests/sigma_backends/`](detections/tests/sigma_backends/)) checks that the rule
-  converts across multiple backends, so keep it consistent with the backend-support description in
-  [`detections/README.md`](detections/README.md).
-- **Update the ATT&CK layer with it.** If you add or change an `attack.*` tag on a rule, update the
-  techniques and scores in [`detections/attack/kudeta_navigator_layer.json`](detections/attack/kudeta_navigator_layer.json)
-  to match. The consistency test enforces a bidirectional rule↔layer match, so it fails if there is a
-  rule tag missing from the layer or a layer technique missing from the rules.
-- **Do not include anything that reads as attack guidance.** The detection material in this repository
-  maintains a defense/detection posture only. We do not accept write-ups that aid an attack, such as
-  how to carry out an exploit or techniques for evading detection.
+- **Ground every indicator in source.** Every string, User-Agent, or behavioral threshold must appear in this repository's source and cite its file (for example `kudeta-enrich/1.0` in `enrich/enrich.go`). [`detections/tests/indicators/`](detections/tests/indicators/) verifies bidirectional indicator parity. If you update [`detections/indicators/kudeta_indicators.csv`](detections/indicators/kudeta_indicators.csv), update [`detections/indicators/kudeta_indicators.misp.json`](detections/indicators/kudeta_indicators.misp.json) to match; [`detections/tests/misp/`](detections/tests/misp/) validates row-by-row parity with `pymisp`.
+- **State limitations plainly.** Document false-positive risks and blind spots in the Sigma `description` and Suricata comments. Distinguish generic hunting leads from Kudeta-specific signatures.
+- **Pass static validation.** Sigma rules must pass `sigma check --validation-config detections/tests/sigma_lint/validators.yml` (documented exceptions live in [`detections/tests/sigma_lint/validators.yml`](detections/tests/sigma_lint/validators.yml)). Suricata rules must load cleanly with `suricata -T`.
+- **Ship reproducible tests.** Generate test inputs deterministically under [`detections/tests/`](detections/tests/) without committing binary pcaps. For Sigma correlation rules, verify multi-backend conversion with [`detections/tests/sigma_backends/`](detections/tests/sigma_backends/) and keep [`detections/README.md`](detections/README.md) aligned.
+- **Keep the ATT&CK layer in sync.** Every `attack.*` tag change must update [`detections/attack/kudeta_navigator_layer.json`](detections/attack/kudeta_navigator_layer.json).
+- **Keep detection material defensive only.** Do not include exploit walkthroughs or evasion advice.
 
-The eight test suites run as-is with only Docker, and do not commit their artifacts to the repository.
-Each script exits with a non-zero code if any single assertion fails, so it can be dropped straight
-into CI or a pre-commit hook.
+Run individual suites or all eight together via Docker:
 
 ```bash
-detections/tests/sigma/run.sh           # Sigma: sigma check + backend conversion + indicator preservation
-detections/tests/sigma_match/run.sh     # Sigma: atomic rules fire on malicious sample events, stay quiet on benign
-detections/tests/sigma_lint/run.sh      # Sigma: full SigmaHQ-convention validators + documented criteria
-detections/tests/sigma_backends/run.sh  # Sigma portability: does a correlation rule convert across backends
-detections/tests/suricata/run.sh        # Suricata: synthesize pcap → suricata -r → assert alert counts
-detections/tests/attack/run.sh          # ATT&CK: bidirectional layer ↔ rule consistency
-detections/tests/indicators/run.sh      # Indicators: rule's pinned indicators ↔ upstream source, both ways
-detections/tests/misp/run.sh            # MISP: indicator CSV ↔ MISP event sync + pymisp validity
+detections/tests/sigma/run.sh           # Sigma schema + backend conversion + indicator preservation
+detections/tests/sigma_match/run.sh     # Atomic rules fire on malicious samples, stay quiet on benign
+detections/tests/sigma_lint/run.sh      # Full SigmaHQ-convention validators
+detections/tests/sigma_backends/run.sh  # Correlation rule portability across backends
+detections/tests/suricata/run.sh        # Synthesize pcap -> suricata -r -> assert alert counts
+detections/tests/attack/run.sh          # Bidirectional ATT&CK layer <-> rule tag check
+detections/tests/indicators/run.sh      # Bidirectional indicator <-> source code check
+detections/tests/misp/run.sh            # CSV <-> MISP event sync + pymisp validation
+
+detections/tests/run-all.sh             # Run all eight suites in CI order
 ```
 
-To run all eight at once, use [`detections/tests/run-all.sh`](detections/tests/run-all.sh). It runs the
-eight sequentially in the same order as CI, runs the rest to the end even if an earlier suite fails, then
-prints a per-suite PASS/FAIL summary, and exits with a non-zero code if any one fails. An example of
-wiring this runner directly as a pre-commit hook is in the repository root's
-[`.pre-commit-config.yaml`](.pre-commit-config.yaml). If you install it with `pip install pre-commit &&
-pre-commit install`, the runner runs only on commits that change detection rules or the upstream source
-those rules pin (the same scope as CI), catching rule/test mismatches before push. The same config file
-also includes the `docs` hook that checks in-repo link/image/anchor references (the `check-doc-links.py`
-from step 3 of the contribution flow above).
-
-These eight tests are run by the repository CI
-([`.github/workflows/detections.yml`](.github/workflows/detections.yml)) on every push/PR that changes
-anything under `detections/`. The indicator-match test also runs when the upstream source files those
-indicators point to (`enrich/`, `selfupdate/`, `guard/`, `db/`, `cmd/kudeta/main.go`) change, catching the
-case where an upstream resync changes a User-Agent, marker, or default port and silently makes a rule
-stale. So a change that updates only a rule without updating the tests/layer, a rule that breaks a SigmaHQ
-convention, or a rule that is inconsistent with the source shows up red in CI before merge.
-
-The rule index and each rule's basis and limitations are in [`detections/README.md`](detections/README.md),
-and the tests' assertions and how to run them are in [`detections/tests/README.md`](detections/tests/README.md).
-
----
+These suites run in [`.github/workflows/detections.yml`](.github/workflows/detections.yml) whenever `detections/` or the pinned source paths (`enrich/`, `selfupdate/`, `guard/`, `db/`, `cmd/kudeta/main.go`) change. See [`detections/README.md`](detections/README.md) and [`detections/tests/README.md`](detections/tests/README.md) for the rule index and assertion details.
 
 ## License
 
-This project is distributed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. By
-submitting a contribution, you are taken to **agree that your contribution is also released under
-AGPL-3.0**. In particular, if you modify this project and provide it to users over a network (for
-example, as an online service), you must disclose the complete corresponding source code to those
-users. The full terms are in the [LICENSE](LICENSE) file.
+Kudeta is distributed under the **GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)**. By submitting a contribution, you agree that your contribution is released under the same license. If you modify Kudeta and provide it to users over a network, you must make the complete corresponding source code available to those users. Full terms are in [`LICENSE`](LICENSE).
