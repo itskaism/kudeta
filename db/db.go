@@ -6,8 +6,10 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -52,6 +54,22 @@ type schemaExecer interface {
 func isPostgresDeadlock(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "40P01"
+}
+
+const schemaDigestSettingKey = "schema_digest"
+
+// schemaDigest returns the SHA-256 hex digest of the embedded schema.sql.
+func schemaDigest() string {
+	sum := sha256.Sum256([]byte(schemaSQL))
+	return hex.EncodeToString(sum[:])
+}
+
+// schemaAlreadyApplied reports whether settings already records the current
+// embedded schema digest. Any missing-table error (fresh DB) returns false.
+func schemaAlreadyApplied(ctx context.Context, conn *sql.Conn, wantDigest string) bool {
+	var stored string
+	err := conn.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = $1`, schemaDigestSettingKey).Scan(&stored)
+	return err == nil && stored == wantDigest
 }
 
 // applySchemaWithRetry runs the schema and retries deadlocked attempts, with one
@@ -189,10 +207,19 @@ func Open(dsn string) (*DB, error) {
 		return nil, fmt.Errorf("load secret key: %w", err)
 	}
 	// pgx uses the simple protocol for argument-free Exec, so the whole schema
-	// goes out as one multi-statement batch.
+	// goes out as one multi-statement batch. Skip redundant DDL execution on
+	// restarts when the stored schema_digest already matches the embedded DDL.
+	wantDigest := schemaDigest()
 	err = withSchemaMigrationLock(context.Background(), sqlDB, func(conn *sql.Conn) error {
-		if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
-			return fmt.Errorf("apply schema: %w", err)
+		if !schemaAlreadyApplied(context.Background(), conn, wantDigest) {
+			if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
+				return fmt.Errorf("apply schema: %w", err)
+			}
+			if _, err := conn.ExecContext(context.Background(),
+				`INSERT INTO settings(key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+				schemaDigestSettingKey, wantDigest); err != nil {
+				return fmt.Errorf("record schema digest: %w", err)
+			}
 		}
 		if err := d.backfillSecrets(context.Background(), conn); err != nil {
 			return fmt.Errorf("backfill secrets: %w", err)

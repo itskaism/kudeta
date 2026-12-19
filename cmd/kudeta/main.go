@@ -85,7 +85,13 @@ func run() int {
 	log.Printf("[config] skill directory: %s", skills)
 
 	srv := server.New(ctx, mgr, skills, *dataDir, config.BaseDir())
-	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 
 	go func() {
 		log.Printf("KUDETA %s listening on %s (data=%s, workers=%d)", version, *addr, *dataDir, mgr.Workers())
@@ -96,7 +102,7 @@ func run() int {
 
 	<-ctx.Done()
 	log.Println("shutting down…")
-	stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(stop)
 	return 0

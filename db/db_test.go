@@ -379,3 +379,25 @@ func TestSettingsInsertIfAbsentKeepsFirstValue(t *testing.T) {
 		t.Fatalf("value=%q ok=%v err=%v", v, ok, err)
 	}
 }
+
+func TestDBSchemaDigestFastPath(t *testing.T) {
+	digest := schemaDigest()
+	if len(digest) != 64 {
+		t.Fatalf("schemaDigest len=%d, want 64 hex chars", len(digest))
+	}
+	if digest != schemaDigest() {
+		t.Fatal("schemaDigest must be deterministic")
+	}
+
+	d := openTest(t)
+	stored, ok, err := d.GetSetting(schemaDigestSettingKey)
+	if err != nil || !ok || stored != digest {
+		t.Fatalf("stored schema_digest=%q ok=%v err=%v, want %q", stored, ok, err, digest)
+	}
+	// Re-opening must succeed immediately via the matching-digest fast path.
+	d2, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatalf("second Open via schema_digest fast path failed: %v", err)
+	}
+	_ = d2.Close()
+}
