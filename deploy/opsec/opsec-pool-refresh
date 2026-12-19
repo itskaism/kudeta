@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # opsec-pool-refresh — build a pool from free public lists, validated, no signup.
 #
 # Free lists are datacenter-grade and short-lived: good for low-defence hosts,
