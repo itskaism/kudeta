@@ -37,25 +37,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		}
 		var extra []actool.CoreTool
 
-		// Visible skills are matched by directory name, not display name.
-		var reg *skill.Registry
-		if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 {
-			wanted := make(map[string]bool, len(names))
-			for _, n := range names {
-				wanted[n] = true
-			}
-			if all, err := skill.LoadDir(skillDir); err == nil && all != nil {
-				reg = skill.NewRegistry()
-				for _, s := range all.List() {
-					if s.Dir != "" && wanted[filepath.Base(s.Dir)] {
-						reg.Add(s)
-					}
-				}
-				if len(reg.List()) == 0 {
-					reg = nil
-				}
-			}
-		}
+		reg := visibleSkills(pg, a.ID, skillDir)
 		gated := map[string]bool{}
 		if reg != nil {
 			for _, s := range reg.List() {
@@ -82,20 +64,32 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				if !direct && !skillGated {
 					continue
 				}
-				cl, err := connectMCP(ctx, m)
-				if err != nil {
-					log.Printf("[mcp] %s connect failed: %v", m.Name, err)
-					_ = pg.UpdateMCPHealth(m.ID, false, "connect: "+err.Error())
-					continue
+				var tools []actool.CoreTool
+				if m.Name == "browser" && m.Transport == "stdio" {
+					tools, err = agent.DiscoverBrowserTools(ctx, m.Command, jsonStrSlice(m.Args), jsonStrMap(m.Env))
+					if err != nil {
+						log.Printf("[mcp] %s isolated discovery failed: %v", m.Name, err)
+						_ = pg.UpdateMCPHealth(m.ID, false, "discovery: "+err.Error())
+						continue
+					}
+					_ = pg.UpdateMCPHealth(m.ID, true, "")
+					tools = agent.IsolateBrowserTools(ctx, tools, m.Command, jsonStrSlice(m.Args), jsonStrMap(m.Env))
+				} else {
+					cl, err := connectMCP(ctx, m)
+					if err != nil {
+						log.Printf("[mcp] %s connect failed: %v", m.Name, err)
+						_ = pg.UpdateMCPHealth(m.ID, false, "connect: "+err.Error())
+						continue
+					}
+					closers = append(closers, cl)
+					tools, err = cl.Tools(ctx)
+					if err != nil {
+						log.Printf("[mcp] %s tools/list failed: %v", m.Name, err)
+						_ = pg.UpdateMCPHealth(m.ID, false, "tools/list: "+err.Error())
+						continue
+					}
+					_ = pg.UpdateMCPHealth(m.ID, true, "")
 				}
-				closers = append(closers, cl)
-				tools, err := cl.Tools(ctx)
-				if err != nil {
-					log.Printf("[mcp] %s tools/list failed: %v", m.Name, err)
-					_ = pg.UpdateMCPHealth(m.ID, false, "tools/list: "+err.Error())
-					continue
-				}
-				_ = pg.UpdateMCPHealth(m.ID, true, "")
 				for _, t := range tools {
 					// Remote MCP content can be attacker-influenced: mark it.
 					extra = append(extra, agent.DecorateTool(t, t.Description()+mcpUntrustedNote, nil))
@@ -172,6 +166,31 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			UnlockSkill: unlockSkill,
 		}, cleanup
 	}
+}
+
+func visibleSkills(pg *db.DB, agentID int64, skillDir string) *skill.Registry {
+	names, err := pg.AgentSkillNames(agentID)
+	if err != nil || len(names) == 0 {
+		return nil
+	}
+	all, err := skill.LoadDir(skillDir)
+	if err != nil || all == nil {
+		return nil
+	}
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		wanted[name] = true
+	}
+	reg := skill.NewRegistry()
+	for _, s := range all.List() {
+		if s.Dir != "" && wanted[filepath.Base(s.Dir)] {
+			reg.Add(s)
+		}
+	}
+	if len(reg.List()) == 0 {
+		return nil
+	}
+	return reg
 }
 
 func idSet(ids []int64) map[int64]bool {

@@ -436,6 +436,7 @@ func WorkerAllowedToolNames() []string {
 	ts := NewToolSet(nil, "")
 	base := append(ts.WorkerTools(), defaultToolsExcept("MultiEdit")...)
 	base = append(base, defaultToolsExcept("Glob", "Grep")...)
+	base = executionBaseTools(appendWebSearch(base, WebSearchOpts{Enabled: true}))
 	names := make([]string, 0, len(base))
 	seen := map[string]bool{}
 	for _, tool := range base {

@@ -5,6 +5,22 @@ history at 1.0.0.
 
 ## Unreleased
 
+- Establish the operator-selected calm console direction in DESIGN.md; flatten shared panels, strengthen text contrast, and keep light/dark modes and saved appearance preferences.
+- Put recent tasks ahead of usage analysis, label task filters, pagination, agent selection and the message composer, and give narrow-screen chat a keyboard-accessible conversation drawer.
+- Distinguish loading and failed refreshes from empty task, dashboard, and conversation data; retain previously received records.
+- Restore current-page navigation markers on static-export URLs, name combobox icon controls, make the account menu a native button, and correct Recharts 3 axis-label and transcript-status contrast.
+- Keep narrow-screen task actions inside the scrollable table so they cannot cover task identifiers and names; preserve desktop pinning and keyboard scrolling.
+- Label navigation search and keep its palette within short viewports; allow the chat panel to scroll when needed so the composer and model picker remain reachable.
+- Let tab tracks grow around touch-sized controls instead of allowing mobile triggers to overflow their fixed-height container.
+- Deliver run-bound operator choices, notes and screenshot review through the transcript, with explicit decline, expiry and stale-run rejection.
+- Retain sandbox job statuses and SHA-256 output artifacts; enforce background deadlines, process-group cancellation and completion notification without treating exit zero as a task verdict.
+- Keep private data-directory permissions intact when sandboxing workspaces beneath a different host owner, using a process-private mount alias.
+- Add revision- and generation-fenced context checkpoints, fresh canonical scope after compaction, and archive/restore support for decisions, process receipts and handoffs.
+- Restore agent web search before catalog and delegated-tool filtering; restrict provider requests and redirects to the configured search endpoint.
+- Run the browser MCP in a per-run Linux namespace with nonroot Chromium, its renderer sandbox, a private profile and the authorized task gateway.
+- Repair the shipped browser arguments without overwriting custom launchers, environment, enablement or proxy settings.
+- Add an OMP-style web workflow: static reads first, observed element references, explicit state checks, owned tabs and screenshot evidence.
+- Make browser tools requestable by delegated workers and refresh task-bound search settings even without a global model profile.
 - Use Kudeta identity in the console, CLI banner, assets, and deployment configuration.
 - Ship one English interface; remove language selection, translation catalogs, and translated documentation.
 - Replace README images with captures from the running English console.

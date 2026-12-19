@@ -411,6 +411,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		hooks = plannerCommitHook{commit: commitMail}
 	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	base = appendWebSearch(base, p.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// The situation travels in this round's user input so the system prompt stays
@@ -435,34 +436,23 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
 	opts := agentcore.Options{
-		Provider:              p.prov,
-		SystemPrompt:          system,
-		DynamicBoundary:       boundary,
-		Tools:                 tools,
-		DeferredTools:         def.Deferred,
-		UnlockSet:             def.Unlock,
-		PermissionMode:        permission.ModeBypass,
-		EnableWebFetch:        true,
-		WebFetchProxy:         p.proxyAddr,
-		WebFetchCACert:        p.proxyCACert,
-		EnableWebSearch:       p.webSearch.Enabled,
-		WebSearchBackend:      p.webSearch.Backend,
-		BraveSearchAPIKey:     p.webSearch.BraveKey,
-		TavilySearchAPIKey:    p.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: p.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
-		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               proxyEnv(p.proxyAddr, p.proxyCACert),
-		WorkingDir:            taskDir,
-		ToolOutputDir:         cmdOutDir(taskDir),
-		MaxTurns:              p.maxTurns,
-		MaxDuration:           maxDur,
-		Compaction:            compactionConfig(p.compactionWindow()),
-		Todos:                 p.todoFor(ts.ID()),
-		Settlement:            settle,
-		NonStreaming:          p.nonStreaming(),
-		MaxTokens:             p.maxTokens(),
+		Provider:        p.prov,
+		SystemPrompt:    system,
+		DynamicBoundary: boundary,
+		Tools:           tools,
+		DeferredTools:   def.Deferred,
+		UnlockSet:       def.Unlock,
+		PermissionMode:  permission.ModeBypass,
+		BashEnv:         proxyEnv(p.proxyAddr, p.proxyCACert),
+		WorkingDir:      taskDir,
+		ToolOutputDir:   cmdOutDir(taskDir),
+		MaxTurns:        p.maxTurns,
+		MaxDuration:     maxDur,
+		Compaction:      compactionConfig(p.compactionWindow()),
+		Todos:           p.todoFor(ts.ID()),
+		Settlement:      settle,
+		NonStreaming:    p.nonStreaming(),
+		MaxTokens:       p.maxTokens(),
 	}
 	if hooks.commit != nil {
 		opts.Hooks = hooks

@@ -122,56 +122,43 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals records a planner trigger
 	tsx.SetNotifyHint(notifyHint) // add_hint records a planner trigger
 	tsx.steerWork = m.steerWork
+	sessionID := fmt.Sprintf("exp%d-main", explorationID(ts))
+	if mainSeg > 0 {
+		sessionID = fmt.Sprintf("exp%d-main-s%d", explorationID(ts), mainSeg)
+	}
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), SessionID: sessionID})
+	base = appendWebSearch(base, m.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
 	opts := agentcore.Options{
-		Provider:              m.prov,
-		SystemPrompt:          system,
-		DynamicBoundary:       boundary,
-		Tools:                 tools,
-		DeferredTools:         def.Deferred,
-		UnlockSet:             def.Unlock,
-		PermissionMode:        permission.ModeBypass,
-		EnableWebFetch:        true,
-		WebFetchProxy:         m.proxyAddr,
-		WebFetchCACert:        m.proxyCACert,
-		EnableWebSearch:       m.webSearch.Enabled,
-		WebSearchBackend:      m.webSearch.Backend,
-		BraveSearchAPIKey:     m.webSearch.BraveKey,
-		TavilySearchAPIKey:    m.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: m.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
-		WebSearchProxy:        m.webSearch.Proxy,
-		BashEnv:               proxyEnv(m.proxyAddr, m.proxyCACert),
-		WorkingDir:            mainDir,
-		ToolOutputDir:         cmdOutDir(mainDir),
-		MaxTurns:              m.maxTurns,
-		Compaction:            compactionConfig(m.compactionWindow()),
-		Todos:                 actool.NewTodoStore(),
-		Settlement:            wrapupSettlement("mainagent", nil),
-		NonStreaming:          m.nonStreaming(),
-		MaxTokens:             m.maxTokens(),
+		Provider:        m.prov,
+		SystemPrompt:    system,
+		DynamicBoundary: boundary,
+		Tools:           tools,
+		DeferredTools:   def.Deferred,
+		UnlockSet:       def.Unlock,
+		PermissionMode:  permission.ModeBypass,
+		BashEnv:         proxyEnv(m.proxyAddr, m.proxyCACert),
+		WorkingDir:      mainDir,
+		ToolOutputDir:   cmdOutDir(mainDir),
+		MaxTurns:        m.maxTurns,
+		Compaction:      compactionConfig(m.compactionWindow()),
+		Todos:           actool.NewTodoStore(),
+		Settlement:      wrapupSettlement("mainagent", nil),
+		NonStreaming:    m.nonStreaming(),
+		MaxTokens:       m.maxTokens(),
 	}
 	if m.tx != nil {
 		opts.Transcript = m.tx
 		// Segment 0 keeps the historical "exp%d-main" name so old transcripts
 		// still load; each newer segment gets its own file and clean context.
-		opts.SessionID = fmt.Sprintf("exp%d-main", ts.ID())
-		if mainSeg > 0 {
-			opts.SessionID = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
-		}
+		opts.SessionID = sessionID
 	}
-	noaSession := fmt.Sprintf("exp%d-main", ts.ID())
-	if mainSeg > 0 {
-		noaSession = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
-	}
-	enableNoa(&opts, m.noaEnabledFn, m.workDir, noaSession, noaWarn(noaSession))
+	enableNoa(&opts, m.noaEnabledFn, m.workDir, sessionID, noaWarn(sessionID))
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(sealedSessionOptions(opts))
 	defer s.Close()

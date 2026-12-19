@@ -1457,3 +1457,84 @@ CREATE TABLE IF NOT EXISTS finding_retest_traffic (
     UNIQUE (retest_id, snapshot_id)
 );
 CREATE INDEX IF NOT EXISTS idx_finding_retest_traffic ON finding_retest_traffic(retest_id, role, id);
+
+-- T. Run-bound operator questions ----------------------------------------
+CREATE TABLE IF NOT EXISTS operator_questions (
+    id                  TEXT PRIMARY KEY,
+    task_id             BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    conversation_id     BIGINT REFERENCES conversations(id) ON DELETE CASCADE,
+    run_id              TEXT NOT NULL,
+    agent_key           TEXT NOT NULL,
+    intent_id           BIGINT NOT NULL DEFAULT 0,
+    runtime_agent_id    BIGINT NOT NULL DEFAULT 0,
+    agent_generation    BIGINT NOT NULL DEFAULT 0,
+    tool_use_id         TEXT NOT NULL,
+    request             JSONB NOT NULL,
+    state               TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('pending','answered','delivered','declined','cancelled','timed_out','interrupted')),
+    answer              JSONB,
+    answered_by         TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at          TIMESTAMPTZ NOT NULL,
+    answered_at         TIMESTAMPTZ,
+    delivered_at        TIMESTAMPTZ,
+    image               BYTEA,
+    image_type          TEXT NOT NULL DEFAULT '',
+    CHECK (num_nonnulls(task_id, conversation_id) = 1),
+    CHECK (octet_length(request::text) <= 32768),
+    CHECK (answer IS NULL OR octet_length(answer::text) <= 16384),
+    CHECK (image IS NULL OR octet_length(image) <= 10485760)
+);
+ALTER TABLE operator_questions ADD COLUMN IF NOT EXISTS workspace_key TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_operator_questions_workspace ON operator_questions(workspace_key, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_operator_questions_task ON operator_questions(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_operator_questions_conversation ON operator_questions(conversation_id, created_at DESC);
+
+-- U. Durable sandbox process receipts -----------------------------------
+CREATE TABLE IF NOT EXISTS execution_jobs (
+    id                  TEXT PRIMARY KEY,
+    task_id             BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    conversation_id     BIGINT REFERENCES conversations(id) ON DELETE CASCADE,
+    run_id              TEXT NOT NULL,
+    workspace_key       TEXT NOT NULL,
+    state               TEXT NOT NULL CHECK (state IN ('running','completed','failed','timed_out','cancelled','interrupted')),
+    record              JSONB NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (num_nonnulls(task_id, conversation_id) = 1),
+    CHECK (octet_length(record::text) <= 32768)
+);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='execution_jobs'::regclass AND conname='ck_execution_jobs_record_identity') THEN
+        ALTER TABLE execution_jobs ADD CONSTRAINT ck_execution_jobs_record_identity CHECK (
+            jsonb_typeof(record) = 'object'
+            AND record @> jsonb_build_object('id', id, 'run_id', run_id, 'workspace_key', workspace_key, 'status', state)
+            AND CASE WHEN task_id IS NOT NULL THEN
+                record @> jsonb_build_object('task_id', task_id) AND NOT (record ? 'conversation_id')
+            ELSE
+                record @> jsonb_build_object('conversation_id', conversation_id) AND NOT (record ? 'task_id')
+            END
+        );
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_execution_jobs_workspace ON execution_jobs(workspace_key, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_execution_jobs_task ON execution_jobs(task_id);
+CREATE INDEX IF NOT EXISTS idx_execution_jobs_conversation ON execution_jobs(conversation_id);
+
+-- V. Run-fenced working context, separate from authorization ---------------
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+    workspace_key       TEXT PRIMARY KEY,
+    task_id             BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    conversation_id     BIGINT REFERENCES conversations(id) ON DELETE CASCADE,
+    owner_run_id        TEXT NOT NULL,
+    claimed_at          TIMESTAMPTZ NOT NULL,
+    source_run_id       TEXT NOT NULL DEFAULT '',
+    revision            BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    notes               JSONB NOT NULL DEFAULT '{}',
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (num_nonnulls(task_id, conversation_id) = 1),
+    CHECK (jsonb_typeof(notes) = 'object' AND octet_length(notes::text) <= 32768)
+);
+CREATE INDEX IF NOT EXISTS idx_run_checkpoints_task ON run_checkpoints(task_id);
+CREATE INDEX IF NOT EXISTS idx_run_checkpoints_conversation ON run_checkpoints(conversation_id);

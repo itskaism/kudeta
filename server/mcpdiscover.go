@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
 
+	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/mcphttp"
 )
@@ -28,7 +29,11 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if m.Command == "" {
 			return nil, fmt.Errorf("%s", errMCPStdioNoCommand)
 		}
+		if m.Name == "browser" {
+			return agent.OpenIsolatedBrowserDiscovery(ctx, m.Command, jsonStrSlice(m.Args), jsonStrMap(m.Env))
+		}
 		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("%s", errMCPHTTPNoURL)

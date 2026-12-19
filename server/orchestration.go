@@ -506,10 +506,11 @@ func (s *Server) seedOrchestrationTools() {
 		case "mcp_status":
 			bindings = json.RawMessage(`["auto","worker","pentest"]`)
 		case "ask_operator":
-			bindings = json.RawMessage(`["worker","pentest"]`)
+			bindings = json.RawMessage(`["planner","mainagent","worker","auto","pentest","reporter","retester"]`)
 		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
+	s.seedOperatorQuestionBindings()
 	s.refreshBuiltinToolSchemas()
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
@@ -535,7 +536,7 @@ func (s *Server) seedOrchestrationTools() {
 // once per version, leaving bindings and enabled state intact. Bump the flag
 // whenever those definitions change.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
+	const flag = "tool_schema_refresh_v8_operator_questions"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -558,6 +559,19 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[tools] refreshed orchestration/platform tool schemas to code defaults (one-time)")
+}
+
+func (s *Server) seedOperatorQuestionBindings() {
+	const flag = "operator_question_bindings_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	// Only migrate the old shipped binding; preserve custom bindings and disables.
+	if _, err := s.m.pg.Exec(`UPDATE tools SET agents='["planner","mainagent","worker","auto","pentest","reporter","retester"]'::jsonb WHERE key='ask_operator' AND jsonb_array_length(agents)=2 AND agents ?& ARRAY['worker','pentest']`); err != nil {
+		log.Printf("[tools] operator-question binding migration: %v", err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // unbindGoalMetDefault drops goal_met's old planner default once; users can

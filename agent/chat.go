@@ -106,6 +106,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 	base := actool.DefaultTools()
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	base = appendWebSearch(base, ws)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
@@ -119,34 +120,23 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		}
 	}
 	opts := agentcore.Options{
-		Provider:              c.prov,
-		SystemPrompt:          system,
-		DynamicBoundary:       boundary,
-		Tools:                 tools,
-		DeferredTools:         def.Deferred,
-		UnlockSet:             def.Unlock,
-		PermissionMode:        permission.ModeBypass,
-		EnableWebFetch:        true,
-		WebFetchProxy:         c.proxyAddr,
-		WebFetchCACert:        c.proxyCACert,
-		EnableWebSearch:       ws.Enabled,
-		WebSearchBackend:      ws.Backend,
-		BraveSearchAPIKey:     ws.BraveKey,
-		TavilySearchAPIKey:    ws.TavilyKey,
-		DeepSeekSearchBaseURL: ws.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  ws.DeepSeekAPIKey,
-		DeepSeekSearchModel:   ws.DeepSeekModel,
-		WebSearchProxy:        ws.Proxy,
-		BashEnv:               proxyEnv(c.proxyAddr, c.proxyCACert),
-		WorkingDir:            sessionWorkDir,
-		MaxTurns:              maxTurns,
-		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
-		Todos:                 actool.NewTodoStore(),
-		ToolOutputDir:         filepath.Join(sessionWorkDir, "cmd-output"),
-		Settlement:            wrapupSettlement(agentKey, nil),
-		NonStreaming:          c.nonStreaming(),
-		MaxTokens:             maxTokens,
+		Provider:        c.prov,
+		SystemPrompt:    system,
+		DynamicBoundary: boundary,
+		Tools:           tools,
+		DeferredTools:   def.Deferred,
+		UnlockSet:       def.Unlock,
+		PermissionMode:  permission.ModeBypass,
+		BashEnv:         proxyEnv(c.proxyAddr, c.proxyCACert),
+		WorkingDir:      sessionWorkDir,
+		MaxTurns:        maxTurns,
+		MaxDuration:     maxDuration,
+		Compaction:      compactionConfig(c.window),
+		Todos:           actool.NewTodoStore(),
+		ToolOutputDir:   filepath.Join(sessionWorkDir, "cmd-output"),
+		Settlement:      wrapupSettlement(agentKey, nil),
+		NonStreaming:    c.nonStreaming(),
+		MaxTokens:       maxTokens,
 	}
 	if c.guard != nil {
 		opts.Hooks = c.guard.Hooks()

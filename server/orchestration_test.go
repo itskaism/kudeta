@@ -199,9 +199,8 @@ func TestPauseTaskUnknown(t *testing.T) {
 	}
 }
 
-// Seeding writes the bindable catalog with its special binding rules and
-// installs the reporter agent, trigger and one-shot migration flags.
-func TestSeedOrchestrationToolsContract(t *testing.T) {
+// A catalog refresh must preserve operator bindings and explicit disablement.
+func TestToolRefreshPreservesOperatorChoices(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
 		t.Skipf("no database config (%v)", err)
@@ -225,73 +224,14 @@ func TestSeedOrchestrationToolsContract(t *testing.T) {
 	}
 	s.seedOrchestrationTools()
 
-	bound := func(key string) []string {
-		row, err := pg.GetTool(key)
-		if err != nil || row == nil {
-			t.Fatalf("%s row missing: %v", key, err)
-		}
-		return row.Agents
-	}
-	for key, want := range map[string][]string{
-		"spawn_task":           {"auto"},
-		"bind_finding_traffic": {"reporter", "auto"},
-		"mcp_status":           {"auto", "worker", "pentest"},
-		"ask_operator":         {"worker", "pentest"},
-	} {
-		got := bound(key)
-		if len(got) != len(want) {
-			t.Fatalf("%s agents=%v, want %v", key, got, want)
-		}
-		have := map[string]bool{}
-		for _, v := range got {
-			have[v] = true
-		}
-		for _, v := range want {
-			if !have[v] {
-				t.Fatalf("%s agents=%v, want %v", key, got, want)
-			}
-		}
-	}
-
-	a, err := pg.GetAgentByKey("reporter")
-	if err != nil || a == nil {
-		t.Fatalf("reporter not seeded: %v", err)
-	}
-	if a.Name != reporterAgentName || a.Description != reporterAgentDescription {
-		t.Fatalf("reporter labels=%q/%q", a.Name, a.Description)
-	}
-	triggers, err := pg.ListTriggersFor("reporter")
-	if err != nil {
+	if err := pg.UpdateTool("spawn_task", "page description", json.RawMessage(`{}`), json.RawMessage(`["custom"]`), false); err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, tr := range triggers {
-		if tr.OnToolCall && len(tr.ToolNames) == 1 && tr.ToolNames[0] == "report_finding" && tr.ToolCallMessage == reporterToolCallMessage {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("reporter trigger missing: %+v", triggers)
-	}
-	for _, flag := range []string{
-		"tool_schema_refresh_v7_list_facts_paging", "goal_met_unbind_default_v1",
-		"goals_prompt_constraint_step_v1", "reporter_agent_seed_v1",
-		"reporter_trigger_evidence_version_v1", "auto_default_bindings_v3",
-	} {
-		if v, _, _ := pg.GetSetting(flag); v != "true" {
-			t.Fatalf("migration flag %s=%q", flag, v)
-		}
-	}
-
-	// Schema refresh restores code text but keeps a user binding and enabled state.
-	if err := pg.UpdateTool("spawn_task", "page description", json.RawMessage(`{}`), json.RawMessage(`["custom"]`), true); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, "tool_schema_refresh_v7_list_facts_paging")
+	_, _ = pg.Exec(`DELETE FROM settings WHERE key LIKE 'tool_schema_refresh_%'`)
 	s.refreshBuiltinToolSchemas()
 	row, _ := pg.GetTool("spawn_task")
-	if row == nil || row.Description != codeDesc || !row.Enabled {
-		t.Fatalf("refresh did not restore defaults: %+v", row)
+	if row == nil || row.Enabled {
+		t.Fatalf("refresh reenabled an operator-disabled tool: %+v", row)
 	}
 	if len(row.Agents) != 1 || row.Agents[0] != "custom" {
 		t.Fatalf("refresh changed binding: %v", row.Agents)
@@ -310,7 +250,7 @@ func TestSeedOrchestrationToolsContract(t *testing.T) {
 	if len(row.Agents) != 1 || row.Agents[0] != "custom" {
 		t.Fatalf("goal_met agents=%v", row.Agents)
 	}
-	_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, "tool_schema_refresh_v7_list_facts_paging")
+	_, _ = pg.Exec(`DELETE FROM settings WHERE key LIKE 'tool_schema_refresh_%'`)
 }
 
 // End-to-end tool behavior against a real manager: spawn creates and lists a

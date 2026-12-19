@@ -5,6 +5,10 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strconv"
+	"strings"
 
 	"github.com/itskaism/kudeta/db"
 )
@@ -19,6 +23,8 @@ import (
 //
 // The zero value means "unknown"; consumers must treat every field as optional.
 type RunInfo struct {
+	RunID         string // unique tool-assembly instance; never reused by a resumed run
+	AgentKey      string // role selected by the host, not tool arguments
 	TaskID        int64  // task registry id; 0 for non-task runs such as chat
 	ExplorationID int64  // exploration id; 0 when unknown
 	IntentID      int64  // claimed intent of a worker; 0 for planner/mainagent/chat
@@ -62,6 +68,12 @@ type runInfoKey struct{}
 // task, exploration, retest or agent identity of its parent.
 func WithRunInfo(ctx context.Context, ri RunInfo) context.Context {
 	base := RunInfoFrom(ctx)
+	if ri.RunID == "" {
+		ri.RunID = base.RunID
+	}
+	if ri.AgentKey == "" {
+		ri.AgentKey = base.AgentKey
+	}
 	if ri.TaskID == 0 {
 		ri.TaskID = base.TaskID
 	}
@@ -95,4 +107,17 @@ func RunInfoFrom(ctx context.Context) RunInfo {
 		return v
 	}
 	return RunInfo{}
+}
+
+// WorkspaceKey separates durable state by owner, role, intent and thread.
+func (info RunInfo) WorkspaceKey() string {
+	owner := "task:" + strconv.FormatInt(info.TaskID, 10)
+	if strings.HasPrefix(info.SessionID, "conv-") {
+		owner = "conversation:" + strings.TrimPrefix(info.SessionID, "conv-")
+	}
+	if info.SessionID != "" && !strings.HasPrefix(info.SessionID, "conv-") {
+		sum := sha256.Sum256([]byte(info.SessionID))
+		owner += ":session:" + hex.EncodeToString(sum[:])
+	}
+	return owner + ":role:" + info.AgentKey + ":intent:" + strconv.FormatInt(info.IntentID, 10)
 }

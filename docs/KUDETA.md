@@ -71,9 +71,11 @@ namespace boundary shares the host kernel; it is not a VM.
 - **Linux execution is fail-closed.** Bubblewrap namespace/pivot-root permission,
   the packaged helpers and an authorized workspace are required. Use the
   hardened compose overlay; an unsupported host gets an error, not a raw shell.
-- **HTTP(S) is the bounded network adapter.** Browser/MCP/WebSearch integrations
-  without an adapter, raw sockets and protocol upgrades do not execute. The
-  lexical scope extractor remains an advisory preflight, not the final boundary.
+- **Network adapters are explicit.** Browser and `WebFetch` requests use the
+  task's HTTP(S) gateway. Search uses a separate gateway restricted to its
+  configured provider endpoint. Other MCP integrations without an adapter, raw
+  sockets and protocol upgrades remain blocked. The lexical scope extractor is
+  an advisory preflight, not the final boundary.
 - **The reasoning prompts keep their benchmarked wording.** Only user-facing
   text is English.
 - **One licence.** The repository is AGPL-3.0-or-later; third-party tools keep
@@ -188,6 +190,35 @@ targets and acknowledgments remain explicit. This is the Kudeta graph plus named
 coordination, not a copy of OMP's generic session runtime. `spawn_task` still means
 a complete engagement, and UI SSE is not an unrestricted agent broadcast bus.
 
+### Operator questions and context handoff
+
+`ask_operator` is a run-bound wait, separate from the runtime mailbox and tool
+approval intercept. Its task/conversation endpoints enforce the same owner
+boundary as the transcript. Answers carry selected option IDs and the complete
+note to the waiting tool call. The UI supports single/multiple choices, free
+text, optional authenticated screenshots, decline and retryable loading errors.
+Defaults are not consent. Duplicate answers, expired leases and older runtime
+generations cannot deliver into a newer run. Requests orphaned by a restart or
+archive restore become interrupted rather than replaying.
+
+`checkpoint_context` reads or saves working notes with an expected revision.
+Ownership is task/conversation, role, intent and any side-session identity;
+another run fences older writers, and runtime actors additionally need their
+current running generation and lease. Scope is always read from the canonical
+task, compiled and checked against its stored digest. Agent notes and operator
+answers cannot edit it or grant tool approval.
+
+The provider adds a fresh bounded context segment after the selected compactor
+has projected history; it does not rewrite stored messages or replace Noa.
+It includes saved notes, ten recent process receipts and three recent delivered
+or declined operator decisions. Previews identify truncation; a checkpoint read
+returns complete decision notes and pages the scope by UTF-8 byte offset.
+Save concise notes at milestones and before large output. The normal stop hook
+requests a save after tool work, but cancellation and budget settlement may
+interrupt before that save. Hidden reasoning and credentials do not belong in
+working notes. The graph remains the scheduling authority.
+
+
 ## Independent retesting
 
 New findings are candidates. A separate retester receives the finding snapshot,
@@ -234,6 +265,28 @@ WebFetch/WebSearch/background additions are disabled so they cannot append an
 unwrapped executor afterward. Background managers belong to one bounded run and
 are stopped before its gateway closes.
 
+Finite `Bash` jobs default to a five-minute hard deadline (at most one hour).
+`yield_ms` controls only the initial wait; `TaskOutput` can wait up to one minute
+without cancelling or extending a job. `Monitor` permits a zero deadline until
+`TaskStop` or run cleanup. Output is capped at 50 MiB per job and retained under
+`cmd-output/jobs`; stdout and stderr share the same artifact.
+
+Receipts distinguish completed, failed, timed out, cancelled and interrupted.
+Terminal output pages are checked against the sealed SHA-256. Running or
+interrupted output is unsealed; changed artifacts fail integrity checks.
+`receipt_persisted=false` means the database did not confirm the terminal write.
+No receipt produces a verified task/test verdict automatically. Read and inspect
+the result before claiming success. Shell PTY sessions retain their separate
+`shell_read`, `shell_list` and `shell_close` controls.
+
+Completion wakes a waiting agent without polling. Finite terminal receipts
+prompt `TaskOutput` before normal completion. A control-plane restart marks
+previously running records interrupted, and archive restore does the same;
+neither reattaches to an old process group. This assumes a single active
+control-plane writer per database. Backup and restore the database and workspace
+artifacts together.
+
+
 Home, temporary files and cookie state belong to one run inside its engagement.
 The curl jar additionally includes the task id; a shared hostname does not share
 another task's cookies. Separate authenticated identities still require separate
@@ -278,6 +331,34 @@ control plane for address pinning. This is not an anonymity guarantee.
 including aliases and requests inside one shell command. The older launch
 throttle is additional, not proof of a wire request limit. A failed write is not
 replayed automatically.
+
+### Search and rendered pages
+
+Web search requires both the global switch and the agent's `web_search` flag.
+It is assembled before catalog and child-tool restrictions, not appended by the
+SDK after safety checks. Search uses its dedicated configured proxy (or direct
+provider access when that setting is empty), checks redirects and resolved
+addresses, and never treats a returned source URL as a network permission.
+Provider credentials stay in the control plane, outside the browser and shell.
+
+The enabled `browser` stdio MCP is exposed through direct visibility or the
+`web-browser` skill. Agent calls do not execute its discovery client's host
+handler: a separate MCP process starts inside the task executor. Its private
+namespace maps the caller to UID/GID 1000, allowing Chromium's own sandbox to
+remain enabled. The run imports only its gateway CA into a private NSS store;
+the gateway independently verifies origin certificates.
+
+Tabs share state within a browser context, but profiles and cookies do not cross
+agent runs. Cleanup terminates the owned process tree and removes the profile.
+Snapshot and screenshot artifacts remain in the workspace. Follow linked
+snapshots with `Read`; the current SDK passes text rather than image blocks, so
+screenshots are evidence for the operator, not model vision.
+
+Spawn requests with explicit tool subsets must include `Skill`, `Read`, and the
+required discovered `mcp__browser__...` names. The worker's MCP enablement and
+visibility still apply. Unscoped chat cannot browse targets, and discovery
+success alone is not evidence that navigation works.
+
 
 ## Self-hosted OOB
 

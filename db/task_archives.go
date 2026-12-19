@@ -613,6 +613,9 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"skill_usage", `SELECT * FROM skill_usage WHERE task_id=$1 OR exploration_id=$2 ORDER BY id`, []any{taskID, expID}},
 		{"tool_usage", `SELECT * FROM tool_usage WHERE task_id=$1 OR exploration_id=$2 ORDER BY id`, []any{taskID, expID}},
 		{"intercept_pending", `SELECT * FROM intercept_pending WHERE COALESCE(task_id,'')=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},
+		{"operator_questions", `SELECT * FROM operator_questions WHERE task_id=$1 ORDER BY created_at,id`, []any{taskID}},
+		{"execution_jobs", `SELECT * FROM execution_jobs WHERE task_id=$1 ORDER BY created_at,id`, []any{taskID}},
+		{"run_checkpoints", `SELECT * FROM run_checkpoints WHERE task_id=$1 ORDER BY workspace_key`, []any{taskID}},
 		{"side_question_sessions", `SELECT * FROM side_question_sessions WHERE task_id=$1 ORDER BY session_key`, []any{taskID}},
 		{"side_question_requests", `SELECT request.* FROM side_question_requests request
   JOIN side_question_sessions session ON session.session_key=request.session_key

@@ -97,7 +97,8 @@ type Server struct {
 	// chatCancel stores the cancel func of each live conversation run (keyed by
 	// convBusyKey) so a stop aborts only that session. Guarded by chatMu; it does
 	// not touch the P3 trigger queue, which just moves to its next fire.
-	chatCancel map[string]context.CancelCauseFunc
+	chatCancel      map[string]context.CancelCauseFunc
+	operatorWaiters sync.Map // question id -> *operatorWaiter; only its originating run may consume an answer
 
 	// triggerQ holds queued P3 fires per agent. Each agent's pump launches up to
 	// the limit its policy allows: a serial policy means one run (optionally
@@ -259,6 +260,18 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		guard.DefaultScopeProvider = s.scopeForContext
 		agent.OpenExecutionBoundary = s.openExecutionBoundary
+		recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		recoveryErr := m.pg.RecoverExecutionJobs(recoveryCtx)
+		recoveryCancel()
+		if recoveryErr != nil {
+			log.Printf("recover execution receipts: %v", recoveryErr)
+		}
+		agent.OpenRunStore = func(context.Context, agent.RunInfo) (*db.DB, error) {
+			if recoveryErr != nil {
+				return nil, fmt.Errorf("execution receipt recovery failed: %w", recoveryErr)
+			}
+			return m.pg, nil
+		}
 		s.applyTargetRateLimit()
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // expose skills/MCP plus traffic and orchestration tools
 		domainReg := buildDomainReg(m.Assets())
@@ -268,6 +281,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.seedOrchestrationTools()   // seed cross-task orchestration tools
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
+		}
+		if err := m.pg.SeedBuiltinSkillVisibility(); err != nil {
+			log.Printf("[skills] seed visibility: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // detect and store a python interpreter when none is set
@@ -872,6 +888,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/chat/upload", s.chatUpload) // upload method 1: files land in uploads/ under the conversation/task work dir
 	mux.HandleFunc("GET /api/tasks/{id}/chat/status", s.taskChatStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/chat/stop", s.stopChat)
+	mux.HandleFunc("GET /api/tasks/{id}/operator-questions", s.listOperatorQuestions)
+	mux.HandleFunc("POST /api/tasks/{id}/operator-questions/{questionID}/answer", s.answerOperatorQuestion)
+	mux.HandleFunc("GET /api/tasks/{id}/operator-questions/{questionID}/image", s.operatorQuestionImage)
 
 	// --- Admin API (PostgreSQL data source; new database & admin console plan) ---
 	mux.HandleFunc("DELETE /api/tasks/{id}", s.pgDeleteTask)
@@ -887,6 +906,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/conversations/{id}/messages", s.pgSendConversationMessage)
 	mux.HandleFunc("POST /api/conversations/{id}/stop", s.pgStopConversation)
 	mux.HandleFunc("GET /api/conversations/{id}/messages/{seq}", s.pgConversationMsgDetail)
+	mux.HandleFunc("GET /api/conversations/{id}/operator-questions", s.listOperatorQuestions)
+	mux.HandleFunc("POST /api/conversations/{id}/operator-questions/{questionID}/answer", s.answerOperatorQuestion)
+	mux.HandleFunc("GET /api/conversations/{id}/operator-questions/{questionID}/image", s.operatorQuestionImage)
 
 	mux.HandleFunc("GET /api/agents", s.pgListAgents)
 	mux.HandleFunc("POST /api/agents", s.pgCreateAgent)
@@ -4166,8 +4188,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		changed = true
 	}
 	if changed {
-		// Rebuild so the new proxy, tools, prompt and search state take hold, but
-		// only when an LLM is configured.
+		// Task-bound profiles also cache search settings without a global LLM.
+		s.invalidateTaskAgents()
+		// Rebuild the global agents only when their LLM is configured.
 		s.cfgMu.Lock()
 		cfg, on := s.llmCfg, s.llmOn
 		s.cfgMu.Unlock()

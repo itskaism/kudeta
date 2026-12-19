@@ -1,0 +1,737 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"hash"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	actool "github.com/Autumn-27/norma/tool"
+	"github.com/itskaism/kudeta/db"
+)
+
+const executionOutputLimit int64 = 50 << 20
+
+// Norma caps each text block at 30,000 bytes after the host adds both fences.
+const structuredJSONLimit = 30000 - len(untrustedOpen) - len(untrustedClose) - 3
+
+var errJobStopped = errors.New("job stopped explicitly")
+var errRunClosed = errors.New("agent run ended")
+var errOutputLimit = errors.New("process output exceeded 50 MiB")
+
+// OpenRunStore supplies the control plane's durable store, never a model-selected database.
+var OpenRunStore func(context.Context, RunInfo) (*db.DB, error)
+
+type executionJobs struct {
+	mu                sync.Mutex
+	ctx               context.Context
+	cancel            context.CancelCauseFunc
+	store             *db.DB
+	info              RunInfo
+	root              *os.Root
+	workdir           string
+	jobs              map[string]*executionJob
+	settled           chan struct{}
+	closed            bool
+	backgroundAllowed bool
+}
+
+type executionJob struct {
+	mu         sync.Mutex
+	record     db.ExecutionJob
+	cancel     context.CancelCauseFunc
+	done       chan struct{}
+	inspected  bool
+	persistErr error
+}
+
+func (j *executionJob) snapshot() (db.ExecutionJob, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.record, j.persistErr
+}
+
+func (s *executionState) jobManager() (*executionJobs, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errors.New("execution session is closed")
+	}
+	if s.jobs != nil {
+		return s.jobs, nil
+	}
+	if OpenRunStore == nil || s.info.RunID == "" {
+		return nil, errors.New("durable run storage is not configured")
+	}
+	store, err := OpenRunStore(s.ctx, s.info)
+	if err != nil {
+		return nil, err
+	}
+	if store == nil {
+		return nil, errors.New("durable run storage is unavailable")
+	}
+	root, err := os.OpenRoot(s.workdir)
+	if err != nil {
+		return nil, err
+	}
+	if err = root.MkdirAll("cmd-output/jobs", 0700); err != nil {
+		root.Close()
+		return nil, err
+	}
+	ctx, cancel := lifecycleFrom(s.ctx).executionContext(s.ctx)
+	jobs := &executionJobs{ctx: ctx, cancel: cancel, store: store, info: s.info, root: root, workdir: s.workdir, jobs: map[string]*executionJob{}, settled: make(chan struct{}, 1), backgroundAllowed: s.backgroundAllowed}
+	s.jobs = jobs
+	return jobs, nil
+}
+
+func jobOwner(info RunInfo) (int64, int64, error) {
+	if strings.HasPrefix(info.SessionID, "conv-") {
+		id, err := strconv.ParseInt(strings.TrimPrefix(info.SessionID, "conv-"), 10, 64)
+		if err != nil || id <= 0 {
+			return 0, 0, errors.New("invalid conversation identity")
+		}
+		return 0, id, nil
+	}
+	if info.TaskID <= 0 {
+		return 0, 0, errors.New("execution requires a task or conversation owner")
+	}
+	return info.TaskID, 0, nil
+}
+
+type boundedJobOutput struct {
+	mu     sync.Mutex
+	file   *os.File
+	digest hash.Hash
+	bytes  int64
+	err    error
+	cancel context.CancelCauseFunc
+}
+
+func (w *boundedJobOutput) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return 0, w.err
+	}
+	overflow := int64(len(p)) > executionOutputLimit-w.bytes
+	if overflow {
+		p = p[:executionOutputLimit-w.bytes]
+	}
+	n, err := w.file.Write(p)
+	w.bytes += int64(n)
+	_, _ = w.digest.Write(p[:n])
+	if err == nil && overflow {
+		err = errOutputLimit
+	}
+	if err != nil {
+		w.err = err
+		w.cancel(err)
+	}
+	return n, err
+}
+
+func decodeJobInput(in json.RawMessage, out any) error {
+	decoder := json.NewDecoder(bytes.NewReader(in))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("expected exactly one JSON object")
+	}
+	return nil
+}
+
+type commandJobInput struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+	TimeoutMS   *int64 `json:"timeout_ms"`
+	YieldMS     *int64 `json:"yield_ms"`
+	Background  bool   `json:"run_in_background"`
+}
+
+func (g *executionJobs) start(ctx context.Context, input commandJobInput, monitor bool, tc *actool.ToolContext) (*executionJob, error) {
+	if strings.TrimSpace(input.Command) == "" || len(input.Command) > 16384 || len(input.Description) > 1024 {
+		return nil, errors.New("command must contain 1 to 16384 bytes; description is limited to 1024 bytes")
+	}
+	timeout := int64(300000)
+	if monitor {
+		timeout = 0
+	}
+	if input.TimeoutMS != nil {
+		timeout = *input.TimeoutMS
+	}
+	if timeout < 0 || timeout > 3600000 || (!monitor && timeout == 0) {
+		return nil, errors.New("timeout_ms must be 1 to 3600000; only Monitor permits 0 until run cleanup")
+	}
+	if (monitor || input.Background) && !g.backgroundAllowed {
+		return nil, errors.New("background execution requires the TaskOutput tool in this run")
+	}
+	if input.YieldMS != nil && (*input.YieldMS < 0 || *input.YieldMS > 60000) {
+		return nil, errors.New("yield_ms must be 0 to 60000")
+	}
+	taskID, convID, err := jobOwner(g.info)
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	if g.closed || g.ctx.Err() != nil || ctx.Err() != nil {
+		g.mu.Unlock()
+		return nil, errors.New("agent run is no longer active")
+	}
+	jobCtx, cancel := context.WithCancelCause(g.ctx)
+	deadline, _ := ctx.Deadline()
+	if timeout > 0 {
+		if limit := time.Now().Add(time.Duration(timeout) * time.Millisecond); deadline.IsZero() || limit.Before(deadline) {
+			deadline = limit
+		}
+	}
+	timeoutCancel := func() {}
+	if !deadline.IsZero() {
+		jobCtx, timeoutCancel = context.WithDeadline(jobCtx, deadline)
+	}
+	id := "job_" + rand.Text()
+	outputPath := filepath.Join("cmd-output", "jobs", id+".log")
+	output, err := g.root.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		g.mu.Unlock()
+		cancel(err)
+		timeoutCancel()
+		return nil, err
+	}
+	kind := "command"
+	if monitor {
+		kind = "monitor"
+	}
+	record := db.ExecutionJob{ID: id, TaskID: taskID, ConversationID: convID, RunID: g.info.RunID, AgentKey: g.info.AgentKey, IntentID: g.info.IntentID, RuntimeAgentID: g.info.AgentID, AgentGeneration: g.info.AgentGeneration, ToolUseID: tc.ToolUseID, WorkingDir: g.workdir, Kind: kind, Command: input.Command, Description: input.Description, Status: "running", StartedAt: time.Now().UTC(), OutputPath: outputPath}
+	record.WorkspaceKey = g.info.WorkspaceKey()
+	if deadline, ok := jobCtx.Deadline(); ok {
+		record.Deadline = &deadline
+	}
+	job := &executionJob{record: record, cancel: cancel, done: make(chan struct{})}
+	g.jobs[id] = job
+	g.mu.Unlock()
+	writer := &boundedJobOutput{file: output, digest: sha256.New(), cancel: cancel}
+	persistCtx, persistCancel := context.WithTimeout(jobCtx, 5*time.Second)
+	stopCancel := context.AfterFunc(ctx, persistCancel)
+	err = g.store.CreateExecutionJob(persistCtx, &record)
+	stopCancel()
+	persistCancel()
+	if err != nil {
+		reason := "admission_failed"
+		if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+			reason = "timeout"
+		}
+		g.finish(job, writer, nil, err, reason)
+		cancel(err)
+		timeoutCancel()
+		return job, nil
+	}
+	cmd := exec.CommandContext(jobCtx, "/usr/local/opsec/bin/bash", "-c", input.Command)
+	cmd.Dir = g.workdir
+	// The sandbox wrapper receives only its channel and public execution settings.
+	cmd.Env = make([]string, 0, len(tc.Env)+10)
+	cmd.Env = append(cmd.Env, "PATH="+os.Getenv("PATH"), "LANG=C.UTF-8", "TERM=dumb", "PAGER=cat", "GIT_PAGER=cat")
+	for _, key := range []string{"LC_ALL", "TZ", "OPSEC", "OPSEC_JITTER_MS", "OPSEC_PAUSE_PCT"} {
+		if value, ok := os.LookupEnv(key); ok {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
+	cmd.Env = append(cmd.Env, tc.Env...)
+	cmd.Stdout, cmd.Stderr = writer, writer
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Cancel = func() error { return stopJobProcess(cmd.Process) }
+	err = configureJobProcess(cmd)
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
+		reason := "spawn_failed"
+		if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+			reason = "timeout"
+		} else if jobCtx.Err() != nil {
+			reason = "run_closed"
+		}
+		g.finish(job, writer, nil, err, reason)
+		cancel(err)
+		timeoutCancel()
+		return job, nil
+	}
+	go func() {
+		err := cmd.Wait()
+		cause := context.Cause(jobCtx)
+		reason := "exit"
+		if errors.Is(writer.err, errOutputLimit) {
+			reason = "output_limit"
+		} else if writer.err != nil {
+			reason = "output_error"
+		} else if errors.Is(cause, context.DeadlineExceeded) {
+			reason = "timeout"
+		} else if errors.Is(cause, errJobStopped) {
+			reason = "stopped"
+		} else if cause != nil {
+			reason = "run_closed"
+		}
+		g.finish(job, writer, cmd.ProcessState, err, reason)
+		cancel(nil)
+		timeoutCancel()
+	}()
+	return job, nil
+}
+
+func (g *executionJobs) finish(job *executionJob, output *boundedJobOutput, state *os.ProcessState, processErr error, reason string) {
+	if err := output.file.Sync(); err != nil && output.err == nil {
+		output.err = err
+		reason = "output_error"
+	}
+	if err := output.file.Close(); err != nil && output.err == nil {
+		output.err = err
+		reason = "output_error"
+	}
+	record, _ := job.snapshot()
+	record.Status = "completed"
+	switch reason {
+	case "timeout":
+		record.Status = "timed_out"
+	case "stopped", "run_closed":
+		record.Status = "cancelled"
+	case "spawn_failed", "output_limit", "output_error":
+		record.Status = "failed"
+	default:
+		if processErr != nil {
+			record.Status = "failed"
+		}
+	}
+	if state != nil && state.Exited() {
+		code := state.ExitCode()
+		record.ExitCode = &code
+	}
+	ended := time.Now().UTC()
+	record.EndedAt = &ended
+	record.TerminationReason = reason
+	record.OutputBytes = output.bytes
+	record.OutputSHA256 = hex.EncodeToString(output.digest.Sum(nil))
+	if output.err != nil {
+		record.Error = output.err.Error()
+	} else if processErr != nil {
+		record.Error = processErr.Error()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := g.store.FinishExecutionJob(ctx, &record)
+	cancel()
+	job.mu.Lock()
+	job.record = record
+	job.persistErr = err
+	job.mu.Unlock()
+	close(job.done)
+	select {
+	case g.settled <- struct{}{}:
+	default:
+	}
+}
+
+func (g *executionJobs) close() {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	g.closed = true
+	if deadline, ok := g.ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		g.cancel(context.DeadlineExceeded)
+	} else {
+		g.cancel(errRunClosed)
+	}
+	jobs := make([]*executionJob, 0, len(g.jobs))
+	for _, job := range g.jobs {
+		jobs = append(jobs, job)
+	}
+	g.mu.Unlock()
+	defer g.root.Close()
+	// One cleanup budget for the whole group: WaitDelay plus receipt storage.
+	timer := time.NewTimer(8 * time.Second)
+	defer timer.Stop()
+	for _, job := range jobs {
+		select {
+		case <-job.done:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+func (g *executionJobs) wait(ctx context.Context, job *executionJob, duration time.Duration) bool {
+	if duration <= 0 {
+		select {
+		case <-job.done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-job.done:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-g.ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+type executionJobResult struct {
+	Job              db.ExecutionJob `json:"job"`
+	Verdict          string          `json:"verdict"`
+	ReceiptPersisted bool            `json:"receipt_persisted"`
+	Integrity        string          `json:"output_integrity,omitempty"`
+	Output           string          `json:"output,omitempty"`
+	Encoding         string          `json:"output_encoding,omitempty"`
+	Offset           int64           `json:"offset_bytes,omitempty"`
+	NextOffset       int64           `json:"next_offset_bytes"`
+	Truncated        bool            `json:"truncated,omitempty"`
+	PreviewTruncated bool            `json:"preview_truncated,omitempty"`
+	ObservedBytes    int64           `json:"observed_bytes,omitempty"`
+	ObservedSHA256   string          `json:"observed_sha256,omitempty"`
+	Error            string          `json:"error,omitempty"`
+}
+
+func (r *executionJobResult) trimPreviews() {
+	r.Job.Command = runTextPreview(r.Job.Command, 2048)
+	r.Job.Description = runTextPreview(r.Job.Description, 512)
+	r.Job.Error = runTextPreview(r.Job.Error, 512)
+	r.Error = runTextPreview(r.Error, 512)
+	r.PreviewTruncated = true
+}
+
+func jobJSONResult(value any, isError bool) actool.Result {
+	data, err := json.Marshal(value)
+	if len(data) > structuredJSONLimit {
+		if receipt, ok := value.(executionJobResult); ok {
+			output := receipt.Output
+			receipt.Output = ""
+			budget, budgetErr := receipt.outputBudget()
+			if budgetErr != nil {
+				return actool.Errorf(budgetErr.Error())
+			}
+			receipt.Output = output
+			if receipt.Encoding == "base64" {
+				if len(output) > budget {
+					receipt.Output = output[:budget/4*4]
+					receipt.NextOffset = receipt.Offset + int64(base64.StdEncoding.DecodedLen(len(receipt.Output)))
+				}
+			} else {
+				receipt.Output = output[:len(jsonTextPage([]byte(output), budget))]
+				receipt.NextOffset = receipt.Offset + int64(len(receipt.Output))
+			}
+			receipt.Truncated = receipt.Truncated || len(receipt.Output) < len(output)
+			data, err = json.Marshal(receipt)
+		}
+	}
+	if err != nil {
+		return actool.Errorf("cannot encode process result")
+	}
+	if len(data) > structuredJSONLimit {
+		return actool.Errorf("process receipt exceeds the inline evidence limit; no verification verdict is available")
+	}
+	result := actool.Text(string(data))
+	result.IsError = isError
+	return result
+}
+
+func processResult(job *executionJob, receipt executionJobResult, isError bool) actool.Result {
+	result := jobJSONResult(receipt, false)
+	if result.IsError {
+		return result
+	}
+	result.IsError = isError
+	if job != nil && receipt.Job.Status != "running" && receipt.ReceiptPersisted && receipt.Error == "" && receipt.Integrity == "verified" {
+		job.mu.Lock()
+		job.inspected = true
+		job.mu.Unlock()
+	}
+	return result
+}
+
+// JSON escapes control and HTML characters, and U+2028/U+2029, as six bytes.
+func jsonTextPage(data []byte, budget int) []byte {
+	if len(data) <= budget/6 {
+		return data
+	}
+	for i := 0; i < len(data); {
+		r, n := utf8.DecodeRune(data[i:])
+		switch {
+		case r == '"' || r == '\\':
+			budget -= 2
+		case r < 0x20 || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029':
+			budget -= 6
+		default:
+			budget -= n
+		}
+		if budget < 0 {
+			return data[:i]
+		}
+		i += n
+	}
+	return data
+}
+
+func (r *executionJobResult) outputBudget() (int, error) {
+	header, err := json.Marshal(r)
+	if len(header) > structuredJSONLimit-1024 {
+		r.trimPreviews()
+		header, err = json.Marshal(r)
+	}
+	if err != nil {
+		return 0, err
+	}
+	// Reserve space for the observed SHA-256, sizes, encoding and page flags.
+	budget := structuredJSONLimit - len(header) - 512
+	if budget < 6 {
+		return 0, errors.New("process receipt leaves no safe inline output budget")
+	}
+	return budget, nil
+}
+
+func (g *executionJobs) readOutput(record db.ExecutionJob, offset, maxBytes int64) (executionJobResult, error) {
+	result := executionJobResult{Job: record, Verdict: "unverified", ReceiptPersisted: true, Offset: offset, Integrity: "unsealed"}
+	budget, err := result.outputBudget()
+	if err != nil {
+		return result, err
+	}
+	maxBytes = min(maxBytes, int64(budget))
+	file, err := g.root.OpenFile(record.OutputPath, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return result, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return result, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > executionOutputLimit || offset < 0 || offset > info.Size() {
+		return result, errors.New("output is not a bounded regular artifact or offset is past its end")
+	}
+	digest := sha256.New()
+	reader := io.TeeReader(io.NewSectionReader(file, 0, info.Size()), digest)
+	if _, err = io.CopyN(io.Discard, reader, offset); err != nil {
+		return result, err
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, maxBytes))
+	if err != nil {
+		return result, err
+	}
+	if _, err = io.Copy(io.Discard, reader); err != nil {
+		return result, err
+	}
+	result.ObservedBytes = info.Size()
+	result.ObservedSHA256 = hex.EncodeToString(digest.Sum(nil))
+	if record.OutputSHA256 != "" {
+		if result.ObservedSHA256 != record.OutputSHA256 || info.Size() != record.OutputBytes {
+			return result, errors.New("output artifact no longer matches its terminal receipt")
+		}
+		result.Integrity = "verified"
+	}
+	if utf8.Valid(data) && bytes.IndexByte(data, 0x7f) < 0 {
+		data = jsonTextPage(data, budget)
+		result.Encoding = "utf-8"
+		result.Output = string(data)
+	} else {
+		data = data[:min(len(data), budget/4*3)]
+		result.Encoding = "base64"
+		result.Output = base64.StdEncoding.EncodeToString(data)
+	}
+	result.NextOffset = offset + int64(len(data))
+	result.Truncated = result.NextOffset < info.Size()
+	return result, nil
+}
+
+func (g *executionJobs) command(ctx context.Context, in json.RawMessage, monitor bool, tc *actool.ToolContext) (actool.Result, error) {
+	var input commandJobInput
+	if err := decodeJobInput(in, &input); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	job, err := g.start(ctx, input, monitor, tc)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if !monitor && !input.Background {
+		wait := 10 * time.Second
+		if input.YieldMS != nil {
+			wait = time.Duration(*input.YieldMS) * time.Millisecond
+		}
+		if !g.backgroundAllowed {
+			wait = time.Hour
+		}
+		if !g.wait(ctx, job, wait) && (ctx.Err() != nil || g.ctx.Err() != nil) {
+			record, _ := job.snapshot()
+			return actool.Errorf("run cancelled or deadline reached while waiting for process " + record.ID), nil
+		}
+	}
+	record, persistErr := job.snapshot()
+	result := executionJobResult{Job: record, Verdict: "unverified", ReceiptPersisted: persistErr == nil}
+	if record.Status != "running" {
+		result, err = g.readOutput(record, 0, 16384)
+		result.ReceiptPersisted = persistErr == nil
+	}
+	if persistErr != nil {
+		err = errors.New("terminal receipt was not persisted")
+	}
+	if err != nil {
+		result.Error = err.Error()
+	}
+	failed := err != nil || (record.Status != "running" && record.Status != "completed")
+	return processResult(job, result, failed), nil
+}
+
+type jobLookupInput struct {
+	TaskID      string `json:"task_id"`
+	Block       bool   `json:"block"`
+	TimeoutMS   *int64 `json:"timeout_ms"`
+	OffsetBytes int64  `json:"offset_bytes"`
+	MaxBytes    *int64 `json:"max_bytes"`
+}
+
+func (g *executionJobs) lookup(ctx context.Context, in json.RawMessage, stop bool) (actool.Result, error) {
+	var input jobLookupInput
+	if err := decodeJobInput(in, &input); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if stop && input.TaskID == "" {
+		return g.stopAll(ctx)
+	}
+	wait := int64(30000)
+	if input.TimeoutMS != nil {
+		wait = *input.TimeoutMS
+	}
+	maxBytes := int64(16384)
+	if input.MaxBytes != nil {
+		maxBytes = *input.MaxBytes
+	}
+	if wait < 0 || wait > 60000 || maxBytes < 1 || maxBytes > 65536 || input.OffsetBytes < 0 {
+		return actool.Errorf("wait must be 0 to 60000 ms; page size 1 to 65536 bytes; offset nonnegative"), nil
+	}
+	g.mu.Lock()
+	job := g.jobs[input.TaskID]
+	g.mu.Unlock()
+	if stop && job == nil {
+		return actool.Errorf("only this run may stop its own process"), nil
+	}
+	if job != nil {
+		if stop {
+			job.cancel(errJobStopped)
+			input.Block = true
+			wait = 5000
+		}
+		if input.Block {
+			if !g.wait(ctx, job, time.Duration(wait)*time.Millisecond) && (ctx.Err() != nil || g.ctx.Err() != nil) {
+				return actool.Errorf("run cancelled or deadline reached while waiting for process " + input.TaskID), nil
+			}
+		}
+	}
+	var record *db.ExecutionJob
+	var err, persistErr error
+	if job != nil {
+		value, persistErrValue := job.snapshot()
+		record = &value
+		persistErr = persistErrValue
+	} else {
+		record, err = g.store.GetExecutionJob(ctx, input.TaskID, g.info.WorkspaceKey())
+	}
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if record == nil {
+		return actool.Errorf("process was not found in this workspace"), nil
+	}
+	result := executionJobResult{Job: *record, Verdict: "unverified"}
+	if !stop {
+		result, err = g.readOutput(*record, input.OffsetBytes, maxBytes)
+	}
+	result.ReceiptPersisted = persistErr == nil
+	if persistErr != nil {
+		err = errors.New("terminal receipt was not persisted")
+	}
+	if err != nil {
+		result.Error = err.Error()
+	}
+	return processResult(job, result, err != nil), nil
+}
+
+func (g *executionJobs) list(ctx context.Context) (actool.Result, error) {
+	jobs, err := g.store.ListExecutionJobs(ctx, g.info.WorkspaceKey())
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	observations := make([]processObservation, 0, len(jobs))
+	for _, record := range jobs {
+		observations = append(observations, observeProcess(record, true))
+	}
+	return jobJSONResult(map[string]any{"jobs": observations, "verdict": "unverified", "limit": 50, "possibly_truncated": len(jobs) == 50}, false), nil
+}
+
+func (g *executionJobs) unsettled() ([]*executionJob, []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var running []*executionJob
+	var unread []string
+	for id, job := range g.jobs {
+		job.mu.Lock()
+		if job.record.Kind != "monitor" {
+			if job.record.Status == "running" {
+				running = append(running, job)
+			} else if !job.inspected {
+				unread = append(unread, id)
+			}
+		}
+		job.mu.Unlock()
+	}
+	return running, unread
+}
+
+func (g *executionJobs) stopAll(ctx context.Context) (actool.Result, error) {
+	g.mu.Lock()
+	jobs := make([]*executionJob, 0, len(g.jobs))
+	for _, job := range g.jobs {
+		job.cancel(errJobStopped)
+		jobs = append(jobs, job)
+	}
+	g.mu.Unlock()
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	results := make([]processObservation, 0, min(len(jobs), 50))
+	failed := false
+	for _, job := range jobs {
+		if !g.wait(waitCtx, job, 5*time.Second) {
+			failed = true
+		}
+		record, err := job.snapshot()
+		if err != nil {
+			failed = true
+		}
+		if len(results) < 50 {
+			results = append(results, observeProcess(record, err == nil))
+		}
+	}
+	return jobJSONResult(map[string]any{"jobs": results, "total_jobs": len(jobs), "limit": 50, "possibly_truncated": len(jobs) > 50, "cancellation_requested": true, "verdict": "unverified"}, failed), nil
+}

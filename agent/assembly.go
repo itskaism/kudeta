@@ -4,10 +4,12 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log"
 	"runtime/debug"
+	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -35,7 +37,15 @@ var ToolAugment func(ctx context.Context, agentKey string) (extra []actool.CoreT
 // built-ins), then finding guidance, aliases, and finally the safety fences so
 // they cover every reachable tool. Built-in base tools are never removed here.
 func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, func()) {
+	info := RunInfoFrom(ctx)
+	info.RunID, info.AgentKey = rand.Text(), agentKey
+	ctx = WithRunInfo(ctx, info)
+	run := &runLifecycle{info: info, startedAt: time.Now().UTC()}
+	ctx = context.WithValue(ctx, runLifecycleKey{}, run)
 	base = executionBaseTools(base)
+	if OpenRunStore != nil && agentKey != "goals" {
+		base = append(append([]actool.CoreTool(nil), base...), checkpointTool())
+	}
 	var (
 		def     DeferredInfo
 		cleanup = func() {}
@@ -64,6 +74,11 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// augmentation and aliases, so only executable names can survive.
 	out = restrictRuntimeTools(ctx, agentKey, out)
 	def.Deferred, def.GlobalNames = restrictDeferredInfo(out, def.Deferred, def.GlobalNames)
+	for _, tool := range out {
+		if tool.Name() == "checkpoint_context" {
+			run.checkpointAllowed = true
+		}
+	}
 	// The execution boundary opens one per-run egress broker and wraps the
 	// network tools; it must cover aliases too. Its session lives until run
 	// cleanup so background commands keep a live relay.
@@ -79,9 +94,21 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// the boundary wrappers. The workspace fence sits outside the handler so a
 	// path is canonicalized before any tool reads or writes it.
 	for i, tool := range out {
-		out[i] = guardPanic(fenceUntrusted(guardWorkspace(tool)))
+		out[i] = &runBoundTool{CoreTool: guardPanic(fenceUntrusted(guardWorkspace(tool))), info: info, run: run}
 	}
 	return out, def, cleanup
+}
+
+type runBoundTool struct {
+	actool.CoreTool
+	info RunInfo
+	run  *runLifecycle
+}
+
+func (t *runBoundTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	ctx = context.WithValue(ctx, runInfoKey{}, t.info)
+	ctx = context.WithValue(ctx, runLifecycleKey{}, t.run)
+	return t.CoreTool.Call(ctx, in, tc)
 }
 
 // restrictDeferredInfo drops deferred/global names whose tool was removed by

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
 	actool "github.com/Autumn-27/norma/tool"
@@ -18,6 +19,20 @@ func sealedSessionOptions(opts agentcore.Options) agentcore.Options {
 	opts.EnableWebSearch = false
 	if opts.Tools == nil {
 		opts.Tools = []actool.CoreTool{}
+	}
+	for _, tool := range opts.Tools {
+		if bound, ok := tool.(*runBoundTool); ok && bound.run != nil {
+			if opts.MaxDuration > 0 {
+				bound.run.setDeadline(time.Now().Add(opts.MaxDuration))
+			}
+			opts.Hooks = &runLifecycleHooks{inner: opts.Hooks, run: bound.run}
+			if opts.Provider != nil {
+				runtime := &runStateProvider{Provider: opts.Provider, run: bound.run, callModel: opts.Deps.CallModel, callModelSync: opts.Deps.CallModelSync}
+				opts.Deps.CallModel = runtime.Stream
+				opts.Deps.CallModelSync = runtime.Complete
+			}
+			break
+		}
 	}
 	return opts
 }
@@ -36,6 +51,11 @@ func executionBaseTools(base []actool.CoreTool) []actool.CoreTool {
 	for _, t := range extras {
 		if !existing[executionName(t.Name())] {
 			out = append(out, t)
+		}
+	}
+	for index, tool := range out {
+		if definition, ok := executionJobDefinitions[executionName(tool.Name())]; ok {
+			out[index] = &executionJobTool{CoreTool: tool, definition: definition}
 		}
 	}
 	return out

@@ -26,7 +26,7 @@ import (
 // WebSearchOpts is the web-search selection pushed from the server into every
 // agent. Enabled=false leaves web_search off. Backend is "ddgs" (keyless),
 // "brave-free" (BraveKey), "tavily" (TavilyKey) or "deepseek" (DeepSeek*, taken
-// from the active LLM profile). The fields map onto agentcore.Options.
+// from the active LLM profile). Search is assembled before runtime tool fences.
 //
 // Proxy is a dedicated egress proxy for the search request and is unrelated to
 // the recording MITM proxy; empty means direct.
@@ -463,6 +463,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		ri.ToolNames = rt.Agent.ToolNames
 	}
 	ctx = WithRunInfo(ctx, ri)
+	base = appendWebSearch(base, w.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
@@ -524,34 +525,23 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		maxTokens = clampChildTokens(maxTokens)
 	}
 	opts := agentcore.Options{
-		Provider:              w.prov,
-		SystemPrompt:          system,
-		DynamicBoundary:       boundary,
-		Tools:                 tools,
-		DeferredTools:         def.Deferred,
-		UnlockSet:             def.Unlock,
-		PermissionMode:        permission.ModeBypass,
-		EnableWebFetch:        true,
-		WebFetchProxy:         w.proxyAddr,
-		WebFetchCACert:        w.proxyCACert,
-		EnableWebSearch:       w.webSearch.Enabled,
-		WebSearchBackend:      w.webSearch.Backend,
-		BraveSearchAPIKey:     w.webSearch.BraveKey,
-		TavilySearchAPIKey:    w.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
-		WebSearchProxy:        w.webSearch.Proxy,
-		BashEnv:               proxyEnv(w.proxyAddr, w.proxyCACert),
-		WorkingDir:            runDir,
-		MaxTurns:              maxTurns,
-		MaxDuration:           maxDur,
-		Settlement:            settle,
-		ToolOutputDir:         cmdOutDir(runDir),
-		Compaction:            compactionConfig(w.compactionWindow()),
-		Todos:                 actool.NewTodoStore(),
-		NonStreaming:          w.nonStreaming(),
-		MaxTokens:             maxTokens,
+		Provider:        w.prov,
+		SystemPrompt:    system,
+		DynamicBoundary: boundary,
+		Tools:           tools,
+		DeferredTools:   def.Deferred,
+		UnlockSet:       def.Unlock,
+		PermissionMode:  permission.ModeBypass,
+		BashEnv:         proxyEnv(w.proxyAddr, w.proxyCACert),
+		WorkingDir:      runDir,
+		MaxTurns:        maxTurns,
+		MaxDuration:     maxDur,
+		Settlement:      settle,
+		ToolOutputDir:   cmdOutDir(runDir),
+		Compaction:      compactionConfig(w.compactionWindow()),
+		Todos:           actool.NewTodoStore(),
+		NonStreaming:    w.nonStreaming(),
+		MaxTokens:       maxTokens,
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete
 		opts.Hooks = hooks
@@ -580,7 +570,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	noaSession := WorkerSessionID(ts.ID(), intent.ID)
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
-	s := agentcore.NewSession(sealedSessionOptions(opts))
+	opts = sealedSessionOptions(opts)
+	s := agentcore.NewSession(opts)
 	defer s.Close()
 
 	// Resume the intent's prior conversation when it was paused/blocked/exhausted
@@ -611,9 +602,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		input += renderMailboxTurn(rt.Mailbox)
 	}
 
-	// The SDK owns budgets and settlement; ctx only carries pause/kill/shutdown,
-	// which the engine maps back to re-queue or stop.
 	finalText, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	// The SDK can finish a no-tool turn without checking MaxDuration.
+	if hooks, ok := opts.Hooks.(*runLifecycleHooks); ok && hooks.run.expired() && err == nil && ctx.Err() == nil && (reason == harness.ReasonCompleted || reason == harness.ReasonStopHookPrevented) {
+		reason = harness.ReasonTimeout
+	}
 	return reason, tsx.Writes(), finalText, err
 }
 

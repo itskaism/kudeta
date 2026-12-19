@@ -84,6 +84,37 @@ if [ "$wd" = / ]; then
   exit 70
 fi
 
+# A root executor loses host DAC privileges in the user namespace. Keep
+# foreign-owned private ancestors unchanged and bind only its workspace.
+workspace_mount=$wd
+private_ancestor=0
+if [ "$EUID" = 0 ]; then
+  parent=$wd
+  while [ "$parent" != / ]; do
+    if [ ! -O "$parent" ]; then
+      mode=$(stat -c %a -- "$parent") || exit 70
+      if (( (8#$mode & 1) == 0 )); then
+        private_ancestor=1
+        break
+      fi
+    fi
+    parent=${parent%/*}
+    [ -n "$parent" ] || parent=/
+  done
+fi
+if [ "$private_ancestor" = 1 ]; then
+  if [ "${1:-}" != "--mount-workspace" ]; then
+    exec unshare --mount --propagation private -- "$0" --mount-workspace "$@"
+  fi
+  shift
+  workspace_mount=/run/kudeta-workspace
+  [ ! -L "$workspace_mount" ] && mkdir -p -m 0700 -- "$workspace_mount" &&
+    mount --bind "$wd" "$workspace_mount" || {
+    echo "opsec-bash: cannot mount the owned workspace" >&2
+    exit 70
+  }
+fi
+
 offline="${KUDETA_EXECUTOR_OFFLINE:-0}"
 helper=""
 if [ "${KUDETA_FILES_HELPER_REQUIRED:-0}" = 1 ]; then
@@ -145,6 +176,11 @@ args=(
   --hostname kudeta
   --tmpfs /home
 )
+# Map the caller's files to an unprivileged identity inside the browser
+# namespace so Chromium can keep its own renderer sandbox enabled.
+if [ "${KUDETA_EXECUTOR_BROWSER:-0}" = 1 ]; then
+  args+=(--uid 1000 --gid 1000)
+fi
 # Read-only runtime and tool surface. /opt carries the tool trees installed by
 # the image; absolute-path binaries still work. /app itself gets a tmpfs so only
 # the tool/skill trees and the workspace are visible, never /app/data.
@@ -168,7 +204,7 @@ args+=(--tmpfs /tmp --tmpfs /run --dev /dev --proc /proc)
 
 # No host home, cache, /var or arbitrary TMPDIR is rebound. All writable
 # runtime state is created inside the private namespace under this workspace.
-args+=(--bind "$wd" "$wd")
+args+=(--bind "$workspace_mount" "$wd")
 if [ -n "$sock" ]; then
   case "$sock" in "$wd"/*) ;; *) args+=(--ro-bind "$sock" "$sock") ;; esac
 fi

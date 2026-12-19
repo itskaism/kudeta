@@ -70,6 +70,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		args  []any
 	}{
 		{`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, []any{taskText}},
+		{`DELETE FROM operator_questions WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM execution_jobs WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM run_checkpoints WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, []any{taskText}},
 		{`DELETE FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2`, []any{taskText, expID}},
 		{`DELETE FROM skill_usage WHERE task_id=$1 OR exploration_id=$2`, []any{taskID, expID}},
@@ -237,10 +240,16 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, err
 	}
 	warnings = append(warnings, relationWarnings...)
-	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
+	for _, table := range []string{"side_question_sessions", "side_question_requests", "operator_questions", "execution_jobs", "run_checkpoints"} {
 		if err := insertArchiveRows(tx, table, tables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
+	}
+	if _, err := tx.Exec(`UPDATE operator_questions SET state='interrupted' WHERE task_id=$1 AND state IN ('pending','answered')`, taskID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE execution_jobs SET state='interrupted',record=record || jsonb_build_object('status','interrupted','termination_reason','archive_restore','ended_at',now()),updated_at=now() WHERE task_id=$1 AND state='running'`, taskID); err != nil {
+		return nil, err
 	}
 	scopeWarnings, err := restoreTaskScopes(tx, tables["task_scope"])
 	if err != nil {
@@ -380,7 +389,8 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	switch table {
 	case "exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints",
 		"activity", "task_asset_links", "findings", "llm_records", "llm_usage",
-		"skill_usage", "tool_usage", "side_question_sessions", "side_question_requests":
+		"skill_usage", "tool_usage", "side_question_sessions", "side_question_requests",
+		"operator_questions", "execution_jobs", "run_checkpoints":
 	default:
 		return fmt.Errorf("archive restore table %q is not allowed", table)
 	}

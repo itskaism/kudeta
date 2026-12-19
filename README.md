@@ -57,6 +57,47 @@ The full control inventory, supported tool matrix and deliberate limits
 (wireless, Windows provisioning, Neo4j, GPU) are in
 [`docs/KUDETA.md`](docs/KUDETA.md).
 
+## Agent web access
+
+Enable web search in Settings and in each agent's configuration. `ddgs` needs no
+API key; the provider-test button checks connectivity, not agent permissions.
+Search returns source URLs and snippets without visiting those URLs.
+
+For rendered pages, enable the `browser` stdio MCP and make the `web-browser`
+skill visible to the agent. Loading that skill reveals its browser tools.
+Browser navigation and `WebFetch` require an explicit authorized task scope and
+a configured target egress route. Unscoped chat can search, but cannot open a
+target browser.
+
+Each browser run has its own profile and network namespace. Chromium's renderer
+sandbox and upstream TLS verification remain enabled. Follow snapshots before
+interacting, verify the resulting page, and retain screenshot paths as evidence.
+The current agent SDK is text-only: agents inspect DOM snapshots; screenshots
+are artifacts for operator review, not image inputs to the model.
+
+## Operator decisions and run continuity
+
+- `ask_operator` waits for a reply in the task or chat transcript. Send selected
+  options and an optional note together; the waiting agent receives both.
+  Decline, expiry, cancellation and interrupted runs never count as consent.
+  A reply does not change authorized scope or approve a separate tool action.
+- `Bash` and `Monitor` retain process receipts and workspace output artifacts.
+  `timeout_ms` is a hard deadline; `yield_ms` and `TaskOutput` waits do not extend
+  it. Finite jobs wake the agent when they finish. `TaskStop` cancels current-run
+  processes, and run cleanup stops monitors too. A restart marks surviving
+  receipts interrupted; it does not resume their processes.
+- `checkpoint_context` stores a run-fenced summary, evidence references,
+  decisions and remaining work. Fresh model requests receive the current task
+  scope, recent operator decisions, process receipts and saved notes even after
+  history compaction. Notes remain unverified claims, never authorization.
+  Tool work prompts a checkpoint before a normal finish; agents should also save
+  at milestones because cancellation and budget exhaustion can end a run early.
+
+Output SHA-256 verifies retained bytes, not whether a test or task succeeded.
+Keep PostgreSQL and the workspace together in backups. These run facilities use
+one active control-plane instance per database.
+
+
 ## Install
 
 The repository is private, so cloning needs access. It has no release tag and no

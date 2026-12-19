@@ -293,15 +293,7 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	if _, err := d.Exec(`DELETE FROM settings WHERE key = 'output_language'`); err != nil {
 		return fmt.Errorf("retire output_language setting: %w", err)
 	}
-	// Browser MCP, disabled until the user turns it on. Insert-if-missing so
-	// later edits (args, env, enabled, visibility) survive restarts; the capture
-	// toggle rewrites proxy/CA at runtime.
-	const stealthBrowserArgs = `["@playwright/mcp","--headless","--executable-path","/root/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome","--disable-blink-features=AutomationControlled","--user-agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36","--viewport-size","1366x768","--locale","en-US"]`
-	if _, err := d.Exec(`
-INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
-ON CONFLICT (name) DO NOTHING`,
-		`["@playwright/mcp","--headless"]`); err != nil {
+	if err := d.seedBrowserMCP(); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
 	// nodriver reaches gated challenge pages without Playwright's control plane.
@@ -318,17 +310,9 @@ UPDATE mcp_servers SET env = $1
 WHERE name = 'nodriver' AND env::text NOT LIKE '%NODRIVER_TZ%'`, nodriverEnv); err != nil {
 		return fmt.Errorf("upgrade nodriver mcp env: %w", err)
 	}
-	// Upgrade only the untouched browser row: patched chromium (no webdriver
-	// flag), fixed desktop UA/viewport/locale and a Jakarta timezone instead of
-	// the container's UTC.
-	if _, err := d.Exec(`
-UPDATE mcp_servers SET args = $1, env = '{"TZ":"Asia/Jakarta"}'
-WHERE name = 'browser' AND args = '["@playwright/mcp","--headless"]'`, stealthBrowserArgs); err != nil {
-		return fmt.Errorf("upgrade browser mcp stealth args: %w", err)
-	}
 	// The ScopeSentry placeholder is seeded by schema.sql because a raw psql
 	// import must produce it too.
-	if err := d.seedBuiltinSkillVisibility(); err != nil {
+	if err := d.SeedBuiltinSkillVisibility(); err != nil {
 		return fmt.Errorf("seed skill visibility: %w", err)
 	}
 	if err := d.seedDefaultInterceptRules(); err != nil {
@@ -374,12 +358,13 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // it by default. The files live on disk; only the binding is stored. Skills not
 // listed here ship hidden and are switched on per agent.
 var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker"},
+	"api-recon":   {"auto", "pentest", "worker"},
+	"web-browser": {"goals", "planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"},
 }
 
-// seedBuiltinSkillVisibility binds shipped skills, insert-if-absent so a later
-// switch-off is not undone.
-func (d *DB) seedBuiltinSkillVisibility() error {
+// SeedBuiltinSkillVisibility binds shipped skills, insert-if-absent so a later
+// switch-off is not undone. Call again after creating application-owned roles.
+func (d *DB) SeedBuiltinSkillVisibility() error {
 	for skillName, agentKeys := range builtinSkillVisibility {
 		for _, key := range agentKeys {
 			if _, err := d.Exec(`

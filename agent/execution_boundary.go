@@ -42,13 +42,15 @@ func RegisterExternalTool(name, kind string) { externalToolKinds.Store(execution
 func executionName(name string) string       { return strings.ReplaceAll(strings.ToLower(name), "_", "") }
 
 type executionState struct {
-	mu      sync.Mutex
-	ctx     context.Context
-	info    RunInfo
-	session *ExecutionSession
-	tasks   *actool.Manager
-	workdir string
-	closed  bool
+	mu                sync.Mutex
+	ctx               context.Context
+	info              RunInfo
+	session           *ExecutionSession
+	tasks             *actool.Manager
+	jobs              *executionJobs
+	backgroundAllowed bool
+	workdir           string
+	closed            bool
 }
 
 func (s *executionState) get(tc *actool.ToolContext) (*ExecutionSession, error) {
@@ -88,26 +90,44 @@ func (s *executionState) get(tc *actool.ToolContext) (*ExecutionSession, error) 
 }
 func (s *executionState) close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return
 	}
 	s.closed = true
-	if s.tasks != nil {
-		s.tasks.Cleanup()
+	jobs, tasks, session := s.jobs, s.tasks, s.session
+	s.mu.Unlock()
+	if jobs != nil {
+		jobs.close()
 	}
-	if s.session != nil && s.session.Close != nil {
-		_ = s.session.Close()
+	if tasks != nil {
+		tasks.Cleanup()
+	}
+	if session != nil && session.Close != nil {
+		_ = session.Close()
 	}
 }
 
 func applyExecutionBoundary(ctx context.Context, tools []actool.CoreTool) ([]actool.CoreTool, func()) {
 	state := &executionState{ctx: ctx, info: RunInfoFrom(ctx)}
+	if run := lifecycleFrom(ctx); run != nil {
+		run.execution = state
+	}
+	for _, tool := range tools {
+		if executionName(tool.Name()) == "taskoutput" && !actool.BackgroundTasksDisabled() {
+			state.backgroundAllowed = true
+		}
+	}
+	contained := make(map[containedNetworkTool]struct{})
 	for i, t := range tools {
+		if adapter := containedNetwork(t); adapter != nil {
+			contained[adapter] = struct{}{}
+			continue
+		}
 		name := executionName(t.Name())
 		kind := ""
 		switch name {
-		case "bash", "monitor", "shellopen", "shellsend":
+		case "bash", "monitor", "shellopen", "shellsend", "shellread", "shellclose", "shelllist":
 			kind = "shell"
 		case "taskoutput", "tasklist", "taskstop":
 			kind = "task"
@@ -128,7 +148,12 @@ func applyExecutionBoundary(ctx context.Context, tools []actool.CoreTool) ([]act
 			tools[i] = &executionTool{CoreTool: t, state: state, kind: kind}
 		}
 	}
-	return tools, state.close
+	return tools, func() {
+		for adapter := range contained {
+			adapter.closeNetwork()
+		}
+		state.close()
+	}
 }
 
 type executionTool struct {
@@ -143,6 +168,7 @@ func (t *executionTool) Description() string {
 	}
 	return t.CoreTool.Description()
 }
+
 func (t *executionTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	if t.kind == "uncontained" {
 		return actool.Errorf("KUDETA platform control: this network integration has no isolated executor adapter; it is not permitted in an agent run"), nil
@@ -193,7 +219,22 @@ func (t *executionTool) Call(ctx context.Context, in json.RawMessage, tc *actool
 			return actool.Errorf("KUDETA platform control: " + err.Error()), nil
 		}
 	}
-	if t.kind == "shell" || t.kind == "task" {
+	name := executionName(t.Name())
+	if name == "bash" || name == "monitor" || t.kind == "task" {
+		jobs, err := t.state.jobManager()
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		switch name {
+		case "bash", "monitor":
+			return jobs.command(ctx, in, name == "monitor", &copyTC)
+		case "taskoutput", "taskstop":
+			return jobs.lookup(ctx, in, name == "taskstop")
+		case "tasklist":
+			return jobs.list(ctx)
+		}
+	}
+	if t.kind == "shell" {
 		manager, err := t.state.taskManager()
 		if err != nil {
 			return actool.Errorf(err.Error()), nil

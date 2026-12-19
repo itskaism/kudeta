@@ -192,6 +192,25 @@ VALUES($1,$2,0,'quota_exhausted','balance',$3,$4,$3)`, task.ID, profileID, exhau
 		"summary", "evidence", "worker", []int64{assetID}); err != nil {
 		t.Fatal(err)
 	}
+	jobID := fmt.Sprintf("archive-process-%d", task.ID)
+	questionID := fmt.Sprintf("archive-question-%d", task.ID)
+	workspaceKey := fmt.Sprintf("task:%d:role:worker:intent:0", task.ID)
+	if _, err := d.Exec(`INSERT INTO operator_questions(id,task_id,run_id,agent_key,tool_use_id,request,expires_at) VALUES($1,$2,'archive-run','worker','archive-question-call','{"question":"Continue the investigation?"}',now()+interval '5 minutes')`, questionID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CreateExecutionJob(t.Context(), &ExecutionJob{ID: jobID, TaskID: task.ID, RunID: "archive-run", AgentKey: "worker", ToolUseID: "archive-process-call", WorkingDir: "/owned-fixture", WorkspaceKey: workspaceKey, Kind: "command", Command: "sleep 60", Status: "running", StartedAt: time.Now(), OutputPath: "cmd-output/jobs/archive.log"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimRunCheckpoint(t.Context(), workspaceKey, "archive-run", time.Now(), task.ID, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	notes, err := json.Marshal(map[string]any{"summary": "Investigation is waiting.", "evidence": []string{jobID}, "decisions": []string{"Do not retry without review."}, "remaining": []string{"Inspect the retained process output."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SaveRunCheckpoint(t.Context(), workspaceKey, "archive-run", 0, notes, 0, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	archive, err := d.QueueTaskArchive(task.ID)
 	if err != nil {
@@ -217,6 +236,15 @@ VALUES($1,$2,0,'quota_exhausted','balance',$3,$4,$3)`, task.ID, profileID, exhau
 	}
 	if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/archive.tar.zst", "sha", 100, 50); err != nil {
 		t.Fatal(err)
+	}
+	for _, table := range []string{"operator_questions", "execution_jobs", "run_checkpoints"} {
+		var count int
+		if err := d.QueryRow(`SELECT count(*) FROM `+table+` WHERE task_id=$1`, task.ID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("archive left live %s state", table)
+		}
 	}
 	if live, err := d.GetTask(task.ID); err != nil || live != nil {
 		t.Fatalf("archived task visible: %+v %v", live, err)
@@ -283,6 +311,28 @@ VALUES($1,$2,0,'quota_exhausted','balance',$3,$4,$3)`, task.ID, profileID, exhau
 	}
 	if nodes < 2 || assets != 1 || usage != 1 {
 		t.Fatalf("restore incomplete nodes=%d assets=%d usage=%d", nodes, assets, usage)
+	}
+	var questionState string
+	if err := d.QueryRow(`SELECT state FROM operator_questions WHERE id=$1`, questionID).Scan(&questionState); err != nil {
+		t.Fatal(err)
+	}
+	if questionState != "interrupted" {
+		t.Fatal("restore made an orphaned operator request answerable")
+	}
+	job, err := d.GetExecutionJob(t.Context(), jobID, workspaceKey)
+	if err != nil || job == nil || job.Status != "interrupted" || job.TerminationReason != "archive_restore" {
+		t.Fatalf("restore claimed an old process was live: %+v, %v", job, err)
+	}
+	checkpoint, err := d.ClaimRunCheckpoint(t.Context(), workspaceKey, "restored-run", time.Now(), task.ID, 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restoredNotes struct{ Evidence, Decisions, Remaining []string }
+	if err := json.Unmarshal(checkpoint.Notes, &restoredNotes); err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.SourceRunID != "archive-run" || len(restoredNotes.Evidence) != 1 || restoredNotes.Evidence[0] != jobID || len(restoredNotes.Decisions) != 1 || restoredNotes.Decisions[0] != "Do not retry without review." || len(restoredNotes.Remaining) != 1 || restoredNotes.Remaining[0] != "Inspect the retained process output." {
+		t.Fatal("archive lost handoff provenance, evidence, decisions, or unfinished work")
 	}
 	var rawRequest, rawResponse string
 	if err := d.QueryRow(`SELECT COALESCE(raw_request,''), COALESCE(raw_response,'') FROM llm_records WHERE task_id=$1`,

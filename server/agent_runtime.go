@@ -130,6 +130,35 @@ func (s *Server) runtimeToolCatalogue() map[string]bool {
 			}
 		}
 	}
+	worker, err := s.m.pg.GetAgentByKey("worker")
+	if err != nil || worker == nil {
+		return allowed
+	}
+	browserSkill := false
+	if reg := visibleSkills(s.m.pg, worker.ID, s.skillDir); reg != nil {
+		allowed[reg.Tool().Name()] = true
+		for _, skill := range reg.List() {
+			for _, name := range skill.MCPs {
+				browserSkill = browserSkill || name == "browser"
+			}
+		}
+	}
+	ids, err := s.m.pg.AgentVisible(worker.ID, "mcp")
+	if err != nil {
+		return allowed
+	}
+	visible := idSet(ids)
+	servers, err := s.m.pg.ListMCP()
+	if err != nil {
+		return allowed
+	}
+	for _, m := range servers {
+		if m.Name == "browser" && m.Transport == "stdio" && m.Enabled && (visible[m.ID] || browserSkill) {
+			for _, tool := range m.Tools {
+				allowed[tool] = true
+			}
+		}
+	}
 	return allowed
 }
 

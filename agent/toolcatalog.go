@@ -92,6 +92,8 @@ func BuiltinToolSeeds() []ToolSeed {
 		}
 		out = append(out, ToolSeed{Key: key, Desc: e.tool.Description(), Schema: e.tool.InputSchema(), Agents: agents})
 	}
+	checkpoint := checkpointTool()
+	out = append(out, ToolSeed{Key: checkpoint.Name(), Desc: checkpoint.Description(), Schema: checkpoint.InputSchema(), Agents: []string{"planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"}})
 	return out
 }
 

@@ -58,6 +58,7 @@ func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
 			if on && (!strings.Contains(system[0], "TCP") || !strings.Contains(system[0], "evidence_hint_id")) {
 				t.Fatal("missing optional/handoff contract")
 			}
+			seenReport, seenHint := false, false
 			for _, tool := range out {
 				// WebFetch prose is owned by the execution boundary (it replaces
 				// the SDK direct fetch); everything else keeps catalog prose.
@@ -66,19 +67,28 @@ func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
 				}
 				props := toolProperties(t, tool)
 				name := executionName(tool.Name())
-				// Only catalog-backed tools carry the traffic binding; the
-				// boundary's SDK extras have their own schemas.
-				if name == "addfinding" || name == "addhint" {
+				if name == "reportfinding" {
+					seenReport = true
 					if (props["traffic_refs"] != nil) != on {
-						t.Fatalf("%s: binding schema ignored switch", role)
+						t.Fatalf("%s: report_finding binding schema ignored switch (on=%v)", role, on)
+					}
+					if (props["evidence_hint_id"] != nil) != on {
+						t.Fatalf("%s: report_finding evidence_hint_id schema ignored switch (on=%v)", role, on)
 					}
 				}
-				if tool.Name() == "add_hint" {
+				if name == "addhint" {
+					seenHint = true
+					if (props["traffic_refs"] != nil) != on {
+						t.Fatalf("%s: add_hint binding schema ignored switch (on=%v)", role, on)
+					}
 					hints := props["hints"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
 					if (hints["traffic_refs"] != nil) != on {
-						t.Fatal("nested hint schema ignored switch")
+						t.Fatalf("%s: nested hint schema ignored switch (on=%v)", role, on)
 					}
 				}
+			}
+			if !seenReport || !seenHint {
+				t.Fatalf("%s: missing expected tools (report_finding=%v add_hint=%v)", role, seenReport, seenHint)
 			}
 		}
 	}

@@ -138,6 +138,9 @@ func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
 	defer m.Close()
+	oldRunStore := agent.OpenRunStore
+	agent.OpenRunStore = func(context.Context, agent.RunInfo) (*db.DB, error) { return m.pg, nil }
+	t.Cleanup(func() { agent.OpenRunStore = oldRunStore })
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{ctx: ctx, m: m, engine: NewEngine(m)}
 	task, err := m.CreateTask("Worker mention test", "Read referenced records", nil, 0, 0)

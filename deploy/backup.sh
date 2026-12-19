@@ -73,10 +73,18 @@ fi
 mkdir -p "$BACKUP_DIR"
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 
+if ! docker compose ps --status running --services 2>/dev/null | grep -qx postgres; then
+  echo "backup $ts: postgres service is not running; skipping" >&2
+  exit 1
+fi
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+
 docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-kudeta}" -Fc "${POSTGRES_DB:-kudeta}" \
-  > "$BACKUP_DIR/db-$ts.dump"
-[ -s "$BACKUP_DIR/db-$ts.dump" ] || { echo "backup: pg_dump produced an empty file" >&2; exit 1; }
-list_dump "$BACKUP_DIR/db-$ts.dump"
+  > "$stage/db-$ts.dump"
+[ -s "$stage/db-$ts.dump" ] || { echo "backup: pg_dump produced an empty file" >&2; exit 1; }
+list_dump "$stage/db-$ts.dump"
 
 tar_data() {
   local out=$1
@@ -90,16 +98,19 @@ tar_data() {
   fi
 }
 
-tar_data "$BACKUP_DIR/data-$ts.tgz"
+tar_data "$stage/data-$ts.tgz"
 
-enc "$BACKUP_DIR/db-$ts.dump"
-enc "$BACKUP_DIR/data-$ts.tgz"
+enc "$stage/db-$ts.dump"
+enc "$stage/data-$ts.tgz"
 
 # Belt and braces: the encrypted dump must decrypt and list before older copies go.
-tmpv=$(mktemp -d)
-trap 'rm -rf "$tmpv"' EXIT
-dec "$BACKUP_DIR/db-$ts.dump.enc" "$tmpv/db.dump"
-list_dump "$tmpv/db.dump"
+dec "$stage/db-$ts.dump.enc" "$stage/verify.dump"
+list_dump "$stage/verify.dump"
+rm -f "$stage/verify.dump"
+
+mv "$stage/db-$ts.dump.enc" "$BACKUP_DIR/db-$ts.dump.enc"
+mv "$stage/data-$ts.tgz.enc" "$BACKUP_DIR/data-$ts.tgz.enc"
+
 
 # Keep 14 days of encrypted archives; also mop up plaintext left by older versions.
 find "$BACKUP_DIR" -type f \

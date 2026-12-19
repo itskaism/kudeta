@@ -42,6 +42,10 @@ var untrustedTools = map[string]bool{
 }
 
 func isUntrustedTool(name string) bool {
+	switch executionName(name) {
+	case "bash", "monitor", "taskoutput", "shellopen", "shellsend", "shellread":
+		return true
+	}
 	if untrustedTools[name] {
 		return true
 	}

@@ -6,7 +6,6 @@ package server
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -494,9 +493,6 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
-	// Align the seeded browser MCP with the persisted capture state so a restart
-	// with capture already on keeps Playwright behind the proxy.
-	m.syncBrowserMCPProxy()
 	return m, nil
 }
 
@@ -517,11 +513,6 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 	m.mu.Lock()
 	m.trafficOn = on
 	m.mu.Unlock()
-	// Attach (on) or strip (off) the recording proxy and CA on the browser MCP so
-	// Playwright follows the MITM. Runs after the flag flip because ProxyAddr and
-	// ProxyCACert read it. putSettings then rebuilds agents (applyLLM), respawning
-	// the MCP with the new args/env.
-	m.syncBrowserMCPProxy()
 	return nil
 }
 
@@ -688,100 +679,6 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	return nil
 }
 
-// browserMCPName is the seeded Playwright MCP whose proxy args and CA env follow
-// the capture switch.
-const browserMCPName = "browser"
-
-// syncBrowserMCPProxy rewrites that MCP's proxy args and CA env to match the
-// current capture state: on → --proxy-server at the recording proxy plus
-// NODE_EXTRA_CA_CERTS for its MITM CA; off → neither. Repeated runs converge, and
-// a deleted or renamed MCP is left untouched. Callers must not hold m.mu, since
-// ProxyAddr and ProxyCACert take it.
-func (m *Manager) syncBrowserMCPProxy() {
-	servers, err := m.pg.ListMCP()
-	if err != nil {
-		log.Printf("[mcp] browser proxy sync: failed to read MCP list: %v", err)
-		return
-	}
-	var srv *pgdb.MCPServer
-	for _, s := range servers {
-		if s.Name == browserMCPName {
-			srv = s
-			break
-		}
-	}
-	if srv == nil {
-		return // removed or renamed by the user
-	}
-
-	proxy := m.ProxyAddr()  // "" while capture is off
-	cert := m.ProxyCACert() // "" while capture is off
-
-	args := stripProxyArgs(decodeStrSlice(srv.Args))
-	env := decodeStrMap(srv.Env)
-	delete(env, "NODE_EXTRA_CA_CERTS")
-	if proxy != "" {
-		args = append(args, "--proxy-server", proxy)
-		if cert != "" {
-			env["NODE_EXTRA_CA_CERTS"] = cert
-		}
-	}
-	srv.Args = encodeJSON(args)
-	srv.Env = encodeJSON(env)
-	if _, err := m.pg.SaveMCP(srv); err != nil {
-		log.Printf("[mcp] browser proxy sync failed: %v", err)
-		return
-	}
-	if proxy != "" {
-		log.Printf("[mcp] browser MCP now has the capture proxy %s attached (CA %s)", proxy, cert)
-	} else {
-		log.Printf("[mcp] browser MCP capture proxy configuration removed")
-	}
-}
-
-// stripProxyArgs copies args without --proxy-server/--proxy-bypass, covering both
-// the "--flag value" and "--flag=value" spellings, so they can be re-added from
-// current state. The input slice is left untouched.
-func stripProxyArgs(args []string) []string {
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--proxy-server" || a == "--proxy-bypass" {
-			i++ // skip the flag's value too
-			continue
-		}
-		if strings.HasPrefix(a, "--proxy-server=") || strings.HasPrefix(a, "--proxy-bypass=") {
-			continue
-		}
-		out = append(out, a)
-	}
-	return out
-}
-
-func decodeStrSlice(raw json.RawMessage) []string {
-	var out []string
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &out)
-	}
-	return out
-}
-
-func decodeStrMap(raw json.RawMessage) map[string]string {
-	out := map[string]string{}
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &out)
-	}
-	return out
-}
-
-func encodeJSON(v any) json.RawMessage {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil
-	}
-	return b
-}
-
 // HostTools lists runtime host tools added to every agent's base list (through
 // ToolAugment); the tools table narrows them per binding. Today these are the
 // traffic tools behind the global capture switch — empty while capture is off, so
@@ -854,8 +751,6 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 			return err
 		}
 	}
-	// The browser MCP egress follows the new global proxy as well.
-	m.syncBrowserMCPProxy()
 	return nil
 }
 
