@@ -69,7 +69,18 @@ binding, `report_finding`'s `traffic_refs`, and so on), read the
 
 - Go 1.26.12 or later (per `go.mod`)
 - Node.js 22 or later (per the release workflow)
-- Docker and Docker Compose (for local runs and verification)
+- Python 3.12+ (for `deploy/arsenal` and `scripts/benchmark` unit/fixture checks)
+- Docker and Docker Compose (optional for unit/UI/fixture work; required for full image builds)
+
+You do **not** need to build the full runtime container image to contribute to
+Go packages, the Next.js console, detection rules, arsenal parsers, or
+benchmark fixtures. Run the model-free fixture controls anytime with:
+
+```bash
+python3 -m unittest discover -s deploy/arsenal -q
+python3 -m unittest discover -s scripts/benchmark -p 'test_*.py' -q
+python3 scripts/benchmark/pair_bench.py --runs 2
+```
 
 ### Backend (Go)
 

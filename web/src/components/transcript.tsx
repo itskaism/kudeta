@@ -205,14 +205,37 @@ function useDetail(getDetail: GetDetail, seq: number, enabled = true) {
   return { value, error };
 }
 
+const ARTIFACT_FOOTER =
+  /(?:^|\n)…\[truncated: shaped preview of (\d{1,16}) bytes \/ (\d{1,16}) lines; full output saved to (\.kudeta-artifacts\/[a-zA-Z0-9_-]{1,128}\.log)(?: \(sha256:([a-fA-F0-9]{16})(?:\.\.\.)?(, artifact capped at 50 MiB)?\))? — inspect slices via Read\(offset\/limit\) or Grep\](?:\r?\n\[END UNTRUSTED EXTERNAL CONTENT\])?\s*$/;
+
+function ArtifactSummary({ text }: { text: string }) {
+  const match = React.useMemo(() => ARTIFACT_FOOTER.exec(text), [text]);
+  if (!match) return null;
+  const [, bytes, lines, path, digest, capped] = match;
+  return (
+    <span className="my-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded border bg-card p-2 font-sans text-xs text-foreground whitespace-normal break-normal">
+      <span className="font-medium">Spilled artifact</span>
+      <code className="min-w-0 font-mono select-text [overflow-wrap:anywhere]">{path}</code>
+      <span className="tabular-nums">
+        {bytes} bytes / {lines} lines
+      </span>
+      {digest && <code className="font-mono select-text [overflow-wrap:anywhere]">sha256:{digest}</code>}
+      {capped && <span>Artifact capped at 50 MiB</span>}
+    </span>
+  );
+}
+
 function DetailPart({ step, getDetail, tool }: { step: Activity; getDetail: GetDetail; tool?: string }) {
-  const { value, error } = useDetail(getDetail, step.seq);
+  const inline = step.kind === "tool_result" ? step.detail : undefined;
+  const { value: loaded, error } = useDetail(getDetail, step.seq, inline === undefined);
+  const value = inline ?? loaded;
   const command = step.kind === "tool_use";
   const label = command ? "Command" : step.kind === "tool_result" ? "Output" : kindLabel(step.kind);
   const text = value || (tool ? "(empty)" : step.summary);
   return (
     <span className="block not-first:mt-3">
       {`[${label}]\n`}
+      {step.kind === "tool_result" && value && <ArtifactSummary text={value} />}
       {error || (value === undefined ? "Loading…" : command && tool ? toolInputText(tool, text) : text)}
     </span>
   );

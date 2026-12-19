@@ -23,7 +23,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { RuntimeAgent, RuntimeRoster, TaskNode } from "@/lib/types";
+import type { RuntimeAgent, RuntimeReasoningEffort, RuntimeRoster, TaskNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { MAX_CONTEXT_NODES, newRuntimeClientID, utf8Bytes } from "./sessions-model";
@@ -65,6 +65,7 @@ export function AgentSpawnDialog({
   const [selectedNodes, setSelectedNodes] = React.useState<Map<number, TaskNode>>(new Map());
   const [tools, setTools] = React.useState<Set<string>>(new Set());
   const [maxTurns, setMaxTurns] = React.useState(roster.limits.max_turns);
+  const [reasoningEffort, setReasoningEffort] = React.useState<RuntimeReasoningEffort | "">("");
   const [error, setError] = React.useState("");
   const [fieldErrors, setFieldErrors] = React.useState<Partial<Record<SpawnField, string>>>({});
   const [submitting, setSubmitting] = React.useState(false);
@@ -116,6 +117,7 @@ export function AgentSpawnDialog({
     setSelectedNodes(new Map());
     setTools(new Set());
     setMaxTurns(roster.limits.max_turns);
+    setReasoningEffort("");
     setError("");
     setFieldErrors({});
     clientIDRef.current = "";
@@ -261,6 +263,7 @@ export function AgentSpawnDialog({
         context_node_ids: [...selectedNodes.keys()],
         tool_names: [...tools],
         max_turns: turns,
+        ...(reasoningEffort && { reasoning_effort: reasoningEffort }),
       })
       .then(({ agent, created }) => {
         toast.success(created ? `Agent "${agent.name}" created` : `Agent "${agent.name}" already existed`);
@@ -546,6 +549,29 @@ export function AgentSpawnDialog({
             )}
             <FieldDescription>
               Empty selection keeps the worker role's full permitted set. A selection intersects it.
+            </FieldDescription>
+          </Field>
+
+          <Field>
+            <FieldLabel htmlFor="agent-spawn-effort">Reasoning effort</FieldLabel>
+            <NativeSelect
+              id="agent-spawn-effort"
+              aria-describedby="agent-spawn-effort-desc"
+              className="w-full max-sm:[&>select]:min-h-11"
+              value={reasoningEffort}
+              onChange={(event) => {
+                setReasoningEffort(event.target.value as RuntimeReasoningEffort | "");
+                edited();
+              }}
+            >
+              <NativeSelectOption value="">Inherit profile default</NativeSelectOption>
+              <NativeSelectOption value="low">Low</NativeSelectOption>
+              <NativeSelectOption value="medium">Medium</NativeSelectOption>
+              <NativeSelectOption value="high">High</NativeSelectOption>
+              <NativeSelectOption value="max">Max</NativeSelectOption>
+            </NativeSelect>
+            <FieldDescription id="agent-spawn-effort-desc">
+              Lower effort for fast recon; higher for complex chains.
             </FieldDescription>
           </Field>
 

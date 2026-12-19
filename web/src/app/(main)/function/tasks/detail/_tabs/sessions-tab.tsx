@@ -64,7 +64,7 @@ import { cn } from "@/lib/utils";
 
 import { AgentRuntimePanel } from "./agent-runtime-panel";
 import { AgentSpawnDialog } from "./agent-spawn-dialog";
-import { SessionItem, WorkerAssetBadge } from "./session-parts";
+import { EffortBadge, SessionItem, WorkerAssetBadge } from "./session-parts";
 import {
   agentStateLabel,
   agentStatus,
@@ -202,11 +202,9 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [llmResolutions, setLLMResolutions] = React.useState<TaskLLMResolutions | null>(null);
   const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
 
-  const snapshotRef = React.useRef(0);
   const esRef = React.useRef<EventSource | null>(null);
   const activeKeyRef = React.useRef(mainSessionKey(0));
   const atBottomRef = React.useRef(true);
-  const llmToastSeqRef = React.useRef<Set<number>>(new Set());
   const chatStatusRequestRef = React.useRef(0);
   const firstIntentsRef = React.useRef<TaskNode[]>([]);
   const reqTokenRef = React.useRef<Record<string, number>>({});
@@ -278,7 +276,6 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         .activityHistory(taskId, key, 0, PAGE)
         .then((result) => {
           if (reqTokenRef.current[key] !== token) return;
-          if (result.snapshotCursor > snapshotRef.current) snapshotRef.current = result.snapshotCursor;
           patchStore(key, (state) => {
             const items = mergeBySeq(result.items, state.items);
             return {
@@ -533,8 +530,6 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     setActiveId(MAIN_ID);
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
-    snapshotRef.current = 0;
-    llmToastSeqRef.current = new Set();
     reqTokenRef.current = {};
     loadingKeysRef.current = new Set([mainSessionKey(0)]);
     let alive = true;
@@ -592,7 +587,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       })
       .then((result) => {
         if (!alive || reqTokenRef.current.mainboot !== token) return;
-        snapshotRef.current = result.snapshotCursor;
+        let streamCursor = result.snapshotCursor;
         patchStore(bootKey, (state) => {
           const items = mergeBySeq(result.items, state.items);
           return {
@@ -607,23 +602,24 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         });
 
         const source = new EventSource(
-          sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
+          sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${streamCursor}`),
         );
         esRef.current = source;
         source.onopen = () => setSseLive(true);
         source.onerror = () => setSseLive(false);
         source.onmessage = (event) => {
+          if (!alive) return;
           let activity: Activity;
           try {
             activity = JSON.parse(event.data) as Activity;
           } catch {
             return;
           }
-          if (
-            (activity.kind === "llm_switch" || activity.kind === "llm_failover") &&
-            !llmToastSeqRef.current.has(activity.seq)
-          ) {
-            llmToastSeqRef.current.add(activity.seq);
+          // The task stream sends increasing IDs, even for sessions whose rows we don't retain.
+          if (!Number.isSafeInteger(activity?.seq) || activity.seq <= streamCursor) return;
+          if (event.lastEventId && event.lastEventId !== String(activity.seq)) return;
+          streamCursor = activity.seq;
+          if (activity.kind === "llm_switch" || activity.kind === "llm_failover") {
             const transition = activity.metadata?.llm_transition;
             if (transition?.mode === "exhausted" || activity.is_error) {
               toast.error(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
@@ -645,6 +641,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
           const key = sessionKeyOf(activity);
           setStore((current) => {
             const state = current[key] ?? emptyState();
+            // A session history request can finish ahead of the live tail.
+            if (
+              activity.seq <= (state.items.at(-1)?.seq ?? 0) &&
+              state.items.some((item) => item.seq === activity.seq)
+            ) {
+              return current;
+            }
             const activeKey = activeKeyRef.current;
             if (!state.loaded && !state.loading && key !== activeKey) {
               const accounting =
@@ -1505,11 +1508,12 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
               })()}
               {activeAgent && (
                 <span
-                  className="text-muted-foreground inline-flex shrink-0 items-center gap-1 text-[10px]"
+                  className="text-muted-foreground inline-flex min-w-0 flex-wrap items-center gap-1 text-[10px]"
                   title={`${activeAgent.brief} · generation ${activeAgent.generation} · depth ${activeAgent.depth}${activeAgent.parent_id ? ` · parent ${agentNameOf(activeAgent.parent_id) ?? `#${activeAgent.parent_id}`}` : ""}`}
                 >
                   <span className="font-medium">{agentStateLabel[activeAgent.state]}</span>
                   <span className="font-mono tabular-nums">g{activeAgent.generation}</span>
+                  <EffortBadge effort={activeAgent.reasoning_effort} />
                   <span className="font-mono tabular-nums">d{activeAgent.depth}</span>
                   {activeAgent.parent_id ? (
                     <span className="max-w-32 truncate">

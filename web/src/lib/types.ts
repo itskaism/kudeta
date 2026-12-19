@@ -734,6 +734,7 @@ export type SessionStatus =
   | "deleted";
 
 export type RuntimeAgentState = "queued" | "running" | "idle" | "paused" | "blocked" | "stopped";
+export type RuntimeReasoningEffort = "low" | "medium" | "high" | "max";
 export type RuntimeMessageKind = "message" | "result";
 export type RuntimeMessageState = "queued" | "delivered" | "acknowledged";
 
@@ -752,6 +753,7 @@ export interface RuntimeAgent {
   context_node_ids: number[];
   tool_names: string[];
   max_turns: number;
+  reasoning_effort?: RuntimeReasoningEffort | "";
   result: string;
   created_at: string;
   updated_at: string;
@@ -819,6 +821,7 @@ export interface SpawnRuntimeAgentInput {
   context_node_ids: number[];
   tool_names: string[];
   max_turns: number;
+  reasoning_effort?: RuntimeReasoningEffort | "";
 }
 
 export interface DailyTokenBucket {

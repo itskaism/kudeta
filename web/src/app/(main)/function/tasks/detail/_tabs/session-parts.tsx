@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
-import type { IntentAsset, Session } from "@/lib/types";
+import type { IntentAsset, RuntimeReasoningEffort, Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { agentStateLabel, statusIcon, truncateWorkerAssetLabel } from "./sessions-model";
@@ -22,6 +22,11 @@ const stateTone: Record<string, string> = {
   blocked: "text-red-700 dark:text-red-400",
   stopped: "text-muted-foreground",
 };
+
+export function EffortBadge({ effort }: { effort?: RuntimeReasoningEffort | "" }) {
+  if (!effort) return null;
+  return <span className="rounded border bg-card px-1 font-mono text-xs text-foreground">effort:{effort}</span>;
+}
 
 export function SessionItem({
   session,
@@ -101,6 +106,7 @@ export function SessionItem({
                     {agentStateLabel[session.runtime.state]}
                   </span>
                   <span className="font-mono tabular-nums">g{session.runtime.generation}</span>
+                  <EffortBadge effort={session.runtime.reasoning_effort} />
                   <span className="font-mono tabular-nums">d{session.runtime.depth}</span>
                   {parentName && <span className="min-w-0 truncate">under {parentName}</span>}
                   {(session.runtime.message_summary.queued > 0 || session.runtime.message_summary.delivered > 0) && (

@@ -1,0 +1,10 @@
+# Default repository owner for pull-request review routing.
+* @itskaism
+
+# Security-critical boundaries: scope, egress, sandbox, auth, and CI gates.
+/scope/ @itskaism
+/egress/ @itskaism
+/guard/ @itskaism
+/deploy/opsec/ @itskaism
+/server/auth*.go @itskaism
+/.github/ @itskaism

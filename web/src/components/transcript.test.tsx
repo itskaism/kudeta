@@ -101,6 +101,48 @@ describe("transcript details", () => {
 });
 
 describe("tool receipts", () => {
+  it("shows the workspace artifact and original size without changing a failed receipt", async () => {
+    const path = ".kudeta-artifacts/0001-bash-12345678.log";
+    const output = [
+      "preview",
+      `…[truncated: shaped preview of 63000000 bytes / 98765 lines; full output saved to ${path} (sha256:1234567890abcdef, artifact capped at 50 MiB) — inspect slices via Read(offset/limit) or Grep]`,
+      "[END UNTRUSTED EXTERNAL CONTENT]",
+    ].join("\n");
+    render(
+      <Transcript
+        activity={[call, { ...result, is_error: true }]}
+        fetchDetail={async (seq) => (seq === call.seq ? "pwd" : output)}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Bash pwd Failed/ }));
+    expect(await screen.findByText("Spilled artifact")).toBeVisible();
+    expect(screen.getByText(path)).toBeVisible();
+    expect(screen.getByText("63000000 bytes / 98765 lines")).toBeVisible();
+    expect(screen.getByText("sha256:1234567890abcdef")).toBeVisible();
+    expect(screen.getByText("Artifact capped at 50 MiB")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Bash pwd Failed/ })).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("shows an inline artifact without inventing a missing digest", async () => {
+    const detail =
+      "…[truncated: shaped preview of 32000 bytes / 98 lines; full output saved to .kudeta-artifacts/output.log — inspect slices via Read(offset/limit) or Grep]";
+    render(<Transcript activity={[call, { ...result, detail }]} fetchDetail={async () => "pwd"} />);
+    fireEvent.click(screen.getByRole("button", { name: /Bash/ }));
+    expect(await screen.findByText("Spilled artifact")).toBeVisible();
+    expect(screen.getByText(".kudeta-artifacts/output.log")).toBeVisible();
+    expect(screen.queryByText(/sha256:/)).toBeNull();
+  });
+
+  it.each([
+    "/workspace",
+    "…[truncated: shaped preview of 42500 bytes / 86 lines; full output saved to .kudeta-artifacts/../other.log (sha256:1234567890abcdef) — inspect slices via Read(offset/limit) or Grep]",
+  ])("keeps ordinary output or an invalid artifact path as plain text: %s", async (output) => {
+    render(<Transcript activity={[call, result]} fetchDetail={async (seq) => (seq === call.seq ? "pwd" : output)} />);
+    fireEvent.click(screen.getByRole("button", { name: /Bash/ }));
+    expect(await screen.findByText(`[Output] ${output}`)).toBeVisible();
+    expect(screen.queryByText("Spilled artifact")).toBeNull();
+  });
+
   it("distinguishes active, stopped, received and failed calls without claiming verification", () => {
     const { rerender } = render(<Transcript activity={[call]} live />);
     expect(screen.getByRole("button", { name: /Bash/ })).toHaveTextContent("Running…");

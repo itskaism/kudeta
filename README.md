@@ -43,9 +43,12 @@ and scope remain the operator's responsibility.
 - **Isolated execution.** Agent Bash and file operations run in private mount,
   PID and network namespaces. The executor gets no Docker socket and no host
   device mounts.
-- **Agent coordination.** A planner owns goals and intents; named workers write
-  facts and findings back to the graph; a durable mailbox carries child agent
-  messages and completion receipts. Delegation cannot widen the saved scope.
+- **Agent coordination.** A planner owns goals, durable PostgreSQL planning
+  todos and intents; named workers write facts and findings back to the graph;
+  a durable mailbox carries child messages, optional per-worker `effort`
+  overrides (`low`/`medium`/`high`/`max`) and batch `await_agents` receipts.
+  Oversized untrusted outputs spill automatically to SHA-256 workspace artifacts
+  with head/signal/tail previews. Delegation cannot widen the saved scope.
 - **Evidence-bound findings.** Request and response snapshots are stored with
   SHA-256 hashes. Reports carry an evidence version, and an independent retester
   must reproduce a finding from fresh traffic.
@@ -120,8 +123,10 @@ cp config.example.json config.json   # fill in the database connection
 ./start.sh                           # → http://localhost:8787
 ```
 
-Open `http://localhost:8787`. The first visit goes through `/setup`, which sets
-the admin password. Start through `start.sh`; the wrapper restarts a crashed
+Open `http://localhost:8787`. The first visit goes through `/setup`, which
+requires the one-time setup token printed on the `[auth]` console line (or
+pinned via `KUDETA_SETUP_TOKEN`) before setting the admin password. Start
+through `start.sh`; the wrapper restarts a crashed
 process with a backoff. To run it in the background:
 
 ```bash
@@ -286,17 +291,23 @@ replacement.
 
 ## Develop
 
-```bash
-./dev.sh      # backend :8787, traffic proxy :8788, frontend :5173
-```
+Most contributions (Go backend, Next.js UI, detection rules, arsenal parsers,
+and benchmark fixtures) do **not** require building the full runtime Docker
+image:
 
 ```bash
-go test ./...
-cd web && npm run test -- --run && npm run build:static
+# Fast local verification loop (no full container image needed)
+go test ./...                                              # set KUDETA_PG_DSN for DB integration suites
+cd web && npm run check && npx tsc --noEmit && npx vitest run && npm run build:static
+python3 -m unittest discover -s deploy/arsenal -q
+python3 -m unittest discover -s scripts/benchmark -p 'test_*.py' -q
+python3 scripts/benchmark/pair_bench.py --runs 2
 ```
 
-The frontend mock preview runs without a backend:
+Run backend + live frontend together with `./dev.sh` (backend `:8787`, traffic
+proxy `:8788`, frontend `:5173`), or preview the UI without a backend using
 `cd web && NEXT_PUBLIC_MOCK=1 npm run dev`.
+
 
 Contribution rules, commit format and detection-rule tests are in
 [`CONTRIBUTING.md`](CONTRIBUTING.md). Maintainer procedures are in

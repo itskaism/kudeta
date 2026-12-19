@@ -118,7 +118,34 @@ function SectionTitle({
 type Bucket = { input: number; output: number; cacheRead: number; cacheWrite: number; taskCount: number };
 
 const EMPTY_BUCKET: Bucket = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
-const INITIAL_SOURCES = { tasks: false, summary: false, conversations: false, usage: false };
+const SOURCE_LABELS = {
+  tasks: "tasks",
+  findings: "findings",
+  stats: "LLM configuration",
+  settings: "capture settings",
+  pending: "pending approvals",
+  activity: "activity",
+  conversations: "conversation token usage",
+  traffic: "traffic",
+  assets: "asset counts",
+  profiles: "model profiles",
+  usage: "token usage",
+};
+type Source = keyof typeof SOURCE_LABELS;
+type SourceFlags = Partial<Record<Source, boolean>>;
+
+function pollGroup(...requests: (() => Promise<void>)[]) {
+  let busy = false;
+  return async () => {
+    if (document.hidden || busy) return;
+    busy = true;
+    try {
+      await Promise.allSettled(requests.map((request) => request()));
+    } finally {
+      busy = false;
+    }
+  };
+}
 
 export default function DashboardPage() {
   const [tasks, setTasks] = React.useState<Task[]>([]);
@@ -132,120 +159,90 @@ export default function DashboardPage() {
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
-  const [loaded, setLoaded] = React.useState(INITIAL_SOURCES);
-  const [loadErrors, setLoadErrors] = React.useState(INITIAL_SOURCES);
+  const [loaded, setLoaded] = React.useState<SourceFlags>({});
+  const [loadErrors, setLoadErrors] = React.useState<SourceFlags>({});
 
-  // The task list is the heaviest source; it polls alone so it cannot delay
-  // every other panel. Identical JSON snapshots skip state updates.
   React.useEffect(() => {
     let alive = true;
-    let loading = false;
     let signature = "";
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const result = await api.tasks();
-        if (!alive) return;
-        setLoaded((previous) => (previous.tasks ? previous : { ...previous, tasks: true }));
-        setLoadErrors((previous) => (previous.tasks ? { ...previous, tasks: false } : previous));
-        const nextSignature = JSON.stringify(result.tasks);
-        if (nextSignature !== signature) {
-          signature = nextSignature;
-          setTasks(result.tasks);
-        }
-      } catch {
-        if (alive) setLoadErrors((previous) => (previous.tasks ? previous : { ...previous, tasks: true }));
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, []);
 
-  // Fast sources share one poll so a tick renders once.
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [summary, conversations] = await Promise.allSettled([
-          Promise.all([
-            api.findings(),
-            api.stats(),
-            api.settings(),
-            api.interceptPending(),
-            api.activity(undefined, { limit: 30 }),
-          ]),
-          api.conversationTokens(),
-        ]);
-        if (!alive) return;
-        const summaryFailed = summary.status === "rejected";
-        const conversationsFailed = conversations.status === "rejected";
-        setLoadErrors((previous) =>
-          previous.summary === summaryFailed && previous.conversations === conversationsFailed
-            ? previous
-            : { ...previous, summary: summaryFailed, conversations: conversationsFailed },
-        );
-        if (!summaryFailed) {
-          const [nextFindings, nextStats, nextSettings, nextPending, nextActivity] = summary.value;
-          setLoaded((previous) => (previous.summary ? previous : { ...previous, summary: true }));
-          setFindings(nextFindings);
-          setStats(nextStats);
-          setSettings(nextSettings);
-          setPending(nextPending);
-          setActivity(nextActivity.items);
+    function source<T>(key: Source, request: () => Promise<T>, receive: (value: T) => void) {
+      return async () => {
+        try {
+          const value = await request();
+          if (!alive) return;
+          receive(value);
+          setLoaded((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+          setLoadErrors((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
+        } catch {
+          if (alive) setLoadErrors((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
         }
-        if (!conversationsFailed) {
-          setLoaded((previous) => (previous.conversations ? previous : { ...previous, conversations: true }));
-          setConversationTokens(conversations.value);
-        }
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, []);
+      };
+    }
 
-  // Slow sources poll every 15s.
-  React.useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      try {
-        const [nextTraffic, nextCounts, nextProfiles, nextUsage] = await Promise.all([
-          api.traffic(0, 50),
-          api.assetCounts(),
-          api.llmProfiles(),
-          api.usageStats(365),
-        ]);
-        if (!alive) return;
-        setLoaded((previous) => (previous.usage ? previous : { ...previous, usage: true }));
-        setLoadErrors((previous) => (previous.usage ? { ...previous, usage: false } : previous));
-        setTraffic(nextTraffic.exchanges ?? []);
-        setAssetCounts(nextCounts ?? {});
-        setLLMProfiles(nextProfiles);
-        setUsageStats(nextUsage);
-      } catch {
-        if (alive) setLoadErrors((previous) => (previous.usage ? previous : { ...previous, usage: true }));
-      }
+    // The task list can take longer than the other five-second sources.
+    const loadTasks = pollGroup(
+      source(
+        "tasks",
+        () => api.tasks(),
+        (result) => {
+          const nextSignature = JSON.stringify(result.tasks);
+          if (nextSignature !== signature) {
+            signature = nextSignature;
+            setTasks(result.tasks);
+          }
+        },
+      ),
+    );
+    const loadOverview = pollGroup(
+      source("findings", () => api.findings(), setFindings),
+      source("stats", api.stats, setStats),
+      source("settings", api.settings, setSettings),
+      source("pending", api.interceptPending, setPending),
+      source(
+        "activity",
+        () => api.activity(undefined, { limit: 30 }),
+        (result) => setActivity(result.items),
+      ),
+      source("conversations", api.conversationTokens, setConversationTokens),
+    );
+    const loadUsage = pollGroup(
+      source(
+        "traffic",
+        () => api.traffic(0, 50),
+        (result) => setTraffic(result.exchanges ?? []),
+      ),
+      source("assets", api.assetCounts, (result) => setAssetCounts(result ?? {})),
+      source("profiles", api.llmProfiles, setLLMProfiles),
+      source("usage", () => api.usageStats(365), setUsageStats),
+    );
+
+    const loadFast = () => {
+      void loadTasks();
+      void loadOverview();
     };
-    void load();
-    const timer = setInterval(load, 15000);
+    let fastTimer: number | undefined;
+    let slowTimer: number | undefined;
+    const stop = () => {
+      window.clearInterval(fastTimer);
+      window.clearInterval(slowTimer);
+    };
+    const refresh = () => {
+      stop();
+      if (document.hidden) return;
+      loadFast();
+      void loadUsage();
+      fastTimer = window.setInterval(loadFast, 5000);
+      slowTimer = window.setInterval(loadUsage, 15000);
+    };
+    refresh();
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stop();
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
     };
   }, []);
 
@@ -479,6 +476,7 @@ export default function DashboardPage() {
     return "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/20";
   }
 
+  const unavailable = (Object.keys(loadErrors) as Source[]).filter((key) => loadErrors[key]);
   const usageReady = tokenVersion === "new" ? loaded.usage : loaded.tasks && loaded.conversations;
   const tokenTotal = fmtTokens(displayedTokens.input + displayedTokens.output);
   const uncachedInput = displayedTokens.input - displayedTokens.cacheRead;
@@ -498,18 +496,10 @@ export default function DashboardPage() {
         </Button>
       </div>
 
-      {Object.values(loadErrors).some(Boolean) && (
+      {unavailable.length > 0 && (
         <p role="status" className="rounded-md border border-destructive/40 bg-card px-4 py-3 text-sm">
-          Cannot refresh{" "}
-          {[
-            loadErrors.tasks && "tasks",
-            loadErrors.summary && "overview data",
-            loadErrors.conversations && "conversation token usage",
-            loadErrors.usage && "usage and traffic",
-          ]
-            .filter(Boolean)
-            .join(", ")}
-          . Showing previously received data where available. Retrying automatically.
+          Cannot refresh {unavailable.map((key) => SOURCE_LABELS[key]).join(", ")}. Showing previously received data
+          where available. Retrying automatically.
         </p>
       )}
 
@@ -531,23 +521,23 @@ export default function DashboardPage() {
           </div>
           <div className="min-w-0">
             <dt className="text-muted-foreground">Confirmed findings</dt>
-            <dd className="mt-1 text-2xl font-semibold tabular-nums">{loaded.summary ? findings.length : "…"}</dd>
+            <dd className="mt-1 text-2xl font-semibold tabular-nums">{loaded.findings ? findings.length : "…"}</dd>
             <dd className="mt-1 text-muted-foreground">
-              {loaded.summary
+              {loaded.findings
                 ? `${findingsBySeverity.critical} critical · ${findingsBySeverity.high} high · ${findingsBySeverity.medium} medium · ${findingsBySeverity.low} low`
                 : "Waiting for findings"}
             </dd>
           </div>
           <div className="min-w-0">
             <dt className="text-muted-foreground">Asset nodes</dt>
-            <dd className="mt-1 text-2xl font-semibold tabular-nums">{loaded.usage ? totalAssets : "…"}</dd>
+            <dd className="mt-1 text-2xl font-semibold tabular-nums">{loaded.assets ? totalAssets : "…"}</dd>
             <dd className="mt-1 text-muted-foreground">Shared across tasks</dd>
           </div>
           <div className="min-w-0">
             <dt className="text-muted-foreground">Recent traffic exchanges</dt>
-            <dd className="mt-1 text-2xl font-semibold tabular-nums">{loaded.usage ? traffic.length : "…"}</dd>
+            <dd className="mt-1 text-2xl font-semibold tabular-nums">{loaded.traffic ? traffic.length : "…"}</dd>
             <dd className="mt-1 flex items-center gap-1.5 text-muted-foreground">
-              {!loaded.summary ? (
+              {!loaded.settings ? (
                 "Waiting for capture status"
               ) : settings?.traffic_capture ? (
                 <>
@@ -947,7 +937,7 @@ export default function DashboardPage() {
             </h2>
             <div className="flex items-center gap-2">
               <span className="text-xs text-muted-foreground">
-                {loaded.summary
+                {loaded.activity
                   ? `${activity.filter((entry) => entry.kind !== "usage").length} events`
                   : "Waiting for activity"}
               </span>
@@ -975,7 +965,7 @@ export default function DashboardPage() {
           <div className="divide-y">
             {recentActivity.length === 0 ? (
               <div className="py-6 text-center text-sm text-muted-foreground">
-                {loaded.summary ? "No activity recorded yet." : "Waiting for activity…"}
+                {loaded.activity ? "No activity recorded yet." : "Waiting for activity…"}
               </div>
             ) : (
               recentActivity.map((entry) => (
@@ -1021,7 +1011,7 @@ export default function DashboardPage() {
           <div className="divide-y">
             {recentFindings.length === 0 ? (
               <div className="py-6 text-center text-sm text-muted-foreground">
-                {loaded.summary ? "No findings recorded yet." : "Waiting for findings…"}
+                {loaded.findings ? "No findings recorded yet." : "Waiting for findings…"}
               </div>
             ) : (
               recentFindings.map((finding) => (
@@ -1058,7 +1048,7 @@ export default function DashboardPage() {
 
           {assetByType.length === 0 ? (
             <div className="py-6 text-center text-sm text-muted-foreground">
-              {loaded.usage ? "No assets recorded yet." : "Waiting for assets…"}
+              {loaded.assets ? "No assets recorded yet." : "Waiting for assets…"}
             </div>
           ) : (
             <div className="flex flex-col gap-2">
@@ -1078,18 +1068,18 @@ export default function DashboardPage() {
           )}
 
           <div className="mt-3 border-t pt-3 text-xs text-muted-foreground">
-            {loaded.usage ? `${totalAssets} nodes in total` : "Waiting for assets"}
+            {loaded.assets ? `${totalAssets} nodes in total` : "Waiting for assets"}
           </div>
         </Card>
 
         <Card className="p-4">
-          <SectionTitle icon={ActivityIcon} sub={loaded.usage ? `${traffic.length} requests` : undefined}>
+          <SectionTitle icon={ActivityIcon} sub={loaded.traffic ? `${traffic.length} requests` : undefined}>
             Traffic status codes
           </SectionTitle>
 
           {trafficByCodes.length === 0 ? (
             <div className="py-6 text-center text-sm text-muted-foreground">
-              {loaded.usage ? "No captured traffic." : "Waiting for traffic…"}
+              {loaded.traffic ? "No captured traffic." : "Waiting for traffic…"}
             </div>
           ) : (
             <>
@@ -1151,7 +1141,7 @@ export default function DashboardPage() {
                     : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
                 )}
               >
-                {!loaded.summary ? "Not loaded" : stats?.llm_configured ? "Configured" : "Not configured"}
+                {!loaded.stats ? "Not loaded" : stats?.llm_configured ? "Configured" : "Not configured"}
               </Badge>
             </div>
 
@@ -1166,7 +1156,7 @@ export default function DashboardPage() {
                     : "text-muted-foreground",
                 )}
               >
-                {!loaded.summary ? "Not loaded" : settings?.traffic_capture ? "On" : "Off"}
+                {!loaded.settings ? "Not loaded" : settings?.traffic_capture ? "On" : "Off"}
               </Badge>
             </div>
 
@@ -1211,7 +1201,7 @@ export default function DashboardPage() {
 
           {pendingCount === 0 && (
             <div className="mt-3 rounded-lg border bg-muted/10 px-3 py-3 text-center text-xs text-muted-foreground">
-              {loaded.summary ? "No pending interception approvals" : "Waiting for approval status…"}
+              {loaded.pending ? "No pending interception approvals" : "Waiting for approval status…"}
             </div>
           )}
         </Card>
