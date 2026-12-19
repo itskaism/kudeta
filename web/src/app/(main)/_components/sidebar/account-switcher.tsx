@@ -6,6 +6,7 @@ import { useState } from "react";
 import { Check, KeyRound, LogOut } from "lucide-react";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -44,10 +45,12 @@ export function AccountSwitcher({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Avatar className="size-8 rounded-lg" aria-label="Account menu">
-            <AvatarImage src={activeUser.avatar || undefined} alt={activeUser.name} />
-            <AvatarFallback>{getInitials(activeUser.name)}</AvatarFallback>
-          </Avatar>
+          <Button variant="ghost" size="icon" aria-label="Account menu">
+            <Avatar className="size-7 rounded-md" aria-hidden="true">
+              <AvatarImage src={activeUser.avatar || undefined} alt="" />
+              <AvatarFallback>{getInitials(activeUser.name)}</AvatarFallback>
+            </Avatar>
+          </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent className="min-w-56 space-y-1 rounded-lg" side="bottom" align="end" sideOffset={4}>
           {users.map((user) => (

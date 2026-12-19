@@ -521,7 +521,7 @@ export const TaskRow = React.memo(function TaskRow({
           "-"
         )}
       </TableCell>
-      <TableCell className="bg-card group-hover:bg-muted/50 sticky right-0 z-10 text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+      <TableCell className="bg-card text-right group-hover:bg-muted/50 lg:sticky lg:right-0 lg:z-10 lg:border-l">
         <div className="flex items-center justify-end gap-0.5">
           <Button size="icon" variant="ghost" asChild aria-label="View task details" title="View task details">
             <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>

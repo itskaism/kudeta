@@ -64,6 +64,8 @@ export default function TasksPage() {
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
+  const [tasksLoaded, setTasksLoaded] = React.useState(false);
+  const [loadError, setLoadError] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
@@ -207,6 +209,8 @@ export default function TasksPage() {
     api
       .tasks()
       .then((result) => {
+        setTasksLoaded(true);
+        setLoadError(false);
         const next = result.tasks.map((task) => (task.id === result.active ? { ...task, active: true } : task));
         const signature = JSON.stringify(next);
         if (signature === lastRef.current) return;
@@ -214,7 +218,7 @@ export default function TasksPage() {
         setTasks(next);
       })
       .catch(() => {
-        // Best-effort polling; the next interval retries.
+        setLoadError(true);
       });
   }, []);
 
@@ -520,67 +524,111 @@ export default function TasksPage() {
   );
 
   return (
-    <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
-      <TabsList className="mx-4 lg:mx-6">
+    <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-5">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Tasks</h1>
+          <p className="mt-1 text-sm text-muted-foreground">Review progress, manage runs, and inspect their records.</p>
+        </div>
+        <CreateTaskSheet
+          tasks={tasks}
+          categories={categories}
+          onCreated={refreshCategoriesAndTasks}
+          onCategoriesChanged={refreshCategoriesAndTasks}
+        />
+      </div>
+      {loadError && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive/40 bg-card px-4 py-3 text-sm"
+        >
+          <span>
+            {tasksLoaded ? "Task updates unavailable. Showing the last received list." : "Could not load tasks."}
+          </span>
+          <Button variant="outline" size="sm" onClick={load}>
+            Retry
+          </Button>
+        </div>
+      )}
+      <TabsList>
         <TabsTrigger value="current">Current tasks</TabsTrigger>
         <TabsTrigger value="archived">Archived</TabsTrigger>
       </TabsList>
       <TabsContent value="current">
         <Card>
-          <CardContent className="flex flex-col gap-4 px-0 pt-6">
-            <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
-              <div className="relative w-full sm:max-w-xs">
-                <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
-                <Input
-                  placeholder="Search description / goal / ID"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  className="pl-8"
-                />
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => setQuery("")}
-                    aria-label="Clear search"
-                    className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2"
-                  >
-                    <XIcon className="size-4" />
-                  </button>
-                )}
+          <CardContent className="flex flex-col gap-4 px-0">
+            <div className="flex flex-wrap items-end gap-3 px-4">
+              <div className="w-full space-y-1.5 sm:max-w-xs">
+                <label htmlFor="task-search" className="text-xs font-medium">
+                  Search tasks
+                </label>
+                <div className="relative">
+                  <SearchIcon
+                    aria-hidden
+                    className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+                  />
+                  <Input
+                    id="task-search"
+                    placeholder="Name, description, goal, or ID"
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    className="pr-10 pl-8"
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      onClick={() => setQuery("")}
+                      aria-label="Clear search"
+                      className="absolute top-1/2 right-0 flex size-8 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:text-foreground max-sm:size-11"
+                    >
+                      <XIcon aria-hidden className="size-4" />
+                    </button>
+                  )}
+                </div>
               </div>
-              <Select value={statusFilter} onValueChange={(value) => setStatusFilter(value as TaskStatus | "all")}>
-                <SelectTrigger className="w-36">
-                  <SelectValue placeholder="Status" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    <SelectItem value="all">All statuses</SelectItem>
-                    {STATUS_OPTIONS.map((status) => (
-                      <SelectItem key={status.value} value={status.value}>
-                        {status.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-              <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-                <SelectTrigger className="w-40">
-                  <SelectValue placeholder="Task category" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    <SelectItem value="all">All categories</SelectItem>
-                    <SelectItem value={UNCATEGORIZED_VALUE}>Uncategorized</SelectItem>
-                    {categories.map((category) => (
-                      <SelectItem key={category.id} value={String(category.id)}>
-                        {category.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
+              <div className="space-y-1.5">
+                <span id="task-status-label" className="block text-xs font-medium">
+                  Status
+                </span>
+                <Select value={statusFilter} onValueChange={(value) => setStatusFilter(value as TaskStatus | "all")}>
+                  <SelectTrigger aria-labelledby="task-status-label" className="w-36">
+                    <SelectValue placeholder="Status" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="all">All statuses</SelectItem>
+                      {STATUS_OPTIONS.map((status) => (
+                        <SelectItem key={status.value} value={status.value}>
+                          {status.label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <span id="task-category-label" className="block text-xs font-medium">
+                  Category
+                </span>
+                <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+                  <SelectTrigger aria-labelledby="task-category-label" className="w-40">
+                    <SelectValue placeholder="Task category" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="all">All categories</SelectItem>
+                      <SelectItem value={UNCATEGORIZED_VALUE}>Uncategorized</SelectItem>
+                      {categories.map((category) => (
+                        <SelectItem key={category.id} value={String(category.id)}>
+                          {category.name}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </div>
               <span className="text-muted-foreground text-xs tabular-nums">
-                {filtered.length}/{tasks.length} tasks
+                {tasksLoaded ? `${filtered.length}/${tasks.length} tasks` : "Waiting for tasks"}
               </span>
               {selectedIds.size > 0 && (
                 <>
@@ -646,15 +694,18 @@ export default function TasksPage() {
                 onChanged={refreshCategoriesAndTasks}
                 onTaskMoved={applyTaskCategoryMove}
               />
-              <CreateTaskSheet
-                tasks={tasks}
-                categories={categories}
-                onCreated={refreshCategoriesAndTasks}
-                onCategoriesChanged={refreshCategoriesAndTasks}
-              />
             </div>
+            {tasksLoaded && filtered.length > 0 && (
+              <p className="px-4 text-xs text-muted-foreground lg:hidden">
+                Scroll horizontally to see status and actions.
+              </p>
+            )}
 
-            {tasks.length === 0 ? (
+            {!tasksLoaded ? (
+              <div role="status" className="px-4 py-16 text-center text-sm text-muted-foreground">
+                {loadError ? "Task list unavailable." : "Loading tasks…"}
+              </div>
+            ) : tasks.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 No tasks yet. Choose "New task" to start.
               </div>
@@ -663,7 +714,10 @@ export default function TasksPage() {
                 No matching tasks.
               </div>
             ) : (
-              <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
+              <Table
+                aria-label="Current tasks"
+                className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4"
+              >
                 <TableHeader className="[&_tr]:border-t">
                   <TableRow>
                     <TableHead className="w-10">
@@ -713,7 +767,7 @@ export default function TasksPage() {
                       onSort={sortTasksBy}
                     />
                     <TableHead className="text-right">Token</TableHead>
-                    <TableHead className="bg-card sticky right-0 z-10 text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+                    <TableHead className="bg-card text-right lg:sticky lg:right-0 lg:z-10 lg:border-l">
                       Actions
                     </TableHead>
                   </TableRow>
@@ -736,16 +790,18 @@ export default function TasksPage() {
                 </TableBody>
               </Table>
             )}
-            <TablePagination
-              page={page}
-              pageSize={pageSize}
-              total={filtered.length}
-              onPageChange={setPage}
-              onPageSizeChange={(nextPageSize) => {
-                setPageSize(nextPageSize);
-                setPage(1);
-              }}
-            />
+            {tasksLoaded && (
+              <TablePagination
+                page={page}
+                pageSize={pageSize}
+                total={filtered.length}
+                onPageChange={setPage}
+                onPageSizeChange={(nextPageSize) => {
+                  setPageSize(nextPageSize);
+                  setPage(1);
+                }}
+              />
+            )}
           </CardContent>
         </Card>
       </TabsContent>

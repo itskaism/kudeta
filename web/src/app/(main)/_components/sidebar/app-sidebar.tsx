@@ -47,7 +47,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       variant={isSynced ? sidebarVariant : props.variant}
       collapsible={isSynced ? sidebarCollapsible : props.collapsible}
     >
-      <SidebarHeader>
+      <SidebarHeader className="border-b px-3 py-3">
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton asChild>
@@ -63,7 +63,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                 >
                   K
                 </span>
-                <span className="font-heading font-semibold text-lg tracking-tight group-data-[collapsible=icon]:hidden">
+                <span className="font-heading font-semibold text-xl tracking-tight group-data-[collapsible=icon]:hidden">
                   {APP_CONFIG.name}
                 </span>
               </Link>
@@ -74,7 +74,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       <SidebarContent>
         <NavMain items={visibleItems} />
       </SidebarContent>
-      <SidebarFooter>
+      <SidebarFooter className="border-t">
         <NavUser user={currentUser} />
       </SidebarFooter>
     </Sidebar>

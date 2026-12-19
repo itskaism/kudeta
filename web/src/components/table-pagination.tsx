@@ -2,7 +2,7 @@
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 
@@ -42,6 +42,7 @@ export function TablePagination({
   onPageSizeChange,
   pageSizeOptions = [10, 20, 50],
 }: TablePaginationProps) {
+  const pageSizeLabelId = useId();
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
   const firstRow = total === 0 ? 0 : (safePage - 1) * pageSize + 1;
@@ -55,9 +56,10 @@ export function TablePagination({
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 lg:px-6">
-      <div className="flex items-center gap-2 text-muted-foreground text-xs">
+      <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
+        <span id={pageSizeLabelId}>Rows per page</span>
         <Select value={String(pageSize)} onValueChange={(value) => onPageSizeChange(Number(value))}>
-          <SelectTrigger size="sm" className="h-7 w-16">
+          <SelectTrigger aria-labelledby={pageSizeLabelId} size="sm" className="h-7 w-16">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -68,7 +70,6 @@ export function TablePagination({
             ))}
           </SelectContent>
         </Select>
-        <span>per page</span>
         {total > 0 ? (
           <span className="tabular-nums">
             {firstRow}-{lastRow} / {total} total

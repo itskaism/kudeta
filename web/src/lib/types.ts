@@ -1621,3 +1621,25 @@ export interface APIToken {
   last_used?: string;
   created_at: string;
 }
+
+export interface OperatorQuestion {
+  id: string;
+  run_id: string;
+  tool_use_id: string;
+  agent_key: string;
+  intent_id?: number;
+  request: {
+    question: string;
+    options: { id: string; label: string; description?: string }[];
+    multiple: boolean;
+    recommended?: string;
+  };
+  state: "pending" | "answered" | "delivered" | "declined" | "cancelled" | "timed_out" | "interrupted";
+  answer: { choices: string[]; note: string } | null;
+  answered_by: string;
+  created_at: string;
+  expires_at: string;
+  answered_at: string | null;
+  delivered_at: string | null;
+  has_image: boolean;
+}

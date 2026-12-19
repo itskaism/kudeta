@@ -102,7 +102,7 @@ export function LayoutControls() {
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button size="icon" aria-label="Layout preferences">
+        <Button variant="ghost" size="icon" aria-label="Layout preferences">
           <Settings />
         </Button>
       </PopoverTrigger>

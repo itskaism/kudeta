@@ -80,13 +80,14 @@ export function NavMain({ items }: NavMainProps) {
   }, [rawPath, setOpenMobile]);
 
   // Route segments may be percent-encoded.
-  const path = (() => {
-    try {
-      return decodeURIComponent(rawPath);
-    } catch {
-      return rawPath;
-    }
-  })();
+  const path =
+    (() => {
+      try {
+        return decodeURIComponent(rawPath);
+      } catch {
+        return rawPath;
+      }
+    })().replace(/\/+$/, "") || "/";
 
   const isItemActive = (item: NavMainItem) =>
     hasSubItems(item) ? item.subItems.some((sub) => path.startsWith(sub.url)) : path === item.url;
@@ -190,6 +191,7 @@ function NavLinkItem({
         <Link
           prefetch={false}
           href={item.url}
+          aria-current={isActive ? "page" : undefined}
           target={item.newTab ? "_blank" : undefined}
           rel={item.newTab ? "noreferrer" : undefined}
         >

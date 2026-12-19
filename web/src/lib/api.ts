@@ -71,6 +71,7 @@ import type {
   NotificationFilter,
   NotificationMeta,
   Operator,
+  OperatorQuestion,
   OperatorRole,
   PromptVar,
   PromptVersion,
@@ -253,14 +254,15 @@ async function multipart<T>(path: string, files: File[]): Promise<T> {
 export const api = {
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
 
-  authStatus: () => get<{ initialized: boolean }>("/auth/status"),
+  authStatus: () => get<{ initialized: boolean; setup_token_required: boolean }>("/auth/status"),
   totpStatus: () => get<{ enabled: boolean }>("/auth/totp/status"),
   totpSetup: () => post<{ otpauth_url: string; secret: string }>("/auth/totp/setup", {}),
   totpEnable: (code: string) => post<{ enabled: boolean; recovery_codes: string[] }>("/auth/totp/enable", { code }),
   totpDisable: (password: string) => post<{ enabled: boolean }>("/auth/totp/disable", { password }),
   login: (username: string, password: string, totp?: string) =>
     post<{ token: string }>("/auth/login", { username, password, ...(totp ? { totp } : {}) }),
-  initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
+  initPassword: (password: string, setupToken: string) =>
+    post<{ token: string }>("/auth/init", { password, setup_token: setupToken.trim() }),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
 
@@ -689,10 +691,7 @@ export const api = {
       `/exploration/tokens${taskQuery(task)}`,
     ).then((response) => ({ workers: arr(response.workers), sessions: arr(response.sessions), total: response.total })),
   tokenDaily: (days = 30) => get<DailyTokenBucket[]>(`/tokens/daily?days=${days}`).then(arr),
-  conversationTokens: () =>
-    get<ConvTokenSummary[]>("/tokens/conversations")
-      .then(arr)
-      .catch(() => [] as ConvTokenSummary[]),
+  conversationTokens: () => get<ConvTokenSummary[]>("/tokens/conversations").then(arr),
   explorationGraph: (task?: string) =>
     get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/graph${taskQuery(task)}`),
   explorationNodes: (task: string, query: ExplorationNodeQuery = {}) => {
@@ -861,6 +860,32 @@ export const api = {
   chat: (message: string, task?: string, attachments?: ChatAttachment[], seg?: number) =>
     post<{ reply: string; mode: string }>(`/chat${taskQuery(task)}`, { message, attachments, seg }),
   chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
+  operatorQuestions: (owner: "tasks" | "conversations", id: string, signal?: AbortSignal) =>
+    http<{ questions: OperatorQuestion[] }>(`/${owner}/${encodeURIComponent(id)}/operator-questions`, { signal }),
+  answerOperatorQuestion: (
+    owner: "tasks" | "conversations",
+    id: string,
+    question: string,
+    answer: { run_id: string; choices: string[]; note: string; decline: boolean },
+  ) =>
+    post<{ status: string }>(
+      `/${owner}/${encodeURIComponent(id)}/operator-questions/${encodeURIComponent(question)}/answer`,
+      answer,
+    ),
+  operatorQuestionImage: async (
+    owner: "tasks" | "conversations",
+    id: string,
+    question: string,
+    signal?: AbortSignal,
+  ) => {
+    const token = getToken();
+    const response = await fetch(
+      `/api/${owner}/${encodeURIComponent(id)}/operator-questions/${encodeURIComponent(question)}/image`,
+      { signal, headers: token ? { Authorization: `Bearer ${token}` } : {} },
+    );
+    if (!response.ok) throw new Error(`Screenshot could not be loaded (${response.status}).`);
+    return response.blob();
+  },
   chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
     if (MOCK)
       return {

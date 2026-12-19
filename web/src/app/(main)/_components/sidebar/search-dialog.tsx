@@ -150,12 +150,17 @@ export function SearchDialog() {
       >
         <Search data-icon="inline-start" />
         {t("button")}
-        <kbd className="inline-flex h-5 select-none items-center gap-1 rounded border bg-muted px-1.5 font-medium text-[10px]">
+        <kbd className="hidden h-5 select-none items-center gap-1 rounded border bg-muted px-1.5 font-medium text-[10px] sm:inline-flex">
           <span className="text-xs">⌘</span>J
         </kbd>
       </Button>
-      <CommandDialog open={open} onOpenChange={changeOpen}>
-        <Command>
+      <CommandDialog
+        open={open}
+        onOpenChange={changeOpen}
+        className="top-4! translate-y-0! sm:top-1/2! sm:-translate-y-1/2!"
+      >
+        <Command label="Search navigation" className="max-h-[calc(100dvh-2rem)]">
+          <p className="px-2 pt-2 text-xs font-medium">Search navigation</p>
           <CommandInput placeholder={t("placeholder")} value={query} onValueChange={setQuery} />
           <CommandList>
             <CommandEmpty>{t("empty")}</CommandEmpty>

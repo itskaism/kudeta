@@ -19,7 +19,6 @@ import {
   Square,
   Trash2Icon,
   XIcon,
-  ZapIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -52,6 +51,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetClose, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
@@ -113,8 +113,8 @@ function groupByAgent(conversations: Conversation[], agentByKey: Map<string, Age
 
 function LiveBadge() {
   return (
-    <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
-      <span className="size-1 animate-pulse rounded-full bg-blue-500" />
+    <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
+      <span aria-hidden className="size-1 rounded-full bg-blue-700 dark:bg-blue-300" />
       Live
     </span>
   );
@@ -152,6 +152,7 @@ function Composer({
   allowBtw?: boolean;
 }) {
   const fileInput = React.useRef<HTMLInputElement>(null);
+  const messageId = React.useId();
   const atts = attachments ?? [];
   const sendMode = useChatSendMode();
 
@@ -180,6 +181,7 @@ function Composer({
                   className="ml-0.5 text-muted-foreground hover:text-foreground"
                   onClick={() => onRemoveAttachment(attachment.path)}
                   title="Remove"
+                  aria-label={`Remove attachment ${attachment.name}`}
                 >
                   <XIcon className="size-3" />
                 </button>
@@ -188,8 +190,23 @@ function Composer({
           ))}
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-end gap-2">
         {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
+        <div className="w-full min-w-0 sm:flex-1">
+          <label htmlFor={messageId} className="mb-1.5 block text-xs font-medium">
+            Message
+          </label>
+          <MentionTextarea
+            id={messageId}
+            className="max-h-40 min-h-11 w-full resize-none"
+            rows={1}
+            placeholder={placeholder}
+            value={value}
+            disabled={disabled && !(running && allowBtw)}
+            onValueChange={onChange}
+            onKeyDown={onKeyDown}
+          />
+        </div>
         {onPickFiles && (
           <>
             <input
@@ -211,40 +228,41 @@ function Composer({
               onClick={() => fileInput.current?.click()}
               disabled={disabled || uploading}
               title="Upload files"
+              aria-label="Upload files"
             >
               {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
             </Button>
           </>
         )}
-        <MentionTextarea
-          className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
-          rows={1}
-          placeholder={placeholder}
-          value={value}
-          disabled={disabled && !(running && allowBtw)}
-          onValueChange={onChange}
-          onKeyDown={onKeyDown}
-        />
-        {running && allowBtw && isBtwCommand(value) && (
-          <Button size="icon" onClick={onSend} aria-label="Send side question" title="Send side question">
-            <ArrowUpIcon />
-          </Button>
-        )}
-        {running ? (
-          <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title="Stop this run">
-            <Square className="size-3.5 fill-current" />
-          </Button>
-        ) : (
-          <Button
-            size="icon"
-            onClick={onSend}
-            disabled={disabled || (!value.trim() && atts.length === 0)}
-            title="Send message"
-            aria-label="Send message"
-          >
-            <ArrowUpIcon />
-          </Button>
-        )}
+        <div className="ml-auto flex items-center gap-2 sm:ml-0">
+          {running && allowBtw && isBtwCommand(value) && (
+            <Button size="icon" onClick={onSend} aria-label="Send side question" title="Send side question">
+              <ArrowUpIcon />
+            </Button>
+          )}
+          {running ? (
+            <Button
+              size="icon"
+              variant="destructive"
+              onClick={onStop}
+              disabled={stopDisabled}
+              title="Stop this run"
+              aria-label="Stop this run"
+            >
+              <Square className="size-3.5 fill-current" />
+            </Button>
+          ) : (
+            <Button
+              size="icon"
+              onClick={onSend}
+              disabled={disabled || (!value.trim() && atts.length === 0)}
+              title="Send message"
+              aria-label="Send message"
+            >
+              <ArrowUpIcon />
+            </Button>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -270,8 +288,7 @@ function LLMProfileRow({
 
   return (
     <div className="flex min-w-0 shrink-0 items-center gap-1 px-1 pt-0.5 pb-1">
-      <ZapIcon className="text-muted-foreground/50 size-3 shrink-0" />
-      <span className="truncate text-muted-foreground/70 text-xs" title={label}>
+      <span className="truncate text-xs text-muted-foreground" title={label}>
         {label}
       </span>
       <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
@@ -286,7 +303,7 @@ function LLMProfileRow({
           </button>
         </PopoverTrigger>
         <PopoverContent align="start" className="w-64 p-1">
-          <p className="text-muted-foreground px-2 py-1 text-[11px] font-medium">Select an LLM profile</p>
+          <p className="text-muted-foreground px-2 py-1 text-xs font-medium">Select an LLM profile</p>
           <button
             type="button"
             onClick={() => {
@@ -300,7 +317,7 @@ function LLMProfileRow({
           >
             <span className="text-sm">Default{activeDefault ? ` (${activeDefault.name})` : ""}</span>
             {activeDefault && (
-              <span className="text-muted-foreground text-[11px]">
+              <span className="text-muted-foreground text-xs">
                 {activeDefault.format} · {activeDefault.model}
               </span>
             )}
@@ -319,7 +336,7 @@ function LLMProfileRow({
               )}
             >
               <span className="text-sm">{profile.name}</span>
-              <span className="text-muted-foreground text-[11px]">
+              <span className="text-muted-foreground text-xs">
                 {profile.format} · {profile.model}
               </span>
             </button>
@@ -342,6 +359,7 @@ function DraftChat({
   onStarted: (conversation: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState("");
+  const agentPickerLabelId = React.useId();
   const [llmProfileId, setLlmProfileId] = React.useState<number | null>(null);
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
@@ -383,38 +401,43 @@ function DraftChat({
   }
 
   const agentPicker = (
-    <Select value={agentKey} onValueChange={setAgentKey}>
-      <SelectTrigger className="w-full sm:w-40">
-        <SelectValue placeholder="Select an agent…" />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectGroup>
-          {agents.map((entry) => (
-            <SelectItem key={entry.key} value={entry.key}>
-              <span className="flex items-center gap-2">
-                <Bot className="size-3.5" />
-                {entry.name}
-                {!entry.builtin && (
-                  <Badge variant="outline" className="px-1 py-0 text-[9px]">
-                    Custom
-                  </Badge>
-                )}
-              </span>
-            </SelectItem>
-          ))}
-        </SelectGroup>
-      </SelectContent>
-    </Select>
+    <div className="space-y-1">
+      <span id={agentPickerLabelId} className="text-xs font-medium text-muted-foreground">
+        Agent
+      </span>
+      <Select value={agentKey} onValueChange={setAgentKey}>
+        <SelectTrigger aria-labelledby={agentPickerLabelId} className="w-full sm:w-40">
+          <SelectValue placeholder="Select an agent…" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectGroup>
+            {agents.map((entry) => (
+              <SelectItem key={entry.key} value={entry.key}>
+                <span className="flex items-center gap-2">
+                  <Bot className="size-3.5" />
+                  {entry.name}
+                  {!entry.builtin && (
+                    <Badge variant="outline" className="px-1 py-0 text-xs">
+                      Custom
+                    </Badge>
+                  )}
+                </span>
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+    </div>
   );
 
   return (
     <>
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
-        <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
-          <Bot className="text-primary size-6" />
-        </div>
-        <div className="text-sm font-medium">Start a conversation with "{agent?.name ?? "Agent"}"</div>
-        {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
+      <div className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 py-6 sm:justify-center sm:px-10">
+        <p className="text-xs font-medium text-muted-foreground">{agent?.name ?? "Choose an agent"}</p>
+        <h2 className="text-xl font-semibold tracking-tight">New conversation</h2>
+        <p className="max-w-lg text-sm leading-6 text-muted-foreground">
+          {agent?.description || "Choose an agent below, then send a message to begin."}
+        </p>
       </div>
 
       <Composer
@@ -717,7 +740,7 @@ function ChatView({
         <span className="min-w-0 max-w-48 truncate text-sm font-medium">{agent?.name ?? conv.agent_key}</span>
         <span className="text-muted-foreground hidden shrink-0 font-mono text-xs sm:inline">{conv.agent_key}</span>
         {agent && !agent.builtin && (
-          <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+          <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-xs">
             Custom
           </Badge>
         )}
@@ -752,13 +775,14 @@ function ChatView({
           ) : (
             <>
               {hasMore && (
-                <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">
+                <div className="text-muted-foreground pb-2 text-center text-xs">
                   Scroll up to load earlier messages…
                 </div>
               )}
               <Transcript
                 activity={messages}
                 live={running}
+                conversationId={conv.id}
                 chat
                 fetchDetail={fetchDetail}
                 focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
@@ -896,7 +920,7 @@ const ConversationItem = React.memo(function ConversationItem({
               </Badge>
             ) : null}
           </div>
-          <div className="text-muted-foreground flex min-w-0 items-center gap-1 text-[11px]">
+          <div className="text-muted-foreground flex min-w-0 items-center gap-1 text-xs">
             {showAgent && (
               <>
                 <Bot className="size-3 shrink-0" />
@@ -912,7 +936,7 @@ const ConversationItem = React.memo(function ConversationItem({
                 minute: "2-digit",
               })}
             </span>
-            <span className="shrink-0 opacity-60">#{conv.id}</span>
+            <span className="shrink-0">#{conv.id}</span>
           </div>
         </button>
       )}
@@ -981,7 +1005,7 @@ function AgentGroupHeader({
       aria-expanded={!collapsed}
       title={collapsed ? `Expand "${group.name}"` : `Collapse "${group.name}"`}
       className={cn(
-        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card px-1.5 py-1 text-left font-medium text-[11px] transition-colors hover:bg-accent/50",
+        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card px-1.5 py-1 text-left font-medium text-xs transition-colors hover:bg-accent/50",
         collapsed && hasActive ? "text-foreground" : "text-muted-foreground",
       )}
     >
@@ -994,7 +1018,7 @@ function AgentGroupHeader({
       {group.runningCount > 0 && (
         <Spinner className="size-3 shrink-0" aria-label={`${group.runningCount} conversations running`} />
       )}
-      <span className="shrink-0 tabular-nums opacity-60">{group.conversations.length}</span>
+      <span className="shrink-0 tabular-nums">{group.conversations.length}</span>
     </button>
   );
 }
@@ -1005,8 +1029,10 @@ export default function ChatPage() {
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
+  const [conversationsOpen, setConversationsOpen] = React.useState(false);
   const [sourceRequested, setSourceRequested] = React.useState(false);
   const [convsLoaded, setConvsLoaded] = React.useState(false);
+  const [convsLoadError, setConvsLoadError] = React.useState(false);
   const [renamingId, setRenamingId] = React.useState<number | null>(null);
   const [renameText, setRenameText] = React.useState("");
   const [selectedConversationIds, setSelectedConversationIds] = React.useState<Set<number>>(() => new Set());
@@ -1020,6 +1046,15 @@ export default function ChatPage() {
   >({});
   const conversationListSeq = React.useRef(0);
 
+  React.useEffect(() => {
+    const desktop = window.matchMedia("(min-width: 1024px)");
+    const closeOnDesktop = () => {
+      if (desktop.matches) setConversationsOpen(false);
+    };
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => desktop.removeEventListener("change", closeOnDesktop);
+  }, []);
+
   const selectConversation = React.useCallback(
     (id: number | null) => {
       if (id !== selectedId) {
@@ -1029,6 +1064,7 @@ export default function ChatPage() {
         window.history.replaceState(null, "", url);
       }
       setSelectedId(id);
+      setConversationsOpen(false);
     },
     [selectedId],
   );
@@ -1040,9 +1076,10 @@ export default function ChatPage() {
       if (seq === conversationListSeq.current) {
         setConvs(items);
         setConvsLoaded(true);
+        setConvsLoadError(false);
       }
     } catch {
-      /* retain the current list */
+      if (seq === conversationListSeq.current) setConvsLoadError(true);
     }
   }, []);
 
@@ -1297,225 +1334,261 @@ export default function ChatPage() {
 
   const cancelRename = React.useCallback(() => setRenamingId(null), []);
 
-  return (
-    <div
-      data-content-padding="false"
-      className="flex h-[calc(100svh-3rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:h-[calc(100svh-4rem)] md:p-6"
-    >
-      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,15rem)_minmax(0,1fr)] gap-3 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:gap-4">
-        <div className="bg-card flex flex-col overflow-hidden rounded-lg border">
-          <div className="flex flex-col gap-2 border-b p-2">
-            <Button size="sm" className="w-full" onClick={() => selectConversation(null)}>
-              <PlusIcon /> New conversation
+  const navigationPanel = (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-muted/30">
+      <div className="flex flex-col gap-2 border-b p-3">
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="text-base font-semibold tracking-tight">Conversations</h1>
+          <Button size="sm" variant="outline" aria-label="New conversation" onClick={() => selectConversation(null)}>
+            <PlusIcon aria-hidden /> New
+          </Button>
+          <SheetClose asChild>
+            <Button variant="ghost" size="icon-sm" className="lg:hidden" aria-label="Close conversations">
+              <XIcon aria-hidden />
             </Button>
-            <Select
-              value={agentFilter === null ? "all" : `agent:${agentFilter}`}
-              onValueChange={(value) => changeAgentFilter(value === "all" ? null : value.slice(6))}
-              disabled={bulkDeleting}
-            >
-              <SelectTrigger size="sm" className="w-full min-w-0" aria-label="Filter conversations by agent">
-                <Bot />
-                <SelectValue placeholder="All agents" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  <SelectItem value="all">All agents</SelectItem>
-                  {agentFilterOptions.map((agent) => (
-                    <SelectItem key={agent.key} value={`agent:${agent.key}`}>
-                      {agent.name} ({agent.count})
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-            {convs.length > 0 &&
-              (selectionMode ? (
-                <div className="flex items-center gap-2 px-1">
-                  <Checkbox
-                    checked={conversationHeaderChecked}
-                    onCheckedChange={(checked) => toggleAllConversations(checked === true)}
-                    aria-label="Select all conversations matching the current filter"
-                    disabled={filteredConversations.length === 0 || bulkDeleting}
-                  />
-                  <span className="text-muted-foreground min-w-0 flex-1 text-xs tabular-nums">
-                    {selectedConversationCount > 0 ? `${selectedConversationCount} selected` : conversationCountLabel}
-                  </span>
-                  {selectedConversationCount > 0 && (
-                    <Button
-                      size="sm"
-                      variant="destructive"
-                      disabled={bulkDeleting}
-                      onClick={() => setBulkDeleteOpen(true)}
-                    >
-                      <Trash2Icon data-icon="inline-start" />
-                      Delete
-                    </Button>
-                  )}
-                  <Button size="sm" variant="ghost" onClick={exitSelectionMode}>
-                    Done
-                  </Button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2 px-1">
-                  <span className="text-muted-foreground min-w-0 flex-1 text-xs tabular-nums">
-                    {conversationCountLabel}
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="text-muted-foreground"
-                    onClick={() => setSelectionMode(true)}
-                    disabled={filteredConversations.length === 0}
-                  >
-                    <ListChecksIcon data-icon="inline-start" />
-                    Select
-                  </Button>
-                </div>
+          </SheetClose>
+        </div>
+        <Select
+          value={agentFilter === null ? "all" : `agent:${agentFilter}`}
+          onValueChange={(value) => changeAgentFilter(value === "all" ? null : value.slice(6))}
+          disabled={bulkDeleting}
+        >
+          <span className="text-xs font-medium text-muted-foreground">Agent</span>
+          <SelectTrigger size="sm" className="w-full min-w-0" aria-label="Filter conversations by agent">
+            <Bot />
+            <SelectValue placeholder="All agents" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="all">All agents</SelectItem>
+              {agentFilterOptions.map((agent) => (
+                <SelectItem key={agent.key} value={`agent:${agent.key}`}>
+                  {agent.name} ({agent.count})
+                </SelectItem>
               ))}
-          </div>
-          <ScrollArea
-            key={agentFilter === null ? "all" : `agent:${agentFilter}`}
-            type="auto"
-            className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!"
-          >
-            <div className="flex min-w-0 flex-col gap-0.5 p-2">
-              {filteredConversations.length === 0 && (
-                <p className="text-muted-foreground px-2 py-6 text-center text-xs">
-                  {agentFilter === null ? "No conversations yet" : "No conversations for this agent"}
-                </p>
-              )}
-              {pinnedConversations.map((conversation) => (
-                <ConversationItem
-                  key={conversation.id}
-                  conv={conversation}
-                  agent={agentByKey.get(conversation.agent_key)}
-                  active={selectedId === conversation.id}
-                  renaming={renamingId === conversation.id}
-                  renameText={renamingId === conversation.id ? renameText : ""}
-                  onSelect={selectConversation}
-                  onStartRename={startRename}
-                  onRenameText={setRenameText}
-                  onCommitRename={commitRename}
-                  onCancelRename={cancelRename}
-                  onTogglePinned={togglePinned}
-                  onDelete={removeConversation}
-                  selectionMode={selectionMode}
-                  selectedForDelete={selectedConversationIds.has(conversation.id)}
-                  onSelectedForDeleteChange={toggleConversationSelected}
-                />
-              ))}
-              {agentGroups.map((group) => {
-                const collapsed = collapsedAgents.has(group.key);
-                return (
-                  <React.Fragment key={group.key}>
-                    <AgentGroupHeader
-                      group={group}
-                      collapsed={collapsed}
-                      hasActive={group.conversations.some((conversation) => conversation.id === selectedId)}
-                      onToggle={toggleAgentCollapsed}
-                    />
-                    {!collapsed &&
-                      group.conversations.map((conversation) => (
-                        <ConversationItem
-                          key={conversation.id}
-                          conv={conversation}
-                          agent={agentByKey.get(conversation.agent_key)}
-                          showAgent={false}
-                          active={selectedId === conversation.id}
-                          renaming={renamingId === conversation.id}
-                          renameText={renamingId === conversation.id ? renameText : ""}
-                          onSelect={selectConversation}
-                          onStartRename={startRename}
-                          onRenameText={setRenameText}
-                          onCommitRename={commitRename}
-                          onCancelRename={cancelRename}
-                          onTogglePinned={togglePinned}
-                          onDelete={removeConversation}
-                          selectionMode={selectionMode}
-                          selectedForDelete={selectedConversationIds.has(conversation.id)}
-                          onSelectedForDeleteChange={toggleConversationSelected}
-                        />
-                      ))}
-                  </React.Fragment>
-                );
-              })}
-              {visibleConversationCount < filteredConversations.length && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="mt-1 w-full"
-                  onClick={() => setVisibleConversationCount((count) => count + CONVERSATION_LIST_PAGE)}
-                >
-                  Load more
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+        {convs.length > 0 &&
+          (selectionMode ? (
+            <div className="flex items-center gap-2 px-1">
+              <Checkbox
+                checked={conversationHeaderChecked}
+                onCheckedChange={(checked) => toggleAllConversations(checked === true)}
+                aria-label="Select all conversations matching the current filter"
+                disabled={filteredConversations.length === 0 || bulkDeleting}
+              />
+              <span className="text-muted-foreground min-w-0 flex-1 text-xs tabular-nums">
+                {selectedConversationCount > 0 ? `${selectedConversationCount} selected` : conversationCountLabel}
+              </span>
+              {selectedConversationCount > 0 && (
+                <Button size="sm" variant="destructive" disabled={bulkDeleting} onClick={() => setBulkDeleteOpen(true)}>
+                  <Trash2Icon data-icon="inline-start" />
+                  Delete
                 </Button>
               )}
-            </div>
-          </ScrollArea>
-        </div>
-
-        <div className="bg-card flex min-w-0 flex-col overflow-hidden rounded-lg border">
-          {selected ? (
-            <ChatView
-              key={selected.id}
-              conv={selected}
-              agents={agents}
-              profiles={profiles}
-              initial={pendingByConv[selected.id]}
-              onTitleMaybeChanged={reloadConvs}
-              onConvUpdated={reloadConvs}
-            />
-          ) : sourceRequested ? (
-            <div role="status" className="p-6 text-sm text-muted-foreground">
-              {convsLoaded ? "The conversation has been deleted" : "Loading the conversation…"}
+              <Button size="sm" variant="ghost" onClick={exitSelectionMode}>
+                Done
+              </Button>
             </div>
           ) : (
-            <DraftChat
-              agents={chatAgents}
-              profiles={profiles}
-              onStarted={(conversation, pending) => {
-                if (agentFilter !== null && agentFilter !== conversation.agent_key) changeAgentFilter(null);
-                // Insert immediately so this render resolves ChatView; the reload
-                // afterwards reconciles the server title and ordering.
-                if (pending) setPendingByConv((previous) => ({ ...previous, [conversation.id]: pending }));
-                setConvs((previous) => {
-                  if (previous.some((item) => item.id === conversation.id)) return previous;
-                  const firstUnpinned = previous.findIndex((item) => !conversationIsPinned(item));
-                  const insertAt = firstUnpinned < 0 ? previous.length : firstUnpinned;
-                  return [...previous.slice(0, insertAt), conversation, ...previous.slice(insertAt)];
-                });
-                setSelectedId(conversation.id);
-                void reloadConvs();
-              }}
+            <div className="flex items-center gap-2 px-1">
+              <span className="text-muted-foreground min-w-0 flex-1 text-xs tabular-nums">
+                {conversationCountLabel}
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-muted-foreground"
+                onClick={() => setSelectionMode(true)}
+                disabled={filteredConversations.length === 0}
+              >
+                <ListChecksIcon data-icon="inline-start" />
+                Select
+              </Button>
+            </div>
+          ))}
+      </div>
+      {convsLoadError && (
+        <p role="status" className="border-b px-3 py-3 text-xs">
+          Conversation updates unavailable. Retrying automatically.
+        </p>
+      )}
+      <ScrollArea
+        key={agentFilter === null ? "all" : `agent:${agentFilter}`}
+        type="auto"
+        className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!"
+      >
+        <div className="flex min-w-0 flex-col gap-0.5 p-2">
+          {filteredConversations.length === 0 && (
+            <p className="text-muted-foreground px-2 py-6 text-center text-xs">
+              {!convsLoaded
+                ? convsLoadError
+                  ? "Conversation list unavailable."
+                  : "Loading conversations…"
+                : agentFilter === null
+                  ? "No conversations yet"
+                  : "No conversations for this agent"}
+            </p>
+          )}
+          {pinnedConversations.map((conversation) => (
+            <ConversationItem
+              key={conversation.id}
+              conv={conversation}
+              agent={agentByKey.get(conversation.agent_key)}
+              active={selectedId === conversation.id}
+              renaming={renamingId === conversation.id}
+              renameText={renamingId === conversation.id ? renameText : ""}
+              onSelect={selectConversation}
+              onStartRename={startRename}
+              onRenameText={setRenameText}
+              onCommitRename={commitRename}
+              onCancelRename={cancelRename}
+              onTogglePinned={togglePinned}
+              onDelete={removeConversation}
+              selectionMode={selectionMode}
+              selectedForDelete={selectedConversationIds.has(conversation.id)}
+              onSelectedForDeleteChange={toggleConversationSelected}
             />
+          ))}
+          {agentGroups.map((group) => {
+            const collapsed = collapsedAgents.has(group.key);
+            return (
+              <React.Fragment key={group.key}>
+                <AgentGroupHeader
+                  group={group}
+                  collapsed={collapsed}
+                  hasActive={group.conversations.some((conversation) => conversation.id === selectedId)}
+                  onToggle={toggleAgentCollapsed}
+                />
+                {!collapsed &&
+                  group.conversations.map((conversation) => (
+                    <ConversationItem
+                      key={conversation.id}
+                      conv={conversation}
+                      agent={agentByKey.get(conversation.agent_key)}
+                      showAgent={false}
+                      active={selectedId === conversation.id}
+                      renaming={renamingId === conversation.id}
+                      renameText={renamingId === conversation.id ? renameText : ""}
+                      onSelect={selectConversation}
+                      onStartRename={startRename}
+                      onRenameText={setRenameText}
+                      onCommitRename={commitRename}
+                      onCancelRename={cancelRename}
+                      onTogglePinned={togglePinned}
+                      onDelete={removeConversation}
+                      selectionMode={selectionMode}
+                      selectedForDelete={selectedConversationIds.has(conversation.id)}
+                      onSelectedForDeleteChange={toggleConversationSelected}
+                    />
+                  ))}
+              </React.Fragment>
+            );
+          })}
+          {visibleConversationCount < filteredConversations.length && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="mt-1 w-full"
+              onClick={() => setVisibleConversationCount((count) => count + CONVERSATION_LIST_PAGE)}
+            >
+              Load more
+            </Button>
           )}
         </div>
-      </div>
-
-      <AlertDialog open={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete {selectedConversationCount} selected conversations?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Conversation messages and execution records will be deleted with them. This action cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={bulkDeleting}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={bulkDeleting || selectedConversationCount === 0}
-              onClick={(event) => {
-                event.preventDefault();
-                void deleteSelectedConversations();
-              }}
-            >
-              {bulkDeleting && <Loader2Icon data-icon="inline-start" className="animate-spin" />}
-              {bulkDeleting ? "Deleting" : "Confirm delete"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      </ScrollArea>
     </div>
+  );
+
+  return (
+    <Sheet open={conversationsOpen} onOpenChange={setConversationsOpen}>
+      <div
+        data-content-padding="false"
+        className="flex h-[calc(100dvh-3rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:h-[calc(100dvh-4rem)] md:p-6"
+      >
+        <div className="mb-3 flex shrink-0 items-center justify-between gap-3 lg:hidden">
+          <h1 className="text-xl font-semibold tracking-tight">Chat</h1>
+          <SheetTrigger asChild>
+            <Button variant="outline">Conversations</Button>
+          </SheetTrigger>
+        </div>
+        <SheetContent
+          side="left"
+          showCloseButton={false}
+          aria-describedby={undefined}
+          className="w-[min(24rem,calc(100vw-2rem))]! gap-0"
+        >
+          <SheetTitle className="sr-only">Conversations</SheetTitle>
+          {navigationPanel}
+        </SheetContent>
+        <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-lg border bg-card lg:grid-cols-[18rem_minmax(0,1fr)]">
+          <aside className="hidden min-h-0 border-r lg:flex">{navigationPanel}</aside>
+
+          <div className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto">
+            {selected ? (
+              <ChatView
+                key={selected.id}
+                conv={selected}
+                agents={agents}
+                profiles={profiles}
+                initial={pendingByConv[selected.id]}
+                onTitleMaybeChanged={reloadConvs}
+                onConvUpdated={reloadConvs}
+              />
+            ) : sourceRequested ? (
+              <div role="status" className="p-6 text-sm text-muted-foreground">
+                {convsLoaded ? "The conversation has been deleted" : "Loading the conversation…"}
+              </div>
+            ) : (
+              <DraftChat
+                agents={chatAgents}
+                profiles={profiles}
+                onStarted={(conversation, pending) => {
+                  if (agentFilter !== null && agentFilter !== conversation.agent_key) changeAgentFilter(null);
+                  // Insert immediately so this render resolves ChatView; the reload
+                  // afterwards reconciles the server title and ordering.
+                  if (pending) setPendingByConv((previous) => ({ ...previous, [conversation.id]: pending }));
+                  setConvs((previous) => {
+                    if (previous.some((item) => item.id === conversation.id)) return previous;
+                    const firstUnpinned = previous.findIndex((item) => !conversationIsPinned(item));
+                    const insertAt = firstUnpinned < 0 ? previous.length : firstUnpinned;
+                    return [...previous.slice(0, insertAt), conversation, ...previous.slice(insertAt)];
+                  });
+                  setSelectedId(conversation.id);
+                  void reloadConvs();
+                }}
+              />
+            )}
+          </div>
+        </div>
+
+        <AlertDialog open={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete {selectedConversationCount} selected conversations?</AlertDialogTitle>
+              <AlertDialogDescription>
+                Conversation messages and execution records will be deleted with them. This action cannot be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={bulkDeleting}>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                variant="destructive"
+                disabled={bulkDeleting || selectedConversationCount === 0}
+                onClick={(event) => {
+                  event.preventDefault();
+                  void deleteSelectedConversations();
+                }}
+              >
+                {bulkDeleting && <Loader2Icon data-icon="inline-start" className="animate-spin" />}
+                {bulkDeleting ? "Deleting" : "Confirm delete"}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </div>
+    </Sheet>
   );
 }

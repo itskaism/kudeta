@@ -1305,7 +1305,7 @@ function route(
     };
   }
 
-  if (path === "/auth/status") return { initialized: true };
+  if (path === "/auth/status") return { initialized: true, setup_token_required: false };
   if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
   if (path === "/auth/change-password") return { ok: true };
 
