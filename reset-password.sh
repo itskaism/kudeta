@@ -140,9 +140,22 @@ SQL=$(cat <<SQL
 \\set ON_ERROR_STOP on
 \\getenv newpw KUDETA_RESET_NEWPASS
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
+BEGIN;
+SELECT set_config('kudeta.reset_hash', crypt(:'newpw', gen_salt('bf', $BCRYPT_COST)), true);
 INSERT INTO settings(key, value)
-VALUES ('$PASS_KEY', crypt(:'newpw', gen_salt('bf', $BCRYPT_COST)))
+VALUES ('$PASS_KEY', current_setting('kudeta.reset_hash'))
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
+DO \$\$
+BEGIN
+  IF to_regclass('public.operators') IS NOT NULL THEN
+    INSERT INTO operators(username, password_hash, role, disabled)
+    VALUES ('KUDETA', current_setting('kudeta.reset_hash'), 'admin', false)
+    ON CONFLICT (username) DO UPDATE
+      SET password_hash = EXCLUDED.password_hash,
+          disabled = false;
+  END IF;
+END \$\$;
+COMMIT;
 SQL
 )
 

@@ -78,6 +78,8 @@ export default function LoginPage() {
       if (reason instanceof Error && (reason as Error & { totpRequired?: boolean }).totpRequired) {
         setNeedTotp(true);
         setError(needTotp ? "Incorrect authentication code" : "Enter the code from your authenticator app");
+      } else if (reason instanceof Error && reason.message.trim() !== "") {
+        setError(reason.message);
       } else {
         setError("Incorrect username or password");
       }
