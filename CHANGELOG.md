@@ -5,6 +5,7 @@ history at 1.0.0.
 
 ## Unreleased
 
+- Adopt the Sayatan geometric K brand mark across `assets/brand/`, `README.md` (light/dark lockups), `web/src/app/icon.svg`, `favicon.ico`, the console sidebar, and `/login`.
 - Harden console UI/UX across all 28 routes and 11 task tabs: eliminate cross-context state leaks (`CreateTaskSheet`, Skills/Workspace editors, Operators tokens, Findings by-asset), replace false empty/default states on load errors with inline retry, consolidate task detail polling onto one visibility-aware snapshot, preserve Logs events across pause/history loads, fix keyboard and mobile sheet overflows, bring all presets and status tokens to WCAG >= 4.5:1 contrast, split mock/XYFlow/Recharts bundles, expose honest local fonts, and give every route a unique title.
 - Add loopback OAuth auto-callback capture, multi-account OAuth credential pool failover with session affinity and per-account rate-limit cooldown (`llm_oauth_pool_accounts`), and per-task USD/token budget caps with automatic `budget_exceeded` pause and prompt-cache hit-rate telemetry (`GET/PUT /api/tasks/{id}/budget`).
 - Add multimodal image inspection (`agent.VisionClient` and read-only `inspect_image` tool) across Anthropic, OpenAI, Ollama, and OpenAI Responses wire formats with magic-byte, 5 MiB, and `os.Root` workspace containment checks.

@@ -7,6 +7,7 @@ import { useRouter } from "next/navigation";
 
 import { AlertTriangle, ShieldCheck } from "lucide-react";
 
+import { KudetaMark } from "@/components/kudeta-mark";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -98,12 +99,9 @@ export default function LoginPage() {
 
   return (
     <main className="flex min-h-dvh">
-      <div className="hidden flex-col items-center justify-center bg-primary p-12 text-center lg:flex lg:w-1/3">
-        <div className="relative flex items-center justify-center">
-          <span className="relative font-heading text-6xl font-semibold text-primary-foreground tracking-tight">
-            {APP_CONFIG.name}
-          </span>
-        </div>
+      <div className="hidden items-center justify-center gap-3 bg-primary p-12 text-primary-foreground lg:flex lg:w-1/3">
+        <KudetaMark className="size-11 shrink-0" />
+        <span className="font-heading font-semibold text-5xl tracking-tight">{APP_CONFIG.name}</span>
       </div>
 
       <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">

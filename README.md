@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="web/src/app/icon.svg" alt="Kudeta" width="88" height="88">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/kudeta-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/kudeta-lockup-light.svg">
+    <img src="assets/brand/kudeta-lockup-light.svg" alt="Kudeta" width="360">
+  </picture>
 </p>
-
-<h1 align="center">Kudeta</h1>
 
 <p align="center">
   <strong>Autonomous penetration-testing rig with scope-locked execution and verifiable evidence.</strong>
@@ -277,7 +279,7 @@ python3 scripts/check-web-english.py
 
 Good starting points include new parsers in `deploy/arsenal/`, Sigma or Suricata rules with tests in `detections/`, provider catalog entries in `llmauth/catalog.go`, UI accessibility and test coverage in `web/`, and benchmark controls in `scripts/benchmark/`.
 
-Full rules, commit format, isolated PostgreSQL recipes, and detection-test contracts live in [`CONTRIBUTING.md`](CONTRIBUTING.md). Maintainer steps are in [`MAINTAINING.md`](MAINTAINING.md). Report security issues privately through [`SECURITY.md`](SECURITY.md). See also [`docs/defense.md`](docs/defense.md) and [`docs/finding-traffic-evidence.md`](docs/finding-traffic-evidence.md).
+Full rules, commit format, isolated PostgreSQL recipes, and detection-test contracts live in [`CONTRIBUTING.md`](CONTRIBUTING.md). Maintainer steps are in [`MAINTAINING.md`](MAINTAINING.md), and brand mark masters and usage rules live in [`assets/brand/BRAND.md`](assets/brand/BRAND.md). Report security issues privately through [`SECURITY.md`](SECURITY.md). See also [`docs/defense.md`](docs/defense.md) and [`docs/finding-traffic-evidence.md`](docs/finding-traffic-evidence.md).
 
 ## License and attribution
 

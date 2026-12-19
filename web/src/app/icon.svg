@@ -1,1 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><title>Kudeta</title><rect width="512" height="512" rx="112" fill="#111111"/><g transform="translate(117.07 376.00) scale(0.338028 -0.338028)"><path fill="#fafafa" d="M74 0V710H226V400L484 710H661L400 397L677 0H504L300 295L226 209V0Z"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Kudeta</title>
+  <rect width="256" height="256" rx="57.6" fill="#0A0A0A"/>
+  <path fill="#FAFAFA" d="M32 16H80V52L32 100Z M32 144L160 16H224L112 128L224 240H152L80 168V240H32Z"/>
+</svg>

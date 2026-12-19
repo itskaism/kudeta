@@ -5,6 +5,7 @@ import Link from "next/link";
 
 import { useShallow } from "zustand/react/shallow";
 
+import { KudetaMark } from "@/components/kudeta-mark";
 import {
   Sidebar,
   SidebarContent,
@@ -47,22 +48,15 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       variant={isSynced ? sidebarVariant : props.variant}
       collapsible={isSynced ? sidebarCollapsible : props.collapsible}
     >
-      <SidebarHeader className="border-b px-3 py-3">
+      <SidebarHeader className="border-b px-3 py-3 group-data-[collapsible=icon]:px-0">
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton asChild>
-              <Link
-                prefetch={false}
-                href="/function/tasks"
-                aria-label={APP_CONFIG.name}
-                className="flex items-center gap-2"
-              >
-                <span
-                  aria-hidden
-                  className="hidden font-heading font-semibold text-lg group-data-[collapsible=icon]:inline"
-                >
-                  K
-                </span>
+            <SidebarMenuButton
+              asChild
+              className="group-data-[collapsible=icon]:mx-auto group-data-[collapsible=icon]:justify-center [&_svg]:size-5"
+            >
+              <Link prefetch={false} href="/function/tasks" aria-label={APP_CONFIG.name}>
+                <KudetaMark className="size-5 shrink-0" />
                 <span className="font-heading font-semibold text-xl tracking-tight group-data-[collapsible=icon]:hidden">
                   {APP_CONFIG.name}
                 </span>
