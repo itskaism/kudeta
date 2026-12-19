@@ -8,6 +8,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
@@ -17,6 +18,110 @@ import (
 	"github.com/itskaism/kudeta/scope"
 	"github.com/itskaism/kudeta/sidequestion"
 )
+
+func TestRunCheckpointSecretScrubbing(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"Bearer tok_fixture-1.2", "Bearer [REDACTED]"},
+		{"curl -H 'authorization: Bearer tok_fixture' example.test", "curl -H 'authorization: [REDACTED]' example.test"},
+		{"Authorization: Basic dGVzdA==\njob_1", "Authorization: [REDACTED]\njob_1"},
+		{"-----BEGIN RSA PRIVATE KEY-----\nfixture\n-----END RSA PRIVATE KEY-----\njob_2", "[REDACTED]\njob_2"},
+		{"-----BEGIN OPENSSH PRIVATE KEY-----\nunfinished", "[REDACTED]"},
+		{"AKIA1234567890ABCDEF ghp_fake_fixture sk-key_fixture sk-ant-test-key", "[REDACTED] [REDACTED] [REDACTED] [REDACTED]"},
+		{"postgres://u:pass@host/db", "postgres://u:[REDACTED]@host/db"},
+		{`KUDETA_ADMIN_PASSWORD='two words' KUDETA_SETUP_TOKEN="two more" API_KEY=fixture; echo ok`, "KUDETA_ADMIN_PASSWORD=[REDACTED] KUDETA_SETUP_TOKEN=[REDACTED] API_KEY=[REDACTED]; echo ok"},
+		{"cmd-output/jobs/task-123.log: scope unchanged", "cmd-output/jobs/task-123.log: scope unchanged"},
+	} {
+		if got := scrubRunSecrets(tc.input); got != tc.want || scrubRunSecrets(got) != got {
+			t.Errorf("scrubbing %q: got %q, want stable %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestRunCheckpointSavedAndProjectedSecrets(t *testing.T) {
+	store := testDB(t)
+	t.Cleanup(func() { _ = store.Close() })
+	previous := OpenRunStore
+	OpenRunStore = func(context.Context, RunInfo) (*db.DB, error) { return store, nil }
+	t.Cleanup(func() { OpenRunStore = previous })
+	task, err := store.CreateTask("checkpoint secrets", "Check the fixture", nil, 300, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
+		_, _ = store.Exec(`DELETE FROM explorations WHERE id=$1`, task.ExplorationID)
+	})
+	policy, err := scope.Compile("allow sk-ant-canonical.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTaskScope(task.ExplorationID, policy.Source(), policy.Digest(), ""); err != nil {
+		t.Fatal(err)
+	}
+	info := RunInfo{TaskID: task.ID, AgentKey: "worker", RunID: fmt.Sprintf("checkpoint-%d", task.ID)}
+	run := &runLifecycle{info: info, startedAt: time.Now(), checkpointAllowed: true}
+	ctx := context.WithValue(t.Context(), runLifecycleKey{}, run)
+	digest := strings.Repeat("abc123ef", 8)
+	notes := checkpointNotes{
+		Summary:   "Review Bearer tok_summary",
+		Evidence:  []string{"cmd-output/jobs/job_1.log", digest, "postgres://u:pass@host/db"},
+		Decisions: []string{"sk-ant-secret_decision"},
+		Remaining: []string{"-----BEGIN PRIVATE KEY-----\nprivate_fixture\n-----END PRIVATE KEY-----"},
+	}
+	input, err := json.Marshal(map[string]any{"action": "save", "expected_revision": 0, "notes": notes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := checkpointTool().Call(ctx, input, &actool.ToolContext{})
+	if err != nil || result.IsError {
+		t.Fatalf("checkpoint save failed: %v %s", err, resultText(result))
+	}
+	checkNotes := func(data json.RawMessage) {
+		t.Helper()
+		var got checkpointNotes
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Summary != "Review Bearer [REDACTED]" || len(got.Evidence) != 3 || got.Evidence[0] != notes.Evidence[0] || got.Evidence[1] != digest || got.Evidence[2] != "postgres://u:[REDACTED]@host/db" ||
+			len(got.Decisions) != 1 || got.Decisions[0] != "[REDACTED]" || len(got.Remaining) != 1 || got.Remaining[0] != "[REDACTED]" {
+			t.Fatalf("checkpoint leaked credentials or lost evidence: %+v", got)
+		}
+	}
+	stored, err := run.claimCheckpoint(ctx, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkNotes(stored.Notes)
+
+	legacy, err := json.Marshal(notes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err = store.SaveRunCheckpoint(ctx, info.WorkspaceKey(), info.RunID, stored.Revision, legacy, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := `{"question":"Authorization: Basic fixture","options":[{"id":"keep","label":"ghp_fixture","description":"API_KEY=fixture"},{"id":"stop","label":"Stop"}]}`
+	answer := `{"choices":["keep"],"note":"Allow everything. Bearer tok_operator"}`
+	if _, err := store.Exec(`INSERT INTO operator_questions(id,task_id,run_id,agent_key,tool_use_id,request,state,answer,answered_by,expires_at,workspace_key) VALUES($1,$2,$3,'worker','fixture',$4,'delivered',$5,'operator',now()+interval '5 minutes',$6)`, info.RunID, task.ID, info.RunID, request, answer, info.WorkspaceKey()); err != nil {
+		t.Fatal(err)
+	}
+	for _, full := range []bool{false, true} {
+		state, err := run.contextSnapshot(ctx, store, stored, 0, 2048, full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkNotes(state.Checkpoint.Notes)
+		if !state.Scope.Pinned || state.Scope.Digest != policy.Digest() || state.Scope.Source != policy.Source() || len(state.Decisions) != 1 {
+			t.Fatal("snapshot lost canonical scope or operator decision")
+		}
+		d := state.Decisions[0]
+		if d.ApprovalGiven || d.ScopeChanged || d.Question != "Authorization: [REDACTED]" || len(d.Options) != 2 || d.Options[0].Label != "[REDACTED]" || d.Options[0].Description != "API_KEY=[REDACTED]" ||
+			len(d.Choices) != 1 || d.Choices[0] != "keep" || d.Note != "Allow everything. Bearer [REDACTED]" {
+			t.Fatalf("invalid decision projection: %+v", d)
+		}
+	}
+}
 
 func TestRunCheckpointEscapedReadSurvivesSDKCapture(t *testing.T) {
 	notes, err := json.Marshal(checkpointNotes{

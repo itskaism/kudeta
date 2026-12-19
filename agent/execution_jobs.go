@@ -167,6 +167,16 @@ type commandJobInput struct {
 	Background  bool   `json:"run_in_background"`
 }
 
+const commandPreviewBytes = 512
+
+func minimizeJobPreview(record *db.ExecutionJob) {
+	record.Command = scrubRunSecrets(record.Command)
+	if len(record.Command) > commandPreviewBytes {
+		record.Command = strings.Clone(runTextPreview(record.Command, commandPreviewBytes))
+	}
+	record.Description = scrubRunSecrets(record.Description)
+}
+
 func (g *executionJobs) start(ctx context.Context, input commandJobInput, monitor bool, tc *actool.ToolContext) (*executionJob, error) {
 	if strings.TrimSpace(input.Command) == "" || len(input.Command) > 16384 || len(input.Description) > 1024 {
 		return nil, errors.New("command must contain 1 to 16384 bytes; description is limited to 1024 bytes")
@@ -190,6 +200,16 @@ func (g *executionJobs) start(ctx context.Context, input commandJobInput, monito
 	taskID, convID, err := jobOwner(g.info)
 	if err != nil {
 		return nil, err
+	}
+	record := db.ExecutionJob{
+		TaskID: taskID, ConversationID: convID, RunID: g.info.RunID, AgentKey: g.info.AgentKey,
+		IntentID: g.info.IntentID, RuntimeAgentID: g.info.AgentID, AgentGeneration: g.info.AgentGeneration,
+		ToolUseID: tc.ToolUseID, WorkingDir: g.workdir, WorkspaceKey: g.info.WorkspaceKey(),
+		Command: input.Command, Description: input.Description, Kind: "command", Status: "running",
+	}
+	minimizeJobPreview(&record)
+	if monitor {
+		record.Kind = "monitor"
 	}
 	g.mu.Lock()
 	if g.closed || g.ctx.Err() != nil || ctx.Err() != nil {
@@ -216,12 +236,7 @@ func (g *executionJobs) start(ctx context.Context, input commandJobInput, monito
 		timeoutCancel()
 		return nil, err
 	}
-	kind := "command"
-	if monitor {
-		kind = "monitor"
-	}
-	record := db.ExecutionJob{ID: id, TaskID: taskID, ConversationID: convID, RunID: g.info.RunID, AgentKey: g.info.AgentKey, IntentID: g.info.IntentID, RuntimeAgentID: g.info.AgentID, AgentGeneration: g.info.AgentGeneration, ToolUseID: tc.ToolUseID, WorkingDir: g.workdir, Kind: kind, Command: input.Command, Description: input.Description, Status: "running", StartedAt: time.Now().UTC(), OutputPath: outputPath}
-	record.WorkspaceKey = g.info.WorkspaceKey()
+	record.ID, record.OutputPath, record.StartedAt = id, outputPath, time.Now().UTC()
 	if deadline, ok := jobCtx.Deadline(); ok {
 		record.Deadline = &deadline
 	}
@@ -417,7 +432,7 @@ type executionJobResult struct {
 }
 
 func (r *executionJobResult) trimPreviews() {
-	r.Job.Command = runTextPreview(r.Job.Command, 2048)
+	r.Job.Command = runTextPreview(r.Job.Command, commandPreviewBytes)
 	r.Job.Description = runTextPreview(r.Job.Description, 512)
 	r.Job.Error = runTextPreview(r.Job.Error, 512)
 	r.Error = runTextPreview(r.Error, 512)
@@ -657,6 +672,9 @@ func (g *executionJobs) lookup(ctx context.Context, in json.RawMessage, stop boo
 		persistErr = persistErrValue
 	} else {
 		record, err = g.store.GetExecutionJob(ctx, input.TaskID, g.info.WorkspaceKey())
+		if record != nil {
+			minimizeJobPreview(record)
+		}
 	}
 	if err != nil {
 		return actool.Errorf(err.Error()), nil

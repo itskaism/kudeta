@@ -242,7 +242,14 @@ func (s *Server) spawnRuntimeAgent(w http.ResponseWriter, r *http.Request) {
 	if input.MaxTurns <= 0 || input.MaxTurns > limits.MaxTurns {
 		input.MaxTurns = limits.MaxTurns
 	}
+	effort, err := db.NormalizeRuntimeEffort(input.ReasoningEffort)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	input.ReasoningEffort = effort
 	allowed := s.runtimeToolCatalogue()
+
 	var bad []string
 	for _, name := range input.ToolNames {
 		if !allowed[name] {

@@ -633,3 +633,32 @@ func TestRuntimeMentionFitsMessageBudget(t *testing.T) {
 		t.Fatalf("raw text lost or no truncation marker: %.120q", stored)
 	}
 }
+
+func TestSpawnRuntimeAgentHTTPValidatesAndPersistsReasoningEffort(t *testing.T) {
+	m, s := newTestServer(t)
+	s.engine = NewEngine(m)
+	task, err := m.CreateTask("Effort HTTP", "coordinate", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	bad := runtimeCall(s, http.MethodPost, task.ID, "", `{"client_id":"effort-bad-1","name":"bad-tier","brief":"scan","reasoning_effort":"turbo"}`)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid reasoning_effort status = %d want 400: %s", bad.Code, bad.Body)
+	}
+
+	okRec := runtimeCall(s, http.MethodPost, task.ID, "", `{"client_id":"effort-ok-1","name":"fast-tier","brief":"scan","reasoning_effort":"LOW"}`)
+	if okRec.Code != http.StatusCreated {
+		t.Fatalf("valid reasoning_effort status = %d want 201: %s", okRec.Code, okRec.Body)
+	}
+	var resp struct {
+		Agent db.RuntimeAgent `json:"agent"`
+	}
+	if err := json.Unmarshal(okRec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Agent.ReasoningEffort != "low" {
+		t.Fatalf("expected normalized reasoning_effort=low, got %q", resp.Agent.ReasoningEffort)
+	}
+}

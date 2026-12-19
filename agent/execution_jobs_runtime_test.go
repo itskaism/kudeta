@@ -18,6 +18,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
@@ -141,6 +142,67 @@ func jobReceipt(t *testing.T, result actool.Result) executionJobResult {
 	return receipt
 }
 
+func TestExecutionJobsScrubbedCommandPreview(t *testing.T) {
+	const prefix = "printf '%s' 'Bearer tok_fixture sk-ant-fixture postgres://u:pass@host/db'"
+	const want = "printf '%s' 'Bearer [REDACTED] [REDACTED] postgres://u:[REDACTED]@host/db'"
+	record := db.ExecutionJob{Command: prefix + strings.Repeat("界", 200), Description: "API_KEY=fixture"}
+	minimizeJobPreview(&record)
+	if !utf8.ValidString(record.Command) || record.Command != want+strings.Repeat("界", (512-len(want))/3) || record.Description != "API_KEY=[REDACTED]" {
+		t.Fatalf("unsafe command preview: %q / %q", record.Command, record.Description)
+	}
+	padding := strings.Repeat("x", 512-len(" postgres://u:[REDACTED]@h"))
+	record.Command = padding + " postgres://u:pass-crossing-preview-boundary@host/db"
+	minimizeJobPreview(&record)
+	if record.Command != padding+" postgres://u:[REDACTED]@h" {
+		t.Fatal("command was truncated before credentials were removed")
+	}
+}
+
+func TestExecutionJobsStoredPreview(t *testing.T) {
+	store := testDB(t)
+	t.Cleanup(func() { _ = store.Close() })
+	conversation, err := store.CreateConversation("worker", "job metadata fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = store.Exec(`DELETE FROM conversations WHERE id=$1`, conversation.ID) })
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.MkdirAll("cmd-output/jobs", 0700); err != nil {
+		t.Fatal(err)
+	}
+	info := RunInfo{SessionID: fmt.Sprintf("conv-%d", conversation.ID), RunID: "preview-test", AgentKey: "worker"}
+	// A missing working directory forces a spawn failure after admission, without executing a shell.
+	jobs := &executionJobs{ctx: t.Context(), store: store, info: info, root: root, workdir: filepath.Join(dir, "missing"), jobs: make(map[string]*executionJob)}
+	input := commandJobInput{
+		Command:     "printf '%s' 'Bearer tok_fixture sk-ant-fixture postgres://u:pass@host/db\n-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----'",
+		Description: "API_KEY=fixture",
+	}
+	job, err := jobs.start(t.Context(), input, false, &actool.ToolContext{ToolUseID: "preview"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := job.snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.GetExecutionJob(t.Context(), record.ID, info.WorkspaceKey())
+	if err != nil || stored == nil {
+		t.Fatalf("missing receipt: %v", err)
+	}
+	if stored.Command != "printf '%s' 'Bearer [REDACTED] [REDACTED] postgres://u:[REDACTED]@host/db\n[REDACTED]'" || stored.Command != record.Command || stored.Description != "API_KEY=[REDACTED]" {
+		t.Fatalf("unsafe stored metadata: %q / %q", stored.Command, stored.Description)
+	}
+	if stored.ID != record.ID || stored.RunID != info.RunID || stored.WorkspaceKey != info.WorkspaceKey() || stored.Kind != "command" || stored.Status != "failed" || stored.TerminationReason != "spawn_failed" ||
+		stored.ExitCode != nil || stored.OutputPath != "cmd-output/jobs/"+record.ID+".log" || stored.OutputBytes != 0 || stored.OutputSHA256 != fmt.Sprintf("%x", sha256.Sum256(nil)) {
+		t.Fatalf("invalid failure receipt: %+v", stored)
+	}
+}
+
 func TestExecutionJobsHostDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		parent := t.Context()
@@ -172,7 +234,7 @@ func TestExecutionJobsBoundedOutputPages(t *testing.T) {
 	}
 	defer root.Close()
 	jobs := &executionJobs{root: root}
-	for _, content := range []string{strings.Repeat("\x01<&>\"\\\u2028界", 5000), strings.Repeat("\xff\x7f", 20000)} {
+	for _, content := range []string{"Bearer tok_artifact\n" + strings.Repeat("\x01<&>\"\\\u2028界", 5000), strings.Repeat("\xff\x7f", 20000)} {
 		if err := root.WriteFile("output", []byte(content), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -306,6 +368,23 @@ func TestExecutionJobsInspectionRequiresPersistedSerializedOutput(t *testing.T) 
 }
 
 func TestExecutionJobsRuntime(t *testing.T) {
+	t.Run("redacted_command_keeps_original_artifact", func(t *testing.T) {
+		f := newJobRuntimeFixture(t)
+		tools, _ := f.run(f.conversation)
+		output := "Bearer tok_artifact " + strings.Repeat("界", 180)
+		result := jobReceipt(t, f.call(tools, "Bash", map[string]any{"command": "printf '%s' '" + output + "'"}))
+		stored, err := f.store.GetExecutionJob(t.Context(), result.Job.ID, result.Job.WorkspaceKey)
+		if err != nil || stored == nil {
+			t.Fatalf("missing receipt: %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(f.dir, stored.OutputPath))
+		if err != nil || string(data) != output || result.Output != output || stored.OutputBytes != int64(len(output)) || stored.OutputSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(output))) || result.Integrity != "verified" {
+			t.Fatalf("command minimization altered execution evidence: %v", err)
+		}
+		if stored.Status != "completed" || stored.ExitCode == nil || *stored.ExitCode != 0 || len(stored.Command) > 512 || !strings.HasPrefix(stored.Command, "printf '%s' 'Bearer [REDACTED] ") || stored.Command != result.Job.Command {
+			t.Fatal("command preview or exit status was not preserved")
+		}
+	})
 	t.Run("workspace_below_private_foreign_owned_parent", func(t *testing.T) {
 		f := newJobRuntimeFixture(t)
 		if os.Geteuid() != 0 {
