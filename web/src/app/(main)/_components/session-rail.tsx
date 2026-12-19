@@ -41,6 +41,21 @@ export interface SessionRailProps {
 
 const POLL_INTERVAL_MS = 5000;
 
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = React.useState(false);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(query);
+    const update = () => setMatches(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, [query]);
+
+  return matches;
+}
+
 const DEGRADED_LABELS: Record<string, string> = {
   approvals: "approvals",
   operator_questions: "questions",
@@ -264,18 +279,36 @@ export function SessionRail({
     let disposed = false;
     let timer: number | undefined;
 
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (disposed || document.hidden) return;
+      timer = window.setTimeout(() => void poll(), POLL_INTERVAL_MS);
+    };
+
     async function poll() {
+      window.clearTimeout(timer);
+      if (disposed || document.hidden) return;
       await loadSessions();
-      if (!disposed) {
-        timer = window.setTimeout(() => void poll(), POLL_INTERVAL_MS);
-      }
+      schedule();
     }
 
-    void poll();
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        window.clearTimeout(timer);
+      } else {
+        void poll();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    if (!document.hidden) {
+      void poll();
+    }
     return () => {
       disposed = true;
       fetchSeqRef.current++;
       window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [loadSessions]);
 

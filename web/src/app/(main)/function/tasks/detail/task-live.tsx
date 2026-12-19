@@ -81,14 +81,16 @@ export function TaskLiveProvider({ id, children }: { id: string; children: React
     : base;
   return (
     <LiveContext.Provider value={{ task, stats, pending, retry }}>
-      {(data.task.error || data.stats.error || data.intercept.error) && (
-        <div className="px-4">
-          <ReadStatus label={`Task ${id}`} resource={{ ...data.task, retry }} />
-          <ReadStatus label="task statistics" resource={{ ...data.stats, retry }} />
-          <ReadStatus label="interception requests" resource={{ ...data.intercept, retry }} />
-        </div>
-      )}
-      {children}
+      <div className="flex h-[100dvh] min-h-0 w-full flex-col overflow-hidden bg-background">
+        {(data.task.error || data.stats.error || data.intercept.error) && (
+          <div className="shrink-0 border-b bg-amber-500/10 px-4 py-1 text-amber-950 dark:text-amber-200">
+            <ReadStatus label={`Task ${id}`} resource={{ ...data.task, retry }} />
+            <ReadStatus label="task statistics" resource={{ ...data.stats, retry }} />
+            <ReadStatus label="interception requests" resource={{ ...data.intercept, retry }} />
+          </div>
+        )}
+        <div className="flex min-h-0 flex-1 overflow-hidden">{children}</div>
+      </div>
     </LiveContext.Provider>
   );
 }

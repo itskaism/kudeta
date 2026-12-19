@@ -32,7 +32,7 @@ import type { APIToken, Operator, OperatorRole } from "@/lib/types";
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
     <div className="space-y-1.5">
-      <Label className="text-muted-foreground text-xs font-medium tracking-wide uppercase">{label}</Label>
+      <Label className="text-muted-foreground text-xs font-medium">{label}</Label>
       {children}
       {hint && <p className="text-muted-foreground text-[11px]">{hint}</p>}
     </div>
@@ -153,15 +153,15 @@ function OperatorTokens({ operator }: { operator: Operator }) {
         </Button>
         {issuedToken && (
           <div className="space-y-1.5">
-            <Label className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
-              New token (copy now)
-            </Label>
+            <Label className="text-muted-foreground text-xs font-medium">New token (copy now)</Label>
             <code className="bg-muted block break-all rounded px-2 py-1.5 font-mono text-xs">{issuedToken}</code>
           </div>
         )}
         <Separator />
         {state === "loading" ? (
-          <p>Loading tokens…</p>
+          <p role="status" className="px-4 py-6 text-sm text-muted-foreground">
+            Loading tokens…
+          </p>
         ) : state === "unavailable" ? (
           <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
             Could not load tokens.{" "}

@@ -52,6 +52,7 @@ import type {
   ChatAttachment,
   IntentAsset,
   RuntimeAgentRosterEntry,
+  RuntimeRoster,
   Session,
   TaskLLMResolution,
   TaskNode,
@@ -111,9 +112,88 @@ function restoreOpenerFocus(opener: HTMLButtonElement | null, event: Event) {
   target.focus();
 }
 
-export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; taskPaused?: boolean }) {
+const ElapsedTimer = React.memo(function ElapsedTimer({
+  startedAt,
+  endedAt,
+  active,
+}: {
+  startedAt: number;
+  endedAt: number;
+  active: boolean;
+}) {
+  const [now, setNow] = React.useState(() => Date.now());
+
+  React.useEffect(() => {
+    if (!active) return;
+    let timer: number | undefined;
+    const tick = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      setNow(Date.now());
+      timer = window.setTimeout(tick, 1500);
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) window.clearTimeout(timer);
+      else tick();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    if (!document.hidden) tick();
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [active]);
+
+  const duration = Math.max(0, (active ? now : endedAt) - startedAt);
+  return (
+    <span className="inline-flex items-center gap-1 tabular-nums" title="Run duration (first step to last step)">
+      <ClockIcon className="size-3" />
+      {fmtDuration(duration)}
+    </span>
+  );
+});
+
+export interface SessionsTabProps {
+  taskId: string;
+  taskPaused?: boolean;
+  selectedSessionId?: string;
+  onSelectedSessionChange?: (sessionId: string) => void;
+  sharedRoster?: RuntimeRoster | null;
+  sharedRosterLoading?: boolean;
+  sharedRosterError?: string;
+  onRefreshSharedRoster?: () => void;
+}
+
+export function SessionsTab({
+  taskId,
+  taskPaused = false,
+  selectedSessionId: controlledSessionId,
+  onSelectedSessionChange,
+  sharedRoster,
+  sharedRosterLoading,
+  sharedRosterError,
+  onRefreshSharedRoster,
+}: SessionsTabProps) {
   const approvalFocus = useApprovalFocus({ taskId });
-  const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
+  const [internalSessionId, setInternalSessionId] = React.useState(MAIN_ID);
+  const selectedSessionId = controlledSessionId ?? internalSessionId;
+  const setActiveId = React.useCallback(
+    (next: string) => {
+      if (controlledSessionId === undefined) setInternalSessionId(next);
+      onSelectedSessionChange?.(next);
+    },
+    [controlledSessionId, onSelectedSessionChange],
+  );
+  const setActiveIdRef = React.useRef(setActiveId);
+  setActiveIdRef.current = setActiveId;
+  const previousControlledSessionRef = React.useRef(controlledSessionId);
+  React.useEffect(() => {
+    if (controlledSessionId === previousControlledSessionRef.current) return;
+    previousControlledSessionRef.current = controlledSessionId;
+    if (controlledSessionId !== undefined && approvalFocus.state) {
+      approvalFocus.close();
+    }
+  }, [controlledSessionId, approvalFocus]);
   const focusSession = React.useMemo<Session | undefined>(() => {
     const source = approvalFocus.state?.source;
     if (!source) return undefined;
@@ -189,13 +269,22 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [deleteMode, setDeleteMode] = React.useState<DeleteMode>("soft");
   const deleteOpenerRef = React.useRef<HTMLButtonElement | null>(null);
   const newMainOpenerRef = React.useRef<HTMLButtonElement | null>(null);
+  const rosterManaged = sharedRoster !== undefined;
   const {
-    data: roster,
-    loading: rosterLoading,
-    error: rosterFailure,
-    retry: refreshRoster,
-  } = useResource(taskId, () => api.taskAgents(taskId), 5000);
-  const rosterError = rosterFailure?.message || (rosterFailure ? "Failed to load agents" : "");
+    data: polledRoster,
+    loading: polledRosterLoading,
+    error: polledRosterFailure,
+    retry: retryPolledRoster,
+  } = useResource(rosterManaged ? null : taskId, () => api.taskAgents(taskId), 5000);
+  const roster = rosterManaged ? (sharedRoster ?? undefined) : polledRoster;
+  const rosterLoading = rosterManaged ? Boolean(sharedRosterLoading) : polledRosterLoading;
+  const rosterError = rosterManaged
+    ? (sharedRosterError ?? "")
+    : polledRosterFailure?.message || (polledRosterFailure ? "Failed to load agents" : "");
+  const refreshRoster = React.useCallback(() => {
+    if (rosterManaged) onRefreshSharedRoster?.();
+    else retryPolledRoster();
+  }, [onRefreshSharedRoster, retryPolledRoster, rosterManaged]);
   const [spawnOpen, setSpawnOpen] = React.useState(false);
   const [spawnParentID, setSpawnParentID] = React.useState(0);
   const [createdAgent, setCreatedAgent] = React.useState<RuntimeAgentRosterEntry | null>(null);
@@ -467,12 +556,6 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     5000,
   );
 
-  const [, setTick] = React.useState(0);
-  React.useEffect(() => {
-    const timer = setInterval(() => setTick((value) => value + 1), 1500);
-    return () => clearInterval(timer);
-  }, []);
-
   // Boot: reset per-task state, resolve main segments, load the current page,
   // then tail ONE task SSE from the snapshot cursor.
   React.useEffect(() => {
@@ -487,7 +570,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     setCreatedAgent(null);
     firstIntentsRef.current = [];
     setMainChatRunning(null);
-    setActiveId(MAIN_ID);
+    setActiveIdRef.current(MAIN_ID);
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
     reqTokenRef.current = {};
@@ -541,7 +624,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         bootKey = mainSessionKey(sessions.current);
         if (bootKey !== mainSessionKey(0)) loadingKeysRef.current.delete(mainSessionKey(0));
         loadingKeysRef.current.add(bootKey);
-        setActiveId(mainSessionId(sessions.current));
+        setActiveIdRef.current(mainSessionId(sessions.current));
         patchStore(bootKey, (state) => ({ ...state, loading: true }));
         return api.activityHistory(taskId, bootKey, 0, PAGE);
       })
@@ -829,7 +912,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       if (session.role === "mainagent") return pendingIntercepts.some((row) => row.agent_name === "mainagent");
       if (session.role === "planner") return pendingIntercepts.some((row) => row.agent_name === "planner");
       return pendingIntercepts.some((row) => {
-        const match = row.agent_name.match(/·\s*#(\d+)$/);
+        const match = (row.agent_name ?? "").match(/·\s*#(\d+)$/);
         return match ? match[1] === session.intent_id : false;
       });
     },
@@ -1032,7 +1115,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       0,
   };
 
-  const runDuration = React.useMemo(() => {
+  const runBounds = React.useMemo(() => {
     let min = Infinity;
     let max = 0;
     for (const entry of activity) {
@@ -1042,9 +1125,8 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       if (ts > max) max = ts;
     }
     if (!Number.isFinite(min) || max === 0) return null;
-    const end = active.live && !taskPaused ? Date.now() : max;
-    return Math.max(0, end - min);
-  }, [activity, active.live, taskPaused]);
+    return { min, max };
+  }, [activity]);
 
   const contentRef = React.useRef<HTMLDivElement | null>(null);
   const viewport = React.useCallback(
@@ -1475,11 +1557,12 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                     </TooltipContent>
                   </Tooltip>
                 )}
-                {runDuration != null && (
-                  <span className="inline-flex items-center gap-1" title="Run duration (first step → last step)">
-                    <ClockIcon className="size-3" />
-                    {fmtDuration(runDuration)}
-                  </span>
+                {runBounds && (
+                  <ElapsedTimer
+                    startedAt={runBounds.min}
+                    endedAt={runBounds.max}
+                    active={Boolean(active.live && !taskPaused)}
+                  />
                 )}
                 {isMain && <span>Interactive</span>}
               </div>

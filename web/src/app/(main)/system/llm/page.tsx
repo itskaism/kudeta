@@ -223,7 +223,9 @@ function PoolSheet({
             </Button>
           </div>
         ) : state === "loading" && !pool ? (
-          <p>Loading pool settings…</p>
+          <p role="status" className="text-muted-foreground px-4 py-6 text-sm">
+            Loading pool settings…
+          </p>
         ) : (
           <div
             inert={state !== "ready" || busy}
@@ -535,6 +537,15 @@ function ProfileSheet({
     keyPlaceholder = `Managed via OAuth (${profile.oauth_provider}); leave empty`;
   else if (keyHint) keyPlaceholder = `Set (${keyHint}); leave empty to keep it`;
 
+  const presetHasPlaceholderUrl = Boolean(preset?.base_url && /<[^>]+>/.test(preset.base_url));
+  const presetGuidance =
+    isNew && preset
+      ? preset.description?.trim() ||
+        (presetHasPlaceholderUrl
+          ? "Replace the angle-bracket placeholders in Base URL with your own account or resource details."
+          : "")
+      : "";
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="flex flex-col gap-0 p-0 w-full! sm:max-w-xl!">
@@ -626,6 +637,13 @@ function ProfileSheet({
               </Popover>
             </div>
           </div>
+
+          {presetGuidance && (
+            <div className="bg-muted/40 text-muted-foreground rounded-md border px-3 py-2 text-xs leading-relaxed">
+              <p className="text-foreground font-medium">{preset?.name}</p>
+              <p className="mt-0.5">{presetGuidance}</p>
+            </div>
+          )}
 
           <div className="grid gap-2">
             <Label htmlFor="p-base-url">Base URL (optional)</Label>
@@ -1005,8 +1023,12 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
                         </AlertDialogHeader>
                         <AlertDialogFooter>
                           <AlertDialogCancel>Cancel</AlertDialogCancel>
-                          <AlertDialogAction variant="destructive" onClick={() => void removeAccount(account.id)}>
-                            Remove account
+                          <AlertDialogAction
+                            variant="destructive"
+                            disabled={!!removing}
+                            onClick={() => void removeAccount(account.id)}
+                          >
+                            {removing === account.id ? "Removing…" : "Remove account"}
                           </AlertDialogAction>
                         </AlertDialogFooter>
                       </AlertDialogContent>
@@ -1443,7 +1465,9 @@ export default function LLMPage() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => deleting && remove(deleting)}>Delete</AlertDialogAction>
+            <AlertDialogAction disabled={removing} onClick={() => deleting && void remove(deleting)}>
+              {removing ? "Deleting…" : "Delete"}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -1461,7 +1485,10 @@ export default function LLMPage() {
         initialProviderId={login.profile?.oauth_provider}
         targetProfile={login.profile}
         addToPool={!!login.refreshAccounts}
-        onConnected={login.refreshAccounts ?? load}
+        onConnected={() => {
+          login.refreshAccounts?.();
+          void load();
+        }}
         onSelectPreset={(provider) => openEditor(null, provider)}
       />
     </div>

@@ -3,9 +3,12 @@
 
 import * as React from "react";
 
+import dynamic from "next/dynamic";
+
 import {
   ArrowDownIcon,
   ArrowLeftIcon,
+  ArrowUpRightIcon,
   BotIcon,
   CheckCheckIcon,
   CheckIcon,
@@ -16,25 +19,19 @@ import {
   PlusIcon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { AgentRuntimePanel } from "@/app/(main)/function/tasks/detail/_tabs/agent-runtime-panel";
 import { AgentSpawnDialog } from "@/app/(main)/function/tasks/detail/_tabs/agent-spawn-dialog";
-import { AssetsTab } from "@/app/(main)/function/tasks/detail/_tabs/assets-tab";
-import { BroadcastTab } from "@/app/(main)/function/tasks/detail/_tabs/broadcast-tab";
-import { CoverageGraphTab } from "@/app/(main)/function/tasks/detail/_tabs/coverage-graph-tab";
-import { CredentialsTab } from "@/app/(main)/function/tasks/detail/_tabs/credentials-tab";
-import { FindingsTab } from "@/app/(main)/function/tasks/detail/_tabs/findings-tab";
-import { GraphTab } from "@/app/(main)/function/tasks/detail/_tabs/graph-tab";
-import { InterceptTab } from "@/app/(main)/function/tasks/detail/_tabs/intercept-tab";
-import { OverviewTab } from "@/app/(main)/function/tasks/detail/_tabs/overview-tab";
-import { ReportTab } from "@/app/(main)/function/tasks/detail/_tabs/report-tab";
-import { RetestsTab } from "@/app/(main)/function/tasks/detail/_tabs/retests-tab";
 import { agentStateLabel, DEFAULT_RUNTIME_LIMITS } from "@/app/(main)/function/tasks/detail/_tabs/sessions-model";
 import { usePoll } from "@/app/(main)/function/tasks/detail/resource";
+import { Markdown } from "@/components/markdown";
+import { SideQuestionButton } from "@/components/side-question-workspace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useIsTablet } from "@/hooks/use-mobile";
+import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api } from "@/lib/api";
 import type {
   RuntimeAgentRosterEntry,
@@ -45,8 +42,59 @@ import type {
   RuntimeReasoningEffort,
   RuntimeRoster,
   Task,
+  TaskBudgetUsage,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+function InspectorTabSkeleton() {
+  return (
+    <div role="status" aria-label="Loading panel" className="flex flex-col gap-3">
+      <div className="h-20 rounded-md border bg-muted/40 motion-safe:animate-pulse" />
+      <div className="h-32 rounded-md border bg-muted/40 motion-safe:animate-pulse" />
+    </div>
+  );
+}
+
+const AssetsTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/assets-tab").then((mod) => mod.AssetsTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const BroadcastTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/broadcast-tab").then((mod) => mod.BroadcastTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const CoverageGraphTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/coverage-graph-tab").then((mod) => mod.CoverageGraphTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const CredentialsTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/credentials-tab").then((mod) => mod.CredentialsTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const FindingsTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/findings-tab").then((mod) => mod.FindingsTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const GraphTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/graph-tab").then((mod) => mod.GraphTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const InterceptTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/intercept-tab").then((mod) => mod.InterceptTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const OverviewTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/overview-tab").then((mod) => mod.OverviewTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const ReportTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/report-tab").then((mod) => mod.ReportTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
+const RetestsTab = dynamic(
+  () => import("@/app/(main)/function/tasks/detail/_tabs/retests-tab").then((mod) => mod.RetestsTab),
+  { ssr: false, loading: InspectorTabSkeleton },
+);
 
 export type InspectorSection = "agents" | "evidence" | "context";
 export type EvidenceSubTab = "findings" | "report" | "retests" | "reviews";
@@ -105,7 +153,14 @@ const INSPECTOR_SECTION_SUBTITLES: Record<InspectorSection, string> = {
 const AGENT_POLL_MS = 5000;
 const IRC_POLL_MS = 3000;
 const IRC_PAGE_SIZE = 100;
+const SSE_REST_FALLBACK_DELAY_MS = 1500;
 const BOTTOM_ANCHOR_THRESHOLD_PX = 48;
+
+export function sessionIdForRuntimeAgent(agent: RuntimeAgentRosterEntry): string {
+  if (agent.agent_key === "mainagent") return "main";
+  if (agent.agent_key === "planner") return "planner";
+  return `agent-${agent.id}`;
+}
 
 export function defaultSubTabForSection(section: InspectorSection): string | undefined {
   if (section === "evidence") return "findings";
@@ -195,6 +250,14 @@ export interface SessionInspectorProps {
   onSubTabChange?: (tab: string) => void;
   onSectionChange?: (section: InspectorSection) => void;
   onTaskUpdated: () => void;
+  activeSessionId?: string;
+  onSelectAgentTranscript?: (agent: RuntimeAgentRosterEntry) => void;
+  sharedRoster?: RuntimeRoster | null;
+  sharedRosterLoading?: boolean;
+  sharedRosterError?: string;
+  onRefreshSharedRoster?: () => void;
+  onRosterChange?: (roster: RuntimeRoster) => void;
+  onSseConnectionChange?: (connected: boolean) => void;
 }
 
 interface AgentTreeNode {
@@ -246,6 +309,26 @@ function parseMessagesPayload(raw: string): { messages: RuntimeMessage[]; nextAf
   } catch {
     return null;
   }
+}
+
+function parseBudgetPayload(raw: string): TaskBudgetUsage | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<TaskBudgetUsage>;
+    if (!parsed || typeof parsed !== "object" || typeof parsed.spend_usd !== "number") return null;
+    return parsed as TaskBudgetUsage;
+  } catch {
+    return null;
+  }
+}
+
+function findMinPendingMessageId(list: RuntimeMessage[]): number | null {
+  let min: number | null = null;
+  for (const item of list) {
+    if (item.state !== "acknowledged" && (min === null || item.id < min)) {
+      min = item.id;
+    }
+  }
+  return min;
 }
 
 function agentSortRank(agentKey: string): number {
@@ -367,24 +450,204 @@ function mergeRuntimeMessages(current: RuntimeMessage[], incoming: RuntimeMessag
   return [...byId.values()].sort((left, right) => left.id - right.id);
 }
 
+function SelectedAgentDrilldown({
+  taskId,
+  agent,
+  limits,
+  onBack,
+  onOpenTranscript,
+  onRefresh,
+  onTaskUpdated,
+}: {
+  taskId: string;
+  agent: RuntimeAgentRosterEntry;
+  limits: RuntimeLimits;
+  onBack: () => void;
+  onOpenTranscript?: (agent: RuntimeAgentRosterEntry) => void;
+  onRefresh: () => void;
+  onTaskUpdated: () => void;
+}) {
+  const [pausing, setPausing] = React.useState(false);
+  const canPause = agent.agent_key !== "planner" && agent.agent_key !== "mainagent" && Boolean(agent.intent_id);
+  const sideParent =
+    agent.agent_key === "mainagent"
+      ? `/api/tasks/${taskId}/chat`
+      : agent.intent_id
+        ? `/api/tasks/${taskId}/intents/${agent.intent_id}`
+        : null;
+  const side = useSideQuestions(sideParent);
+
+  const handlePause = React.useCallback(async () => {
+    if (!canPause || !agent.intent_id || pausing) return;
+    setPausing(true);
+    try {
+      await api.controlIntent(taskId, String(agent.intent_id), "pause");
+      toast.success(`${agent.name} paused`);
+      onRefresh();
+      onTaskUpdated();
+    } catch (reason) {
+      toast.error(`Pause failed: ${reason instanceof Error ? reason.message : "please retry"}`);
+    } finally {
+      setPausing(false);
+    }
+  }, [agent.intent_id, agent.name, canPause, onRefresh, onTaskUpdated, pausing, taskId]);
+
+  const handleCommand = React.useCallback((text: string) => side.handleCommand(text, () => undefined), [side]);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex flex-wrap items-center gap-1.5 border-b px-3 py-2">
+        <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 px-2 text-xs" onClick={onBack}>
+          <ArrowLeftIcon className="size-3.5" />
+          Back to agents
+        </Button>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium" title={`agent://${agent.name}`}>
+          agent://{agent.name}
+        </span>
+        {onOpenTranscript && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 shrink-0 gap-1 px-2 text-xs"
+            onClick={() => onOpenTranscript(agent)}
+          >
+            Open transcript
+            <ArrowUpRightIcon className="size-3" />
+          </Button>
+        )}
+        <Badge variant="outline" className={cn("shrink-0 text-xs", AGENT_STATE_BADGE_TONE[agent.state])}>
+          {agentStateLabel[agent.state]}
+        </Badge>
+      </div>
+
+      <div className="@container min-h-0 flex-1 overflow-y-auto">
+        <div className="flex flex-col gap-2 border-b px-3 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+            <span>{agentRoleLabel(agent.agent_key)}</span>
+            <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs text-foreground">
+              {agent.depth <= 0 ? "Lead" : "Sub-agent"}
+            </span>
+            <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs tabular-nums text-foreground">
+              Run {Math.max(1, agent.generation)}
+            </span>
+            <InspectorEffortPill effort={agent.reasoning_effort} />
+            <SideQuestionButton side={side} />
+          </div>
+          {agent.brief.trim() && (
+            <p className="text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">{agent.brief}</p>
+          )}
+        </div>
+
+        {side.open && side.enabled && (
+          <section
+            aria-label="Side question panel"
+            className="flex flex-col gap-2 border-b bg-muted/20 px-3 py-2.5 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-foreground">Side question (/btw)</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="size-6"
+                aria-label="Close side-question panel"
+                onClick={() => side.setOpen(false)}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            </div>
+            {side.error && (
+              <p role="alert" className="text-red-700 dark:text-red-400">
+                {side.error}
+              </p>
+            )}
+            {side.items.length === 0 ? (
+              <p className="text-muted-foreground">
+                Type <code>/btw your question</code> in the mailbox below to ask a side question without interrupting
+                this agent.
+              </p>
+            ) : (
+              <div className="flex max-h-56 flex-col gap-2 overflow-y-auto">
+                {side.items.map((item) => (
+                  <div key={item.id} className="flex flex-col gap-1 rounded-md border bg-background p-2">
+                    <p className="font-medium text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      {item.question}
+                    </p>
+                    {item.answer ? (
+                      <div className="text-foreground">
+                        <Markdown text={item.answer} />
+                      </div>
+                    ) : item.error ? (
+                      <p className="text-red-700 dark:text-red-400">{item.error}</p>
+                    ) : (
+                      <p className="text-muted-foreground">Answering...</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        <AgentRuntimePanel
+          taskId={taskId}
+          agent={agent}
+          limits={limits}
+          onAgentRefresh={() => {
+            onRefresh();
+            onTaskUpdated();
+          }}
+          onPause={canPause ? () => void handlePause() : undefined}
+          pausing={pausing}
+          onCommand={side.enabled ? handleCommand : undefined}
+        />
+      </div>
+    </div>
+  );
+}
+
 function AgentsInspectorSection({
   taskId,
-  active,
+  roster,
+  rosterLoading,
+  rosterError,
+  sseConnected,
+  messages,
+  ircLoading,
+  ircError,
+  selectedAgentId,
+  onSelectAgentId,
+  activeSessionId,
+  onSelectAgentTranscript,
+  onRefreshRoster,
+  onRefreshIrc,
   onTaskUpdated,
   onSpawnOpenChange,
 }: {
   taskId: string;
-  active: boolean;
+  roster: RuntimeRoster | null;
+  rosterLoading: boolean;
+  rosterError: string;
+  sseConnected: boolean;
+  messages: RuntimeMessage[];
+  ircLoading: boolean;
+  ircError: string;
+  selectedAgentId: number | null;
+  onSelectAgentId: (id: number | null) => void;
+  activeSessionId?: string;
+  onSelectAgentTranscript?: (agent: RuntimeAgentRosterEntry) => void;
+  onRefreshRoster: () => void;
+  onRefreshIrc: () => void;
   onTaskUpdated: () => void;
   onSpawnOpenChange: (open: boolean) => void;
 }) {
-  const [roster, setRoster] = React.useState<RuntimeRoster | null>(null);
-  const [rosterLoading, setRosterLoading] = React.useState(active);
-  const [rosterError, setRosterError] = React.useState<Error | null>(null);
-  const [sseConnected, setSseConnected] = React.useState(false);
-
-  const [selectedAgentId, setSelectedAgentId] = React.useState<number | null>(null);
   const [spawnOpen, setSpawnOpen] = React.useState(false);
+  const [unseenCount, setUnseenCount] = React.useState(0);
+
+  const timelineRef = React.useRef<HTMLUListElement>(null);
+  const isPinnedRef = React.useRef(true);
+  const prevMessageCountRef = React.useRef(messages.length);
 
   const setSpawnDialogOpen = React.useCallback(
     (next: boolean) => {
@@ -395,199 +658,6 @@ function AgentsInspectorSection({
   );
 
   React.useEffect(() => () => onSpawnOpenChange(false), [onSpawnOpenChange]);
-
-  // Chronological engagement-wide IRC timeline.
-  const [messages, setMessages] = React.useState<RuntimeMessage[]>([]);
-  const [ircLoading, setIrcLoading] = React.useState(active);
-  const [ircError, setIrcError] = React.useState("");
-  const [unseenCount, setUnseenCount] = React.useState(0);
-
-  const timelineRef = React.useRef<HTMLUListElement>(null);
-  const isPinnedRef = React.useRef(true);
-  const prevMessageCountRef = React.useRef(0);
-  const maxMessageIdRef = React.useRef(0);
-  const hasLoadedRosterRef = React.useRef(false);
-  const rosterLimitsRef = React.useRef<RuntimeLimits>(DEFAULT_RUNTIME_LIMITS);
-  const hasLoadedIrcRef = React.useRef(false);
-  const hasPendingStatesRef = React.useRef(false);
-
-  React.useEffect(() => {
-    if (active) return;
-    setRoster(null);
-    setRosterError(null);
-    setRosterLoading(false);
-    setSseConnected(false);
-    setMessages([]);
-    setIrcError("");
-    setIrcLoading(false);
-    setUnseenCount(0);
-    isPinnedRef.current = true;
-    prevMessageCountRef.current = 0;
-    maxMessageIdRef.current = 0;
-    hasLoadedRosterRef.current = false;
-    rosterLimitsRef.current = DEFAULT_RUNTIME_LIMITS;
-    hasLoadedIrcRef.current = false;
-    hasPendingStatesRef.current = false;
-  }, [active]);
-
-  const pollRoster = React.useCallback(
-    async (signal: AbortSignal): Promise<boolean> => {
-      const firstLoad = !hasLoadedRosterRef.current;
-      if (firstLoad) setRosterLoading(true);
-      try {
-        const next = await api.taskAgents(taskId);
-        if (signal.aborted) return false;
-        hasLoadedRosterRef.current = true;
-        rosterLimitsRef.current = next.limits ?? DEFAULT_RUNTIME_LIMITS;
-        setRoster(next);
-        setRosterError(null);
-        return true;
-      } catch (reason) {
-        if (signal.aborted) return false;
-        setRosterError(reason instanceof Error ? reason : new Error(String(reason)));
-        return false;
-      } finally {
-        if (!signal.aborted) setRosterLoading(false);
-      }
-    },
-    [taskId],
-  );
-
-  const pollIrc = React.useCallback(
-    async (signal: AbortSignal): Promise<boolean> => {
-      const firstLoad = !hasLoadedIrcRef.current;
-      if (firstLoad) setIrcLoading(true);
-      try {
-        // When messages fit in a single page or any message is not yet acknowledged,
-        // refresh from 0 so state transitions (queued -> delivered -> acknowledged) stay live.
-        const startCursor =
-          hasPendingStatesRef.current && prevMessageCountRef.current < IRC_PAGE_SIZE ? 0 : maxMessageIdRef.current;
-        const page = await api.taskRuntimeMessages(taskId, startCursor, IRC_PAGE_SIZE);
-        if (signal.aborted) return false;
-        const incoming = page.messages ?? [];
-        const nextCursor = Math.max(maxMessageIdRef.current, page.next_after ?? 0);
-        maxMessageIdRef.current = nextCursor;
-        hasLoadedIrcRef.current = true;
-        setIrcError("");
-        setMessages((current) => {
-          const merged = mergeRuntimeMessages(current, incoming);
-          hasPendingStatesRef.current = merged.some((item) => item.state !== "acknowledged");
-          return merged;
-        });
-        return true;
-      } catch (reason) {
-        if (signal.aborted) return false;
-        setIrcError(reason instanceof Error ? reason.message : "Could not load inter-agent messages");
-        return false;
-      } finally {
-        if (!signal.aborted) setIrcLoading(false);
-      }
-    },
-    [taskId],
-  );
-
-  // Polling runs automatically when SSE is unavailable or disconnected, and pauses while live SSE is healthy.
-  const refreshRosterPoll = usePoll(active && !sseConnected ? `agents:${taskId}` : null, pollRoster, AGENT_POLL_MS);
-  const refreshIrcPoll = usePoll(active && !sseConnected ? `irc:${taskId}` : null, pollIrc, IRC_POLL_MS);
-
-  const refreshRoster = React.useCallback(() => {
-    if (sseConnected) {
-      const controller = new AbortController();
-      void pollRoster(controller.signal);
-      return;
-    }
-    refreshRosterPoll();
-  }, [pollRoster, refreshRosterPoll, sseConnected]);
-
-  const refreshIrc = React.useCallback(() => {
-    if (sseConnected) {
-      const controller = new AbortController();
-      void pollIrc(controller.signal);
-      return;
-    }
-    refreshIrcPoll();
-  }, [pollIrc, refreshIrcPoll, sseConnected]);
-
-  // Connect to live task SSE events while open on the Agents tab; fall back to polling if unsupported or disconnected.
-  React.useEffect(() => {
-    if (!active) return;
-    if (typeof EventSource === "undefined" || typeof api.taskEventsUrl !== "function") {
-      setSseConnected(false);
-      return;
-    }
-    const url = api.taskEventsUrl(taskId);
-    if (!url) {
-      setSseConnected(false);
-      return;
-    }
-
-    let closed = false;
-    let source: EventSource;
-    try {
-      source = new EventSource(url);
-    } catch {
-      setSseConnected(false);
-      return;
-    }
-
-    const handleOpen = () => {
-      if (!closed) setSseConnected(true);
-    };
-
-    const handleError = () => {
-      if (!closed) setSseConnected(false);
-    };
-
-    const handleAgents = (event: MessageEvent) => {
-      if (closed || typeof event.data !== "string") return;
-      const parsed = parseRosterPayload(event.data, rosterLimitsRef.current);
-      if (!parsed) return;
-      rosterLimitsRef.current = parsed.limits;
-      hasLoadedRosterRef.current = true;
-      setSseConnected(true);
-      setRoster(parsed);
-      setRosterError(null);
-      setRosterLoading(false);
-    };
-
-    const handleMessages = (event: MessageEvent) => {
-      if (closed || typeof event.data !== "string") return;
-      const parsed = parseMessagesPayload(event.data);
-      if (!parsed) return;
-      const maxIncomingId = parsed.messages.reduce((maxId, item) => Math.max(maxId, item.id), parsed.nextAfter);
-      maxMessageIdRef.current = Math.max(maxMessageIdRef.current, maxIncomingId);
-      hasLoadedIrcRef.current = true;
-      setSseConnected(true);
-      setIrcError("");
-      setIrcLoading(false);
-      setMessages((current) => {
-        const merged = mergeRuntimeMessages(current, parsed.messages);
-        hasPendingStatesRef.current = merged.some((item) => item.state !== "acknowledged");
-        return merged;
-      });
-    };
-
-    const handlePing = () => {
-      if (!closed) setSseConnected(true);
-    };
-
-    source.addEventListener("open", handleOpen);
-    source.addEventListener("error", handleError);
-    source.addEventListener("agents", handleAgents as EventListener);
-    source.addEventListener("messages", handleMessages as EventListener);
-    source.addEventListener("ping", handlePing);
-
-    return () => {
-      closed = true;
-      setSseConnected(false);
-      source.removeEventListener("open", handleOpen);
-      source.removeEventListener("error", handleError);
-      source.removeEventListener("agents", handleAgents as EventListener);
-      source.removeEventListener("messages", handleMessages as EventListener);
-      source.removeEventListener("ping", handlePing);
-      source.close();
-    };
-  }, [active, taskId]);
 
   // Smart bottom-anchor scroll: keep pinned readers at bottom; preserve reading position
   // and surface a "New messages" pill when the user has scrolled up into history.
@@ -635,58 +705,18 @@ function AgentsInspectorSection({
 
   if (selectedAgent) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <div className="flex items-center gap-2 border-b px-3 py-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-8 gap-1 px-2 text-xs"
-            onClick={() => setSelectedAgentId(null)}
-          >
-            <ArrowLeftIcon className="size-3.5" />
-            Back to agents
-          </Button>
-          <span
-            className="min-w-0 flex-1 truncate font-mono text-xs font-medium"
-            title={`agent://${selectedAgent.name}`}
-          >
-            agent://{selectedAgent.name}
-          </span>
-          <Badge variant="outline" className={cn("shrink-0 text-xs", AGENT_STATE_BADGE_TONE[selectedAgent.state])}>
-            {agentStateLabel[selectedAgent.state]}
-          </Badge>
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="flex flex-col gap-2 border-b px-3 py-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
-              <span>{agentRoleLabel(selectedAgent.agent_key)}</span>
-              <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs text-foreground">
-                {selectedAgent.depth <= 0 ? "Lead" : "Sub-agent"}
-              </span>
-              <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs tabular-nums text-foreground">
-                Run {Math.max(1, selectedAgent.generation)}
-              </span>
-              <InspectorEffortPill effort={selectedAgent.reasoning_effort} />
-            </div>
-            {selectedAgent.brief.trim() && (
-              <p className="text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">{selectedAgent.brief}</p>
-            )}
-          </div>
-
-          <AgentRuntimePanel
-            taskId={taskId}
-            agent={selectedAgent}
-            limits={roster?.limits ?? DEFAULT_RUNTIME_LIMITS}
-            onAgentRefresh={() => {
-              refreshRoster();
-              refreshIrc();
-              onTaskUpdated();
-            }}
-          />
-        </div>
-      </div>
+      <SelectedAgentDrilldown
+        taskId={taskId}
+        agent={selectedAgent}
+        limits={roster?.limits ?? DEFAULT_RUNTIME_LIMITS}
+        onBack={() => onSelectAgentId(null)}
+        onOpenTranscript={onSelectAgentTranscript}
+        onRefresh={() => {
+          onRefreshRoster();
+          onRefreshIrc();
+        }}
+        onTaskUpdated={onTaskUpdated}
+      />
     );
   }
 
@@ -740,7 +770,7 @@ function AgentsInspectorSection({
           {rosterLoading && !roster ? (
             <div className="flex items-center gap-2 px-2 py-3 text-xs text-muted-foreground" role="status">
               <Loader2Icon className="size-3.5 animate-spin" />
-              Loading agents…
+              Loading agents...
             </div>
           ) : rosterError && !roster ? (
             <div
@@ -748,8 +778,8 @@ function AgentsInspectorSection({
               role="alert"
             >
               <CircleXIcon className="size-3.5 shrink-0" />
-              <span className="min-w-0 flex-1">{rosterError.message || "Could not load agent roster."}</span>
-              <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={refreshRoster}>
+              <span className="min-w-0 flex-1">{rosterError || "Could not load agent roster."}</span>
+              <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={onRefreshRoster}>
                 Retry
               </Button>
             </div>
@@ -762,54 +792,87 @@ function AgentsInspectorSection({
                 const deliveredCount = agent.message_summary?.delivered ?? 0;
                 const unreadCount = queuedCount + deliveredCount;
                 const indentPx = Math.min(treeDepth, 4) * 14;
+                const isViewing =
+                  Boolean(activeSessionId) &&
+                  (sessionIdForRuntimeAgent(agent) === activeSessionId ||
+                    (agent.intent_id !== undefined && String(agent.intent_id) === activeSessionId));
                 return (
                   <li key={agent.id} style={indentPx > 0 ? { paddingLeft: `${indentPx}px` } : undefined}>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedAgentId(agent.id)}
+                    <div
                       className={cn(
-                        "flex w-full items-start gap-2 rounded-md border border-transparent px-2 py-1.5 text-left transition-colors hover:border-border hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                        treeDepth > 0 && "border-l-border/70 border-l",
+                        "flex w-full flex-col gap-1 rounded-md border px-2 py-1.5 transition-colors",
+                        isViewing
+                          ? "border-foreground/30 bg-accent/70"
+                          : "border-transparent hover:border-border hover:bg-accent/40",
+                        treeDepth > 0 && !isViewing && "border-l-border/70 border-l",
                       )}
                     >
-                      <BotIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                      <span className="flex min-w-0 flex-1 flex-col gap-1">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground">
-                            agent://{agent.name}
-                          </span>
-                          <span className="shrink-0 text-xs text-muted-foreground">
-                            {agentRoleLabel(agent.agent_key)}
-                          </span>
-                        </span>
-                        <span className="flex flex-wrap items-center gap-1.5 text-xs">
-                          <span
-                            className={cn(
-                              "inline-flex items-center rounded border px-1.5 py-0.5 text-xs font-medium",
-                              AGENT_STATE_BADGE_TONE[agent.state],
-                            )}
-                          >
-                            {agentStateLabel[agent.state]}
-                          </span>
-                          <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs text-foreground">
-                            {agent.depth <= 0 ? "Lead" : "Sub-agent"}
-                          </span>
-                          <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
-                            Run {Math.max(1, agent.generation)}
-                          </span>
-                          <InspectorEffortPill effort={agent.reasoning_effort} />
-                          {unreadCount > 0 && (
-                            <span
-                              className="inline-flex items-center rounded bg-blue-500/15 px-1.5 py-0.5 text-xs font-medium tabular-nums text-blue-700 dark:text-blue-300"
-                              title={`${queuedCount} queued, ${deliveredCount} delivered`}
-                            >
-                              {unreadCount} unread
+                      <div className="flex items-start gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onSelectAgentId(agent.id)}
+                          className="flex min-w-0 flex-1 items-start gap-2 rounded-sm text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                        >
+                          <BotIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+                          <span className="flex min-w-0 flex-1 flex-col gap-1">
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground">
+                                agent://{agent.name}
+                              </span>
+                              <span className="shrink-0 text-xs text-muted-foreground">
+                                {agentRoleLabel(agent.agent_key)}
+                              </span>
+                              {isViewing && (
+                                <span className="shrink-0 rounded bg-foreground px-1.5 py-0.5 text-[10px] font-medium text-background">
+                                  Viewing
+                                </span>
+                              )}
                             </span>
-                          )}
-                        </span>
-                      </span>
-                      <ChevronRightIcon className="mt-1 size-3.5 shrink-0 text-muted-foreground" />
-                    </button>
+                            <span className="flex flex-wrap items-center gap-1.5 text-xs">
+                              <span
+                                className={cn(
+                                  "inline-flex items-center rounded border px-1.5 py-0.5 text-xs font-medium",
+                                  AGENT_STATE_BADGE_TONE[agent.state],
+                                )}
+                              >
+                                {agentStateLabel[agent.state]}
+                              </span>
+                              <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs text-foreground">
+                                {agent.depth <= 0 ? "Lead" : "Sub-agent"}
+                              </span>
+                              <span className="rounded border bg-muted/50 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
+                                Run {Math.max(1, agent.generation)}
+                              </span>
+                              <InspectorEffortPill effort={agent.reasoning_effort} />
+                              {unreadCount > 0 && (
+                                <span
+                                  className="inline-flex items-center rounded bg-blue-500/15 px-1.5 py-0.5 text-xs font-medium tabular-nums text-blue-700 dark:text-blue-300"
+                                  title={`${queuedCount} queued, ${deliveredCount} delivered`}
+                                >
+                                  {unreadCount} unread
+                                </span>
+                              )}
+                            </span>
+                          </span>
+                          <ChevronRightIcon className="mt-1 size-3.5 shrink-0 text-muted-foreground" />
+                        </button>
+                      </div>
+                      {onSelectAgentTranscript && (
+                        <div className="flex items-center justify-end pl-5">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Open transcript for ${agent.name}`}
+                            className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                            onClick={() => onSelectAgentTranscript(agent)}
+                          >
+                            Open transcript
+                            <ArrowUpRightIcon className="size-3" />
+                          </Button>
+                        </div>
+                      )}
+                    </div>
                   </li>
                 );
               })}
@@ -834,7 +897,7 @@ function AgentsInspectorSection({
           >
             <CircleXIcon className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate">{ircError}</span>
-            <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={refreshIrc}>
+            <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={onRefreshIrc}>
               Retry
             </Button>
           </div>
@@ -843,7 +906,7 @@ function AgentsInspectorSection({
         {ircLoading && messages.length === 0 ? (
           <div className="flex items-center gap-2 px-3 py-4 text-xs text-muted-foreground" role="status">
             <Loader2Icon className="size-3.5 animate-spin" />
-            Loading inter-agent messages…
+            Loading inter-agent messages...
           </div>
         ) : ircError && messages.length === 0 ? (
           <div
@@ -852,7 +915,7 @@ function AgentsInspectorSection({
           >
             <CircleXIcon className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1">{ircError}</span>
-            <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={refreshIrc}>
+            <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={onRefreshIrc}>
               Retry
             </Button>
           </div>
@@ -936,10 +999,10 @@ function AgentsInspectorSection({
           onOpenChange={setSpawnDialogOpen}
           defaultParentID={coordinator?.id ?? 0}
           onSpawned={(agent) => {
-            refreshRoster();
-            refreshIrc();
+            onRefreshRoster();
+            onRefreshIrc();
             onTaskUpdated();
-            setSelectedAgentId(agent.id);
+            onSelectAgentId(agent.id);
           }}
         />
       )}
@@ -957,6 +1020,14 @@ export function SessionInspector({
   onSubTabChange,
   onSectionChange,
   onTaskUpdated,
+  activeSessionId,
+  onSelectAgentTranscript,
+  sharedRoster,
+  sharedRosterLoading,
+  sharedRosterError,
+  onRefreshSharedRoster,
+  onRosterChange,
+  onSseConnectionChange,
 }: SessionInspectorProps): React.ReactElement {
   const isTablet = useIsTablet();
   const useModalSheet = isTablet === true;
@@ -966,6 +1037,29 @@ export function SessionInspector({
   );
   const [spawnOpen, setSpawnOpen] = React.useState(false);
 
+  // Preserve roster, IRC messages, live budget, and drill-down selection across
+  // Inspector section switches (Agents -> Evidence -> Agents) and open/close toggles.
+  const rosterManaged = sharedRoster !== undefined;
+  const [localRoster, setLocalRoster] = React.useState<RuntimeRoster | null>(null);
+  const [localRosterLoading, setLocalRosterLoading] = React.useState(false);
+  const [localRosterError, setLocalRosterError] = React.useState("");
+  const [messages, setMessages] = React.useState<RuntimeMessage[]>([]);
+  const [ircLoading, setIrcLoading] = React.useState(false);
+  const [ircError, setIrcError] = React.useState("");
+  const [liveBudget, setLiveBudget] = React.useState<TaskBudgetUsage | null>(null);
+  const [sseConnected, setSseConnected] = React.useState(false);
+  const [selectedAgentId, setSelectedAgentId] = React.useState<number | null>(null);
+
+  const hasLoadedRosterRef = React.useRef(false);
+  const rosterLimitsRef = React.useRef<RuntimeLimits>(DEFAULT_RUNTIME_LIMITS);
+  const hasLoadedIrcRef = React.useRef(false);
+  const maxMessageIdRef = React.useRef(0);
+  const minPendingMessageIdRef = React.useRef<number | null>(null);
+  const onRosterChangeRef = React.useRef(onRosterChange);
+  onRosterChangeRef.current = onRosterChange;
+  const onSseConnectionChangeRef = React.useRef(onSseConnectionChange);
+  onSseConnectionChangeRef.current = onSseConnectionChange;
+
   React.useEffect(() => {
     setActiveSection(section);
   }, [section]);
@@ -973,6 +1067,243 @@ export function SessionInspector({
   React.useEffect(() => {
     setActiveSubTab(subTab ?? defaultSubTabForSection(section));
   }, [subTab, section]);
+
+  // Reset cached state only when navigating to a different task.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset cache only on taskId change.
+  React.useEffect(() => {
+    setLocalRoster(null);
+    setLocalRosterLoading(false);
+    setLocalRosterError("");
+    setMessages([]);
+    setIrcLoading(false);
+    setIrcError("");
+    setLiveBudget(null);
+    setSseConnected(false);
+    setSelectedAgentId(null);
+    hasLoadedRosterRef.current = false;
+    rosterLimitsRef.current = DEFAULT_RUNTIME_LIMITS;
+    hasLoadedIrcRef.current = false;
+    maxMessageIdRef.current = 0;
+    minPendingMessageIdRef.current = null;
+  }, [taskId]);
+
+  React.useEffect(() => {
+    if (sharedRoster) {
+      hasLoadedRosterRef.current = true;
+      rosterLimitsRef.current = sharedRoster.limits ?? DEFAULT_RUNTIME_LIMITS;
+    }
+  }, [sharedRoster]);
+
+  const agentsActive = open && activeSection === "agents";
+  const hasSseSupport = typeof EventSource !== "undefined" && typeof api.taskEventsUrl === "function";
+  const restFallbackDelayMs = hasSseSupport ? SSE_REST_FALLBACK_DELAY_MS : 0;
+
+  const pollRoster = React.useCallback(
+    async (signal: AbortSignal): Promise<boolean> => {
+      if (!hasLoadedRosterRef.current) setLocalRosterLoading(true);
+      try {
+        const next = await api.taskAgents(taskId);
+        if (signal.aborted) return false;
+        hasLoadedRosterRef.current = true;
+        rosterLimitsRef.current = next.limits ?? DEFAULT_RUNTIME_LIMITS;
+        setLocalRoster(next);
+        setLocalRosterError("");
+        onRosterChangeRef.current?.(next);
+        return true;
+      } catch (reason) {
+        if (signal.aborted) return false;
+        setLocalRosterError(reason instanceof Error ? reason.message : String(reason));
+        return false;
+      } finally {
+        if (!signal.aborted) setLocalRosterLoading(false);
+      }
+    },
+    [taskId],
+  );
+
+  const pollIrc = React.useCallback(
+    async (signal: AbortSignal): Promise<boolean> => {
+      if (!hasLoadedIrcRef.current) setIrcLoading(true);
+      try {
+        const pendingMin = minPendingMessageIdRef.current;
+        const maxId = maxMessageIdRef.current;
+        let incoming: RuntimeMessage[] = [];
+        let nextCursor = maxId;
+
+        if (pendingMin !== null && maxId - pendingMin < IRC_PAGE_SIZE) {
+          const page = await api.taskRuntimeMessages(taskId, Math.max(0, pendingMin - 1), IRC_PAGE_SIZE);
+          if (signal.aborted) return false;
+          incoming = page.messages ?? [];
+          nextCursor = Math.max(nextCursor, page.next_after ?? 0);
+        } else if (pendingMin !== null) {
+          const tailStart = Math.max(0, maxId - IRC_PAGE_SIZE + 1);
+          const [pendingPage, tailPage] = await Promise.all([
+            api.taskRuntimeMessages(taskId, Math.max(0, pendingMin - 1), IRC_PAGE_SIZE),
+            api.taskRuntimeMessages(taskId, tailStart, IRC_PAGE_SIZE),
+          ]);
+          if (signal.aborted) return false;
+          incoming = [...(pendingPage.messages ?? []), ...(tailPage.messages ?? [])];
+          nextCursor = Math.max(nextCursor, pendingPage.next_after ?? 0, tailPage.next_after ?? 0);
+        } else {
+          const page = await api.taskRuntimeMessages(taskId, maxId, IRC_PAGE_SIZE);
+          if (signal.aborted) return false;
+          incoming = page.messages ?? [];
+          nextCursor = Math.max(nextCursor, page.next_after ?? 0);
+        }
+
+        maxMessageIdRef.current = nextCursor;
+        hasLoadedIrcRef.current = true;
+        setIrcError("");
+        setMessages((current) => {
+          const merged = mergeRuntimeMessages(current, incoming);
+          minPendingMessageIdRef.current = findMinPendingMessageId(merged);
+          return merged;
+        });
+        return true;
+      } catch (reason) {
+        if (signal.aborted) return false;
+        setIrcError(reason instanceof Error ? reason.message : "Could not load inter-agent messages");
+        return false;
+      } finally {
+        if (!signal.aborted) setIrcLoading(false);
+      }
+    },
+    [taskId],
+  );
+
+  // Delay REST fallback slightly when EventSource is available so initial open does not double-fetch.
+  const refreshRosterPoll = usePoll(
+    agentsActive && !sseConnected && !rosterManaged ? `agents:${taskId}` : null,
+    pollRoster,
+    AGENT_POLL_MS,
+    restFallbackDelayMs,
+  );
+  const refreshIrcPoll = usePoll(
+    agentsActive && !sseConnected ? `irc:${taskId}` : null,
+    pollIrc,
+    IRC_POLL_MS,
+    restFallbackDelayMs,
+  );
+
+  const refreshRoster = React.useCallback(() => {
+    if (rosterManaged) {
+      onRefreshSharedRoster?.();
+      return;
+    }
+    if (sseConnected) {
+      const controller = new AbortController();
+      void pollRoster(controller.signal);
+      return;
+    }
+    refreshRosterPoll();
+  }, [onRefreshSharedRoster, pollRoster, refreshRosterPoll, rosterManaged, sseConnected]);
+
+  const refreshIrc = React.useCallback(() => {
+    if (sseConnected) {
+      const controller = new AbortController();
+      void pollIrc(controller.signal);
+      return;
+    }
+    refreshIrcPoll();
+  }, [pollIrc, refreshIrcPoll, sseConnected]);
+
+  // Connect to live task SSE events while open on Agents; keep cached state when switching sections.
+  React.useEffect(() => {
+    if (!agentsActive) {
+      setSseConnected(false);
+      onSseConnectionChangeRef.current?.(false);
+      return;
+    }
+    if (typeof EventSource === "undefined" || typeof api.taskEventsUrl !== "function") {
+      setSseConnected(false);
+      onSseConnectionChangeRef.current?.(false);
+      return;
+    }
+    const url = api.taskEventsUrl(taskId);
+    if (!url) {
+      setSseConnected(false);
+      onSseConnectionChangeRef.current?.(false);
+      return;
+    }
+
+    let closed = false;
+    let source: EventSource;
+    try {
+      source = new EventSource(url);
+    } catch {
+      setSseConnected(false);
+      onSseConnectionChangeRef.current?.(false);
+      return;
+    }
+
+    const markConnected = (connected: boolean) => {
+      if (closed) return;
+      setSseConnected(connected);
+      onSseConnectionChangeRef.current?.(connected);
+    };
+
+    const handleOpen = () => markConnected(true);
+    const handleError = () => markConnected(false);
+
+    const handleAgents = (event: MessageEvent) => {
+      if (closed || typeof event.data !== "string") return;
+      const parsed = parseRosterPayload(event.data, rosterLimitsRef.current);
+      if (!parsed) return;
+      rosterLimitsRef.current = parsed.limits;
+      hasLoadedRosterRef.current = true;
+      markConnected(true);
+      setLocalRoster(parsed);
+      setLocalRosterError("");
+      setLocalRosterLoading(false);
+      onRosterChangeRef.current?.(parsed);
+    };
+
+    const handleMessages = (event: MessageEvent) => {
+      if (closed || typeof event.data !== "string") return;
+      const parsed = parseMessagesPayload(event.data);
+      if (!parsed) return;
+      const maxIncomingId = parsed.messages.reduce((maxId, item) => Math.max(maxId, item.id), parsed.nextAfter);
+      maxMessageIdRef.current = Math.max(maxMessageIdRef.current, maxIncomingId);
+      hasLoadedIrcRef.current = true;
+      markConnected(true);
+      setIrcError("");
+      setIrcLoading(false);
+      setMessages((current) => {
+        const merged = mergeRuntimeMessages(current, parsed.messages);
+        minPendingMessageIdRef.current = findMinPendingMessageId(merged);
+        return merged;
+      });
+    };
+
+    const handleBudget = (event: MessageEvent) => {
+      if (closed || typeof event.data !== "string") return;
+      const parsed = parseBudgetPayload(event.data);
+      if (!parsed) return;
+      setLiveBudget(parsed);
+    };
+
+    const handlePing = () => markConnected(true);
+
+    source.addEventListener("open", handleOpen);
+    source.addEventListener("error", handleError);
+    source.addEventListener("agents", handleAgents as EventListener);
+    source.addEventListener("messages", handleMessages as EventListener);
+    source.addEventListener("budget", handleBudget as EventListener);
+    source.addEventListener("ping", handlePing);
+
+    return () => {
+      closed = true;
+      setSseConnected(false);
+      onSseConnectionChangeRef.current?.(false);
+      source.removeEventListener("open", handleOpen);
+      source.removeEventListener("error", handleError);
+      source.removeEventListener("agents", handleAgents as EventListener);
+      source.removeEventListener("messages", handleMessages as EventListener);
+      source.removeEventListener("budget", handleBudget as EventListener);
+      source.removeEventListener("ping", handlePing);
+      source.close();
+    };
+  }, [agentsActive, taskId]);
 
   // Escape-to-close on desktop non-modal drawer (Sheet handles Escape natively below 1280px).
   React.useEffect(() => {
@@ -1009,7 +1340,19 @@ export function SessionInspector({
     [onSubTabChange],
   );
 
+  const handleOpenAgentTranscript = React.useCallback(
+    (agent: RuntimeAgentRosterEntry) => {
+      onSelectAgentTranscript?.(agent);
+      if (useModalSheet) onOpenChange(false);
+    },
+    [onOpenChange, onSelectAgentTranscript, useModalSheet],
+  );
+
   if (!open) return <></>;
+
+  const effectiveRoster = rosterManaged ? (sharedRoster ?? localRoster) : localRoster;
+  const effectiveRosterLoading = rosterManaged ? Boolean(sharedRosterLoading && !effectiveRoster) : localRosterLoading;
+  const effectiveRosterError = rosterManaged ? (sharedRosterError ?? localRosterError) : localRosterError;
 
   const evidenceSub = normalizeEvidenceSubTab(activeSubTab);
   const contextSub = normalizeContextSubTab(activeSubTab);
@@ -1062,9 +1405,20 @@ export function SessionInspector({
       {/* Section body */}
       {activeSection === "agents" && (
         <AgentsInspectorSection
-          key={taskId}
           taskId={taskId}
-          active={open && activeSection === "agents"}
+          roster={effectiveRoster}
+          rosterLoading={effectiveRosterLoading}
+          rosterError={effectiveRosterError}
+          sseConnected={sseConnected}
+          messages={messages}
+          ircLoading={ircLoading}
+          ircError={ircError}
+          selectedAgentId={selectedAgentId}
+          onSelectAgentId={setSelectedAgentId}
+          activeSessionId={activeSessionId}
+          onSelectAgentTranscript={onSelectAgentTranscript ? handleOpenAgentTranscript : undefined}
+          onRefreshRoster={refreshRoster}
+          onRefreshIrc={refreshIrc}
           onTaskUpdated={onTaskUpdated}
           onSpawnOpenChange={setSpawnOpen}
         />
@@ -1098,7 +1452,7 @@ export function SessionInspector({
               );
             })}
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-3">
+          <div className="@container min-h-0 flex-1 overflow-y-auto p-3">
             {evidenceSub === "findings" && <FindingsTab taskId={taskId} />}
             {evidenceSub === "report" && <ReportTab taskId={taskId} />}
             {evidenceSub === "retests" && <RetestsTab key={taskId} taskId={taskId} />}
@@ -1135,8 +1489,15 @@ export function SessionInspector({
               );
             })}
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            {contextSub === "summary" && <OverviewTab taskId={taskId} />}
+          <div className="@container min-h-0 flex-1 overflow-y-auto p-3">
+            {contextSub === "summary" && (
+              <OverviewTab
+                taskId={taskId}
+                onTaskUpdated={onTaskUpdated}
+                liveBudget={liveBudget}
+                liveBudgetStreaming={sseConnected}
+              />
+            )}
             {contextSub === "activity" && <BroadcastTab taskId={taskId} />}
             {contextSub === "relationships" && <GraphTab taskId={taskId} />}
             {contextSub === "assets" && <AssetsTab taskId={taskId} />}

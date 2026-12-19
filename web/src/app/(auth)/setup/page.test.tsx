@@ -90,7 +90,8 @@ describe("setup status", () => {
     reply(fresh);
     fireEvent.click(retry);
     expect(screen.getByRole("status")).toHaveTextContent("Checking");
-    expect(await screen.findByLabelText("Setup token")).toHaveFocus();
+    const setupTokenInput = await screen.findByLabelText("Setup token");
+    await waitFor(() => expect(setupTokenInput).toHaveFocus());
   });
 
   it("hides failed status details and retries into login if another client finished", async () => {
@@ -117,7 +118,7 @@ describe("first password", () => {
   it("focuses the masked token and links both hints to required fields", async () => {
     const { token, password, confirm } = await openForm();
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Set the first password");
-    expect(token).toHaveFocus();
+    await waitFor(() => expect(token).toHaveFocus());
     expect(token).toHaveAttribute("autocomplete", "off");
     expect(token).toHaveAttribute("spellcheck", "false");
     expect(token).toHaveAccessibleDescription(/\[auth\].*KUDETA_SETUP_TOKEN/);

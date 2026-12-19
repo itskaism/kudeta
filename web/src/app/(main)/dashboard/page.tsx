@@ -241,8 +241,8 @@ export default function DashboardPage() {
       if (document.hidden) return;
       loadFast();
       void loadUsage();
-      fastTimer = window.setInterval(loadFast, 5000);
-      slowTimer = window.setInterval(loadUsage, 15000);
+      fastTimer = window.setInterval(loadFast, 10000);
+      slowTimer = window.setInterval(loadUsage, 45000);
     };
     refresh();
     document.addEventListener("visibilitychange", refresh);

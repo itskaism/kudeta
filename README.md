@@ -193,7 +193,7 @@ Database settings live in `config.json` or `KUDETA_PG_DSN`:
 }
 ```
 
-Connect an LLM provider from **System → LLM Profiles → Sign in / Providers** (OAuth PKCE, Device-Code, or 1-click presets), or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or a local Ollama URL (`http://127.0.0.1:11434/v1`). `KUDETA_LLM_PROVIDER`, `KUDETA_LLM_MODEL`, `KUDETA_LLM_BASE_URL`, and `KUDETA_LLM_PROXY` override stored provider settings. Workers per task default to 3 under System Settings. Pass `-addr :8787 -proxy :8788` through `./start.sh` to customize ports.
+Connect an LLM provider from **Settings -> Models & agents -> LLM -> Sign in with provider** (OAuth PKCE, Device-Code, or 1-click presets), or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or a local Ollama URL (`http://127.0.0.1:11434/v1`). `KUDETA_LLM_PROVIDER`, `KUDETA_LLM_MODEL`, `KUDETA_LLM_BASE_URL`, and `KUDETA_LLM_PROXY` override stored provider settings. Workers per task default to 3 under System Settings. Pass `-addr :8787 -proxy :8788` through `./start.sh` to customize ports.
 
 ### Reverse proxy
 

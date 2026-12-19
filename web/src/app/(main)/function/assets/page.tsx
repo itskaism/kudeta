@@ -281,7 +281,7 @@ export default function AssetsPage() {
               <TabsTrigger key={entry.key} value={entry.key}>
                 <entry.icon className="size-3.5" />
                 {entry.label}
-                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[entry.key] ?? "—"}</span>
+                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[entry.key] ?? "-"}</span>
               </TabsTrigger>
             ))}
           </TabsList>

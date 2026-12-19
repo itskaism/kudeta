@@ -1040,7 +1040,7 @@ export default function FindingsPage() {
               <RadioGroup value={exportScope} onValueChange={(value) => setExportScope(value as typeof exportScope)}>
                 <label htmlFor="export-scope-filtered" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-scope-filtered" value="filtered" /> Export the current filter results (
-                  {filteredTotal ?? "—"} items)
+                  {filteredTotal ?? "-"} items)
                 </label>
                 <label htmlFor="export-scope-all" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-scope-all" value="all" /> Export all

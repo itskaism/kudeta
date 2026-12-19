@@ -14,6 +14,10 @@ import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import type { TaskBudgetUsage } from "@/lib/types";
 
+import { usePoll } from "../resource";
+
+const BUDGET_POLL_MS = 5000;
+
 function formatUsd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "$0.00";
   const maximumFractionDigits = value < 0.01 ? 4 : 2;
@@ -49,9 +53,19 @@ function usagePercent(used: number, limit: number): number {
   return Math.min(100, Math.round((used / limit) * 100));
 }
 
-export function TaskBudgetCard({ taskId }: { taskId: string }) {
-  const [usage, setUsage] = React.useState<TaskBudgetUsage | null>(null);
-  const [loading, setLoading] = React.useState(true);
+export function TaskBudgetCard({
+  taskId,
+  active = true,
+  liveUsage,
+  liveStreaming = false,
+}: {
+  taskId: string;
+  active?: boolean;
+  liveUsage?: TaskBudgetUsage | null;
+  liveStreaming?: boolean;
+}) {
+  const [usage, setUsage] = React.useState<TaskBudgetUsage | null>(() => liveUsage ?? null);
+  const [loading, setLoading] = React.useState(!liveUsage);
   const [error, setError] = React.useState<string | null>(null);
   const [editing, setEditing] = React.useState(false);
   const [maxCostInput, setMaxCostInput] = React.useState("0");
@@ -60,37 +74,67 @@ export function TaskBudgetCard({ taskId }: { taskId: string }) {
   const [saving, setSaving] = React.useState(false);
 
   const requestSeqRef = React.useRef(0);
+  const hasLoadedRef = React.useRef(Boolean(liveUsage));
   const costInputId = React.useId();
   const tokensInputId = React.useId();
 
-  const loadBudget = React.useCallback(async () => {
-    const seq = ++requestSeqRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await api.taskBudget(taskId);
-      if (seq !== requestSeqRef.current) return;
-      setUsage(next);
-    } catch (reason) {
-      if (seq !== requestSeqRef.current) return;
-      const detail = reason instanceof Error && reason.message ? reason.message : "Could not load task budget.";
-      setError(detail);
-    } finally {
-      if (seq === requestSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [taskId]);
-
   React.useEffect(() => {
-    setUsage(null);
+    if (!liveUsage) return;
+    hasLoadedRef.current = true;
+    setUsage(liveUsage);
+    setLoading(false);
+    setError(null);
+  }, [liveUsage]);
+
+  const fetchBudget = React.useCallback(
+    async (signal?: AbortSignal): Promise<boolean> => {
+      const seq = ++requestSeqRef.current;
+      if (!hasLoadedRef.current) setLoading(true);
+      try {
+        const next = await api.taskBudget(taskId);
+        if (signal?.aborted || seq !== requestSeqRef.current) return false;
+        hasLoadedRef.current = true;
+        setUsage(next);
+        setError(null);
+        return true;
+      } catch (reason) {
+        if (signal?.aborted || seq !== requestSeqRef.current) return false;
+        const detail = reason instanceof Error && reason.message ? reason.message : "Could not load task budget.";
+        setError(detail);
+        return false;
+      } finally {
+        if (!signal?.aborted && seq === requestSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [taskId],
+  );
+
+  // Reset local editor state when switching tasks.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset only on taskId change.
+  React.useEffect(() => {
+    requestSeqRef.current += 1;
+    hasLoadedRef.current = Boolean(liveUsage);
+    setUsage(liveUsage ?? null);
+    setLoading(!liveUsage);
+    setError(null);
     setEditing(false);
     setFormError(null);
-    void loadBudget();
-    return () => {
-      requestSeqRef.current += 1;
-    };
-  }, [loadBudget]);
+  }, [taskId]);
+
+  // Poll while the task is active unless a live SSE stream is actively pushing budget updates.
+  const pollKey = liveStreaming ? null : taskId;
+  const pollInterval = active ? BUDGET_POLL_MS : 0;
+  const retryPoll = usePoll(pollKey, fetchBudget, pollInterval);
+
+  const loadBudget = React.useCallback(() => {
+    if (pollKey) {
+      retryPoll();
+      return;
+    }
+    void fetchBudget();
+  }, [fetchBudget, pollKey, retryPoll]);
 
   function openEditor() {
     if (!usage) return;
@@ -223,7 +267,7 @@ export function TaskBudgetCard({ taskId }: { taskId: string }) {
               </div>
             )}
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 @xl:grid-cols-3">
               <div className="flex min-w-0 flex-col gap-1.5 rounded-md border bg-background p-3">
                 <span className="font-medium text-muted-foreground text-xs">Estimated spend</span>
                 <span className="font-semibold text-2xl tabular-nums">{formatUsd(usage.spend_usd)}</span>
@@ -290,7 +334,7 @@ export function TaskBudgetCard({ taskId }: { taskId: string }) {
                 noValidate
                 className="flex flex-col gap-3 rounded-md border bg-muted/30 p-3"
               >
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 @md:grid-cols-2">
                   <div className="flex flex-col gap-1.5">
                     <label htmlFor={costInputId} className="font-medium text-xs">
                       Max spend (USD)

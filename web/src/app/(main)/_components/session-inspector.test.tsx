@@ -4,7 +4,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { RuntimeAgentRosterEntry, RuntimeMessage, RuntimeRoster, Task } from "@/lib/types";
+import type { RuntimeAgentRosterEntry, RuntimeMessage, RuntimeRoster, Task, TaskBudgetUsage } from "@/lib/types";
 
 import { LEGACY_TASK_TABS, legacyTabForInspector, resolveLegacyTaskTab, SessionInspector } from "./session-inspector";
 
@@ -12,11 +12,15 @@ const mockApi = vi.hoisted(() => ({
   taskAgents: vi.fn(),
   taskRuntimeMessages: vi.fn(),
   taskAgentMessages: vi.fn(),
+  controlIntent: vi.fn(),
   taskEventsUrl: vi.fn((taskId: string) => `/api/tasks/${encodeURIComponent(taskId)}/events`),
 }));
+const mockHttp = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/api", () => ({
   api: mockApi,
+  http: mockHttp,
+  sseUrl: (path: string) => path,
 }));
 
 // Stub heavy sub-tab components so inspector routing/section switching tests stay fast and isolated.
@@ -33,7 +37,25 @@ vi.mock("@/app/(main)/function/tasks/detail/_tabs/intercept-tab", () => ({
   InterceptTab: ({ taskId }: { taskId: string }) => <div data-testid="intercept-tab">Reviews:{taskId}</div>,
 }));
 vi.mock("@/app/(main)/function/tasks/detail/_tabs/overview-tab", () => ({
-  OverviewTab: ({ taskId }: { taskId: string }) => <div data-testid="overview-tab">Summary:{taskId}</div>,
+  OverviewTab: ({
+    taskId,
+    onTaskUpdated,
+    liveBudget,
+  }: {
+    taskId: string;
+    onTaskUpdated?: () => void;
+    liveBudget?: TaskBudgetUsage | null;
+  }) => (
+    <div data-testid="overview-tab">
+      <span>Summary:{taskId}</span>
+      {liveBudget && <span data-testid="live-budget-spend">${liveBudget.spend_usd.toFixed(2)}</span>}
+      {onTaskUpdated && (
+        <button type="button" onClick={onTaskUpdated}>
+          Trigger scope sync
+        </button>
+      )}
+    </div>
+  ),
 }));
 vi.mock("@/app/(main)/function/tasks/detail/_tabs/broadcast-tab", () => ({
   BroadcastTab: ({ taskId }: { taskId: string }) => <div data-testid="broadcast-tab">Activity:{taskId}</div>,
@@ -203,9 +225,16 @@ beforeEach(() => {
     messages: [],
     next_after: 0,
   });
+  mockApi.controlIntent.mockReset().mockResolvedValue({});
   mockApi.taskEventsUrl
     .mockReset()
     .mockImplementation((taskId: string) => `/api/tasks/${encodeURIComponent(taskId)}/events`);
+  mockHttp.mockReset().mockResolvedValue({
+    items: [],
+    current: null,
+    next_cursor: 0,
+    snapshot: null,
+  });
 });
 
 afterEach(() => {
@@ -329,12 +358,19 @@ describe("SessionInspector", () => {
     expect(instances).toHaveLength(1);
     expect(instances[0].url).toBe("/api/tasks/task-7/events");
     expect(screen.getByText("Syncing")).toBeVisible();
+    // REST fallback is delayed while EventSource connects so initial open does not double-fetch.
+    expect(mockApi.taskAgents).not.toHaveBeenCalled();
+    expect(mockApi.taskRuntimeMessages).not.toHaveBeenCalled();
 
-    // Opening SSE flips status pill to Live.
+    // Opening SSE pushes initial snapshots and flips status pill to Live without REST double-fetch.
     act(() => {
       instances[0].emit("open");
+      instances[0].emit("agents", sampleRoster);
+      instances[0].emit("messages", { messages: sampleMessages, next_after: 12 });
     });
     expect(screen.getByText("Live")).toBeVisible();
+    expect(mockApi.taskAgents).not.toHaveBeenCalled();
+    expect(mockApi.taskRuntimeMessages).not.toHaveBeenCalled();
 
     // Scroll up in IRC history before SSE delivers new traffic.
     const log = screen.getByRole("log", { name: "Chronological inter-agent messages" });
@@ -525,19 +561,115 @@ describe("SessionInspector", () => {
       />,
     );
 
+    await flushTimers(0);
     expect(screen.getByTestId("findings-tab")).toHaveTextContent("Findings:task-7");
     expect(screen.getByText(/Findings, reports, retests, and actions awaiting your approval/)).toBeVisible();
 
     fireEvent.click(screen.getByRole("tab", { name: "Reviews" }));
+    await flushTimers(0);
     expect(onSubTabChange).toHaveBeenCalledWith("reviews");
     expect(screen.getByTestId("intercept-tab")).toHaveTextContent("Reviews:task-7");
 
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    await flushTimers(0);
     expect(screen.getByTestId("overview-tab")).toHaveTextContent("Summary:task-7");
     expect(screen.getByText(/Task summary, activity feed, discovered assets/)).toBeVisible();
 
     fireEvent.click(screen.getByRole("tab", { name: "Session assets" }));
+    await flushTimers(0);
     expect(onSubTabChange).toHaveBeenCalledWith("assets");
     expect(screen.getByTestId("assets-tab")).toHaveTextContent("Assets:task-7");
+  });
+
+  it("highlights the active agent, opens its transcript on click, preserves state across tab toggles, and forwards SSE budget + onTaskUpdated", async () => {
+    const instances: MockEventSource[] = [];
+    class MockEventSource extends EventTarget {
+      readonly url: string;
+      closed = false;
+      constructor(url: string) {
+        super();
+        this.url = url;
+        instances.push(this);
+      }
+      emit(type: string, data?: unknown) {
+        if (data === undefined) {
+          this.dispatchEvent(new Event(type));
+          return;
+        }
+        this.dispatchEvent(new MessageEvent(type, { data: typeof data === "string" ? data : JSON.stringify(data) }));
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal("EventSource", MockEventSource);
+
+    const onSelectAgentTranscript = vi.fn();
+    const onTaskUpdated = vi.fn();
+
+    render(
+      <SessionInspector
+        taskId="task-7"
+        task={sampleTask}
+        open={true}
+        onOpenChange={vi.fn()}
+        section="agents"
+        activeSessionId="agent-2"
+        onSelectAgentTranscript={onSelectAgentTranscript}
+        onTaskUpdated={onTaskUpdated}
+      />,
+    );
+
+    await flushTimers(0);
+    act(() => {
+      instances[0].emit("open");
+      instances[0].emit("agents", sampleRoster);
+      instances[0].emit("messages", { messages: sampleMessages, next_after: 12 });
+      instances[0].emit("budget", {
+        exploration_id: 7,
+        input_tokens: 50_000,
+        output_tokens: 10_000,
+        cache_read_tokens: 40_000,
+        cache_write_tokens: 0,
+        total_tokens: 100_000,
+        spend_usd: 1.25,
+        cache_hit_rate: 0.8,
+        max_cost_usd: 5,
+        max_total_tokens: 500_000,
+        cost_exceeded: false,
+        tokens_exceeded: false,
+        exceeded: false,
+      } satisfies TaskBudgetUsage);
+    });
+
+    // Active agent is highlighted with a Viewing badge and exposes Open transcript.
+    expect(screen.getByText("Viewing")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Open transcript for recon-alpha" }));
+    expect(onSelectAgentTranscript).toHaveBeenCalledWith(sampleAgents[1]);
+
+    // Switch Agents -> Context -> Summary: OverviewTab receives live SSE budget + onTaskUpdated.
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    await flushTimers(0);
+    expect(screen.getByTestId("live-budget-spend")).toHaveTextContent("$1.25");
+    fireEvent.click(screen.getByRole("button", { name: "Trigger scope sync" }));
+    expect(onTaskUpdated).toHaveBeenCalledTimes(1);
+
+    // Switch back Context -> Agents: cached roster and IRC messages stay visible immediately without wiping.
+    fireEvent.click(screen.getByRole("tab", { name: "Agents" }));
+    expect(screen.getByText("agent://recon-alpha")).toBeVisible();
+    expect(screen.getByText("Prioritize auth endpoints first")).toBeVisible();
+
+    // Drill down into a running worker and verify Pause + Open transcript controls work.
+    act(() => {
+      instances[1].emit("agents", {
+        ...sampleRoster,
+        agents: [sampleAgents[0], { ...sampleAgents[1], state: "running" }],
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: /agent:\/\/recon-alpha/ }));
+    await flushTimers(0);
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await flushTimers(0);
+    expect(mockApi.controlIntent).toHaveBeenCalledWith("task-7", "101", "pause");
   });
 });

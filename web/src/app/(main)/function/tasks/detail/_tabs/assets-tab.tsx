@@ -605,7 +605,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <item.icon data-icon="inline-start" />
                 {item.label}
                 <span className="text-muted-foreground tabular-nums">
-                  {countResult.data ? (counts[item.key] ?? 0) : "—"}
+                  {countResult.data ? (counts[item.key] ?? 0) : "-"}
                 </span>
               </TabsTrigger>
             ))}

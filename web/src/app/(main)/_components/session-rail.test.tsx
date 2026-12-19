@@ -2,7 +2,7 @@
 
 import "@testing-library/jest-dom/vitest";
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UnifiedSessionItem, UnifiedSessionsResponse } from "@/lib/types";
@@ -218,6 +218,38 @@ describe("SessionRail", () => {
 
     const convLink = await screen.findByRole("link", { name: /Direct link thread/i });
     expect(convLink).toHaveAttribute("href", "/chat?c=88");
+  });
+
+  it("pauses polling while document.hidden is true and refreshes when the tab becomes visible again", async () => {
+    vi.useFakeTimers();
+    try {
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      sessionsMock.mockResolvedValue({
+        sessions: [makeSession({ kind: "task", id: "77", title: "Visibility test task" })],
+      });
+
+      render(<SessionRail />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(sessionsMock).toHaveBeenCalledTimes(1);
+
+      hidden.mockReturnValue(true);
+      fireEvent(document, new Event("visibilitychange"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(sessionsMock).toHaveBeenCalledTimes(1);
+
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event("visibilitychange"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(sessionsMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

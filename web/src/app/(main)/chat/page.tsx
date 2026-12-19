@@ -65,7 +65,7 @@ import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "
 import { cn } from "@/lib/utils";
 
 import { sessionKey } from "../_components/session-location";
-import { SessionRail, SessionRailSheet } from "../_components/session-rail";
+import { SessionRail, SessionRailSheet, useMediaQuery } from "../_components/session-rail";
 
 function fmtBytes(size: number): string {
   if (size >= 1 << 20) return `${(size / (1 << 20)).toFixed(1)} MB`;
@@ -744,14 +744,16 @@ function ChatView({
     if (conv.running) setRunning(true);
   }, [conv.running]);
 
-  // Tail poll while running; chained timeouts prevent overlapping requests.
+  // Tail poll while running; pauses when the tab is hidden and resumes on return.
   React.useEffect(() => {
     if (!running || !historyLoaded) return;
     let live = true;
-    let timer: number;
+    let timer: number | undefined;
     let delay = 1000;
     const tick = async () => {
+      window.clearTimeout(timer);
       retryTail.current = null;
+      if (!live || document.hidden) return;
       try {
         const page = await api.conversationMessages(conv.id, cursorRef.current);
         if (!live) return;
@@ -769,17 +771,30 @@ function ChatView({
         setTailError(true);
         delay = Math.min(delay * 2, 30_000);
         retryTail.current = () => {
-          clearTimeout(timer);
+          window.clearTimeout(timer);
           void tick();
         };
       }
-      timer = window.setTimeout(() => void tick(), delay);
+      if (live && !document.hidden) {
+        timer = window.setTimeout(() => void tick(), delay);
+      }
     };
-    void tick();
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        window.clearTimeout(timer);
+      } else {
+        void tick();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    if (!document.hidden) {
+      void tick();
+    }
     return () => {
       live = false;
       retryTail.current = null;
-      clearTimeout(timer);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [running, historyLoaded, conv.id, onConvUpdated]);
 
@@ -1216,6 +1231,8 @@ export default function ChatPage() {
     else window.history.replaceState(null, "", url);
   }, []);
 
+  const isDesktopRail = useMediaQuery("(min-width: 1024px)");
+
   const selectConversation = React.useCallback(
     (id: number | null) => {
       setInvalidRequested(false);
@@ -1288,20 +1305,23 @@ export default function ChatPage() {
       });
   }, [reloadAgents]);
 
+  // SessionRail already polls /api/sessions for live list updates; refresh the
+  // conversation snapshot on mount, tab visibility return, and selection/mutations.
   React.useEffect(() => {
-    let disposed = false;
-    let timer: number | undefined;
-    async function poll() {
-      await reloadConvs();
-      if (!disposed) timer = window.setTimeout(() => void poll(), 2000);
-    }
-    void poll();
+    void reloadConvs();
+    const handleVisibilityChange = () => {
+      if (!document.hidden) void reloadConvs();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
-      disposed = true;
       conversationListSeq.current++;
-      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [reloadConvs]);
+
+  React.useEffect(() => {
+    if (selectedId !== null) void reloadConvs();
+  }, [selectedId, reloadConvs]);
 
   React.useEffect(() => {
     const syncFromLocation = () => {
@@ -1469,10 +1489,10 @@ export default function ChatPage() {
   return (
     <div
       data-content-padding="false"
-      className="flex h-[calc(100dvh-3rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:h-[calc(100dvh-4rem)] md:p-6"
+      className="flex h-[calc(100dvh-3rem)] min-h-0 w-full min-w-0 flex-col overflow-hidden bg-background"
     >
-      <div className="mb-3 flex shrink-0 items-center justify-between gap-3 lg:hidden">
-        <h1 className="truncate text-xl font-semibold tracking-tight">{selected?.title || "Sessions"}</h1>
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-background px-3 py-2 lg:hidden">
+        <h1 className="min-w-0 truncate text-sm font-semibold tracking-tight">{selected?.title || "Sessions"}</h1>
         <SessionRailSheet
           activeKey={activeKey}
           onSelectConversation={handleSelectConversationId}
@@ -1482,18 +1502,22 @@ export default function ChatPage() {
         />
       </div>
 
-      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-lg border bg-card lg:grid-cols-[16rem_minmax(0,1fr)]">
-        <aside className="hidden min-h-0 border-r lg:flex">
-          <SessionRail
-            activeKey={activeKey}
-            onSelectConversation={handleSelectConversationId}
-            onNewSession={handleNewSession}
-            refreshNonce={railRefreshNonce}
-            className="w-full"
-          />
-        </aside>
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        {isDesktopRail && (
+          <aside aria-label="Sessions" className="flex w-64 shrink-0 flex-col border-r bg-background">
+            <SessionRail
+              activeKey={activeKey}
+              onSelectConversation={handleSelectConversationId}
+              onNewSession={handleNewSession}
+              refreshNonce={railRefreshNonce}
+              className="h-full w-full"
+            />
+          </aside>
+        )}
 
-        <div className="flex min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto">{stage}</div>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto bg-background">
+          {stage}
+        </div>
       </div>
 
       <CreateTaskSheet

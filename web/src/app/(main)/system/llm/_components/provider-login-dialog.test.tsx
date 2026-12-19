@@ -48,6 +48,42 @@ const sampleProviders: LLMProviderCatalogEntry[] = [
     env_configured: true,
     refreshable: false,
   },
+  {
+    id: "antigravity-cli",
+    name: "Antigravity CLI (via Local Gateway)",
+    category: "bridge",
+    auth_mode: "gateway_bridge",
+    format: "openai",
+    base_url: "http://127.0.0.1:4000/v1",
+    default_model: "claude-opus-4-6",
+    description:
+      "Uses the local agy ACP subprocess protocol. Expose it via a local OpenAI-compatible gateway (e.g. LiteLLM / QRouter) and point Base URL here.",
+    env_configured: true,
+    refreshable: false,
+  },
+  {
+    id: "cloudflare-ai-gateway",
+    name: "Cloudflare AI Gateway",
+    category: "api_key",
+    auth_mode: "api_key",
+    format: "anthropic",
+    base_url: "https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/anthropic",
+    default_model: "claude-sonnet-4-5",
+    env_configured: true,
+    refreshable: false,
+  },
+  {
+    id: "google-oauth",
+    name: "Google Gemini (BYO OAuth)",
+    category: "oauth",
+    auth_mode: "oauth_pkce",
+    format: "openai",
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+    default_model: "gemini-2.5-pro",
+    env_required: ["KUDETA_GOOGLE_OAUTH_CLIENT_ID", "KUDETA_GOOGLE_OAUTH_CLIENT_SECRET"],
+    env_configured: false,
+    refreshable: true,
+  },
 ];
 
 const connectedProfile: LLMProfile = {
@@ -75,7 +111,7 @@ const pkceSession = {
   expires_at: "2099-01-01T00:00:00Z",
 };
 
-async function startPKCE(autoCallback?: boolean, addToPool = false) {
+async function startPKCE(autoCallback?: boolean, addToPool = false, extraSession?: Record<string, unknown>) {
   request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }));
   const onConnected = vi.fn();
   const onOpenChange = vi.fn();
@@ -93,7 +129,7 @@ async function startPKCE(autoCallback?: boolean, addToPool = false) {
   if (!addToPool) fireEvent.click(await screen.findByRole("button", { name: /Anthropic \(Claude Pro\/Max\)/i }));
   const start = await screen.findByRole("button", { name: "Start sign-in" });
   vi.useFakeTimers();
-  request.mockResolvedValueOnce(Response.json({ ...pkceSession, auto_callback: autoCallback }));
+  request.mockResolvedValueOnce(Response.json({ ...pkceSession, auto_callback: autoCallback, ...extraSession }));
   await act(async () => {
     fireEvent.click(start);
   });
@@ -168,7 +204,9 @@ describe("ProviderLoginDialog", () => {
     const { onConnected, onOpenChange } = await startPKCE(autoCallback);
     if (autoCallback) fireEvent.click(screen.getByText(/Having trouble with the redirect/));
     const codeInput = screen.getByLabelText("Authorization code or callback URL");
-    expect(codeInput.closest("details")).toHaveAttribute("open");
+    if (autoCallback) expect(codeInput.closest("details")).toHaveAttribute("open");
+    else expect(codeInput.closest("details")).toBeNull();
+    expect(codeInput).toBeVisible();
     const code = autoCallback ? "http://localhost:1234/callback?code=abc&state=xyz" : "code_123#state_1";
     fireEvent.change(codeInput, { target: { value: ` ${code} ` } });
     request.mockResolvedValueOnce(Response.json({ status: "completed", profile: connectedProfile }));
@@ -309,5 +347,109 @@ describe("ProviderLoginDialog", () => {
       await vi.advanceTimersByTimeAsync(2000);
     });
     expect(onConnected).toHaveBeenCalledWith(expect.objectContaining({ id: "43", oauth_provider: "github-copilot" }));
+  });
+
+  it("renders gateway_bridge descriptions and placeholder-URL guidance on provider cards", async () => {
+    request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }, { status: 200 }));
+    render(<ProviderLoginDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} onSelectPreset={vi.fn()} />);
+
+    expect(
+      await screen.findByText(/Expose it via a local OpenAI-compatible gateway \(e\.g\. LiteLLM \/ QRouter\)/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Replace the angle-bracket placeholders in Base URL with your own account or resource details/i),
+    ).toBeInTheDocument();
+  });
+
+  it("expands manual redirect paste box immediately when auto_callback is false for docker_loopback_unreachable", async () => {
+    await startPKCE(false, false, { auto_callback_reason: "docker_loopback_unreachable" });
+
+    const codeInput = screen.getByLabelText("Authorization code or callback URL");
+    expect(codeInput).toBeVisible();
+    expect(codeInput.closest("details")).toBeNull();
+    expect(screen.getByText(/Docker or remote hosts cannot catch the local redirect automatically/i)).toBeVisible();
+  });
+
+  it("sends auto_callback false when accessed from a non-loopback hostname", async () => {
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "kudeta.example.com" },
+    });
+    try {
+      await startPKCE(false);
+      expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toMatchObject({
+        provider_id: "anthropic",
+        auto_callback: false,
+      });
+    } finally {
+      Object.defineProperty(window, "location", { configurable: true, value: originalLocation });
+    }
+  });
+
+  it("disables Start sign-in and shows required env var names when env_required is missing", async () => {
+    request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }, { status: 200 }));
+    render(<ProviderLoginDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} onSelectPreset={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Google Gemini \(BYO OAuth\)/i }));
+
+    const startButton = await screen.findByRole("button", { name: "Start sign-in" });
+    expect(startButton).toBeDisabled();
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("KUDETA_GOOGLE_OAUTH_CLIENT_ID");
+    expect(alert).toHaveTextContent("KUDETA_GOOGLE_OAUTH_CLIENT_SECRET");
+  });
+
+  it("retries transient poll errors with backoff and resumes the same session via Retry check", async () => {
+    const { onConnected } = await startPKCE(true);
+
+    // 3 consecutive transient network errors: initial poll (1.5s), retry 1 (+3s), retry 2 (+6s)
+    request
+      .mockRejectedValueOnce(new Error("Temporary network error"))
+      .mockRejectedValueOnce(new Error("Temporary network error"))
+      .mockRejectedValueOnce(new Error("Temporary network error"));
+
+    await advance(1500);
+    expect(screen.getByRole("status")).toHaveTextContent(/Retrying sign-in check \(1\/3\)/i);
+    expect(screen.queryByRole("button", { name: "Retry check" })).not.toBeInTheDocument();
+
+    await advance(3000);
+    expect(screen.getByRole("status")).toHaveTextContent(/Retrying sign-in check \(2\/3\)/i);
+
+    await advance(6000);
+    expect(screen.getByRole("alert")).toHaveTextContent("Temporary network error");
+    const retryButton = screen.getByRole("button", { name: "Retry check" });
+    expect(retryButton).toBeEnabled();
+    // Same active session stays visible (not discarded via Restart)
+    expect(screen.getByRole("link", { name: "Open sign-in page" })).toHaveAttribute("href", pkceSession.authorize_url);
+
+    // Clicking Retry check resumes polling on the same session_id and completes sign-in
+    request.mockResolvedValueOnce(Response.json({ status: "completed", profile: connectedProfile }));
+    fireEvent.click(retryButton);
+    await advance(0);
+
+    expect(request).toHaveBeenLastCalledWith(
+      "/api/llm/oauth/poll",
+      expect.objectContaining({ body: JSON.stringify({ session_id: pkceSession.session_id }) }),
+    );
+    expect(onConnected).toHaveBeenCalledWith(connectedProfile);
+  });
+
+  it("resumes automatic polling cleanly after a manual paste validation error", async () => {
+    const { onConnected } = await startPKCE(true);
+
+    fireEvent.click(screen.getByText(/Having trouble with the redirect/));
+    fireEvent.change(screen.getByLabelText("Authorization code or callback URL"), { target: { value: "bad_code" } });
+    request.mockResolvedValueOnce(Response.json({ error: "Invalid authorization code" }, { status: 400 }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Complete sign-in" }));
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Invalid authorization code");
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for automatic sign-in confirmation");
+
+    request.mockResolvedValueOnce(Response.json({ status: "completed", profile: connectedProfile }));
+    await advance(1500);
+    expect(onConnected).toHaveBeenCalledWith(connectedProfile);
   });
 });

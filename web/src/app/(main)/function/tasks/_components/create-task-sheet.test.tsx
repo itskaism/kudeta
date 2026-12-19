@@ -7,8 +7,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateTaskSheet } from "./create-task-sheet";
 
 const create = vi.hoisted(() => vi.fn());
+const getScope = vi.hoisted(() => vi.fn());
+const putScope = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/api", () => ({
-  api: { createTask: create, llmProfiles: async () => [], companies: async () => [], taskTemplates: async () => [] },
+  api: {
+    createTask: create,
+    taskAuthorizedScope: getScope,
+    putTaskAuthorizedScope: putScope,
+    llmProfiles: async () => [],
+    companies: async () => [],
+    taskTemplates: async () => [],
+  },
 }));
 
 class TestObserver {
@@ -22,6 +31,8 @@ const onCreatedMock = vi.fn();
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", TestObserver);
   create.mockReset().mockResolvedValue({ id: "task-42" });
+  getScope.mockReset().mockResolvedValue({ source: "", digest: "digest-0", open: true });
+  putScope.mockReset().mockResolvedValue({ source: "allow staging.example.com", digest: "digest-1", open: false });
   onCreatedMock.mockReset();
   render(<CreateTaskSheet tasks={[]} categories={[]} onCreated={onCreatedMock} onCategoriesChanged={vi.fn()} />);
 });
@@ -97,5 +108,27 @@ describe("Create task sheet", () => {
     expect(create.mock.calls[1][0].credentials).toEqual([
       { domain: "account.example", username: "test-user", password: "", note: "" },
     ]);
+  });
+
+  it("saves authorized scope allow rules immediately after task creation when provided", async () => {
+    openDraft();
+    fill("Authorized scope (allow rules)", "allow staging.example.com\nallow 10.0.0.0/24");
+    click("Create");
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(getScope).toHaveBeenCalledWith("task-42");
+    expect(putScope).toHaveBeenCalledWith("task-42", "allow staging.example.com\nallow 10.0.0.0/24", "digest-0");
+    expect(onCreatedMock).toHaveBeenCalledWith("task-42");
+
+    // Reopening resets the authorized scope field and skips scope PUT when empty.
+    click("New task");
+    expect(screen.getByLabelText("Authorized scope (allow rules)")).toHaveValue("");
+    fill("Target and scope", "Second site");
+    fill("Goal", "Check endpoints");
+    click("Create");
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(getScope).toHaveBeenCalledTimes(1);
+    expect(putScope).toHaveBeenCalledTimes(1);
   });
 });

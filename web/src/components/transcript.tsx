@@ -4,6 +4,7 @@
 
 import * as React from "react";
 
+import dynamic from "next/dynamic";
 import Image from "next/image";
 
 import {
@@ -22,7 +23,6 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { ApprovalDetail } from "@/components/approval-records";
 import { ArtifactViewerSheet } from "@/components/artifact-viewer-sheet";
 import { Markdown } from "@/components/markdown";
 import { OperatorQuestions } from "@/components/operator-questions";
@@ -32,6 +32,11 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/lib/api";
 import type { Activity, InterceptPending } from "@/lib/types";
+
+const ApprovalDetail = dynamic(() => import("@/components/approval-records").then((mod) => mod.ApprovalDetail), {
+  ssr: false,
+  loading: () => <p className="p-3 text-muted-foreground">Loading approval details...</p>,
+});
 
 const workerColors = ["bg-sky-600", "bg-violet-600", "bg-teal-600", "bg-pink-600", "bg-orange-600"];
 
@@ -913,7 +918,7 @@ function ExecView({
   );
 }
 
-export function Transcript({
+export const Transcript = React.memo(function Transcript({
   activity,
   live,
   taskId,
@@ -995,9 +1000,9 @@ export function Transcript({
             <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.15s]" />
             <span className="size-1.5 animate-bounce rounded-full bg-blue-500" />
           </span>
-          Live streaming…
+          Live streaming...
         </div>
       )}
     </div>
   );
-}
+});

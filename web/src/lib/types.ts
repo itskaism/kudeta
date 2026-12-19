@@ -1159,7 +1159,9 @@ export interface LLMOAuthStartResponse {
   authorize_url?: string;
   redirect_uri?: string;
   auto_callback?: boolean;
+  auto_callback_reason?: string;
   callback_url?: string;
+
   user_code?: string;
   verification_uri?: string;
   verification_uri_complete?: string;

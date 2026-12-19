@@ -41,6 +41,8 @@ const CATEGORIES: { value: CategoryFilter; label: string }[] = [
   { value: "bridge", label: "Bridge" },
 ];
 
+const MAX_POLL_RETRIES = 3;
+
 function authModeLabel(mode: LLMProviderCatalogEntry["auth_mode"]) {
   switch (mode) {
     case "oauth_pkce":
@@ -54,6 +56,33 @@ function authModeLabel(mode: LLMProviderCatalogEntry["auth_mode"]) {
     case "gateway_bridge":
       return "Gateway";
   }
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+}
+
+function providerGuidance(item: LLMProviderCatalogEntry): string | null {
+  const description = item.description?.trim();
+  if (description) return description;
+  if (item.base_url && /<[^>]+>/.test(item.base_url)) {
+    return "Replace the angle-bracket placeholders in Base URL with your own account or resource details.";
+  }
+  return null;
+}
+
+function basePollDelay(started: LLMOAuthStartResponse): number {
+  return started.auth_mode === "device_code" ? Math.max(2, started.interval_seconds ?? 5) : 1.5;
+}
+
+function defaultPollStatus(started: LLMOAuthStartResponse): string {
+  return started.auth_mode === "device_code"
+    ? "Waiting for browser authorization…"
+    : "2. Waiting for automatic sign-in confirmation...";
 }
 
 export function ProviderLoginDialog({
@@ -88,6 +117,8 @@ export function ProviderLoginDialog({
   const [codeInput, setCodeInput] = React.useState("");
   const [completing, setCompleting] = React.useState(false);
   const [pollStatus, setPollStatus] = React.useState("");
+  const [pollPaused, setPollPaused] = React.useState(false);
+  const [pollError, setPollError] = React.useState("");
   const [flowError, setFlowError] = React.useState("");
   const [copiedKey, setCopiedKey] = React.useState("");
 
@@ -121,6 +152,8 @@ export function ProviderLoginDialog({
     setCodeInput("");
     setFlowError("");
     setPollStatus("");
+    setPollPaused(false);
+    setPollError("");
     setCopiedKey("");
   }, [stopFlow]);
 
@@ -175,7 +208,8 @@ export function ProviderLoginDialog({
         item.name.toLowerCase().includes(q) ||
         item.id.toLowerCase().includes(q) ||
         item.format.toLowerCase().includes(q) ||
-        item.default_model.toLowerCase().includes(q)
+        item.default_model.toLowerCase().includes(q) ||
+        (item.description?.toLowerCase().includes(q) ?? false)
       );
     });
   }, [providers, category, query]);
@@ -188,38 +222,67 @@ export function ProviderLoginDialog({
     onOpenChange(false);
   }
 
-  function schedulePoll(started: LLMOAuthStartResponse, flow: number, delay: number) {
-    const timer = window.setTimeout(async () => {
-      if (flow !== flowRef.current) return;
-      try {
-        const res = await api.pollLLMOAuth(started.session_id);
+  function schedulePoll(started: LLMOAuthStartResponse, flow: number, delay: number, consecutiveErrors = 0) {
+    const timer = window.setTimeout(() => {
+      void (async () => {
         if (flow !== flowRef.current) return;
-        if (res.status === "completed" && res.profile) {
-          connected(res.profile);
-          return;
-        }
-        if (pollTimerRef.current !== timer) return;
-        if (res.status !== "pending" && res.status !== "slow_down") {
-          restart();
-          setFlowError(
-            res.message ||
-              (res.status === "expired"
-                ? "Sign-in expired. Start again to get a new link."
-                : res.status === "denied"
-                  ? "The provider denied access. Start again to try another account."
-                  : "Sign-in failed. Start again to retry."),
+        try {
+          const res = await api.pollLLMOAuth(started.session_id);
+          if (flow !== flowRef.current) return;
+          if (res.status === "completed" && res.profile) {
+            connected(res.profile);
+            return;
+          }
+          if (pollTimerRef.current !== timer) return;
+          if (res.status !== "pending" && res.status !== "slow_down") {
+            restart();
+            setFlowError(
+              res.message ||
+                (res.status === "expired"
+                  ? "Sign-in expired. Start again to get a new link."
+                  : res.status === "denied"
+                    ? "The provider denied access. Start again to try another account."
+                    : "Sign-in failed. Start again to retry."),
+            );
+            return;
+          }
+          if (consecutiveErrors > 0) {
+            setPollError("");
+            setPollStatus(defaultPollStatus(started));
+          }
+          const baseDelay = basePollDelay(started);
+          const nextDelay =
+            started.auth_mode === "device_code" ? Math.max(2, res.interval_seconds ?? baseDelay) : baseDelay;
+          schedulePoll(started, flow, nextDelay, 0);
+        } catch (reason) {
+          if (flow !== flowRef.current || pollTimerRef.current !== timer) return;
+          const nextErrors = consecutiveErrors + 1;
+          if (nextErrors < MAX_POLL_RETRIES) {
+            const retryDelay = Math.min(15, basePollDelay(started) * 2 ** nextErrors);
+            setPollStatus(`Connection interrupted. Retrying sign-in check (${nextErrors}/${MAX_POLL_RETRIES})...`);
+            schedulePoll(started, flow, retryDelay, nextErrors);
+            return;
+          }
+          pollTimerRef.current = null;
+          setPollStatus("");
+          setPollPaused(true);
+          setPollError(
+            reason instanceof Error ? reason.message : "Could not check sign-in status. Try checking again.",
           );
-          return;
         }
-        const nextDelay = started.auth_mode === "device_code" ? Math.max(2, res.interval_seconds ?? delay) : delay;
-        schedulePoll(started, flow, nextDelay);
-      } catch (reason) {
-        if (flow !== flowRef.current || pollTimerRef.current !== timer) return;
-        setPollStatus("");
-        setFlowError(reason instanceof Error ? reason.message : "Could not check sign-in. Please restart sign-in.");
-      }
+      })();
     }, delay * 1000);
     pollTimerRef.current = timer;
+  }
+
+  function resumePoll() {
+    if (!session || completing) return;
+    const flow = flowRef.current;
+    clearPollTimer();
+    setPollPaused(false);
+    setPollError("");
+    setPollStatus(defaultPollStatus(session));
+    schedulePoll(session, flow, 0, 0);
   }
 
   function pickProvider(provider: LLMProviderCatalogEntry) {
@@ -232,23 +295,30 @@ export function ProviderLoginDialog({
       setCodeInput("");
       setFlowError("");
       setPollStatus("");
+      setPollPaused(false);
+      setPollError("");
       return;
     }
     onSelectPreset(provider);
     close();
   }
 
+  const missingEnv = Boolean(selected?.env_required && selected.env_required.length > 0 && !selected.env_configured);
+
   async function startFlow(event: React.FormEvent) {
     event.preventDefault();
-    if (!selected || starting) return;
+    if (!selected || starting || missingEnv) return;
     const flow = ++flowRef.current;
     setStarting(true);
     setFlowError("");
     setPollStatus("");
+    setPollPaused(false);
+    setPollError("");
+    const canAutoCallback = typeof window !== "undefined" && isLoopbackHostname(window.location.hostname);
     try {
       const started = await api.startLLMOAuth({
         provider_id: selected.id,
-        auto_callback: true,
+        auto_callback: canAutoCallback,
         ...(targetProfile ? { profile_id: targetProfile.id } : {}),
         ...(addToPool ? { add_to_pool: true } : {}),
         ...(!addToPool && profileName.trim() ? { profile_name: profileName.trim() } : {}),
@@ -257,12 +327,9 @@ export function ProviderLoginDialog({
       });
       if (flow !== flowRef.current) return;
       setSession(started);
-      if (started.auth_mode === "device_code") {
-        setPollStatus("Waiting for browser authorization…");
-        schedulePoll(started, flow, Math.max(2, started.interval_seconds ?? 5));
-      } else if (started.auto_callback) {
-        setPollStatus("2. Waiting for automatic sign-in confirmation...");
-        schedulePoll(started, flow, 1.5);
+      if (started.auth_mode === "device_code" || started.auto_callback) {
+        setPollStatus(defaultPollStatus(started));
+        schedulePoll(started, flow, basePollDelay(started), 0);
       }
     } catch (reason) {
       if (flow === flowRef.current) setFlowError(reason instanceof Error ? reason.message : "Failed to start sign-in");
@@ -282,6 +349,8 @@ export function ProviderLoginDialog({
     clearPollTimer();
     setCompleting(true);
     setFlowError("");
+    setPollError("");
+    setPollPaused(false);
     try {
       const res = await api.completeLLMOAuth(session.session_id, codeInput.trim());
       if (flow === flowRef.current) connected(res.profile);
@@ -289,7 +358,12 @@ export function ProviderLoginDialog({
       if (flow !== flowRef.current) return;
       setCompleting(false);
       setFlowError(reason instanceof Error ? reason.message : "Could not verify the code.");
-      if (session.auto_callback && pollStatus) schedulePoll(session, flow, 1.5);
+      if (session.auto_callback) {
+        setPollPaused(false);
+        setPollError("");
+        setPollStatus(defaultPollStatus(session));
+        schedulePoll(session, flow, basePollDelay(session), 0);
+      }
     }
   }
 
@@ -406,46 +480,53 @@ export function ProviderLoginDialog({
                 <div className="text-muted-foreground p-8 text-center text-sm">No matching providers.</div>
               ) : (
                 <ul className="divide-y">
-                  {filtered.map((item) => (
-                    <li key={item.id}>
-                      <button
-                        type="button"
-                        onClick={() => pickProvider(item)}
-                        className="hover:bg-muted/50 focus-visible:ring-ring flex w-full items-start justify-between gap-3 px-4 py-3 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-medium">{item.name}</span>
-                            <Badge variant="outline" className="text-xs">
-                              {authModeLabel(item.auth_mode)}
-                            </Badge>
-                            <Badge variant="secondary" className="font-mono text-xs">
-                              {item.format}
-                            </Badge>
-                            {item.env_required && item.env_required.length > 0 && !item.env_configured && (
-                              <Badge
-                                variant="outline"
-                                className="h-auto max-w-full whitespace-normal border-amber-500/50 text-xs text-amber-800 dark:text-amber-300"
-                              >
-                                Needs {item.env_required[0]}
+                  {filtered.map((item) => {
+                    const guidance = providerGuidance(item);
+                    return (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          onClick={() => pickProvider(item)}
+                          className="hover:bg-muted/50 focus-visible:ring-ring flex w-full items-start justify-between gap-3 px-4 py-3 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-medium">{item.name}</span>
+                              <Badge variant="outline" className="text-xs">
+                                {authModeLabel(item.auth_mode)}
                               </Badge>
+                              <Badge variant="secondary" className="font-mono text-xs">
+                                {item.format}
+                              </Badge>
+                              {item.env_required && item.env_required.length > 0 && !item.env_configured && (
+                                <Badge
+                                  variant="outline"
+                                  className="h-auto max-w-full whitespace-normal border-amber-500/50 text-xs text-amber-800 dark:text-amber-300"
+                                >
+                                  Needs {item.env_required.join(", ")}
+                                </Badge>
+                              )}
+                            </div>
+                            {(item.default_model || item.base_url) && (
+                              <p className="text-muted-foreground mt-0.5 truncate font-mono text-xs">
+                                {item.default_model}
+                                {item.default_model && item.base_url ? " · " : ""}
+                                {item.base_url}
+                              </p>
+                            )}
+                            {guidance && (
+                              <p className="text-muted-foreground mt-1 text-xs leading-relaxed">{guidance}</p>
                             )}
                           </div>
-                          {item.default_model && (
-                            <p className="text-muted-foreground mt-0.5 truncate font-mono text-xs">
-                              {item.default_model}
-                              {item.base_url ? ` · ${item.base_url}` : ""}
-                            </p>
-                          )}
-                        </div>
-                        <span className="text-muted-foreground shrink-0 self-center text-xs">
-                          {item.auth_mode === "oauth_pkce" || item.auth_mode === "device_code"
-                            ? "Sign in"
-                            : "Use preset"}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
+                          <span className="text-muted-foreground shrink-0 self-center text-xs">
+                            {item.auth_mode === "oauth_pkce" || item.auth_mode === "device_code"
+                              ? "Sign in"
+                              : "Use preset"}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -454,13 +535,26 @@ export function ProviderLoginDialog({
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
             {!session ? (
               <form onSubmit={startFlow} className="grid grid-cols-1 gap-4">
-                {selected.env_required && selected.env_required.length > 0 && !selected.env_configured && (
-                  <p
+                {selected.description?.trim() && (
+                  <p className="text-muted-foreground text-sm leading-relaxed">{selected.description.trim()}</p>
+                )}
+                {missingEnv && selected.env_required && (
+                  <div
                     role="alert"
-                    className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"
+                    className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs leading-relaxed text-amber-900 dark:text-amber-200"
                   >
-                    Set {selected.env_required.join(", ")} in the server environment before starting sign-in.
-                  </p>
+                    <p className="font-medium">Required server environment variables are not configured.</p>
+                    <p className="mt-1">
+                      Set{" "}
+                      {selected.env_required.map((envName, idx) => (
+                        <React.Fragment key={envName}>
+                          {idx > 0 && ", "}
+                          <code className="rounded bg-amber-500/15 px-1 py-0.5 font-mono text-[11px]">{envName}</code>
+                        </React.Fragment>
+                      ))}{" "}
+                      in the server environment before starting sign-in.
+                    </p>
+                  </div>
                 )}
                 {!addToPool && (
                   <>
@@ -500,49 +594,22 @@ export function ProviderLoginDialog({
                     {flowError}
                   </p>
                 )}
-                <Button type="submit" disabled={starting} className="min-h-11">
+                <Button type="submit" disabled={starting || missingEnv} className="min-h-11">
                   {starting && <Loader2Icon className="size-4 motion-safe:animate-spin" />}
                   {selected.auth_mode === "device_code" ? "Generate device code" : "Start sign-in"}
                 </Button>
               </form>
             ) : session.auth_mode === "oauth_pkce" ? (
-              <div className="grid grid-cols-1 gap-4">
-                <div className="grid gap-2">
-                  <h3 className="font-semibold">1. Sign in in your browser</h3>
-                  {session.authorize_url && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button asChild className="min-h-11">
-                        <a ref={authorizeRef} href={session.authorize_url} target="_blank" rel="noopener noreferrer">
-                          Open sign-in page
-                          <ExternalLinkIcon aria-hidden="true" />
-                        </a>
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        className="min-h-11"
-                        onClick={() => void copyText("auth-url", session.authorize_url ?? "")}
-                      >
-                        {copiedKey === "auth-url" ? <CheckIcon /> : <CopyIcon />}
-                        {copiedKey === "auth-url" ? "Copied" : "Copy link"}
-                      </Button>
-                    </div>
-                  )}
-                </div>
-                {pollStatus && !completing && (
-                  <p role="status" className="flex items-center gap-2 font-medium">
-                    <Loader2Icon aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
-                    {pollStatus}
-                  </p>
-                )}
-                <details open={!session.auto_callback} className="border-t pt-2">
-                  <summary className="focus-visible:outline-ring cursor-pointer rounded py-3 font-medium focus-visible:outline-2">
-                    {session.auto_callback
-                      ? "Having trouble with the redirect? Paste code or callback URL manually"
-                      : "2. Paste your code or callback URL"}
-                  </summary>
+              (() => {
+                const manualPasteForm = (
                   <form onSubmit={completePKCE} className="grid grid-cols-1 gap-3">
-                    <p className="text-muted-foreground">
+                    {session.auto_callback === false && (
+                      <p className="bg-muted/40 text-muted-foreground rounded-md border px-3 py-2 text-xs leading-relaxed">
+                        Docker or remote hosts cannot catch the local redirect automatically, so paste the redirect URL
+                        or authorization code below to complete sign-in.
+                      </p>
+                    )}
+                    <p className="text-muted-foreground text-sm">
                       {session.instructions || "Paste the code or the full address from the redirected tab."}
                     </p>
                     <div className="grid gap-2">
@@ -560,13 +627,75 @@ export function ProviderLoginDialog({
                       {completing ? "Verifying code…" : "Complete sign-in"}
                     </Button>
                   </form>
-                </details>
-                {flowError && (
-                  <p role="alert" className="text-destructive text-sm">
-                    {flowError}
-                  </p>
-                )}
-              </div>
+                );
+
+                return (
+                  <div className="grid grid-cols-1 gap-4">
+                    <div className="grid gap-2">
+                      <h3 className="font-semibold">1. Sign in in your browser</h3>
+                      {session.authorize_url && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button asChild className="min-h-11">
+                            <a
+                              ref={authorizeRef}
+                              href={session.authorize_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              Open sign-in page
+                              <ExternalLinkIcon aria-hidden="true" />
+                            </a>
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="min-h-11"
+                            onClick={() => void copyText("auth-url", session.authorize_url ?? "")}
+                          >
+                            {copiedKey === "auth-url" ? <CheckIcon /> : <CopyIcon />}
+                            {copiedKey === "auth-url" ? "Copied" : "Copy link"}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                    {pollStatus && !completing && (
+                      <p role="status" className="flex items-center gap-2 font-medium">
+                        <Loader2Icon aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
+                        {pollStatus}
+                      </p>
+                    )}
+                    {pollPaused && !completing && (
+                      <div
+                        role="alert"
+                        className="border-destructive/40 bg-destructive/5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
+                      >
+                        <span className="text-destructive">{pollError || "Could not check sign-in status."}</span>
+                        <Button type="button" size="sm" variant="outline" onClick={resumePoll}>
+                          Retry check
+                        </Button>
+                      </div>
+                    )}
+                    {session.auto_callback ? (
+                      <details className="border-t pt-2">
+                        <summary className="focus-visible:outline-ring cursor-pointer rounded py-3 font-medium focus-visible:outline-2">
+                          Having trouble with the redirect? Paste code or callback URL manually
+                        </summary>
+                        {manualPasteForm}
+                      </details>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-3 border-t pt-3">
+                        <h3 className="font-semibold">2. Paste your code or callback URL</h3>
+                        {manualPasteForm}
+                      </div>
+                    )}
+                    {flowError && (
+                      <p role="alert" className="text-destructive text-sm">
+                        {flowError}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()
             ) : (
               <div className="grid grid-cols-1 gap-4">
                 <p className="text-muted-foreground text-sm">{session.instructions}</p>
@@ -606,6 +735,17 @@ export function ProviderLoginDialog({
                     <Loader2Icon className="size-4 motion-safe:animate-spin" />
                     {pollStatus}
                   </p>
+                )}
+                {pollPaused && (
+                  <div
+                    role="alert"
+                    className="border-destructive/40 bg-destructive/5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
+                  >
+                    <span className="text-destructive">{pollError || "Could not check sign-in status."}</span>
+                    <Button type="button" size="sm" variant="outline" onClick={resumePoll}>
+                      Retry check
+                    </Button>
+                  </div>
                 )}
                 {flowError && (
                   <p role="alert" className="text-destructive text-sm">

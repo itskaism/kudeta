@@ -90,6 +90,7 @@ export function CreateTaskSheet({
   const [categoryID, setCategoryID] = React.useState<number | undefined>(undefined);
   const [description, setDescription] = React.useState("");
   const [goal, setGoal] = React.useState("");
+  const [authorizedScope, setAuthorizedScope] = React.useState("");
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [companies, setCompanies] = React.useState<Company[]>([]);
@@ -226,6 +227,7 @@ export function CreateTaskSheet({
     setCategoryID(undefined);
     setDescription("");
     setGoal("");
+    setAuthorizedScope("");
     setSelectedTemplateID(null);
     setSourceTaskIDs([]);
     setCompanyIDs([]);
@@ -288,10 +290,26 @@ export function CreateTaskSheet({
           .filter((rule) => rule.pattern !== ""),
         credentials: accounts,
       });
-      toast.success("Task created");
+      const createdId = created?.id ?? "";
+      const scopeText = authorizedScope.trim();
+      let scopeWarning = "";
+      if (createdId && scopeText) {
+        try {
+          const current = await api.taskAuthorizedScope(createdId);
+          await api.putTaskAuthorizedScope(createdId, scopeText, current.digest);
+        } catch (scopeError) {
+          scopeWarning =
+            scopeError instanceof Error && scopeError.message ? scopeError.message : "Could not save authorized scope";
+        }
+      }
+      if (scopeWarning) {
+        toast.warning(`Task created, but authorized scope was not saved: ${scopeWarning}`);
+      } else {
+        toast.success("Task created");
+      }
       resetDraft();
       setOpen(false);
-      onCreated?.(created?.id ?? "");
+      onCreated?.(createdId);
     } catch (error) {
       toast.error("Create failed: " + (error as Error).message);
     } finally {
@@ -384,6 +402,22 @@ export function CreateTaskSheet({
               />
               <p className="text-muted-foreground text-xs">
                 Agents use this goal to plan sub-tasks, prioritize evidence, and decide when the run is complete.
+              </p>
+            </div>
+
+            <div className="grid gap-2">
+              <Label htmlFor="authorized-scope">Authorized scope (allow rules)</Label>
+              <Textarea
+                id="authorized-scope"
+                className="min-h-20 font-mono text-xs"
+                placeholder={"allow staging.example.com\nallow 10.0.0.0/24"}
+                value={authorizedScope}
+                onChange={(event) => setAuthorizedScope(event.target.value)}
+                spellCheck={false}
+              />
+              <p className="text-muted-foreground text-xs">
+                Optional now. Network tools require at least one allow rule before running; you can also configure rules
+                later in Inspector.
               </p>
             </div>
 

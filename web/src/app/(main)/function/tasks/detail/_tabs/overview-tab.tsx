@@ -28,7 +28,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
-import type { AuthorizedScope, TaskConstraint, TaskGoal, TaskScopeRow } from "@/lib/types";
+import type { AuthorizedScope, TaskBudgetUsage, TaskConstraint, TaskGoal, TaskScopeRow } from "@/lib/types";
 
 import { TaskBudgetCard } from "../_components/task-budget-card";
 import { ReadStatus, useResource } from "../resource";
@@ -36,6 +36,7 @@ import { useLiveTask } from "../task-live";
 import { TaskInterceptRulesCard } from "./task-intercept-rules-card";
 
 const POLL_MS = 15000;
+const TERMINAL_STATUSES: Record<string, true> = { done: true, failed: true, timeout: true };
 
 function fmtTokens(value: number): string {
   if (value >= 1_000_000) return (value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1) + "M";
@@ -125,7 +126,7 @@ function GoalRow({
     return (
       <div className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
         <Input
-          className="h-7 min-w-56 flex-1 text-sm"
+          className="h-7 min-w-0 flex-1 text-sm"
           value={editText}
           onChange={(event) => onEditText(event.target.value)}
           onKeyDown={(event) => {
@@ -136,7 +137,7 @@ function GoalRow({
           autoFocus
         />
         <Input
-          className="h-7 w-32 text-sm"
+          className="h-7 w-full text-sm @sm:w-32"
           placeholder="Vulnerability class (optional)"
           value={editVuln}
           onChange={(event) => onEditVuln(event.target.value)}
@@ -215,7 +216,7 @@ function ConstraintRow({
           <NativeSelectOption value="allow">Allow</NativeSelectOption>
         </NativeSelect>
         <Input
-          className="h-7 min-w-56 flex-1 text-sm"
+          className="h-7 min-w-0 flex-1 text-sm"
           value={editText}
           onChange={(event) => onEditText(event.target.value)}
           onKeyDown={(event) => {
@@ -262,7 +263,17 @@ function ConstraintRow({
   );
 }
 
-export function OverviewTab({ taskId }: { taskId: string }) {
+export function OverviewTab({
+  taskId,
+  onTaskUpdated,
+  liveBudget,
+  liveBudgetStreaming = false,
+}: {
+  taskId: string;
+  onTaskUpdated?: () => void;
+  liveBudget?: TaskBudgetUsage | null;
+  liveBudgetStreaming?: boolean;
+}) {
   const { task, stats } = useLiveTask();
   const intentResult = useResource(taskId, () => api.intents(taskId), 5000);
   const { data: intents = [], update: setIntents } = intentResult;
@@ -372,6 +383,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       const response = await api.putTaskAuthorizedScope(taskId, authText, authScope.digest);
       setAuthScope(response);
       setAuthText((current) => (current === authText ? response.source : current));
+      onTaskUpdated?.();
     } catch (reason) {
       setAuthError(reason instanceof Error ? reason.message : "Failed to save");
     } finally {
@@ -508,7 +520,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <TargetIcon className="text-primary size-4" /> Task description & goal
           </CardTitle>
         </CardHeader>
-        <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <CardContent className="grid grid-cols-1 gap-4 @md:grid-cols-2">
           <div className="flex flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">Description</div>
             <p className="text-sm break-words whitespace-pre-wrap">{task?.description?.trim() || "-"}</p>
@@ -520,14 +532,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
 
-      <TaskBudgetCard taskId={taskId} />
+      <TaskBudgetCard
+        taskId={taskId}
+        active={!TERMINAL_STATUSES[task.status]}
+        liveUsage={liveBudget}
+        liveStreaming={liveBudgetStreaming}
+      />
 
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <ListChecksIcon className="text-primary size-4" /> Goal management
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <ListChecksIcon className="text-primary size-4 shrink-0" /> Goal management
             <span className="text-muted-foreground text-xs font-normal">
-              (final verifiable goals, {goalResult.data ? goals.length : "—"} in total; adds/edits notify the planner
+              (final verifiable goals, {goalResult.data ? goals.length : "-"} in total; adds/edits notify the planner
               and revive the task)
             </span>
           </CardTitle>
@@ -535,7 +552,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <CardContent className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <Input
-              className="h-7 min-w-56 flex-1 text-sm"
+              className="h-7 min-w-0 flex-1 text-sm"
               placeholder="Add a goal, e.g. 'gain unauthorized access with an admin account'"
               value={goalText}
               onChange={(event) => setGoalText(event.target.value)}
@@ -545,7 +562,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               disabled={goalBusy}
             />
             <Input
-              className="h-7 w-32 text-sm"
+              className="h-7 w-full text-sm @sm:w-32"
               placeholder="Vulnerability class (optional)"
               value={goalVuln}
               onChange={(event) => setGoalVuln(event.target.value)}
@@ -624,14 +641,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             onChange={(event) => setAuthText(event.target.value)}
             spellCheck={false}
           />
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
-              aria-disabled={authBusy || !authScope}
+              disabled={authBusy || !authScope}
               className="focus-visible:ring-foreground"
               onClick={() => void saveAuthScope()}
             >
-              {authBusy ? "Saving…" : authScope ? "Save scope" : authError ? "Scope unavailable" : "Loading scope…"}
+              {authBusy ? "Saving..." : authScope ? "Save scope" : authError ? "Scope unavailable" : "Loading scope..."}
             </Button>
             {authError && !authScope && (
               <Button size="sm" variant="outline" onClick={loadAuthScope}>
@@ -649,10 +666,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldAlertIcon className="size-4 text-amber-500" /> Operation constraints
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <ShieldAlertIcon className="size-4 shrink-0 text-amber-500" /> Operation constraints
             <span className="text-muted-foreground text-xs font-normal">
-              (bounds planner/worker exploration, {constraintResult.data ? constraints.length : "—"} in total; changes
+              (bounds planner/worker exploration, {constraintResult.data ? constraints.length : "-"} in total; changes
               take effect at the next planning round)
             </span>
           </CardTitle>
@@ -668,7 +685,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <NativeSelectOption value="allow">Allow</NativeSelectOption>
             </NativeSelect>
             <Input
-              className="h-7 min-w-56 flex-1 text-sm"
+              className="h-7 min-w-0 flex-1 text-sm"
               placeholder="One operation constraint, e.g. 'test only the current port, do not scan other ports'"
               value={constraintText}
               onChange={(event) => setConstraintText(event.target.value)}
@@ -839,10 +856,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldCheckIcon className="size-4 text-emerald-500" /> Test scope
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <ShieldCheckIcon className="size-4 shrink-0 text-emerald-500" /> Test scope
             <span className="text-muted-foreground text-xs font-normal">
-              (coverage denominator + authorization boundary, {scopeResult.data ? scope.length : "—"} in total)
+              (coverage denominator + authorization boundary, {scopeResult.data ? scope.length : "-"} in total)
             </span>
           </CardTitle>
         </CardHeader>
@@ -862,7 +879,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <NativeSelectOption value="company">Company</NativeSelectOption>
             </NativeSelect>
             <Input
-              className="h-7 w-56 text-sm"
+              className="h-7 min-w-0 flex-1 text-sm"
               placeholder={
                 scopeKind === "company"
                   ? "Company name or id"
@@ -934,7 +951,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <ActivityIcon className="size-4 text-blue-500" /> Heartbeat
           </CardTitle>
         </CardHeader>
-        <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+        <CardContent className="grid grid-cols-2 gap-4 @lg:grid-cols-4">
           <div>
             <div className="text-xs text-muted-foreground">Engine state</div>
             <StatusBadge
@@ -946,7 +963,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           <div>
             <div className="text-xs text-muted-foreground">Running workers</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums">{intentResult.data ? running.length : "—"}</div>
+            <div className="mt-1 text-lg font-semibold tabular-nums">{intentResult.data ? running.length : "-"}</div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">Last activity</div>
@@ -957,7 +974,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </div>
           <div>
             <div className="text-xs text-muted-foreground">
-              Goals {task.goals_met ?? "—"}/{task.goals_total ?? "—"}
+              Goals {task.goals_met ?? "-"}/{task.goals_total ?? "-"}
             </div>
             {task.goals_met != null && task.goals_total != null && <Progress value={goalsPct} className="mt-2" />}
           </div>
@@ -974,7 +991,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       </Card>
 
       {intentResult.data && findingResult.data && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 @2xl:grid-cols-3">
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-sm">
@@ -1077,7 +1094,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       )}
 
       {intentResult.data && findingResult.data && (
-        <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 @sm:grid-cols-2 @2xl:grid-cols-3">
           <StatCard label="Open intents" value={open.length} icon={ShieldCheckIcon} sub="frontier open" />
           <StatCard label="Confirmed findings" value={taskFindings.length} icon={BugIcon} sub="this task" />
           <StatCard

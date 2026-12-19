@@ -10,6 +10,8 @@ import {
   BrainIcon,
   CheckIcon,
   CircleAlertIcon,
+  HelpCircleIcon,
+  MenuIcon,
   PanelRightIcon,
   PauseIcon,
   PlayIcon,
@@ -23,9 +25,12 @@ import {
   legacyTabForInspector,
   resolveLegacyTaskTab,
   SessionInspector,
+  sessionIdForRuntimeAgent,
 } from "@/app/(main)/_components/session-inspector";
-import { SessionRail, SessionRailSheet } from "@/app/(main)/_components/session-rail";
+import { SessionRail, SessionRailSheet, useMediaQuery } from "@/app/(main)/_components/session-rail";
+import { LayoutControls } from "@/app/(main)/_components/sidebar/layout-controls";
 import { SearchTrigger } from "@/app/(main)/_components/sidebar/search-dialog";
+import { ThemeSwitcher } from "@/app/(main)/_components/sidebar/theme-switcher";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -50,11 +55,11 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
-import { SidebarTrigger } from "@/components/ui/sidebar";
+import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import type { LLMProfile, Task } from "@/lib/types";
+import type { LLMProfile, OperatorQuestion, RuntimeAgentRosterEntry, RuntimeRoster, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { SessionsTab } from "./_tabs/sessions-tab";
@@ -212,12 +217,17 @@ function TaskDetailInner() {
 function TaskView({ id }: { id: string }) {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { toggleSidebar } = useSidebar();
+  const isDesktopRail = useMediaQuery("(min-width: 1024px)");
   const rawTab = searchParams.get("tab");
   const initialTarget = React.useMemo(() => resolveLegacyTaskTab(rawTab), [rawTab]);
 
   const [inspectorOpen, setInspectorOpen] = React.useState(initialTarget.open);
   const [inspectorSection, setInspectorSection] = React.useState<InspectorSection>(initialTarget.section);
   const [inspectorSubTab, setInspectorSubTab] = React.useState<string | undefined>(initialTarget.subTab);
+  const [selectedSessionId, setSelectedSessionId] = React.useState("main");
+  const [liveRoster, setLiveRoster] = React.useState<RuntimeRoster | null>(null);
+  const [inspectorSseConnected, setInspectorSseConnected] = React.useState(false);
 
   // Sync deep-link ?tab= changes (including all 11 legacy task tabs).
   React.useEffect(() => {
@@ -241,6 +251,26 @@ function TaskView({ id }: { id: string }) {
   const { task, pending, retry: load } = useLiveTask();
   const { data: authScope, retry: reloadAuthScope } = useResource(id, () => api.taskAuthorizedScope(id));
   const missingAuthorizedScope = authScope !== undefined && (authScope.open || !(authScope.source ?? "").trim());
+
+  // Share one taskAgents roster across SessionsTab and SessionInspector; pause
+  // REST polling automatically while Inspector's SSE stream is connected.
+  const rosterResource = useResource(!inspectorSseConnected ? id : null, () => api.taskAgents(id), 5000);
+  React.useEffect(() => {
+    if (rosterResource.data) setLiveRoster(rosterResource.data);
+  }, [rosterResource.data]);
+  const sharedRoster = liveRoster ?? rosterResource.data ?? null;
+  const sharedRosterError = rosterResource.error?.message || (rosterResource.error ? "Failed to load agents" : "");
+
+  // Poll pending operator questions so any waiting worker or MainAgent surfaces inline.
+  const questionsResource = useResource(
+    id,
+    async () => (await api.operatorQuestions("tasks", id)).questions ?? [],
+    5000,
+  );
+  const pendingQuestions = React.useMemo(
+    () => (questionsResource.data ?? []).filter((question) => question.state === "pending"),
+    [questionsResource.data],
+  );
 
   const interceptPendingCount = pending.length;
   const findingsCount =
@@ -296,6 +326,33 @@ function TaskView({ id }: { id: string }) {
     syncTabParam(true, "context", "summary");
   }, [syncTabParam]);
 
+  const openInterceptReviews = React.useCallback(() => {
+    setInspectorOpen(true);
+    setInspectorSection("evidence");
+    setInspectorSubTab("reviews");
+    syncTabParam(true, "evidence", "reviews");
+  }, [syncTabParam]);
+
+  const handleSelectAgentTranscript = React.useCallback((agent: RuntimeAgentRosterEntry) => {
+    setSelectedSessionId(sessionIdForRuntimeAgent(agent));
+  }, []);
+
+  const jumpToQuestion = React.useCallback(
+    (question: OperatorQuestion) => {
+      if (question.intent_id) {
+        const matched = sharedRoster?.agents.find((agent) => agent.intent_id === question.intent_id);
+        setSelectedSessionId(matched ? sessionIdForRuntimeAgent(matched) : String(question.intent_id));
+        return;
+      }
+      if (question.agent_key === "planner") {
+        setSelectedSessionId("planner");
+        return;
+      }
+      setSelectedSessionId("main");
+    },
+    [sharedRoster],
+  );
+
   const toggleInspector = React.useCallback(() => {
     if (inspectorOpen) {
       handleInspectorOpenChange(false);
@@ -308,7 +365,8 @@ function TaskView({ id }: { id: string }) {
   const handleTaskUpdated = React.useCallback(() => {
     load();
     reloadAuthScope();
-  }, [load, reloadAuthScope]);
+    questionsResource.retry();
+  }, [load, questionsResource, reloadAuthScope]);
 
   async function togglePause() {
     if (TERMINAL_STATUSES[task.status] || controlling) return;
@@ -382,17 +440,30 @@ function TaskView({ id }: { id: string }) {
     ? `Inspect team agents, messages, budget, and evidence (${inspectBreakdown})`
     : "Inspect team agents, messages, budget, and evidence";
 
+  const firstPendingQuestion = pendingQuestions[0];
+  const firstPendingQuestionActor = firstPendingQuestion
+    ? firstPendingQuestion.intent_id
+      ? (sharedRoster?.agents.find((agent) => agent.intent_id === firstPendingQuestion.intent_id)?.name ??
+        `Worker #${firstPendingQuestion.intent_id}`)
+      : firstPendingQuestion.agent_key === "planner"
+        ? "Coordinator"
+        : "MainAgent"
+    : "";
+  const firstPendingIntercept = pending[0];
+
   return (
-    <div className="flex h-[100dvh] min-h-0 w-full overflow-hidden bg-background">
-      {/* Unified Session Rail (desktop) */}
-      <aside aria-label="Sessions" className="hidden w-64 shrink-0 flex-col border-r bg-background lg:flex">
-        <SessionRail activeKey={`task:${id}`} className="h-full" />
-      </aside>
+    <div className="flex h-full min-h-0 w-full flex-1 overflow-hidden bg-background">
+      {/* Unified Session Rail (desktop only; unmounted below 1024px so hidden rails never poll) */}
+      {isDesktopRail && (
+        <aside aria-label="Sessions" className="flex w-64 shrink-0 flex-col border-r bg-background">
+          <SessionRail activeKey={`task:${id}`} className="h-full" />
+        </aside>
+      )}
 
       {/* Primary Conversation Stage */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-background px-3 py-2 lg:px-4">
-          <SidebarTrigger className="-ml-1" />
+        <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b bg-background px-3 py-1.5 lg:px-4">
+          <SidebarTrigger className="-ml-1 hidden lg:inline-flex" />
           <div className="lg:hidden">
             <SessionRailSheet activeKey={`task:${id}`} triggerLabel="Sessions" />
           </div>
@@ -403,6 +474,19 @@ function TaskView({ id }: { id: string }) {
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
+          <div className="flex shrink-0 items-center gap-1 lg:hidden">
+            <ThemeSwitcher />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Open navigation menu"
+              title="Navigation menu"
+              onClick={toggleSidebar}
+            >
+              <MenuIcon className="size-4" />
+            </Button>
+          </div>
           <Separator orientation="vertical" className="mx-0.5 hidden h-4 sm:block" />
           <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5 max-sm:w-full">
             <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
@@ -467,6 +551,11 @@ function TaskView({ id }: { id: string }) {
                 </span>
               )}
             </Button>
+            <Separator orientation="vertical" className="mx-0.5 hidden h-4 lg:block" />
+            <div className="hidden items-center gap-1 lg:flex">
+              <LayoutControls />
+              <ThemeSwitcher />
+            </div>
           </div>
         </header>
 
@@ -493,8 +582,71 @@ function TaskView({ id }: { id: string }) {
           </div>
         )}
 
+        {firstPendingQuestion && (
+          <div
+            role="status"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-950 lg:px-4 dark:text-amber-200"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <HelpCircleIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-400" />
+              <span className="min-w-0 truncate">
+                <strong className="font-medium">
+                  {pendingQuestions.length === 1
+                    ? `Question from ${firstPendingQuestionActor}`
+                    : `${pendingQuestions.length} questions waiting (${firstPendingQuestionActor})`}
+                  :
+                </strong>{" "}
+                {firstPendingQuestion.request.question}
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent"
+              onClick={() => jumpToQuestion(firstPendingQuestion)}
+            >
+              Answer now
+            </Button>
+          </div>
+        )}
+
+        {interceptPendingCount > 0 && (
+          <div
+            role="status"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-950 lg:px-4 dark:text-amber-200"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <ShieldAlertIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-400" />
+              <span className="min-w-0 truncate">
+                {interceptPendingCount === 1
+                  ? `1 tool approval waiting for review${firstPendingIntercept?.tool_name ? ` (${firstPendingIntercept.tool_name})` : ""}.`
+                  : `${interceptPendingCount} tool approvals waiting for review.`}
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent"
+              onClick={openInterceptReviews}
+            >
+              Review now
+            </Button>
+          </div>
+        )}
+
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3 lg:p-4">
-          <SessionsTab taskId={id} taskPaused={paused} />
+          <SessionsTab
+            taskId={id}
+            taskPaused={paused}
+            selectedSessionId={selectedSessionId}
+            onSelectedSessionChange={setSelectedSessionId}
+            sharedRoster={sharedRoster}
+            sharedRosterLoading={!sharedRoster && rosterResource.loading}
+            sharedRosterError={sharedRosterError}
+            onRefreshSharedRoster={rosterResource.retry}
+          />
         </div>
       </div>
 
@@ -509,6 +661,14 @@ function TaskView({ id }: { id: string }) {
         onSectionChange={handleSectionChange}
         onSubTabChange={handleSubTabChange}
         onTaskUpdated={handleTaskUpdated}
+        activeSessionId={selectedSessionId}
+        onSelectAgentTranscript={handleSelectAgentTranscript}
+        sharedRoster={sharedRoster}
+        sharedRosterLoading={!sharedRoster && rosterResource.loading}
+        sharedRosterError={sharedRosterError}
+        onRefreshSharedRoster={rosterResource.retry}
+        onRosterChange={setLiveRoster}
+        onSseConnectionChange={setInspectorSseConnected}
       />
     </div>
   );
