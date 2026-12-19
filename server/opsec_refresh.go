@@ -27,10 +27,11 @@ var (
 	opsecHour              = time.Hour
 )
 
-// opsecRefreshEnv builds the child environment. The refresh runs outside an
-// executor session, so without its socket the bash wrapper refuses; a
-// direct-approved deployment is offline by definition here and must say so
-// instead of logging a false failure on every start.
+// opsecRefreshEnv builds the child environment. opsec-pool-refresh runs on the
+// control plane outside any task executor session, so when neither
+// KUDETA_EGRESS_SOCKET nor KUDETA_EXECUTOR_OFFLINE is set it adds
+// KUDETA_EXECUTOR_OFFLINE=1 so opsec-bash does not fail on a missing task
+// egress socket.
 func opsecRefreshEnv(base []string, dir, path string) []string {
 	env := append(append([]string{}, base...), "OPSEC_HOME="+dir, "OPSEC_PROXY_FILE="+path)
 	value := func(key string) string {
@@ -42,8 +43,7 @@ func opsecRefreshEnv(base []string, dir, path string) []string {
 		}
 		return ""
 	}
-	if value("KUDETA_EGRESS_SOCKET") == "" && value("KUDETA_EXECUTOR_OFFLINE") != "1" &&
-		value("KUDETA_EGRESS_ALLOW_DIRECT") == "1" {
+	if strings.TrimSpace(value("KUDETA_EGRESS_SOCKET")) == "" && strings.TrimSpace(value("KUDETA_EXECUTOR_OFFLINE")) == "" {
 		env = append(env, "KUDETA_EXECUTOR_OFFLINE=1")
 	}
 	return env

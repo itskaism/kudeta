@@ -98,7 +98,9 @@ func randomRuntimeClientID() string {
 // the original row with created=false; a differing payload is a conflict.
 //
 // A paused recipient refuses delivery unless resume is set, which queues the
-// recipient and reopens its paused intent for a fresh claim.
+// recipient and reopens its paused intent for a fresh claim. An idle worker is
+// woken automatically on delivery (requeued and intent reopened) even when
+// resume is false, subject to the concurrent worker cap.
 func (s *ExplorationStore) SendRuntimeMessage(actor RuntimeActor, recipientID int64, clientID, body string, replyToID int64, resume bool) (RuntimeMessage, bool, error) {
 	body = utf8Clean(body)
 	if len(body) > RuntimeMaxMessageBytes {
@@ -159,9 +161,12 @@ func (s *ExplorationStore) SendRuntimeMessage(actor RuntimeActor, recipientID in
 		if err != nil {
 			return RuntimeMessage{}, false, err
 		}
-		// A soft-deleted intent is not reopened by resume; queueing its identity
-		// would consume a live slot no claim could ever take.
-		if resume && recipient.IntentID != 0 {
+		// Idle workers wake automatically on delivery (even with resume=false);
+		// Coordinator and MainAgent have no worker intent or worker slot cap.
+		reopenIntent := recipient.IntentID != 0 && (resume || (recipient.State == RuntimeStateIdle && recipient.AgentKey == RuntimeKeyWorker))
+		// A soft-deleted intent is never reopened; queueing its identity would
+		// consume a live slot no claim could ever take.
+		if reopenIntent {
 			var intentState string
 			if err := tx.QueryRow(`SELECT state FROM exploration_nodes
 WHERE exploration_id=$1 AND id=$2 AND kind=$3 FOR UPDATE`,
@@ -186,9 +191,10 @@ WHERE exploration_id=$1 AND id=$2`, s.expID, recipient.ID, RuntimeStateQueued); 
 				return RuntimeMessage{}, false, err
 			}
 		case RuntimeStateIdle:
-			// Idle identities are outside the concurrency count; waking one is
-			// an admission and can lose to four already reserved identities.
-			if resume {
+			// Idle worker identities are outside the concurrency count; waking
+			// one automatically on message delivery is an admission and can lose
+			// to four already reserved worker identities.
+			if recipient.AgentKey == RuntimeKeyWorker {
 				var live int
 				if err := tx.QueryRow(`SELECT COUNT(*) FROM runtime_agents
 WHERE exploration_id=$1 AND agent_key=$2 AND state IN ($3,$4,$5,$6)`,
@@ -204,11 +210,16 @@ WHERE exploration_id=$1 AND agent_key=$2 AND state IN ($3,$4,$5,$6)`,
 WHERE exploration_id=$1 AND id=$2`, s.expID, recipient.ID, RuntimeStateQueued); err != nil {
 					return RuntimeMessage{}, false, err
 				}
+			} else if resume {
+				if _, err := tx.Exec(`UPDATE runtime_agents SET state=$3
+WHERE exploration_id=$1 AND id=$2`, s.expID, recipient.ID, RuntimeStateQueued); err != nil {
+					return RuntimeMessage{}, false, err
+				}
 			}
 		}
-		// An explicit resume reopens resting work (paused or a terminal outcome
-		// the operator wants retried), so the identity becomes claimable again.
-		if resume && recipient.IntentID != 0 {
+		// Reopen resting work (paused via explicit resume, or an idle worker
+		// receiving a fresh message), so the identity becomes claimable again.
+		if reopenIntent {
 			if _, err := tx.Exec(`UPDATE exploration_nodes
 SET state='open', owner=NULL, completed_at=NULL, blocked_reason=NULL,
     content_version=content_version+1

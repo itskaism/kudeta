@@ -42,7 +42,10 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...)
-	tools = append(tools, agent.InspectImageTool(s.loadLLMConfig, ""))
+	tools = append(tools, agent.InspectImageToolWithOptions(agent.InspectImageOptions{
+		ConfigProvider: s.resolveVisionLLMConfig,
+		OnUsage:        s.recordVisionUsage,
+	}))
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] load failed: %v", err)
@@ -57,6 +60,118 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 		}
 	}
 	return tools, deferred
+}
+
+// resolveVisionLLMConfig resolves the active LLM config for the task or chat
+// session carried on ctx (honoring agent bindings, task profile pins/active
+// profile, and conversation profiles) before falling back to the global active
+// profile.
+func (s *Server) resolveVisionLLMConfig(ctx context.Context) (agent.Config, bool) {
+	if s == nil || s.m == nil {
+		return agent.Config{}, false
+	}
+	ri := agent.RunInfoFrom(ctx)
+	if ri.AgentKey != "" && s.m.pg != nil {
+		if eff := s.effectiveProfileForAgent(ri.AgentKey, nil); eff != nil {
+			if cfg, ok := s.loadProfileConfig(*eff); ok {
+				return cfg, true
+			}
+		}
+	}
+	if ri.TaskID > 0 {
+		if t, ok := s.m.Task(strconv.FormatInt(ri.TaskID, 10)); ok && t != nil {
+			if pin, pinned := llmProfilePinFrom(ctx); pinned && pin > 0 {
+				if cfg, ok := s.loadProfileConfig(pin); ok {
+					return cfg, true
+				}
+			}
+			state := t.llmStateSnapshot()
+			if state.ActiveID != nil && *state.ActiveID > 0 {
+				if cfg, ok := s.loadProfileConfig(*state.ActiveID); ok {
+					return cfg, true
+				}
+			}
+			if state.ProfileID != nil && *state.ProfileID > 0 {
+				if cfg, ok := s.loadProfileConfig(*state.ProfileID); ok {
+					return cfg, true
+				}
+			}
+			if len(state.ProfileIDs) > 0 && state.ProfileIDs[0] > 0 {
+				if cfg, ok := s.loadProfileConfig(state.ProfileIDs[0]); ok {
+					return cfg, true
+				}
+			}
+		}
+	}
+	if strings.HasPrefix(ri.SessionID, "conv-") && s.m.pg != nil {
+		if convID, err := strconv.ParseInt(strings.TrimPrefix(ri.SessionID, "conv-"), 10, 64); err == nil && convID > 0 {
+			if conv, err := s.m.pg.GetConversation(convID); err == nil && conv != nil {
+				if eff := s.effectiveProfileForAgent(conv.AgentKey, conv.LLMProfileID); eff != nil {
+					if cfg, ok := s.loadProfileConfig(*eff); ok {
+						return cfg, true
+					}
+				}
+			}
+		}
+	}
+	return s.loadLLMConfig()
+}
+
+// recordVisionUsage records inspect_image token usage into task activity when
+// invoked inside a task (TaskID > 0), and best-effort into llm_usage.
+func (s *Server) recordVisionUsage(ctx context.Context, res agent.VisionResult) {
+	if s == nil || s.m == nil {
+		return
+	}
+	ri := agent.RunInfoFrom(ctx)
+	u := res.Usage
+	if u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheReadTokens == 0 && u.CacheWriteTokens == 0 {
+		return
+	}
+	worker := ri.AgentKey
+	if worker == "" {
+		worker = "vision"
+	}
+	if ri.TaskID > 0 {
+		taskIDStr := strconv.FormatInt(ri.TaskID, 10)
+		if t, ok := s.m.Task(taskIDStr); ok && t != nil && t.Store != nil {
+			var nodeID *int64
+			if ri.IntentID > 0 {
+				id := ri.IntentID
+				nodeID = &id
+			}
+			act := db.Activity{
+				NodeID:           nodeID,
+				Worker:           worker,
+				Kind:             "usage",
+				Tool:             "inspect_image",
+				Summary:          fmt.Sprintf("vision (%s): %d in / %d out", res.Model, u.InputTokens, u.OutputTokens),
+				InputTokens:      &u.InputTokens,
+				OutputTokens:     &u.OutputTokens,
+				CacheReadTokens:  &u.CacheReadTokens,
+				CacheWriteTokens: &u.CacheWriteTokens,
+			}
+			if s.engine != nil {
+				s.engine.emitActivity(t, act)
+				s.engine.bumpLLMCallGen(t.ID)
+			} else {
+				_, _ = t.Store.AppendActivity(act)
+			}
+		}
+		if s.m.pg != nil {
+			_ = s.m.pg.InsertLLMUsage(&db.LLMUsage{
+				TaskID:        taskIDStr,
+				ExplorationID: ri.ExplorationID,
+				Worker:        worker,
+				Model:         res.Model,
+				InputTokens:   u.InputTokens,
+				OutputTokens:  u.OutputTokens,
+				CacheRead:     u.CacheReadTokens,
+				CacheWrite:    u.CacheWriteTokens,
+				Status:        "ok",
+			})
+		}
+	}
 }
 
 // orchestrationTools is the cross-task set; nobody is bound by default.

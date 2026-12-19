@@ -58,10 +58,12 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if taskScoped {
-		if s.m.ResolveTask(id) == nil {
+		t := s.m.ResolveTask(id)
+		if t == nil {
 			writeErr(w, http.StatusNotFound, "task not found")
 			return
 		}
+		id = t.ID
 		if !s.engine.beginTaskOperation(id) {
 			writeErr(w, http.StatusConflict, errChatUploadTaskDeleting)
 			return
@@ -119,17 +121,40 @@ func uniqueUploadPath(dir, name string) string {
 	}
 }
 
-// composeAgentMessage adds the absolute-path attachment manifest the agent
-// needs to read each uploaded file.
+func isImageAttachmentPath(p string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		return true
+	default:
+		return false
+	}
+}
+
+// composeAgentMessage adds the workspace-relative attachment manifest so agents
+// can inspect uploaded images via inspect_image and text/log files via Read.
 func composeAgentMessage(message string, attachments []chatAttachment, baseDir string) string {
 	if len(attachments) == 0 {
 		return message
 	}
 	var body strings.Builder
 	body.WriteString(message)
-	body.WriteString("\n\n[User-uploaded attachments] (absolute paths; use Read/Bash to view them):")
+	body.WriteString("\n\n[User-uploaded attachments] (workspace-relative paths; call inspect_image for PNG/JPEG/WebP/GIF images and Read for text/log files):")
 	for _, attachment := range attachments {
-		fmt.Fprintf(&body, "\n- %s (%s)", filepath.Join(baseDir, attachment.Path), humanBytes(attachment.Size))
+		displayPath := strings.TrimSpace(attachment.Path)
+		if displayPath == "" && strings.TrimSpace(attachment.Name) != "" {
+			displayPath = "uploads/" + filepath.Base(attachment.Name)
+		}
+		if baseDir != "" && filepath.IsAbs(displayPath) {
+			if rel, err := filepath.Rel(baseDir, displayPath); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+				displayPath = rel
+			}
+		}
+		displayPath = filepath.ToSlash(filepath.Clean(displayPath))
+		hint := ""
+		if isImageAttachmentPath(displayPath) {
+			hint = " [image: use inspect_image]"
+		}
+		fmt.Fprintf(&body, "\n- %s (%s)%s", displayPath, humanBytes(attachment.Size), hint)
 	}
 	return body.String()
 }

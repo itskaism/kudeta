@@ -29,9 +29,29 @@ func TestOpsecRefreshEnvKeepsSocketMode(t *testing.T) {
 
 func TestOpsecRefreshEnvWithoutDirectApproval(t *testing.T) {
 	env := opsecRefreshEnv(nil, "/d", "/d/p.txt")
+	found := false
 	for _, entry := range env {
 		if entry == "KUDETA_EXECUTOR_OFFLINE=1" {
-			t.Fatalf("offline set without direct approval: %v", env)
+			found = true
 		}
+	}
+	if !found {
+		t.Fatalf("offline marker missing when egress socket and offline flag are unset: %v", env)
+	}
+}
+
+func TestOpsecRefreshEnvRespectsExplicitOfflineFlag(t *testing.T) {
+	env := opsecRefreshEnv([]string{"KUDETA_EXECUTOR_OFFLINE=0"}, "/d", "/d/p.txt")
+	count := 0
+	for _, entry := range env {
+		if entry == "KUDETA_EXECUTOR_OFFLINE=1" {
+			t.Fatalf("explicit offline=0 overwritten with offline=1: %v", env)
+		}
+		if entry == "KUDETA_EXECUTOR_OFFLINE=0" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected explicit offline=0 preserved once, got %v", env)
 	}
 }

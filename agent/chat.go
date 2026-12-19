@@ -105,7 +105,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 
 	base := actool.DefaultTools()
-	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, AgentKey: agentKey})
 	base = appendWebSearch(base, ws)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()

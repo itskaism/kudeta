@@ -51,3 +51,14 @@ func TestPromptChatUnknownVarFallsBack(t *testing.T) {
 		t.Fatalf("expected the assistant fallback, got %q", out)
 	}
 }
+
+func TestPromptNowUsesDatePrecisionForCacheStability(t *testing.T) {
+	got := nowStr()
+	wantDate := time.Now().Format("2006-01-02")
+	if !strings.HasPrefix(got, wantDate+" ") {
+		t.Fatalf("nowStr() = %q, want prefix %q", got, wantDate+" ")
+	}
+	if strings.Contains(got, ":") {
+		t.Fatalf("nowStr() = %q contains clock time (breaks prompt cache across turns)", got)
+	}
+}

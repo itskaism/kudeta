@@ -92,13 +92,20 @@ type Engine struct {
 	debounce time.Duration
 	bc       *Broadcaster
 
-	started  sync.Map // task id -> admitted loop set
-	lastAct  sync.Map // task id -> unix second of the last activity
-	llmCalls sync.Map // task id -> *int64, provider calls currently running
-	goalFP   sync.Map // task id -> open-goal fingerprint of the last round
-	paused   sync.Map // task id -> user pause flag
-	deleting sync.Map // task id -> delete barrier
-	dropCnt  sync.Map // task id -> *int64, lost activity rows
+	started      sync.Map // task id -> admitted loop set
+	lastAct      sync.Map // task id -> unix second of the last activity
+	llmCalls     sync.Map // task id -> *int64, provider calls currently running
+	llmCallGen   sync.Map // task id -> *int64, monotonic counter incremented in EndLLMCall
+	awaitHelpers sync.Map // task id -> *int64, active bounded await-helper workers
+	goalFP       sync.Map // task id -> open-goal fingerprint of the last round
+	paused       sync.Map // task id -> user pause flag
+	deleting     sync.Map // task id -> delete barrier
+	dropCnt      sync.Map // task id -> *int64, lost activity rows
+
+	// workerWake holds per-task broadcast channels closed and replaced on wake
+	// so idle workers wake immediately without stealing plannerLoop's t.notify.
+	workerWakeMu sync.Mutex
+	workerWake   map[string]chan struct{}
 
 	// deleteMu makes barrier installation atomic with operation admission.
 	deleteMu sync.RWMutex
@@ -212,6 +219,7 @@ func NewEngine(m *Manager) *Engine {
 		work:       map[int64]*workExecution{},
 		steerBox:   map[int64][]string{},
 		runtimes:   map[string]*taskRuntime{},
+		workerWake: map[string]chan struct{}{},
 	}
 }
 
@@ -323,11 +331,17 @@ func (e *Engine) StopTask(taskID string) {
 	e.runtimeMu.Unlock()
 
 	for _, state := range []*sync.Map{
-		&e.started, &e.lastAct, &e.llmCalls, &e.goalFP, &e.paused, &e.dropCnt,
+		&e.started, &e.lastAct, &e.llmCalls, &e.llmCallGen, &e.awaitHelpers, &e.goalFP, &e.paused, &e.dropCnt,
 		&e.plannerRound, &e.settling, &e.deadline, &e.stamped, &e.inflight, &e.coordStarted,
 	} {
 		state.Delete(taskID)
 	}
+	e.workerWakeMu.Lock()
+	if ch := e.workerWake[taskID]; ch != nil {
+		close(ch)
+		delete(e.workerWake, taskID)
+	}
+	e.workerWakeMu.Unlock()
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -353,6 +367,7 @@ func (e *Engine) Resume(t *Task) {
 		return
 	}
 	e.paused.Delete(t.ID)
+	e.WakeWorkers(t.ID)
 	t.Notify()
 }
 
@@ -404,12 +419,62 @@ func (e *Engine) BeginLLMCall(taskID string) {
 }
 
 func (e *Engine) EndLLMCall(taskID string) {
+	e.bumpLLMCallGen(taskID)
 	slot, ok := e.llmCalls.Load(taskID)
 	if !ok {
 		return
 	}
 	if atomic.AddInt64(slot.(*int64), -1) < 0 {
 		atomic.StoreInt64(slot.(*int64), 0)
+	}
+}
+
+func (e *Engine) bumpLLMCallGen(taskID string) {
+	slot, _ := e.llmCallGen.LoadOrStore(taskID, new(int64))
+	atomic.AddInt64(slot.(*int64), 1)
+}
+
+func (e *Engine) llmCallGeneration(taskID string) int64 {
+	if slot, ok := e.llmCallGen.Load(taskID); ok {
+		return atomic.LoadInt64(slot.(*int64))
+	}
+	return 0
+}
+
+func (e *Engine) workerWakeChan(taskID string) <-chan struct{} {
+	e.workerWakeMu.Lock()
+	defer e.workerWakeMu.Unlock()
+	if e.workerWake == nil {
+		e.workerWake = map[string]chan struct{}{}
+	}
+	ch := e.workerWake[taskID]
+	if ch == nil {
+		ch = make(chan struct{})
+		e.workerWake[taskID] = ch
+	}
+	return ch
+}
+
+// WakeWorkers broadcasts a wakeup signal to all idle worker goroutines on taskID.
+func (e *Engine) WakeWorkers(taskID string) {
+	e.workerWakeMu.Lock()
+	if ch := e.workerWake[taskID]; ch != nil {
+		close(ch)
+		e.workerWake[taskID] = make(chan struct{})
+	}
+	e.workerWakeMu.Unlock()
+}
+
+func waitWorkerWake(ctx context.Context, wakeCh <-chan struct{}, fallback time.Duration) bool {
+	timer := time.NewTimer(fallback)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return true
+	case <-wakeCh:
+		return false
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -631,7 +696,15 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	if h.inner != nil {
 		prevent, blocking, message = h.inner.Stop(ctx, messages)
 	}
-	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+	if prevent || len(blocking) > 0 {
+		return prevent, blocking, message
+	}
+	if h.mailbox != nil {
+		if msg, queued := h.mailbox(); queued {
+			return false, []string{"[Agent mailbox] New messages arrived before stopping; handle them and acknowledge consumed ids with ack_agent_messages:" + msg}, ""
+		}
+	}
+	if h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
 		return prevent, blocking, message
 	}
 	nudge := h.nudges.Add(1)
@@ -748,6 +821,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	}
 	if _, already := e.started.LoadOrStore(t.ID, true); already {
 		e.deleteMu.RUnlock()
+		e.WakeWorkers(t.ID)
 		t.Notify()
 		return
 	}
@@ -826,6 +900,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		for {
 			select {
 			case <-t.notify:
+				e.WakeWorkers(t.ID)
 			case <-debounce.C:
 				break debounced
 			}
@@ -906,6 +981,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 
 		if !met {
 			_, _, _ = e.checkTaskBudget(ctx, t.ID)
+			e.WakeWorkers(t.ID)
 		}
 		if fingerprint, err := t.Store.OpenGoalFingerprint(); err == nil {
 			e.goalFP.Store(t.ID, fingerprint)
@@ -918,6 +994,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case <-ctx.Done():
 			return
 		case <-t.notify:
+			e.WakeWorkers(t.ID)
 			round("edge")
 		case <-heartbeat.C:
 			round("heartbeat")
@@ -926,7 +1003,101 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	}
 }
 
+const (
+	workerIdleFallbackTick = 4 * time.Second
+	maxAwaitHelperWorkers  = int64(db.RuntimeMaxConcurrentWorkers + 4)
+)
+
+func (e *Engine) tryBeginAwaitHelper(taskID string) (*taskRuntime, bool) {
+	e.deleteMu.RLock()
+	defer e.deleteMu.RUnlock()
+	if e.IsDeleting(taskID) {
+		return nil, false
+	}
+	atomic.AddInt64(e.inflightCounter(taskID), 1)
+	e.runtimeMu.Lock()
+	rt := e.runtimes[taskID]
+	if rt != nil {
+		rt.wg.Add(1)
+	}
+	e.runtimeMu.Unlock()
+	return rt, true
+}
+
+// spawnAwaitHelperWorker starts a bounded overflow worker when active workers
+// block inside await_agent/await_agents so spawned children are claimed and
+// executed immediately (preventing worker-pool starvation even at workers=1).
+// The helper exits automatically as soon as Frontier yields no claimable work.
+func (e *Engine) spawnAwaitHelperWorker(loopCtx context.Context, t *Task) {
+	if e == nil || t == nil || loopCtx == nil || loopCtx.Err() != nil {
+		return
+	}
+	if e.IsDeleting(t.ID) || e.IsPaused(t.ID) || e.isSettling(t.ID) {
+		return
+	}
+	if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		return
+	}
+	_, worker := e.snapshotFor(t)
+	if worker == nil {
+		return
+	}
+
+	e.WakeWorkers(t.ID)
+	slot, _ := e.awaitHelpers.LoadOrStore(t.ID, new(int64))
+	counter := slot.(*int64)
+	var helperID int64
+	for {
+		cur := atomic.LoadInt64(counter)
+		if cur >= maxAwaitHelperWorkers {
+			return
+		}
+		if atomic.CompareAndSwapInt64(counter, cur, cur+1) {
+			helperID = cur + 1
+			break
+		}
+	}
+	runtime, ok := e.tryBeginAwaitHelper(t.ID)
+	if !ok {
+		atomic.AddInt64(counter, -1)
+		return
+	}
+	go func() {
+		defer func() {
+			atomic.AddInt64(counter, -1)
+			e.decInflight(t.ID)
+			if runtime != nil {
+				runtime.wg.Done()
+			}
+		}()
+		helperName := fmt.Sprintf("work#await-%d", helperID)
+		for {
+			if loopCtx.Err() != nil || e.IsDeleting(t.ID) || e.IsPaused(t.ID) || e.isSettling(t.ID) {
+				return
+			}
+			if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+				return
+			}
+			_, w := e.snapshotFor(t)
+			if w == nil {
+				return
+			}
+			if exceeded, _, _ := e.checkTaskBudget(loopCtx, t.ID); exceeded {
+				return
+			}
+			claimed, _ := e.runWorkerStep(loopCtx, t, helperName, w)
+			if !claimed {
+				return
+			}
+		}
+	}()
+}
+
 func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
+	var (
+		budgetChecked bool
+		lastBudgetGen int64
+	)
 	for {
 		select {
 		case <-ctx.Done():
@@ -934,28 +1105,29 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		default:
 		}
 
+		wakeCh := e.workerWakeChan(t.ID)
 		_, worker := e.snapshotFor(t)
 		if worker == nil {
-			if sleepCtx(ctx, 1500*time.Millisecond) {
+			if waitWorkerWake(ctx, wakeCh, 2*time.Second) {
 				return
 			}
 			continue
 		}
 		switch {
 		case e.IsPaused(t.ID):
-			if sleepCtx(ctx, time.Second) {
+			if waitWorkerWake(ctx, wakeCh, workerIdleFallbackTick) {
 				return
 			}
 			continue
 		case e.IsDeleting(t.ID):
 			return
 		case e.isSettling(t.ID):
-			if sleepCtx(ctx, time.Second) {
+			if waitWorkerWake(ctx, wakeCh, workerIdleFallbackTick) {
 				return
 			}
 			continue
 		case isTerminalStatus(e.m.TaskStatus(t.ID)):
-			if sleepCtx(ctx, time.Second) {
+			if waitWorkerWake(ctx, wakeCh, workerIdleFallbackTick) {
 				return
 			}
 			continue
@@ -964,23 +1136,31 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
-		if exceeded, _, _ := e.checkTaskBudget(ctx, t.ID); exceeded {
-			e.decInflight(t.ID)
-			if sleepCtx(ctx, time.Second) {
-				return
+		curGen := e.llmCallGeneration(t.ID)
+		if !budgetChecked || curGen != lastBudgetGen {
+			exceeded, _, err := e.checkTaskBudget(ctx, t.ID)
+			if err == nil {
+				budgetChecked = true
+				lastBudgetGen = curGen
 			}
-			continue
+			if exceeded {
+				e.decInflight(t.ID)
+				if waitWorkerWake(ctx, wakeCh, workerIdleFallbackTick) {
+					return
+				}
+				continue
+			}
 		}
 		claimed, limited := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
 		if !claimed {
-			delay := 800 * time.Millisecond
+			delay := workerIdleFallbackTick
 			if limited {
 				// Back off when all runtime slots are occupied (e.g. paused
 				// workers awaiting operator input) instead of spinning.
 				delay = 5 * time.Second
 			}
-			if sleepCtx(ctx, delay) {
+			if waitWorkerWake(ctx, wakeCh, delay) {
 				return
 			}
 		}
@@ -1077,6 +1257,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	label := fmt.Sprintf("%s · #%d", agentName, intentID)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, intentEmit)
+	workCtx = agent.WithAwaitWake(workCtx, func() { e.spawnAwaitHelperWorker(ctx, t) })
+	defer e.WakeWorkers(t.ID)
 
 	// Deliveries happen before the run and at steer checkpoints. Ids are
 	// acknowledged only by the terminal transition, so a crash keeps them queued

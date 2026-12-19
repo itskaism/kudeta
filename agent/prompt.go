@@ -22,9 +22,9 @@ type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now string }
 type MainVars struct{ Goal, AssetSummary, FindingsSummary, DataDir, Now string }
 type GoalsVars struct{ EngagementDescription, DataDir, Now string }
 
-// nowStr is the {{.Now}} value. It is regenerated per render so timed prompts
-// can compare against a fixed start stamp.
-func nowStr() string { return time.Now().Format("2006-01-02 15:04:05 MST") }
+// nowStr is the {{.Now}} value at date precision so custom prompts using
+// {{.Now}} stay stable across turns and preserve prompt-cache hits.
+func nowStr() string { return time.Now().Format("2006-01-02 MST") }
 
 // renderSystem renders the editable prompt body for agentKey. A non-empty
 // stored template beats the built-in default; both are executed as templates.

@@ -202,19 +202,42 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 			toCreate = append(toCreate, b)
 		}
 	}
-	var stale []int64
+	var staleDigests []*db.Node
 	for _, digest := range active {
 		sig, _ := digestSigGen(digest)
 		if !desired[sig] {
-			stale = append(stale, digest.ID)
+			staleDigests = append(staleDigests, digest)
 		}
 	}
-	if err := ts.SupersedeDigests(stale); err != nil {
-		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
-	}
+	failedMembers := map[int64]bool{}
 	for _, b := range toCreate {
-		c.foldBlock(ctx, ts, g, b, nodeByID, versions, c.generationFor(b, active))
+		if !c.foldBlock(ctx, ts, g, b, nodeByID, versions, c.generationFor(b, active)) {
+			for _, id := range b.Members {
+				failedMembers[id] = true
+			}
+		}
 	}
+	var stale []int64
+	for _, digest := range staleDigests {
+		if len(failedMembers) > 0 && digestOverlapsMembers(digest, failedMembers) {
+			continue
+		}
+		stale = append(stale, digest.ID)
+	}
+	if len(stale) > 0 {
+		if err := ts.SupersedeDigests(stale); err != nil {
+			log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
+		}
+	}
+}
+
+func digestOverlapsMembers(digest *db.Node, members map[int64]bool) bool {
+	for _, id := range digestMemberIDs(digest) {
+		if members[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // Read versions first so a concurrent edit cannot pair an old body with its
@@ -228,17 +251,22 @@ func loadCompressionGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.No
 	return g, nodes, versions, err
 }
 
-// foldBlock publishes only the exact block the model saw.
-func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, versions map[int64]int, generation int) {
+// foldBlock publishes only the exact block the model saw and reports whether
+// a replacement digest was persisted.
+func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, versions map[int64]int, generation int) bool {
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
 		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
-		return
+		return false
 	}
 	payload := digestPayload(body, b, nodeByID, generation, blockSignature(b, versions))
-	if _, err := ts.AddDigestChecked(payload, b.Members, versions); err != nil && !errors.Is(err, db.ErrDigestStale) {
-		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+	if _, err := ts.AddDigestChecked(payload, b.Members, versions); err != nil {
+		if !errors.Is(err, db.ErrDigestStale) {
+			log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+		}
+		return false
 	}
+	return true
 }
 
 // generationFor returns 1 for a fresh fold, or one above the highest generation

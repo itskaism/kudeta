@@ -625,3 +625,37 @@ func TestReservedAutoWorkerName(t *testing.T) {
 	}
 	_ = docs
 }
+
+func TestIdleWorkerAutoWakesWithoutResumeWhilePausedRequiresResume(t *testing.T) {
+	_, es := openExploration(t, "idle auto wake", "mailbox")
+	coord := mustCoordinator(t, es)
+	w := mustSpawnWorker(t, es, coord.ID, "idle-worker")
+
+	claim := mustClaim(t, es, w.IntentID, "runner")
+	mustComplete(t, es, claim.Agent, "done", "finished first pass", nil)
+
+	ag, err := es.RuntimeAgentByID(w.ID)
+	if err != nil || ag.State != RuntimeStateIdle {
+		t.Fatalf("after done: ag=%+v err=%v", ag, err)
+	}
+
+	// Sending to an idle worker with resume=false must auto-requeue and reopen its intent.
+	if _, created, err := es.SendRuntimeMessage(runtimeOperator(), w.ID, "wake-idle-auto", "check /admin too", 0, false); err != nil || !created {
+		t.Fatalf("send to idle worker with resume=false: created=%v err=%v", created, err)
+	}
+	ag, err = es.RuntimeAgentByID(w.ID)
+	if err != nil || ag.State != RuntimeStateQueued {
+		t.Fatalf("idle worker not auto-requeued: ag=%+v err=%v", ag, err)
+	}
+	node, err := es.GetNode(w.IntentID)
+	if err != nil || node.State != "open" {
+		t.Fatalf("idle worker intent not reopened: node=%+v err=%v", node, err)
+	}
+
+	// Claim and explicitly pause: resume=false must still be rejected with ErrRuntimePaused.
+	claim2 := mustClaim(t, es, w.IntentID, "runner")
+	mustComplete(t, es, claim2.Agent, "paused", "awaiting operator", nil)
+	if _, _, err := es.SendRuntimeMessage(runtimeOperator(), w.ID, "paused-no-resume", "ping", 0, false); !errors.Is(err, ErrRuntimePaused) {
+		t.Fatalf("paused worker with resume=false err=%v, want ErrRuntimePaused", err)
+	}
+}

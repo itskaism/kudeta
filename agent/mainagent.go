@@ -148,6 +148,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		held = nil
 		mailMu.Unlock()
 	}
+	runInfo := RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), SessionID: sessionID, AgentKey: "mainagent"}
 	var hooks plannerCommitHook
 	if ts != nil {
 		if ag, cErr := ts.EnsureRuntimeMainAgent(); cErr != nil {
@@ -156,14 +157,17 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 			log.Printf("[mainagent] exp %d runtime claim: %v", ts.ID(), cErr)
 		} else {
 			actor = db.RuntimeActor{AgentID: ag.ID, Generation: ag.Generation}
-			ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), SessionID: sessionID, AgentID: ag.ID, AgentGeneration: ag.Generation})
+			runInfo.AgentID = ag.ID
+			runInfo.AgentGeneration = ag.Generation
 			defer func() {
 				if commitErr = ts.CompleteRuntimeAgent(actor, "idle", "", consumed); commitErr != nil {
 					log.Printf("[mainagent] exp %d runtime completion: %v", ts.ID(), commitErr)
 				}
 			}()
-			if msgs, dErr := ts.DeliverRuntimeMessages(actor, 50); dErr == nil && len(msgs) > 0 {
-				mailbox = renderPlannerMailbox(msgs)
+			if msgs, dErr := ts.DeliverRuntimeMessages(actor, 50); dErr != nil {
+				log.Printf("[mainagent] exp %d mailbox delivery: %v", ts.ID(), dErr)
+			} else if len(msgs) > 0 {
+				mailbox = renderMainAgentMailbox(msgs)
 				for _, msg := range msgs {
 					held = append(held, msg.ID)
 				}
@@ -172,7 +176,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 			hasHooks = true
 		}
 	}
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), SessionID: sessionID})
+	ctx = WithRunInfo(ctx, runInfo)
 	base = appendWebSearch(base, m.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()

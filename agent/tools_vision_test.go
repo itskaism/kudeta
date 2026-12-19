@@ -162,9 +162,19 @@ func TestInspectImageToolSecurityRejections(t *testing.T) {
 			wantSubstr: "escapes workspace",
 		},
 		{
-			name:       "absolute_path_rejected",
-			input:      map[string]string{"path": insidePNG, "question": "read it"},
-			wantSubstr: "must be relative",
+			name:       "outside_absolute_path_rejected",
+			input:      map[string]string{"path": outsidePNG, "question": "read it"},
+			wantSubstr: "escapes workspace",
+		},
+		{
+			name:       "absolute_dotdot_escape_rejected",
+			input:      map[string]string{"path": filepath.Join(work, "subdir", "..", "..", "secret.png"), "question": "read it"},
+			wantSubstr: "escapes workspace",
+		},
+		{
+			name:       "absolute_symlink_escape_rejected",
+			input:      map[string]string{"path": escapeLink, "question": "read it"},
+			wantSubstr: "workspace",
 		},
 		{
 			name:       "magic_bytes_rejected",
@@ -237,5 +247,69 @@ func TestInspectImageToolToolContextOverridesWorkdir(t *testing.T) {
 	}
 	if !strings.Contains(res.Flatten(), "Animated banner") || !strings.Contains(res.Flatten(), "image/gif") {
 		t.Fatalf("unexpected result: %s", res.Flatten())
+	}
+}
+
+func TestInspectImageToolAcceptsWorkspaceContainedAbsolutePathAndReportsUsage(t *testing.T) {
+	work := t.TempDir()
+	uploadsDir := filepath.Join(work, "uploads")
+	if err := os.MkdirAll(uploadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	imgBytes := samplePNG()
+	absImg := filepath.Join(uploadsDir, "shot.png")
+	if err := os.WriteFile(absImg, imgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model": "gpt-4o",
+			"choices": [{"message": {"content": "Dashboard screenshot showing admin panel"}}],
+			"usage": {"prompt_tokens": 321, "completion_tokens": 45}
+		}`))
+	}))
+	defer srv.Close()
+
+	var seenTaskID int64
+	var seenUsage llm.Usage
+	tool := InspectImageToolWithOptions(InspectImageOptions{
+		Workdir: work,
+		ConfigProvider: func(ctx context.Context) (Config, bool) {
+			seenTaskID = RunInfoFrom(ctx).TaskID
+			return Config{
+				Format:  llm.FormatOpenAI,
+				BaseURL: srv.URL + "/v1",
+				APIKey:  "sk-test",
+				Model:   "gpt-4o",
+			}, true
+		},
+		OnUsage: func(_ context.Context, res VisionResult) {
+			seenUsage = res.Usage
+		},
+	})
+
+	ctx := WithRunInfo(context.Background(), RunInfo{TaskID: 77, AgentKey: "mainagent"})
+	raw, _ := json.Marshal(map[string]string{"path": absImg, "question": "Describe the screen"})
+	res, err := tool.Call(ctx, raw, &actool.ToolContext{WorkingDir: work})
+	if err != nil || res.IsError {
+		t.Fatalf("expected absolute workspace path to succeed: err=%v res=%s", err, res.Flatten())
+	}
+	var parsed struct {
+		Path     string `json:"path"`
+		Analysis string `json:"analysis"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &parsed); err != nil {
+		t.Fatalf("decode output: %v (%s)", err, res.Flatten())
+	}
+	if parsed.Path != "uploads/shot.png" {
+		t.Fatalf("normalized path = %q, want uploads/shot.png", parsed.Path)
+	}
+	if seenTaskID != 77 {
+		t.Fatalf("ConfigProvider saw TaskID=%d, want 77", seenTaskID)
+	}
+	if seenUsage.InputTokens != 321 || seenUsage.OutputTokens != 45 {
+		t.Fatalf("OnUsage saw %+v, want 321/45", seenUsage)
 	}
 }
