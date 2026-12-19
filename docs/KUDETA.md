@@ -106,6 +106,30 @@ restored database without the original key leaves every `enc:v1:` value
 unreadable. Legacy plaintext rows are encrypted once on startup and need no
 manual step.
 
+## Multi-provider OAuth and preset login
+
+Under System → LLM Profiles, **Sign in / Providers** exposes the built-in
+`llmauth` catalog (`GET /api/llm/providers`):
+
+- **OAuth 2.0 PKCE** (`POST /api/llm/oauth/start`, `/complete`): Anthropic
+  Claude Pro/Max, OpenAI ChatGPT Codex, OpenRouter, Z.AI Coding Plan, GitLab
+  Duo (including self-hosted domains), Stencil, and BYO Google Gemini OAuth
+  (configured via `KUDETA_GOOGLE_OAUTH_CLIENT_ID`).
+- **OAuth 2.0 Device Code** (`POST /api/llm/oauth/start`, `/poll`): OpenAI
+  Codex headless device flow, GitHub Copilot (public & Enterprise with short-lived
+  Copilot token exchange), Kimi Code Global/China, xAI Grok OAuth (OIDC
+  endpoint pinned to `*.x.ai`), Factory Droid, and Muse Code.
+- **API-key, local keyless, and gateway-bridge presets**: one-click profile
+  prefill for 65+ OpenAI/Anthropic/Responses/Ollama providers plus explicit
+  gateway-bridge entries for proprietary RPC transports (Bedrock Converse,
+  Vertex AI, Cursor, Devin, Kiro, Antigravity CLI, Google AI Ultra).
+
+Access tokens, refresh tokens, and provider metadata are encrypted at rest with
+AES-256-GCM (`enc:v1:`) in `llm_oauth_accounts` and are never returned in HTTP
+responses. Outgoing LLM requests refresh expiring tokens single-flight per
+profile and attach provider-specific headers (`Authorization: Bearer`,
+`anthropic-beta: oauth-2025-04-20`, `chatgpt-account-id`, Copilot headers).
+
 ## Refuseless model configuration
 
 The OMP worker/judge model choice can be used through an ordinary OpenAI Chat

@@ -51,29 +51,41 @@ type LLMProfile struct {
 	PriceCacheWritePerM float64 `json:"price_cache_write_per_m,omitempty"`
 	// Retry overrides the per-endpoint layers; its zero value inherits.
 	Retry RetryOverride `json:"retry"`
+	// Non-secret OAuth metadata populated via LEFT JOIN llm_oauth_accounts.
+	OAuthProvider    string     `json:"oauth_provider,omitempty"`
+	OAuthAuthMode    string     `json:"oauth_auth_mode,omitempty"`
+	OAuthEmail       string     `json:"oauth_email,omitempty"`
+	OAuthAccountID   string     `json:"oauth_account_id,omitempty"`
+	OAuthExpiresAt   *time.Time `json:"oauth_expires_at,omitempty"`
+	OAuthRefreshable bool       `json:"oauth_refreshable,omitempty"`
 }
 
 // profileRetryCols is the per-layer retry block; RetryOverride itself lives in
 // llmretry.go.
-const profileRetryCols = `COALESCE(retry_connect_attempts,0),COALESCE(retry_connect_interval_ms,0),` +
-	`COALESCE(retry_empty_attempts,0),COALESCE(retry_empty_interval_ms,0),` +
-	`COALESCE(retry_stream_attempts,0),COALESCE(retry_stream_interval_ms,0)`
+const profileRetryCols = `COALESCE(p.retry_connect_attempts,0),COALESCE(p.retry_connect_interval_ms,0),` +
+	`COALESCE(p.retry_empty_attempts,0),COALESCE(p.retry_empty_interval_ms,0),` +
+	`COALESCE(p.retry_stream_attempts,0),COALESCE(p.retry_stream_interval_ms,0)`
 
-const profilePriceCols = `COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),` +
-	`COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0)`
+const profilePriceCols = `COALESCE(p.price_input_per_m,0),COALESCE(p.price_output_per_m,0),` +
+	`COALESCE(p.price_cache_read_per_m,0),COALESCE(p.price_cache_write_per_m,0)`
+
+const profileOAuthCols = `COALESCE(oa.provider_id,''),COALESCE(oa.auth_mode,''),COALESCE(oa.email,''),` +
+	`COALESCE(oa.account_id,''),oa.expires_at,(COALESCE(oa.refresh_token,'') <> '')`
+
+const profileFromJoin = `llm_profiles p LEFT JOIN llm_oauth_accounts oa ON oa.profile_id = p.id`
 
 // profileSelect builds a read projection. The seventh column is the masked
 // hint, or the secret for keyed loads; the remaining order is identical.
 func profileSelect(withKey bool) string {
-	keyCol := `COALESCE(api_key_hint,'')`
+	keyCol := `COALESCE(p.api_key_hint,'')`
 	if withKey {
-		keyCol = `COALESCE(api_key,'')`
+		keyCol = `COALESCE(p.api_key,'')`
 	}
-	return `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,` + keyCol +
-		`,rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),` +
-		`is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),` +
-		`COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` +
-		profileRetryCols + `,` + profilePriceCols
+	return `p.id,p.name,p.format,COALESCE(p.base_url,''),COALESCE(p.proxy,''),p.model,` + keyCol +
+		`,p.rate_per_second,p.rate_per_minute,p.context_window_k,COALESCE(p.reasoning_effort,''),` +
+		`p.is_default,p.priority,p.pool_exclude,COALESCE(p.thinking_type,''),COALESCE(p.streaming,true),` +
+		`COALESCE(p.max_tokens,0),COALESCE(p.max_tokens_field,''),COALESCE(p.session_header_key,''),` +
+		profileRetryCols + `,` + profilePriceCols + `,` + profileOAuthCols
 }
 
 var (
@@ -85,6 +97,7 @@ var (
 // column (hint or secret depending on the projection used). A keyed projection
 // transparently decrypts that column, failing closed on damaged ciphertext.
 func scanProfile(sc interface{ Scan(...any) error }, withKey bool, keyTarget *string, p *LLMProfile) error {
+	var oauthExpires sql.NullTime
 	if err := sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, keyTarget,
 		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault,
 		&p.Priority, &p.PoolExclude, &p.ThinkingType, &p.Streaming, &p.MaxTokens,
@@ -92,8 +105,13 @@ func scanProfile(sc interface{ Scan(...any) error }, withKey bool, keyTarget *st
 		&p.Retry.Connect.Attempts, &p.Retry.Connect.IntervalMS,
 		&p.Retry.Empty.Attempts, &p.Retry.Empty.IntervalMS,
 		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS,
-		&p.PriceInputPerM, &p.PriceOutputPerM, &p.PriceCacheReadPerM, &p.PriceCacheWritePerM); err != nil {
+		&p.PriceInputPerM, &p.PriceOutputPerM, &p.PriceCacheReadPerM, &p.PriceCacheWritePerM,
+		&p.OAuthProvider, &p.OAuthAuthMode, &p.OAuthEmail, &p.OAuthAccountID, &oauthExpires, &p.OAuthRefreshable); err != nil {
 		return err
+	}
+	if oauthExpires.Valid {
+		t := oauthExpires.Time.UTC()
+		p.OAuthExpiresAt = &t
 	}
 	if !withKey {
 		return nil
@@ -107,7 +125,7 @@ func scanProfile(sc interface{ Scan(...any) error }, withKey bool, keyTarget *st
 }
 
 func (d *DB) ListProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT ` + profileCols + ` FROM llm_profiles ORDER BY id`)
+	rows, err := d.Query(`SELECT ` + profileCols + ` FROM ` + profileFromJoin + ` ORDER BY p.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +144,7 @@ func (d *DB) ListProfiles() ([]*LLMProfile, error) {
 // ActiveProfile returns the active profile with its secret, or nil.
 func (d *DB) ActiveProfile() (*LLMProfile, error) {
 	var p LLMProfile
-	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE is_default LIMIT 1`), true, &p.APIKey, &p)
+	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM `+profileFromJoin+` WHERE p.is_default LIMIT 1`), true, &p.APIKey, &p)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -136,7 +154,7 @@ func (d *DB) ActiveProfile() (*LLMProfile, error) {
 // ProfileByID returns one profile with its secret, or nil when absent.
 func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 	var p LLMProfile
-	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE id=$1`, id), true, &p.APIKey, &p)
+	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM `+profileFromJoin+` WHERE p.id=$1`, id), true, &p.APIKey, &p)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -145,11 +163,13 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 
 // PoolProfiles returns the failover chain in walk order: active first, then
 // eligible others by descending priority and ascending id. A profile is eligible
-// with a secret, or as a keyless Ollama endpoint; excluded rows stay out.
+// with a static secret, an attached OAuth account, or as a keyless Ollama
+// endpoint; excluded rows stay out.
 func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT ` + profileColsKey + ` FROM llm_profiles
-WHERE (COALESCE(api_key,'') <> '' OR format='ollama') AND (is_default OR NOT pool_exclude)
-ORDER BY is_default DESC, priority DESC, id ASC`)
+	rows, err := d.Query(`SELECT ` + profileColsKey + ` FROM ` + profileFromJoin + `
+WHERE (COALESCE(p.api_key,'') <> '' OR p.format='ollama' OR COALESCE(oa.access_token,'') <> '')
+  AND (p.is_default OR NOT p.pool_exclude)
+ORDER BY p.is_default DESC, p.priority DESC, p.id ASC`)
 	if err != nil {
 		return nil, err
 	}

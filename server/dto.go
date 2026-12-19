@@ -629,9 +629,19 @@ type LLMProfileDTO struct {
 	MaxTokensField   string           `json:"max_tokens_field"`
 	SessionHeaderKey string           `json:"session_header_key"`
 	Retry            db.RetryOverride `json:"retry"`
+	OAuthProvider    string           `json:"oauth_provider,omitempty"`
+	OAuthAuthMode    string           `json:"oauth_auth_mode,omitempty"`
+	OAuthEmail       string           `json:"oauth_email,omitempty"`
+	OAuthAccountID   string           `json:"oauth_account_id,omitempty"`
+	OAuthExpiresAt   string           `json:"oauth_expires_at,omitempty"`
+	OAuthRefreshable bool             `json:"oauth_refreshable,omitempty"`
 }
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
+	var oauthExpires string
+	if p.OAuthExpiresAt != nil && !p.OAuthExpiresAt.IsZero() {
+		oauthExpires = p.OAuthExpiresAt.UTC().Format(time.RFC3339)
+	}
 	return LLMProfileDTO{
 		ID:               i64s(p.ID),
 		Name:             p.Name,
@@ -653,8 +663,15 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		MaxTokensField:   p.MaxTokensField,
 		SessionHeaderKey: p.SessionHeaderKey,
 		Retry:            p.Retry,
+		OAuthProvider:    p.OAuthProvider,
+		OAuthAuthMode:    p.OAuthAuthMode,
+		OAuthEmail:       p.OAuthEmail,
+		OAuthAccountID:   p.OAuthAccountID,
+		OAuthExpiresAt:   oauthExpires,
+		OAuthRefreshable: p.OAuthRefreshable,
 	}
 }
+
 
 func llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {
 	out := make([]LLMProfileDTO, 0, len(in))

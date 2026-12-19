@@ -5,7 +5,9 @@ history at 1.0.0.
 
 ## Unreleased
 
+- Add multi-provider LLM authentication (`llmauth/`): searchable catalog of 80+ providers, native OAuth 2.0 PKCE and Device-Code login flows (Anthropic Pro/Max, OpenAI Codex, GitHub Copilot, OpenRouter, Kimi Code, xAI Grok, Z.AI, GitLab Duo, Factory Droid, Muse Code, Stencil, BYO Google OAuth), AES-256-GCM encrypted token storage (`llm_oauth_accounts`), and single-flight automatic token refresh with per-provider wire headers.
 - Require Go 1.26.12 (with digest-pinned Docker builder stages) and upgrade `golang.org/x/net` to v0.64.0 (`x/crypto` v0.60.0) to clear all source and binary `govulncheck` findings.
+
 - Add automatic artifact spilling and head/signal/tail output shaping for oversized untrusted tool outputs under Norma's 30 KB limit; fence registered custom external tools uniformly.
 - Add batch `await_agents` (`all`/`any` barrier) over one shared mailbox scan, surface mailbox read errors truthfully, and persist planner `TodoStore` scratchpads in PostgreSQL across restarts.
 - Support per-subagent `effort` overrides (`low`/`medium`/`high`/`max`) on `spawn_agent` with cached derived providers in task LLM routing.

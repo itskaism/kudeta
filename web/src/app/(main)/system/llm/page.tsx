@@ -4,6 +4,7 @@
 import * as React from "react";
 
 import {
+  KeyRoundIcon,
   Loader2Icon,
   PlugZapIcon,
   PlusIcon,
@@ -12,6 +13,7 @@ import {
   SaveIcon,
   StarIcon,
   Trash2Icon,
+  UnlinkIcon,
   ZapIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -28,9 +30,10 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
+import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMProviderCatalogEntry, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { ProviderLoginDialog } from "./_components/provider-login-dialog";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 
 // thinking.type and reasoning_effort are independent. Empty storage means the
@@ -79,14 +82,26 @@ function cooldownText(seconds: number) {
 
 type Health = { label: string; cls: string; hint?: string };
 
-// A profile without a key cannot send anything (Ollama excepted). Other states
-// come from the pool breaker; with polling off, no record means healthy.
+// A profile without a static key or OAuth account cannot send anything (Ollama
+// excepted). Other states come from token expiry or the pool breaker.
 function healthOf(profile: LLMProfile, member?: LLMPoolMember): Health {
-  if (!profile.api_key_hint && profile.format !== "ollama") {
+  if (!profile.api_key_hint && !profile.oauth_provider && profile.format !== "ollama") {
     return {
       label: "No Key configured",
       cls: "border-muted-foreground/40 text-muted-foreground",
-      hint: "No API Key set; cannot be called",
+      hint: "No API Key or OAuth login configured; cannot be called",
+    };
+  }
+  if (
+    profile.oauth_provider &&
+    profile.oauth_expires_at &&
+    !profile.oauth_refreshable &&
+    Date.parse(profile.oauth_expires_at) <= Date.now()
+  ) {
+    return {
+      label: "Token expired",
+      cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
+      hint: "OAuth token expired; re-authenticate to continue",
     };
   }
   if (member?.state === "tripped") {
@@ -309,11 +324,13 @@ function PoolSheet({
 
 function ProfileSheet({
   profile,
+  preset,
   open,
   onOpenChange,
   onSaved,
 }: {
   profile: LLMProfile | null;
+  preset: LLMProviderCatalogEntry | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved: (id: string) => void;
@@ -347,14 +364,11 @@ function ProfileSheet({
   // Opening is always a clean fill; closing leaves nothing behind.
   React.useEffect(() => {
     if (!open) return;
-    setName(profile?.name ?? "");
-    setFormat(
-      profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "ollama"
-        ? profile.format
-        : "anthropic",
-    );
-    setModel(profile?.model ?? "");
-    setBaseUrl(profile?.base_url ?? "");
+    const fmt = profile?.format ?? preset?.format;
+    setName(profile?.name ?? preset?.name ?? "");
+    setFormat(fmt === "openai" || fmt === "openai-responses" || fmt === "ollama" ? fmt : "anthropic");
+    setModel(profile?.model ?? preset?.default_model ?? "");
+    setBaseUrl(profile?.base_url ?? preset?.base_url ?? "");
     setProxy(profile?.proxy ?? "");
     setRps(String(profile?.rate_per_second ?? 0));
     setRpm(String(profile?.rate_per_minute ?? 0));
@@ -372,7 +386,7 @@ function ProfileSheet({
     setKeyHint(profile?.api_key_hint ?? "");
     setModels([]);
     setModelsOpen(false);
-  }, [open, profile]);
+  }, [open, profile, preset]);
 
   const profileId = profile ? Number(profile.id) : undefined;
 
@@ -472,8 +486,10 @@ function ProfileSheet({
     }
   }
 
-  let keyPlaceholder = "sk-…";
+  let keyPlaceholder = preset?.key_hint || "sk-…";
   if (format === "ollama") keyPlaceholder = "optional; a local Ollama server runs keyless";
+  else if (profile?.oauth_provider && !keyHint)
+    keyPlaceholder = `Managed via OAuth (${profile.oauth_provider}); leave empty`;
   else if (keyHint) keyPlaceholder = `Set (${keyHint}); leave empty to keep it`;
 
   return (
@@ -818,10 +834,22 @@ export default function LLMPage() {
   // Open flag and content are separate so the closing animation keeps the title.
   const [editOpen, setEditOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<LLMProfile | null>(null);
+  const [presetDraft, setPresetDraft] = React.useState<LLMProviderCatalogEntry | null>(null);
+  const [loginOpen, setLoginOpen] = React.useState(false);
+  const [loginProviderId, setLoginProviderId] = React.useState<string | undefined>(undefined);
+  const [loginTargetProfile, setLoginTargetProfile] = React.useState<LLMProfile | null>(null);
+  const [refreshingId, setRefreshingId] = React.useState<string | null>(null);
 
-  const openEditor = React.useCallback((profile: LLMProfile | null) => {
+  const openEditor = React.useCallback((profile: LLMProfile | null, preset: LLMProviderCatalogEntry | null = null) => {
     setEditing(profile);
+    setPresetDraft(preset);
     setEditOpen(true);
+  }, []);
+
+  const openProviderLogin = React.useCallback((providerId?: string, target: LLMProfile | null = null) => {
+    setLoginProviderId(providerId);
+    setLoginTargetProfile(target);
+    setLoginOpen(true);
   }, []);
 
   const loadPool = React.useCallback(async () => {
@@ -875,6 +903,30 @@ export default function LLMPage() {
     }
   }
 
+  async function refreshOAuth(profile: LLMProfile) {
+    if (refreshingId) return;
+    setRefreshingId(profile.id);
+    try {
+      await api.refreshLLMOAuth(profile.id);
+      toast.success(`Refreshed OAuth token: ${profile.name}`);
+      await load();
+    } catch (error) {
+      toast.error(`Token refresh failed: ${(error as Error).message}`);
+    } finally {
+      setRefreshingId(null);
+    }
+  }
+
+  async function disconnectOAuth(profile: LLMProfile) {
+    try {
+      await api.disconnectLLMOAuth(profile.id);
+      toast.success(`Disconnected OAuth: ${profile.name}`);
+      await load();
+    } catch (error) {
+      toast.error(`Disconnect failed: ${(error as Error).message}`);
+    }
+  }
+
   const poolOn = pool?.enabled ?? false;
 
   return (
@@ -895,6 +947,9 @@ export default function LLMPage() {
                 On
               </Badge>
             )}
+          </Button>
+          <Button size="sm" onClick={() => openProviderLogin()}>
+            <KeyRoundIcon /> Sign in / Providers
           </Button>
           <Button size="sm" variant="outline" onClick={() => openEditor(null)}>
             <PlusIcon /> Create
@@ -958,6 +1013,72 @@ export default function LLMPage() {
                       </div>
                     </div>
 
+                    {profile.oauth_provider && (
+                      <div className="bg-muted/40 ml-6 flex flex-wrap items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs">
+                        <KeyRoundIcon className="text-muted-foreground size-3.5 shrink-0" />
+                        <span className="font-medium">OAuth · {profile.oauth_provider}</span>
+                        {(profile.oauth_email || profile.oauth_account_id) && (
+                          <span className="text-muted-foreground truncate">
+                            ({profile.oauth_email || profile.oauth_account_id})
+                          </span>
+                        )}
+                        {profile.oauth_expires_at && (
+                          <span className="text-muted-foreground font-mono">
+                            exp{" "}
+                            {new Date(profile.oauth_expires_at).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                        )}
+                        <div className="ml-auto flex items-center gap-1">
+                          {profile.oauth_refreshable && (
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              className="size-6"
+                              aria-label={`Refresh OAuth token for ${profile.name}`}
+                              title="Refresh OAuth token"
+                              disabled={refreshingId === profile.id}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void refreshOAuth(profile);
+                              }}
+                            >
+                              <RefreshCwIcon className={cn("size-3", refreshingId === profile.id && "animate-spin")} />
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-1.5 text-xs"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              openProviderLogin(profile.oauth_provider, profile);
+                            }}
+                          >
+                            Re-auth
+                          </Button>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="size-6"
+                            aria-label={`Disconnect OAuth for ${profile.name}`}
+                            title="Disconnect OAuth"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void disconnectOAuth(profile);
+                            }}
+                          >
+                            <UnlinkIcon className="text-destructive size-3" />
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-0.5 pl-6 text-xs">
                       {profile.api_key_hint && <span>{profile.api_key_hint}</span>}
                       <span>
@@ -1018,8 +1139,22 @@ export default function LLMPage() {
         </TabsContent>
       </Tabs>
 
-      <ProfileSheet profile={editing} open={editOpen} onOpenChange={setEditOpen} onSaved={() => void load()} />
+      <ProfileSheet
+        profile={editing}
+        preset={presetDraft}
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        onSaved={() => void load()}
+      />
       <PoolSheet open={poolOpen} onOpenChange={setPoolOpen} pool={pool} onReload={loadPool} />
+      <ProviderLoginDialog
+        open={loginOpen}
+        onOpenChange={setLoginOpen}
+        initialProviderId={loginProviderId}
+        targetProfile={loginTargetProfile}
+        onConnected={() => void load()}
+        onSelectPreset={(provider) => openEditor(null, provider)}
+      />
     </div>
   );
 }

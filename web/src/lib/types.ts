@@ -1079,6 +1079,71 @@ export interface LLMProfile {
   max_tokens_field?: string;
   session_header_key?: string;
   retry?: LLMRetryOverride;
+  oauth_provider?: string;
+  oauth_auth_mode?: "oauth_pkce" | "device_code";
+  oauth_email?: string;
+  oauth_account_id?: string;
+  oauth_expires_at?: string;
+  oauth_refreshable?: boolean;
+}
+
+export type LLMProviderAuthMode = "api_key" | "oauth_pkce" | "device_code" | "local" | "gateway_bridge";
+export type LLMProviderCategory = "oauth" | "device" | "api_key" | "local" | "bridge";
+
+export interface LLMProviderCatalogEntry {
+  id: string;
+  name: string;
+  category: LLMProviderCategory;
+  auth_mode: LLMProviderAuthMode;
+  format: "openai" | "anthropic" | "openai-responses" | "ollama";
+  base_url: string;
+  default_model: string;
+  sample_models?: string[];
+  supports_domain?: boolean;
+  env_required?: string[];
+  env_configured: boolean;
+  key_url?: string;
+  key_hint?: string;
+  description?: string;
+  refreshable: boolean;
+}
+
+export interface LLMOAuthStartRequest {
+  provider_id: string;
+  profile_id?: string | number;
+  profile_name?: string;
+  model?: string;
+  base_url?: string;
+  domain?: string;
+  client_id?: string;
+  redirect_uri?: string;
+}
+
+export interface LLMOAuthStartResponse {
+  session_id: string;
+  provider_id: string;
+  provider_name: string;
+  auth_mode: "oauth_pkce" | "device_code";
+  authorize_url?: string;
+  redirect_uri?: string;
+  user_code?: string;
+  verification_uri?: string;
+  verification_uri_complete?: string;
+  interval_seconds?: number;
+  instructions: string;
+  expires_at: string;
+}
+
+export interface LLMOAuthCompleteResponse {
+  status: "completed";
+  profile: LLMProfile;
+}
+
+export interface LLMOAuthPollResponse {
+  status: "pending" | "slow_down" | "expired" | "denied" | "completed";
+  interval_seconds?: number;
+  message?: string;
+  profile?: LLMProfile;
 }
 
 export interface LLMRetryRule {

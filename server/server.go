@@ -139,10 +139,13 @@ type Server struct {
 
 	// Cold archives are drained by one FIFO worker. The buffered wake channel
 	// coalesces bursts while the database stays authoritative.
-	archiveWake chan struct{}
-	archiveWG   sync.WaitGroup
-	retentionMu sync.Mutex
-	side        *sideQuestionState
+	archiveWake     chan struct{}
+	archiveWG       sync.WaitGroup
+	retentionMu     sync.Mutex
+	side            *sideQuestionState
+	oauthMu         sync.Mutex
+	oauthSessions   *oauthSessionStore
+	oauthHTTPClient *http.Client // optional test client for OAuth token/device exchanges
 }
 
 // provEntry pairs a cached provider with the config it was built from.
@@ -390,7 +393,10 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	s.applyProfileRetry(&cfg, p)
-	// Ollama runs keyless; the other formats need a key.
+	if cfg.APIKey == "" {
+		s.attachProfileOAuth(context.Background(), p.ID, &cfg)
+	}
+	// Ollama and OAuth-linked profiles run without a static API key.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
 	}
@@ -485,7 +491,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// Match the provider cache when this config is the stored active profile, so
 	// task chains and bindings share one rate limiter with the global path.
 	if active, _ := s.m.pg.ActiveProfile(); active != nil {
-		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg == cfg {
+		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg.SameEndpoint(cfg) {
 			prov, _, _ = s.providerForProfile(active.ID)
 		}
 	}
@@ -561,6 +567,9 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	s.applyProfileRetry(&cfg, p)
+	if cfg.APIKey == "" {
+		s.attachProfileOAuth(context.Background(), p.ID, &cfg)
+	}
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
 	}
@@ -807,6 +816,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm", s.getLLM)
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
+	s.registerLLMOAuthRoutes(mux)
 
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)
@@ -1544,7 +1554,11 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if stored != nil && cfg.SessionHeaderKey == "" {
 		cfg.SessionHeaderKey = strings.TrimSpace(stored.SessionHeaderKey)
 	}
-	// Keyless formats skip the whole resolution.
+	// Stored OAuth-linked profiles use their managed token injector when no manual key was pasted.
+	if stored != nil && cfg.APIKey == "" {
+		s.attachProfileOAuth(r.Context(), stored.ID, &cfg)
+	}
+	// Keyless formats and OAuth-linked profiles skip static API key resolution.
 	if cfg.NeedsAPIKey() {
 		// Key precedence: form > named profile > global config. A stored key is
 		// never echoed to the browser, so the form is blank and the row supplies it.
@@ -1563,6 +1577,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
 	// Retry settings stay out of the test: its 30 s budget would otherwise be
 	// spent on retry pacing instead of answering whether the endpoint works.
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)

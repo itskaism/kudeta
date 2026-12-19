@@ -1551,3 +1551,22 @@ CREATE TABLE IF NOT EXISTS planner_todos (
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (jsonb_typeof(items) = 'array' AND octet_length(items::text) <= 65536)
 );
+
+-- X. Encrypted OAuth / Device-Code credentials for LLM profiles ------------
+CREATE TABLE IF NOT EXISTS llm_oauth_accounts (
+    id              BIGSERIAL PRIMARY KEY,
+    profile_id      BIGINT UNIQUE NOT NULL REFERENCES llm_profiles(id) ON DELETE CASCADE,
+    provider_id     TEXT NOT NULL,
+    auth_mode       TEXT NOT NULL CHECK (auth_mode IN ('oauth_pkce','device_code')),
+    access_token    TEXT NOT NULL DEFAULT '',
+    refresh_token   TEXT NOT NULL DEFAULT '',
+    expires_at      TIMESTAMPTZ,
+    account_id      TEXT NOT NULL DEFAULT '',
+    email           TEXT NOT NULL DEFAULT '',
+    enterprise_url  TEXT NOT NULL DEFAULT '',
+    api_endpoint    TEXT NOT NULL DEFAULT '',
+    extra_json      TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+

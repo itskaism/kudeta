@@ -70,6 +70,9 @@ type Config struct {
 	SessionHeaderKey string
 	// Retry carries the resolved per-layer retry policy.
 	Retry RetryConfig
+	// AuthInjector, when set (OAuth/device-code profiles), refreshes expiring
+	// tokens and attaches provider-specific auth headers on each wire request.
+	AuthInjector func(*http.Request) error
 }
 
 // RetryConfig holds retry parameters for every layer. Attempts: 0 keeps the
@@ -113,8 +116,30 @@ const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
 // key is never shipped to a local server merely by omission.
 const ollamaPlaceholderKey = "ollama"
 
-// NeedsAPIKey reports whether this format cannot run without a credential.
-func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
+// NeedsAPIKey reports whether this format cannot run without a static API key.
+func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama && c.AuthInjector == nil }
+
+// SameEndpoint compares all value configuration fields of two Configs (excluding
+// the non-comparable AuthInjector closure, comparing only its presence).
+func (c Config) SameEndpoint(o Config) bool {
+	return c.Format == o.Format &&
+		c.BaseURL == o.BaseURL &&
+		c.APIKey == o.APIKey &&
+		c.Model == o.Model &&
+		c.Proxy == o.Proxy &&
+		c.RatePerSecond == o.RatePerSecond &&
+		c.RatePerMinute == o.RatePerMinute &&
+		c.ContextWindowK == o.ContextWindowK &&
+		c.ThinkingType == o.ThinkingType &&
+		c.ReasoningEffort == o.ReasoningEffort &&
+		c.Stream == o.Stream &&
+		c.MaxTokens == o.MaxTokens &&
+		c.MaxTokensField == o.MaxTokensField &&
+		c.SessionHeaderKey == o.SessionHeaderKey &&
+		c.Retry == o.Retry &&
+		(c.AuthInjector != nil) == (o.AuthInjector != nil)
+}
+
 
 // CompactionWindow resolves the context window in tokens: unset assumes 200K,
 // the result is clamped to [32K, 1M] so compaction neither storms nor stalls.
@@ -262,7 +287,7 @@ func (c Config) Provider() string {
 // NewProvider constructs the SDK provider. The rate limiter, when configured,
 // is attached to this one instance so all agents sharing it share the bound.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.AuthInjector)
 	if err != nil {
 		return nil, err
 	}
@@ -277,6 +302,10 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		if strings.TrimSpace(apiKey) == "" {
 			apiKey = ollamaPlaceholderKey
 		}
+	} else if c.AuthInjector != nil && strings.TrimSpace(apiKey) == "" {
+		// Placeholder satisfies SDK non-empty key checks; AuthInjector replaces
+		// outgoing auth headers with the live OAuth bearer token per request.
+		apiKey = "oauth-managed"
 	}
 	lc := llm.Config{
 		Format:                wireFormat,
@@ -342,9 +371,17 @@ type quotaAwareTransport struct {
 	base http.RoundTripper
 	// sessionHeaderKey names the per-session header; empty disables it.
 	sessionHeaderKey string
+	// authInjector attaches/refreshes OAuth headers before dispatch.
+	authInjector func(*http.Request) error
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.authInjector != nil {
+		req = req.Clone(req.Context())
+		if err := t.authInjector(req); err != nil {
+			return nil, err
+		}
+	}
 	if t.sessionHeaderKey != "" {
 		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
 			req.Header.Set(t.sessionHeaderKey, sid)
@@ -399,7 +436,7 @@ func requestBodySnapshot(req *http.Request) string {
 
 // quotaAwareHTTPClient builds the transport. An empty proxy disables all
 // environment proxy lookup; a malformed or unsupported proxy is an error.
-func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
+func quotaAwareHTTPClient(proxy, sessionHeaderKey string, authInjector func(*http.Request) error) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
@@ -421,6 +458,7 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 	return &http.Client{Transport: quotaAwareTransport{
 		base:             transport,
 		sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
+		authInjector:     authInjector,
 	}}, nil
 }
 

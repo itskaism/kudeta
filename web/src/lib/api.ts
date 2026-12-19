@@ -55,8 +55,13 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  LLMOAuthCompleteResponse,
+  LLMOAuthPollResponse,
+  LLMOAuthStartRequest,
+  LLMOAuthStartResponse,
   LLMPoolStatus,
   LLMProfile,
+  LLMProviderCatalogEntry,
   LLMRecordDetail,
   LLMRecordItem,
   LLMRetryOverride,
@@ -994,6 +999,15 @@ export const api = {
       proxy,
       profile_id,
     }),
+  llmProviders: () =>
+    get<{ providers: LLMProviderCatalogEntry[] }>("/llm/providers").then((response) => arr(response.providers)),
+  startLLMOAuth: (input: LLMOAuthStartRequest) => post<LLMOAuthStartResponse>("/llm/oauth/start", input),
+  completeLLMOAuth: (sessionId: string, code: string) =>
+    post<LLMOAuthCompleteResponse>("/llm/oauth/complete", { session_id: sessionId, code }),
+  pollLLMOAuth: (sessionId: string) => post<LLMOAuthPollResponse>("/llm/oauth/poll", { session_id: sessionId }),
+  refreshLLMOAuth: (profileId: string) =>
+    post<{ ok: boolean; profile: LLMProfile }>(`/llm/oauth/${encodeURIComponent(profileId)}/refresh`, {}),
+  disconnectLLMOAuth: (profileId: string) => del<{ ok: boolean }>(`/llm/oauth/${encodeURIComponent(profileId)}`),
 
   agents: () => get<{ agents: Agent[] }>("/agents").then((response) => arr(response.agents)),
   getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),

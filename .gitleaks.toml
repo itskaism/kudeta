@@ -25,4 +25,11 @@ regexes = [
   '''^9b86f14d-8c44-4e0d-b502-3dc2f8f6979d$''',
   '''^66ad3fd6-9c2e-41bc-807c-5ccb6c4b8162$''',
   '''^b327aeca-d87d-4365-93cb-9ece35ca5375$''',
+  # Public RFC 8252 / RFC 8628 OAuth client IDs (no client secret).
+  '''^9d1c250a-e61b-44d9-88ed-5944d1962f5e$''',
+  '''^17e5f671-d194-4dfb-9706-5516cb48c098$''',
+  # Synthetic secret-scrubber unit-test fixtures in agent/*_test.go.
+  '''^AKIA1234567890ABCDEF$''',
+  '''^-----BEGIN (?:RSA )?PRIVATE KEY-----\\nfixture\\n-----END (?:RSA )?PRIVATE KEY----''',
 ]
+

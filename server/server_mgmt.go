@@ -30,6 +30,7 @@ import (
 	"github.com/Autumn-27/norma/skill"
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/llmauth"
 )
 
 // validSkillName applies the agentskills.io name rules, loosened so that names
@@ -2109,16 +2110,25 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Key precedence: the form value, then the stored profile key.
+	// Key precedence: the form value, then the stored profile key or OAuth injector.
 	apiKey := strings.TrimSpace(req.APIKey)
+	var oauthInjector func(*http.Request) error
 	if apiKey == "" && req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			apiKey = p.APIKey
 		}
+		if apiKey == "" {
+			if acc, err := s.m.pg.GetLLMOAuthAccount(r.Context(), *req.ProfileID); err == nil && acc != nil && strings.TrimSpace(acc.AccessToken) != "" {
+				oauthInjector = llmauth.NewAuthInjector(acc.ProviderID, &pgOAuthStore{pg: s.m.pg, profileID: *req.ProfileID}, s.oauthHTTPClient)
+				if acc.APIEndpoint != "" && strings.TrimSpace(req.BaseURL) == "" {
+					req.BaseURL = acc.APIEndpoint
+				}
+			}
+		}
 	}
 	provider := strings.TrimSpace(req.Provider)
-	// Ollama serves the list keyless; every other provider needs a key.
-	if apiKey == "" && provider != "ollama" {
+	// Ollama and OAuth-linked profiles serve the list without a static key.
+	if apiKey == "" && oauthInjector == nil && provider != "ollama" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": errMgmtNoAPIKey})
 		return
 	}
@@ -2204,6 +2214,12 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		httpReq.Header = c.hdr
+		if oauthInjector != nil {
+			if ierr := oauthInjector(httpReq); ierr != nil {
+				lastErr = "OAuth authentication failed: " + ierr.Error()
+				continue
+			}
+		}
 		resp, err := client.Do(httpReq)
 		if err != nil {
 			lastErr = "request failed: " + err.Error()

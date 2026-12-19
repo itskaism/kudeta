@@ -31,7 +31,7 @@ func TestCaptureTransportPreservesWireBodies(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", nil)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestCaptureTransportQuotaRewriteKeepsBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", nil)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestCaptureTransportAbsentStillRewritesQuota(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", nil)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
