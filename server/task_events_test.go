@@ -628,3 +628,170 @@ func TestTaskEventsSharedHubMultiClientLivePG(t *testing.T) {
 	}
 }
 
+func TestTaskEventsBudgetSkippedWhenUnchangedOnWake(t *testing.T) {
+	m, s := newTestServer(t)
+	s.engine = NewEngine(m)
+
+	origPoll := taskEventPollInterval
+	origIdle := taskEventIdlePollInterval
+	origPing := taskEventHeartbeatInterval
+	taskEventPollInterval = 10 * time.Second
+	taskEventIdlePollInterval = 10 * time.Second
+	taskEventHeartbeatInterval = 30 * time.Second
+	t.Cleanup(func() {
+		taskEventPollInterval = origPoll
+		taskEventIdlePollInterval = origIdle
+		taskEventHeartbeatInterval = origPing
+	})
+
+	task, err := m.CreateTask("SSE budget query skip", "verify query cuts", nil, 0, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	mux := http.NewServeMux()
+	s.registerTaskEventRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/tasks/"+task.ID+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	for _, want := range []string{"agents", "messages", "budget"} {
+		f, err := readSSEFrame(ctx, reader)
+		if err != nil || f.Event != want {
+			t.Fatalf("initial %s frame=%+v err=%v", want, f, err)
+		}
+	}
+
+	hub := s.getTaskEventHub()
+	if got := hub.budgetQueries.Load(); got != 1 {
+		t.Fatalf("initial budgetQueries=%d, want 1", got)
+	}
+
+	// Non-budget wakes must not re-run ComputeTaskBudgetUsage.
+	pollsBefore := hub.pollsExecuted.Load()
+	s.notifyTaskEvents(task.ID)
+	deadline := time.Now().Add(time.Second)
+	for hub.pollsExecuted.Load() <= pollsBefore {
+		if time.Now().After(deadline) {
+			t.Fatal("wake poll did not execute")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := hub.budgetQueries.Load(); got != 1 {
+		t.Fatalf("budgetQueries=%d after non-budget wake, want 1", got)
+	}
+
+	// Bumping budget version or LLM call generation triggers an immediate budget query.
+	pollsBefore = hub.pollsExecuted.Load()
+	s.bumpTaskBudgetVersion(task.ID)
+	s.notifyTaskEvents(task.ID)
+	deadline = time.Now().Add(time.Second)
+	for hub.pollsExecuted.Load() <= pollsBefore {
+		if time.Now().After(deadline) {
+			t.Fatal("budget-version wake poll did not execute")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := hub.budgetQueries.Load(); got != 2 {
+		t.Fatalf("budgetQueries=%d after bumpTaskBudgetVersion, want 2", got)
+	}
+}
+
+func TestTaskEventsCatchupReSignalsUnreadMessages(t *testing.T) {
+	origPoll := taskEventPollInterval
+	origIdle := taskEventIdlePollInterval
+	origPing := taskEventHeartbeatInterval
+	taskEventPollInterval = 10 * time.Second
+	taskEventIdlePollInterval = 10 * time.Second
+	taskEventHeartbeatInterval = 30 * time.Second
+	t.Cleanup(func() {
+		taskEventPollInterval = origPoll
+		taskEventIdlePollInterval = origIdle
+		taskEventHeartbeatInterval = origPing
+	})
+
+	s := &Server{
+		m: &Manager{
+			dir:   t.TempDir(),
+			tasks: map[string]*Task{"91": {ID: "91", ExpID: 91}},
+		},
+	}
+
+	// Pre-seed a hub channel with ringBaseID=10 and maxMsgID=12 so a client
+	// connecting at after=10 receives ring messages [11, 12], while a client
+	// connecting at after=5 enters the DB catch-up path without stalling.
+	hub := s.getTaskEventHub()
+	pollCtx, pollCancel := context.WithCancel(context.Background())
+	defer pollCancel()
+	ch := &taskEventChannel{
+		hub:             hub,
+		taskID:          "91",
+		runningInterval: 10 * time.Second,
+		idleInterval:    10 * time.Second,
+		subs:            map[*taskEventSub]struct{}{},
+		hasAgents:       true,
+		agentsVer:       1,
+		agentsData:      []byte(`{"agents":[],"limits":{},"spawn_tools":[]}`),
+		ringBaseID:      10,
+		maxMsgID:        12,
+		msgRing: []db.RuntimeMessage{
+			{ID: 11, Body: "ring-11"},
+			{ID: 12, Body: "ring-12"},
+		},
+		wake:      make(chan struct{}, 1),
+		ready:     make(chan struct{}),
+		stop:      make(chan struct{}),
+		deletedCh: make(chan struct{}),
+		done:      make(chan struct{}),
+		cancel:    pollCancel,
+	}
+	close(ch.ready)
+	close(ch.done)
+	_ = pollCtx
+	hub.mu.Lock()
+	hub.channels["91"] = ch
+	hub.mu.Unlock()
+
+	mux := http.NewServeMux()
+	s.registerTaskEventRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/tasks/91/events?after=10", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	if f, err := readSSEFrame(ctx, reader); err != nil || f.Event != "agents" {
+		t.Fatalf("agents frame=%+v err=%v", f, err)
+	}
+	fMsgs, err := readSSEFrame(ctx, reader)
+	if err != nil || fMsgs.Event != "messages" {
+		t.Fatalf("messages frame=%+v err=%v", fMsgs, err)
+	}
+	if !strings.Contains(fMsgs.Data, "ring-11") || !strings.Contains(fMsgs.Data, "ring-12") {
+		t.Fatalf("expected ring messages 11..12, got %s", fMsgs.Data)
+	}
+}
+

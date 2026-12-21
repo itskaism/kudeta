@@ -662,3 +662,125 @@ func TestSpawnRuntimeAgentHTTPValidatesAndPersistsReasoningEffort(t *testing.T) 
 		t.Fatalf("expected normalized reasoning_effort=low, got %q", resp.Agent.ReasoningEffort)
 	}
 }
+
+func TestControlRuntimeAgentValidation(t *testing.T) {
+	s := &Server{m: &Manager{tasks: map[string]*Task{"t1": {ID: "t1"}}}, engine: NewEngine(nil)}
+	call := func(taskID, agentID, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.SetPathValue("id", taskID)
+		req.SetPathValue("agentID", agentID)
+		rec := httptest.NewRecorder()
+		s.controlRuntimeAgent(rec, req)
+		return rec
+	}
+	if rec := call("missing", "1", `{"action":"pause"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing task=%d want 404", rec.Code)
+	}
+	if rec := call("t1", "bad", `{"action":"pause"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("bad agentID=%d want 404", rec.Code)
+	}
+}
+
+func TestControlRuntimeAgentSteerPauseStop(t *testing.T) {
+	m, s := newTestServer(t)
+	s.engine = NewEngine(m)
+	task, err := m.CreateTask("Agent control", "coordinate", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	spawnRec := runtimeCall(s, http.MethodPost, task.ID, "", `{"client_id":"ctrl-spawn-1","name":"ctrl-worker","brief":"work","tool_names":["Bash"]}`)
+	if spawnRec.Code != http.StatusCreated {
+		t.Fatalf("spawn status=%d body=%s", spawnRec.Code, spawnRec.Body)
+	}
+	var spawned struct {
+		Agent db.RuntimeAgent `json:"agent"`
+	}
+	if err := json.Unmarshal(spawnRec.Body.Bytes(), &spawned); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.SetPathValue("id", task.ID)
+		req.SetPathValue("agentID", strconv.FormatInt(spawned.Agent.ID, 10))
+		rec := httptest.NewRecorder()
+		s.controlRuntimeAgent(rec, req)
+		return rec
+	}
+
+	// Bad action and empty steer message must return 400.
+	if rec := ctrl(`{"action":"invalid"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid action=%d want 400", rec.Code)
+	}
+	if rec := ctrl(`{"action":"steer","message":"   "}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty steer=%d want 400", rec.Code)
+	}
+
+	// Steer records a durable message AND delivers into Engine steerBox when running.
+	_, cancel := context.WithCancelCause(context.Background())
+	s.engine.registerWork(spawned.Agent.IntentID, cancel)
+	defer s.engine.detachWork(spawned.Agent.IntentID)
+
+	steerRec := ctrl(`{"action":"steer","message":"pivot to /api/v2"}`)
+	if steerRec.Code != http.StatusOK {
+		t.Fatalf("steer status=%d body=%s", steerRec.Code, steerRec.Body)
+	}
+	var steerResp struct {
+		OK          bool            `json:"ok"`
+		Agent       db.RuntimeAgent `json:"agent"`
+		SteeredLive bool            `json:"steered_live"`
+	}
+	if err := json.Unmarshal(steerRec.Body.Bytes(), &steerResp); err != nil {
+		t.Fatal(err)
+	}
+	if !steerResp.OK || !steerResp.SteeredLive || steerResp.Agent.ID != spawned.Agent.ID {
+		t.Fatalf("unexpected steer response: %+v", steerResp)
+	}
+	if got, ok := s.engine.drainSteer(spawned.Agent.IntentID); !ok || got != "pivot to /api/v2" {
+		t.Fatalf("engine steerBox=(%q,%v), want live steer", got, ok)
+	}
+	msgs, err := task.Store.RuntimeMessages(db.RuntimeActor{AgentID: spawned.Agent.ID, Operator: "operator"}, 0, 10)
+	if err != nil || len(msgs) == 0 || msgs[len(msgs)-1].Body != "pivot to /api/v2" {
+		t.Fatalf("durable steer message missing: err=%v msgs=%+v", err, msgs)
+	}
+	s.engine.detachWork(spawned.Agent.IntentID)
+
+	// Pause transitions runtime agent and intent to paused.
+	pauseRec := ctrl(`{"action":"pause"}`)
+	if pauseRec.Code != http.StatusOK {
+		t.Fatalf("pause status=%d body=%s", pauseRec.Code, pauseRec.Body)
+	}
+	var pauseResp struct {
+		OK    bool            `json:"ok"`
+		Agent db.RuntimeAgent `json:"agent"`
+	}
+	if err := json.Unmarshal(pauseRec.Body.Bytes(), &pauseResp); err != nil {
+		t.Fatal(err)
+	}
+	if !pauseResp.OK || pauseResp.Agent.State != db.RuntimeStatePaused {
+		t.Fatalf("unexpected pause response: %+v", pauseResp)
+	}
+
+	// Stop transitions runtime agent and intent permanently to stopped.
+	stopRec := ctrl(`{"action":"stop"}`)
+	if stopRec.Code != http.StatusOK {
+		t.Fatalf("stop status=%d body=%s", stopRec.Code, stopRec.Body)
+	}
+	var stopResp struct {
+		OK    bool            `json:"ok"`
+		Agent db.RuntimeAgent `json:"agent"`
+	}
+	if err := json.Unmarshal(stopRec.Body.Bytes(), &stopResp); err != nil {
+		t.Fatal(err)
+	}
+	if !stopResp.OK || stopResp.Agent.State != db.RuntimeStateStopped {
+		t.Fatalf("unexpected stop response: %+v", stopResp)
+	}
+
+	// Pausing an already stopped agent must fail with 409.
+	if rec := ctrl(`{"action":"pause"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("pause stopped agent=%d want 409 (body=%s)", rec.Code, rec.Body)
+	}
+}

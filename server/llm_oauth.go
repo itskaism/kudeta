@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,7 +20,24 @@ import (
 	"github.com/itskaism/kudeta/selfupdate"
 )
 
-const maxPendingOAuthSessions = 64
+const (
+	maxPendingOAuthSessions = 64
+	maxOAuthRequestBytes    = 1 << 20
+)
+
+func decodeOAuthJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthRequestBytes)
+	if err := decode(r, dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return false
+	}
+	return true
+}
 
 // oauthInDocker reports whether the backend is running inside a container.
 // Overridden in unit tests.
@@ -224,7 +242,27 @@ func (s *Server) registerLLMOAuthRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/llm/oauth/{id}/refresh", s.pgRefreshLLMOAuth)
 	mux.HandleFunc("DELETE /api/llm/oauth/{id}", s.pgDisconnectLLMOAuth)
 	mux.HandleFunc("GET /api/llm/oauth/{id}/accounts", s.pgListLLMOAuthAccounts)
+	mux.HandleFunc("POST /api/llm/oauth/{id}/accounts/{accountID}/refresh", s.pgRefreshLLMOAuthAccount)
+	mux.HandleFunc("POST /api/llm/oauth/{id}/accounts/{accountID}/clear-cooldown", s.pgClearLLMOAuthAccountCooldown)
 	mux.HandleFunc("DELETE /api/llm/oauth/{id}/accounts/{accountId}", s.pgDeleteLLMOAuthPoolAccount)
+}
+
+func (s *Server) oauthPoolForProfile(ctx context.Context, pg *db.DB, profileID int64) (*llmauth.CredentialPool, error) {
+	if pg == nil || profileID <= 0 {
+		return nil, nil
+	}
+	if pool := s.oauthSessionsStore().existingPool(profileID); pool != nil {
+		return pool, nil
+	}
+	store := &pgOAuthPoolStore{pg: pg, profileID: profileID}
+	loaded, err := store.LoadPool(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(loaded) == 0 {
+		return nil, nil
+	}
+	return s.oauthSessionsStore().getOrCreatePool(profileID, loaded[0].Credentials.ProviderID, store, s.oauthHTTPClient), nil
 }
 
 func (s *Server) pgListLLMProviders(w http.ResponseWriter, r *http.Request) {
@@ -250,8 +288,7 @@ func (s *Server) pgStartLLMOAuth(w http.ResponseWriter, r *http.Request) {
 		AutoCallback *bool           `json:"auto_callback"`
 		AddToPool    bool            `json:"add_to_pool"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	if !decodeOAuthJSON(w, r, &req) {
 		return
 	}
 	spec, ok := llmauth.Lookup(req.ProviderID)
@@ -440,8 +477,7 @@ func (s *Server) pgCompleteLLMOAuth(w http.ResponseWriter, r *http.Request) {
 		SessionID string `json:"session_id"`
 		Code      string `json:"code"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	if !decodeOAuthJSON(w, r, &req) {
 		return
 	}
 	req.SessionID = strings.TrimSpace(req.SessionID)
@@ -514,8 +550,7 @@ func (s *Server) pgPollLLMOAuth(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SessionID string `json:"session_id"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	if !decodeOAuthJSON(w, r, &req) {
 		return
 	}
 	req.SessionID = strings.TrimSpace(req.SessionID)
@@ -626,32 +661,24 @@ func (s *Server) pgRefreshLLMOAuth(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid profile id")
 		return
 	}
-	acc, err := pg.GetLLMOAuthAccount(r.Context(), profileID)
+	pool, err := s.oauthPoolForProfile(r.Context(), pg, profileID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if acc == nil {
+	if pool == nil {
 		writeErr(w, http.StatusNotFound, "profile has no OAuth account linked")
 		return
 	}
-	spec, ok := llmauth.Lookup(acc.ProviderID)
-	if !ok {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("unknown OAuth provider %q", acc.ProviderID))
-		return
-	}
-	refreshed, err := llmauth.RefreshToken(r.Context(), s.oauthHTTPClient, spec, dbAccountToCreds(*acc))
-	if err != nil {
+	// Route manual refresh through the shared pool so rotating refresh tokens
+	// stay serialized against automatic background refreshes.
+	if _, err := pool.ForceRefresh(r.Context(), "primary"); err != nil {
+		if errors.Is(err, llmauth.ErrAccountNotFound) {
+			writeErr(w, http.StatusNotFound, "profile has no OAuth account linked")
+			return
+		}
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
-	}
-	if err := pg.UpsertLLMOAuthAccount(r.Context(), credsToDBAccount(profileID, *refreshed)); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if pool := s.oauthSessionsStore().existingPool(profileID); pool != nil {
-		pool.ClearCooldown("primary")
-		_ = pool.Reload(r.Context())
 	}
 	ClearEffortProviderCache()
 	s.invalidateProfileAgents()
@@ -705,22 +732,17 @@ func (s *Server) pgListLLMOAuthAccounts(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	store := &pgOAuthPoolStore{pg: pg, profileID: profileID}
-	pool := s.oauthSessionsStore().existingPool(profileID)
+	pool, err := s.oauthPoolForProfile(r.Context(), pg, profileID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if pool == nil {
-		loaded, err := store.LoadPool(r.Context())
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if len(loaded) == 0 {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"profile_id": strconv.FormatInt(profileID, 10),
-				"accounts":   []llmauth.PoolAccountStatus{},
-			})
-			return
-		}
-		pool = s.oauthSessionsStore().getOrCreatePool(profileID, loaded[0].Credentials.ProviderID, store, s.oauthHTTPClient)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"profile_id": strconv.FormatInt(profileID, 10),
+			"accounts":   []llmauth.PoolAccountStatus{},
+		})
+		return
 	}
 	statuses, err := pool.Status(r.Context())
 	if err != nil {
@@ -734,6 +756,139 @@ func (s *Server) pgListLLMOAuthAccounts(w http.ResponseWriter, r *http.Request) 
 		"profile_id": strconv.FormatInt(profileID, 10),
 		"accounts":   statuses,
 	})
+}
+
+func (s *Server) pgRefreshLLMOAuthAccount(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	profileID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || profileID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid profile id")
+		return
+	}
+	accountID, err := normalizeOAuthPoolAccountID(oauthAccountPathValue(r))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid pool account id")
+		return
+	}
+	pool, err := s.oauthPoolForProfile(r.Context(), pg, profileID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if pool == nil {
+		writeErr(w, http.StatusNotFound, "profile has no OAuth account linked")
+		return
+	}
+	if _, err := pool.ForceRefresh(r.Context(), accountID); err != nil {
+		if errors.Is(err, llmauth.ErrAccountNotFound) {
+			writeErr(w, http.StatusNotFound, "pool account not found")
+			return
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	ClearEffortProviderCache()
+	s.invalidateProfileAgents()
+	s.reapplyActiveProfile()
+
+	statuses, err := pool.Status(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if statuses == nil {
+		statuses = []llmauth.PoolAccountStatus{}
+	}
+	resp := map[string]any{
+		"ok":         true,
+		"account_id": accountID,
+		"accounts":   statuses,
+	}
+	if prof, err := pg.ProfileByID(profileID); err == nil && prof != nil {
+		resp["profile"] = llmProfileDTO(prof)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) pgClearLLMOAuthAccountCooldown(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	profileID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || profileID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid profile id")
+		return
+	}
+	accountID, err := normalizeOAuthPoolAccountID(oauthAccountPathValue(r))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid pool account id")
+		return
+	}
+	pool, err := s.oauthPoolForProfile(r.Context(), pg, profileID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if pool == nil {
+		writeErr(w, http.StatusNotFound, "profile has no OAuth account linked")
+		return
+	}
+	statuses, err := pool.Status(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	found := false
+	for _, st := range statuses {
+		if st.ID == accountID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, "pool account not found")
+		return
+	}
+	pool.ClearCooldown(accountID)
+	statuses, err = pool.Status(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if statuses == nil {
+		statuses = []llmauth.PoolAccountStatus{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"account_id": accountID,
+		"accounts":   statuses,
+	})
+}
+
+func oauthAccountPathValue(r *http.Request) string {
+	if v := strings.TrimSpace(r.PathValue("accountID")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(r.PathValue("accountId"))
+}
+
+func normalizeOAuthPoolAccountID(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("empty pool account id")
+	}
+	if strings.EqualFold(trimmed, "primary") {
+		return "primary", nil
+	}
+	id, err := parsePoolAccountID(trimmed)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("pool:%d", id), nil
 }
 
 func (s *Server) pgDeleteLLMOAuthPoolAccount(w http.ResponseWriter, r *http.Request) {
@@ -908,28 +1063,12 @@ func (s *Server) persistConnectedOAuthProfile(ctx context.Context, pg *db.DB, sp
 	return prof, 0, nil
 }
 
-type pgOAuthStore struct {
-	pg        *db.DB
-	profileID int64
-}
-
-func (p *pgOAuthStore) Load(ctx context.Context) (*llmauth.Credentials, error) {
-	acc, err := p.pg.GetLLMOAuthAccount(ctx, p.profileID)
-	if err != nil || acc == nil {
-		return nil, err
-	}
-	creds := dbAccountToCreds(*acc)
-	return &creds, nil
-}
-
-func (p *pgOAuthStore) Save(ctx context.Context, creds llmauth.Credentials) error {
-	return p.pg.UpsertLLMOAuthAccount(ctx, credsToDBAccount(p.profileID, creds))
-}
-
 type pgOAuthPoolStore struct {
 	pg        *db.DB
 	profileID int64
 }
+
+var _ llmauth.PoolCooldownStore = (*pgOAuthPoolStore)(nil)
 
 func (p *pgOAuthPoolStore) LoadPool(ctx context.Context) ([]llmauth.PoolAccount, error) {
 	var out []llmauth.PoolAccount
@@ -977,6 +1116,18 @@ func (p *pgOAuthPoolStore) SaveAccount(ctx context.Context, accountID string, cr
 	acc := credsToDBPoolAccount(p.profileID, creds)
 	acc.ID = poolID
 	return p.pg.UpdateLLMOAuthPoolAccount(ctx, acc)
+}
+
+func (p *pgOAuthPoolStore) SaveCooldown(ctx context.Context, accountID string, until *time.Time, lastErr string) error {
+	if p == nil || p.pg == nil || accountID == "primary" {
+		// Primary credentials stay in llm_oauth_accounts, which has no cooldown columns.
+		return nil
+	}
+	poolID, err := parsePoolAccountID(accountID)
+	if err != nil {
+		return err
+	}
+	return p.pg.SetLLMOAuthPoolCooldown(ctx, p.profileID, poolID, until, lastErr)
 }
 
 // attachProfileOAuth wires a session-sticky CredentialPool AuthInjector and

@@ -32,6 +32,7 @@ services:
       KUDETA_SETUP_TOKEN: ${KUDETA_SETUP_TOKEN:-}
       KUDETA_CORS_ORIGINS: ${KUDETA_CORS_ORIGINS:-}
       KUDETA_SECRET_KEY: ${KUDETA_SECRET_KEY:-}
+      KUDETA_JWT_KEY: ${KUDETA_JWT_KEY:-}
     deploy:
       resources:
         limits:

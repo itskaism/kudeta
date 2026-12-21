@@ -283,6 +283,22 @@ func TestSpawnListPauseTask(t *testing.T) {
 	if !ok || task.Description != "spawned probe" {
 		t.Fatalf("task not created: %+v", task)
 	}
+	// Scope-less agent-spawned tasks must stay paused until an operator pins authorized_scope.
+	if !task.lifecycleSnapshot().Paused || !s.engine.IsPaused(id) {
+		t.Fatalf("scope-less spawned task should start paused: lifecycle=%v engine=%v",
+			task.lifecycleSnapshot().Paused, s.engine.IsPaused(id))
+	}
+	if !strings.Contains(res.Flatten(), "paused awaiting operator authorized_scope") {
+		t.Fatalf("expected scope-pending notice in spawn reply, got %q", res.Flatten())
+	}
+
+	// Pinning scope and resuming lets pause_task exercise the live pause path.
+	if err := m.pg.SetTaskScope(task.ExpID, "allow probe.example.test", "probe-digest", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.applyTaskControl(task, "resume"); err != nil {
+		t.Fatalf("resume after pinning scope: %v", err)
+	}
 
 	list, err := s.toolListTasks().Call(context.Background(), nil, nil)
 	if err != nil || list.IsError || !strings.Contains(list.Flatten(), id) {

@@ -46,11 +46,20 @@ type PoolAccountStatus struct {
 	LastError     string     `json:"last_error,omitempty"`
 }
 
+// ErrAccountNotFound is returned when an explicit pool account lookup fails.
+var ErrAccountNotFound = errors.New("OAuth pool account not found")
+
 // PoolStore loads all OAuth credentials for one profile and persists refreshed
 // tokens back to the specific account slot.
 type PoolStore interface {
 	LoadPool(ctx context.Context) ([]PoolAccount, error)
 	SaveAccount(ctx context.Context, accountID string, creds Credentials) error
+}
+
+// PoolCooldownStore is an optional extension of PoolStore that persists
+// account cooldown state across restarts.
+type PoolCooldownStore interface {
+	SaveCooldown(ctx context.Context, accountID string, until *time.Time, lastErr string) error
 }
 
 type cooldownState struct {
@@ -194,6 +203,13 @@ func (p *CredentialPool) applyLoadedLocked(loaded []PoolAccount) {
 			delete(p.cooldowns, id)
 		}
 	}
+	p.refreshMuMapMu.Lock()
+	for id := range p.refreshLocks {
+		if id != "primary" && !present[id] {
+			delete(p.refreshLocks, id)
+		}
+	}
+	p.refreshMuMapMu.Unlock()
 }
 
 func (p *CredentialPool) ensureLoaded(ctx context.Context) error {
@@ -322,20 +338,107 @@ func (p *CredentialPool) ReportRateLimitWithReason(accountID string, retryAfter 
 	if retryAfter <= 0 {
 		retryAfter = defaultRateLimitCooldown
 	}
+	cleanReason := strings.TrimSpace(reason)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	until := p.nowLocked().Add(retryAfter)
 	p.cooldowns[id] = cooldownState{
 		until:     until,
-		lastError: strings.TrimSpace(reason),
+		lastError: cleanReason,
 	}
+	p.mu.Unlock()
+	p.persistCooldown(id, &until, cleanReason)
 }
 
 // ClearCooldown lifts any active cooldown on accountID.
 func (p *CredentialPool) ClearCooldown(accountID string) {
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return
+	}
 	p.mu.Lock()
-	delete(p.cooldowns, strings.TrimSpace(accountID))
+	delete(p.cooldowns, id)
 	p.mu.Unlock()
+	p.persistCooldown(id, nil, "")
+}
+
+func (p *CredentialPool) persistCooldown(accountID string, until *time.Time, lastErr string) {
+	cs, ok := p.store.(PoolCooldownStore)
+	if !ok || cs == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = cs.SaveCooldown(ctx, accountID, until, lastErr)
+}
+
+// ForceRefresh refreshes one specific pool account immediately, serialized
+// under the same per-account refresh lock used by automatic background refresh
+// so rotating single-use refresh tokens can never race.
+func (p *CredentialPool) ForceRefresh(ctx context.Context, accountID string) (*Credentials, error) {
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return nil, errors.New("OAuth pool account id is required")
+	}
+
+	accMu := p.accountRefreshLock(id)
+	accMu.Lock()
+	defer accMu.Unlock()
+
+	var (
+		acc   PoolAccount
+		found bool
+	)
+	if p.store != nil {
+		loaded, err := p.store.LoadPool(ctx)
+		if err != nil {
+			return nil, err
+		}
+		p.mu.Lock()
+		p.applyLoadedLocked(loaded)
+		p.mu.Unlock()
+		for _, cur := range loaded {
+			if cur.ID == id {
+				acc = cur
+				found = true
+				break
+			}
+		}
+	} else {
+		p.mu.Lock()
+		for _, cur := range p.accounts {
+			if cur.ID == id {
+				acc = cur
+				found = true
+				break
+			}
+		}
+		p.mu.Unlock()
+	}
+	if !found {
+		return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
+	}
+
+	spec := p.spec
+	if acc.Credentials.ProviderID != "" && acc.Credentials.ProviderID != p.providerID {
+		if looked, ok := Lookup(acc.Credentials.ProviderID); ok {
+			spec = looked
+		}
+	}
+	refreshed, err := RefreshToken(ctx, p.httpClient, spec, acc.Credentials)
+	if err != nil {
+		return nil, err
+	}
+	if p.store != nil {
+		if err := p.store.SaveAccount(ctx, id, *refreshed); err != nil {
+			return nil, fmt.Errorf("persist refreshed %s OAuth token (%s): %w", spec.ID, id, err)
+		}
+	}
+	p.mu.Lock()
+	p.replaceAccountCredsLocked(id, *refreshed)
+	delete(p.cooldowns, id)
+	p.mu.Unlock()
+	p.persistCooldown(id, nil, "")
+	return refreshed, nil
 }
 
 // IsCoolingDown reports whether accountID is currently in a cooldown window.
@@ -427,7 +530,7 @@ func (p *CredentialPool) injectRequest(req *http.Request) (string, error) {
 
 	creds, err := p.ensureFreshCredentials(ctx, acc)
 	if err != nil {
-		return "", err
+		return acc.ID, err
 	}
 
 	spec := p.spec
@@ -524,9 +627,10 @@ type poolRoundTripper struct {
 
 func (rt poolRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	tried := make(map[string]bool, 2)
-	for attempt := 0; ; attempt++ {
+	bodyConsumed := false
+	for {
 		cloned := req.Clone(req.Context())
-		if attempt > 0 && req.Body != nil {
+		if bodyConsumed && req.Body != nil {
 			if req.GetBody == nil {
 				return nil, errors.New("cannot replay request body for OAuth pool failover")
 			}
@@ -538,8 +642,21 @@ func (rt poolRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 		accountID, err := rt.pool.injectRequest(cloned)
 		if err != nil {
+			if bodyConsumed && cloned.Body != nil && cloned.Body != req.Body {
+				_ = cloned.Body.Close()
+			}
+			if accountID != "" {
+				rt.pool.ReportRateLimitWithReason(accountID, defaultRateLimitCooldown, fmt.Sprintf("OAuth token refresh failed: %v", err))
+				tried[accountID] = true
+				if req.Context().Err() == nil &&
+					(!bodyConsumed || req.Body == nil || req.GetBody != nil) &&
+					rt.pool.hasHealthyAlternative(tried) {
+					continue
+				}
+			}
 			return nil, err
 		}
+		bodyConsumed = true
 		resp, err := rt.base.RoundTrip(cloned)
 		if err != nil || resp == nil {
 			return resp, err
@@ -549,12 +666,9 @@ func (rt poolRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 			rt.pool.ReportRateLimitWithReason(accountID, retryAfter, fmt.Sprintf("HTTP %d from upstream", resp.StatusCode))
 			tried[accountID] = true
 
-			// SDK retries 429 automatically (picking the next healthy account on the
-			// next RoundTrip), but does not retry 402 (including quota-exhausted 429
-			// relabeled to 402 by quotaAwareTransport). Fail over immediately within
-			// the pool while another healthy account remains and the body is replayable.
-			if resp.StatusCode == http.StatusPaymentRequired &&
-				req.Context().Err() == nil &&
+			// Fail over immediately within the pool on both 429 and 402 while
+			// another healthy account remains and the request body can be replayed.
+			if req.Context().Err() == nil &&
 				(req.Body == nil || req.GetBody != nil) &&
 				rt.pool.hasHealthyAlternative(tried) {
 				if resp.Body != nil {

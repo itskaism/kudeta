@@ -526,6 +526,24 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		maxTurns = clampChildTurns(maxTurns, rt.Agent.MaxTurns)
 		maxTokens = clampChildTokens(maxTokens)
 	}
+	todos := actool.NewTodoStore()
+	if ts != nil && ts.ID() > 0 {
+		agentID := int64(0)
+		if rt != nil && rt.Agent.ID > 0 {
+			agentID = rt.Agent.ID
+		} else if ri := RunInfoFrom(ctx); ri.AgentID > 0 {
+			agentID = ri.AgentID
+		}
+		if agentID > 0 {
+			todoKey := fmt.Sprintf("worker:%d:%d", ts.ID(), agentID)
+			hadInitialTodos := false
+			if saved, tErr := ts.LoadAgentTodos(todoKey); tErr == nil && len(saved) > 0 {
+				hydrateTodoStore(todos, saved)
+				hadInitialTodos = true
+			}
+			defer persistStoreAgentTodos(ts, todoKey, todos, hadInitialTodos)
+		}
+	}
 	opts := agentcore.Options{
 		Provider:        w.prov,
 		SystemPrompt:    system,
@@ -541,7 +559,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		Settlement:      settle,
 		ToolOutputDir:   cmdOutDir(runDir),
 		Compaction:      compactionConfig(w.compactionWindow()),
-		Todos:           actool.NewTodoStore(),
+		Todos:           todos,
 		NonStreaming:    w.nonStreaming(),
 		MaxTokens:       maxTokens,
 	}

@@ -116,13 +116,6 @@ RUN npm install -g @playwright/mcp@0.0.84 @playwright/cli@latest playwright@late
     && test -x /opt/kudeta-browser/chrome \
     && rm -rf /root/.cache/ms-playwright /var/lib/apt/lists/*
 WORKDIR /app
-# pre-built binary for the matching architecture (dist/amd64/kudeta or dist/arm64/kudeta)
-COPY dist/${TARGETARCH}/kudeta /app/kudeta
-# Daemon startup script: relaunches the process after a crash and forwards SIGTERM
-# to kudeta — docker stop only signals PID 1; without forwarding, kudeta never receives it,
-# cannot shut down gracefully, and is hard-killed by SIGKILL after 10 seconds.
-COPY start.sh /app/start.sh
-RUN chmod +x /app/kudeta /app/start.sh
 # Offensive tooling beyond recon: AD/SMB, web fuzzing helpers, tunnels, WAF
 # fingerprinting and a curl that impersonates a real browser.
 ARG CHISEL_VERSION=v1.12.0
@@ -352,11 +345,15 @@ COPY skills/ /app/skills/
 # arsenal: fixed, JSON-emitting tool chains with profiles + rate limiting + an
 # optional scope contract. The tool reads KUDETA_DATA_DIR for its artifact tree.
 COPY deploy/arsenal/arsenal.py /usr/local/bin/arsenal
-RUN chmod +x /usr/local/bin/arsenal /usr/local/bin/sliver-client /usr/local/bin/sliver.sh /usr/local/bin/mythic.sh && pip install --no-cache-dir pyyaml \
+RUN chmod +x /usr/local/bin/arsenal /usr/local/bin/sliver-client /usr/local/bin/sliver.sh /usr/local/bin/mythic.sh \
     && ln -sf /usr/local/libexec/kudeta-httpx /usr/local/bin/httpx \
     && httpx -version
 # Verify single deduplicated Chromium runtime installed earlier in /opt/kudeta-browser.
 RUN test -x /opt/kudeta-browser/chrome && command -v certutil >/dev/null
+# Copy pre-built binary and supervisor entrypoint last so Go rebuilds reuse cached tool layers.
+COPY dist/${TARGETARCH}/kudeta /app/kudeta
+COPY start.sh /app/start.sh
+RUN chmod +x /app/kudeta /app/start.sh
 # Persist evidence, workspaces and secret.key; JWT signing stays outside data/.
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

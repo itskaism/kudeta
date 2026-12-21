@@ -211,4 +211,26 @@ func TestLLMOAuthPoolAccountsEncryptedCRUD(t *testing.T) {
 	if err != nil || len(after) != 1 || after[0].ID != id2 {
 		t.Fatalf("expected only id2 remaining, got %+v err=%v", after, err)
 	}
+
+	// Disconnecting the profile atomically removes both primary and remaining secondary pool accounts.
+	if err := pg.UpsertLLMOAuthAccount(ctx, LLMOAuthAccount{
+		ProfileID:    profID,
+		ProviderID:   "anthropic",
+		AuthMode:     "oauth_pkce",
+		AccessToken:  "primary-access-before-disconnect",
+		RefreshToken: "primary-refresh-before-disconnect",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.DeleteLLMOAuthAccount(ctx, profID); err != nil {
+		t.Fatalf("DeleteLLMOAuthAccount: %v", err)
+	}
+	primaryAfter, err := pg.GetLLMOAuthAccount(ctx, profID)
+	if err != nil || primaryAfter != nil {
+		t.Fatalf("expected primary deleted, got %+v err=%v", primaryAfter, err)
+	}
+	poolAfter, err := pg.ListLLMOAuthPoolAccounts(ctx, profID)
+	if err != nil || len(poolAfter) != 0 {
+		t.Fatalf("expected all secondary pool accounts deleted atomically, got %+v err=%v", poolAfter, err)
+	}
 }

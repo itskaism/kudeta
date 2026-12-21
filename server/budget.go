@@ -59,7 +59,7 @@ func (s *Server) updateTaskBudget(w http.ResponseWriter, r *http.Request) {
 		MaxCostUSD     *float64 `json:"max_cost_usd"`
 		MaxTotalTokens *int64   `json:"max_total_tokens"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
@@ -101,6 +101,8 @@ func (s *Server) updateTaskBudget(w http.ResponseWriter, r *http.Request) {
 	if usage.Exceeded && s.engine != nil && !isTerminalStatus(t.lifecycleSnapshot().Status) {
 		_, _, _ = s.engine.checkTaskBudget(r.Context(), t.ID)
 	}
+	s.bumpTaskBudgetVersion(t.ID)
+	s.notifyTaskEvents(t.ID)
 	writeJSON(w, http.StatusOK, usage)
 }
 
@@ -149,10 +151,17 @@ func (e *Engine) checkTaskBudget(ctx context.Context, taskID string) (bool, *db.
 			log.Printf("[budget] task %s failed to persist budget pause: %v", t.ID, err)
 		}
 		e.Pause(t.ID, abortBudgetExceeded)
+		if e.cancelChat != nil {
+			e.cancelChat(t.ID, abortBudgetExceeded)
+		}
+		e.notifyTaskEvent(t.ID)
 		log.Printf("[budget] task %s paused: %s", t.ID, summary)
 	} else {
-		// Ensure any straggler execution context is still cancelled.
+		// Ensure any straggler execution context or MainAgent turn is still cancelled.
 		e.cancelExec(t.ID, abortBudgetExceeded)
+		if e.cancelChat != nil {
+			e.cancelChat(t.ID, abortBudgetExceeded)
+		}
 	}
 	return true, usage, nil
 }

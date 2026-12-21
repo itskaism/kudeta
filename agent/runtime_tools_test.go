@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/itskaism/kudeta/db"
@@ -349,5 +350,114 @@ func TestRequestedGrepSurvivesTheRuntimeSubset(t *testing.T) {
 	}
 	if !names["Grep"] || names["WebFetch"] {
 		t.Fatalf("subset = %v, want Grep kept and unrequested WebFetch dropped", names)
+	}
+}
+
+func TestRuntimeNotifyEventWakesAwaitImmediately(t *testing.T) {
+	const expID = int64(9001)
+	var ready atomic.Bool
+	store := &fakeRuntimeStore{
+		agents: map[int64]db.RuntimeAgent{
+			2: {ID: 2, Name: "parent", ParentID: 1, AgentKey: db.RuntimeKeyWorker, State: db.RuntimeStateRunning},
+			4: {ID: 4, Name: "child", ParentID: 2, AgentKey: db.RuntimeKeyWorker, State: db.RuntimeStateRunning},
+		},
+		byName: map[string]int64{"parent": 2, "child": 4},
+	}
+	store.messages = func(_ int, after int64, _ int) []db.RuntimeMessage {
+		if !ready.Load() || after >= 20 {
+			return nil
+		}
+		return []db.RuntimeMessage{
+			{ID: 20, SenderID: 4, RecipientID: 2, Kind: db.RuntimeKindResult, Body: "child done"},
+		}
+	}
+
+	ts := installFakeRuntimeStore(t, store)
+	ctx := WithRunInfo(context.Background(), RunInfo{ExplorationID: expID, AgentID: 2, AgentGeneration: 1})
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		ready.Store(true)
+		NotifyRuntimeEvent(expID)
+	}()
+
+	start := time.Now()
+	res, err := ts.AwaitAgentTool().Call(ctx, json.RawMessage(`{"agent_id":4,"timeout_seconds":5}`), nil)
+	elapsed := time.Since(start)
+	if err != nil || res.IsError {
+		t.Fatalf("await_agent failed: err=%v res=%s", err, res.Flatten())
+	}
+	if !strings.Contains(res.Flatten(), "child done") {
+		t.Fatalf("expected child receipt, got %s", res.Flatten())
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("NotifyRuntimeEvent wake took %v (expected < 1s, fallback tick is 5s)", elapsed)
+	}
+}
+
+type spawnTrackingStore struct {
+	*fakeRuntimeStore
+}
+
+func (s *spawnTrackingStore) SpawnRuntimeAgent(_ db.RuntimeActor, in db.SpawnRuntimeAgentInput) (db.RuntimeAgent, bool, error) {
+	return db.RuntimeAgent{
+		ID: 42, IntentID: 100, Name: in.Name, AgentKey: db.RuntimeKeyWorker,
+		State: db.RuntimeStateQueued, ParentID: in.ParentID,
+	}, true, nil
+}
+
+func TestRuntimeSpawnAgentCallsResumeTaskAndNotify(t *testing.T) {
+	store := &spawnTrackingStore{
+		fakeRuntimeStore: &fakeRuntimeStore{
+			agents: map[int64]db.RuntimeAgent{
+				1: {ID: 1, Name: "MainAgent", AgentKey: db.RuntimeKeyMainAgent, State: db.RuntimeStateRunning},
+			},
+			byName: map[string]int64{"mainagent": 1},
+		},
+	}
+	prev := runtimeStoreOverride
+	runtimeStoreOverride = func(*db.ExplorationStore) runtimeAgentStore { return store }
+	t.Cleanup(func() { runtimeStoreOverride = prev })
+
+	ts := NewToolSet(&db.ExplorationStore{}, "mainagent")
+	var resumed, notified atomic.Int32
+	ts.SetResumeTask(func() { resumed.Add(1) })
+	ts.SetNotify(func() { notified.Add(1) })
+
+	const expID = int64(9002)
+	unsub := registerRuntimeWaiter(expID)
+	defer unsub()
+	wakeCh := runtimeWakeChan(expID)
+
+	ctx := WithRunInfo(context.Background(), RunInfo{ExplorationID: expID, AgentID: 1, AgentGeneration: 1})
+	res, err := ts.SpawnAgentTool().Call(ctx, json.RawMessage(`{"name":"recon-sub","brief":"map endpoints"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("spawn_agent failed: err=%v res=%s", err, res.Flatten())
+	}
+	if resumed.Load() != 1 || notified.Load() != 1 {
+		t.Fatalf("expected resumeTask=1 notify=1, got resume=%d notify=%d", resumed.Load(), notified.Load())
+	}
+	select {
+	case <-wakeCh:
+	default:
+		t.Fatal("expected spawn_agent to signal NotifyRuntimeEvent")
+	}
+}
+
+func TestTodoStoreHydrateAndExtract(t *testing.T) {
+	store := actool.NewTodoStore()
+	hydrateTodoStore(store, []db.PlannerTodo{
+		{Content: "Map auth endpoints", Status: "completed"},
+		{Content: "Test IDOR on /api/users", Status: "in_progress"},
+	})
+	got := todoStoreItems(store)
+	if len(got) != 2 {
+		t.Fatalf("got %d items, want 2", len(got))
+	}
+	if got[0].Content != "Map auth endpoints" || got[0].Status != "completed" {
+		t.Fatalf("item[0]=%+v", got[0])
+	}
+	if got[1].Content != "Test IDOR on /api/users" || got[1].Status != "in_progress" {
+		t.Fatalf("item[1]=%+v", got[1])
 	}
 }

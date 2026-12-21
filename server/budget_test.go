@@ -16,6 +16,11 @@ import (
 func TestTaskBudgetRoutesAndAutoPause(t *testing.T) {
 	m, s := newTestServer(t)
 	s.engine = NewEngine(m)
+	chatCancelled := false
+	s.engine.SetChatCanceler(func(taskID string, cause error) bool {
+		chatCancelled = true
+		return s.cancelTaskChat(taskID, cause)
+	})
 
 	profID, err := m.pg.SaveProfile(&db.LLMProfile{
 		Name:                "Server Budget Profile",
@@ -95,6 +100,17 @@ func TestTaskBudgetRoutesAndAutoPause(t *testing.T) {
 		t.Fatalf("expected task paused in engine and manager: engine=%v lifecycle=%v",
 			s.engine.IsPaused(task.ID), task.lifecycleSnapshot().Paused)
 	}
+	if !chatCancelled {
+		t.Fatal("expected budget auto-pause to invoke chat canceler")
+	}
+
+	// MainAgent chat turns must be blocked while budget is exceeded.
+	chatReq := httptest.NewRequest(http.MethodPost, "/api/chat?task="+task.ID, strings.NewReader(`{"message":"hello"}`))
+	chatRec := httptest.NewRecorder()
+	s.chat(chatRec, chatReq)
+	if chatRec.Code != http.StatusConflict {
+		t.Fatalf("chat while budget exceeded status=%d want 409 (body=%s)", chatRec.Code, chatRec.Body.String())
+	}
 
 	acts, _, err := task.Store.ActivityList(nil, 0, 50)
 	if err != nil {
@@ -136,5 +152,33 @@ func TestTaskBudgetRoutesAndAutoPause(t *testing.T) {
 	s.updateTaskBudget(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on negative max_cost_usd, got %d", badRec.Code)
+	}
+}
+
+func TestBudgetRoutesDirectRegistrationAndFormatting(t *testing.T) {
+	s := &Server{m: &Manager{tasks: map[string]*Task{}}, engine: NewEngine(nil)}
+	mux := http.NewServeMux()
+	s.registerBudgetRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks/999/budget", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("without pg expected 503, got %d", rec.Code)
+	}
+
+	summary, detail, meta := formatBudgetExceededEvent(&db.TaskBudgetUsage{
+		SpendUSD:       2.5,
+		MaxCostUSD:     1.0,
+		TotalTokens:    120_000,
+		MaxTotalTokens: 100_000,
+		CostExceeded:   true,
+		TokensExceeded: true,
+	})
+	if !strings.Contains(summary, "$2.5000") || !strings.Contains(summary, "120000") {
+		t.Fatalf("unexpected summary: %q", summary)
+	}
+	if !strings.Contains(detail, "spend_usd=2.500000") || len(meta) == 0 {
+		t.Fatalf("unexpected detail/meta: %q %s", detail, meta)
 	}
 }

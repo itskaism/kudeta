@@ -103,3 +103,43 @@ func TestLifecycleSnapshotStaysConsistentUnderWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNextRotatedProfileConcurrentSetLLMState(t *testing.T) {
+	p1, p2, p3 := int64(1), int64(2), int64(3)
+	task := &Task{
+		LLMProfileID:       &p1,
+		ActiveLLMProfileID: &p1,
+		LLMProfileIDs:      []int64{p1, p2, p3},
+		LLMRotate:          true,
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(offset int64) {
+			defer wg.Done()
+			for i := int64(1); i <= 500; i++ {
+				rev := offset*1000 + i
+				if i%2 == 0 {
+					task.setLLMState(&p1, &p1, []int64{p1, p2, p3}, rev, "", "")
+				} else {
+					task.setLLMState(&p2, &p2, []int64{p2, p3}, rev, "", "")
+				}
+			}
+		}(int64(w))
+	}
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 1000 {
+				pick, ok := task.nextRotatedProfile()
+				if !ok || (pick != p1 && pick != p2 && pick != p3) {
+					t.Errorf("unexpected rotated profile: pick=%d ok=%v", pick, ok)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

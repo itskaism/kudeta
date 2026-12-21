@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -31,6 +32,9 @@ import (
 
 const (
 	jwtKeyFilename = "jwt.key"
+	jwtKeyEnv      = "KUDETA_JWT_KEY"
+	jwtKeyFileEnv  = "KUDETA_JWT_KEY_FILE"
+	minJWTKeyBytes = 32
 	// authPassKey is the settings row holding the admin bcrypt hash.
 	authPassKey = "auth.password_hash"
 	jwtTTL      = 7 * 24 * time.Hour
@@ -113,14 +117,53 @@ func randomToken(n int) (string, error) {
 	return string(out), nil
 }
 
-// loadOrCreateJWTKey returns the HS256 signing key from keyDir/jwt.key.
+// parseJWTKeyMaterial accepts hex, standard/raw/URL base64 decoding to at
+// least 32 bytes, or a raw string of at least 32 bytes.
+func parseJWTKeyMaterial(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, fmt.Errorf("empty JWT key")
+	}
+	if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) >= minJWTKeyBytes {
+		return decoded, nil
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if decoded, err := enc.DecodeString(raw); err == nil && len(decoded) >= minJWTKeyBytes {
+			return decoded, nil
+		}
+	}
+	if len(raw) >= minJWTKeyBytes {
+		return []byte(raw), nil
+	}
+	return nil, fmt.Errorf("JWT key must decode to or contain at least %d bytes", minJWTKeyBytes)
+}
+
+// loadOrCreateJWTKey resolves the HS256 signing key in order: KUDETA_JWT_KEY
+// env var, KUDETA_JWT_KEY_FILE path override, then keyDir/jwt.key.
 // keyDir is the base dir, deliberately outside the workspace the file manager
 // can browse. A key still at the legacy dataDir/jwt.key is moved out of the
-// browsable tree exactly once, preserving sessions. A missing or too-short
-// file is replaced by 32 fresh random characters.
+// browsable tree once, preserving sessions. A missing or too-short file is
+// replaced by 32 fresh random characters.
 func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
+	if envKey := strings.TrimSpace(os.Getenv(jwtKeyEnv)); envKey != "" {
+		key, err := parseJWTKeyMaterial(envKey)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", jwtKeyEnv, err)
+		}
+		log.Printf("[auth] loaded JWT key from environment variable %s", jwtKeyEnv)
+		return key, nil
+	}
+
+	customPath := strings.TrimSpace(os.Getenv(jwtKeyFileEnv))
 	path := filepath.Join(keyDir, jwtKeyFilename)
-	if legacy := filepath.Join(dataDir, jwtKeyFilename); legacy != path {
+	if customPath != "" {
+		path = customPath
+	} else if legacy := filepath.Join(dataDir, jwtKeyFilename); legacy != path {
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			if old, rerr := os.ReadFile(legacy); rerr == nil {
 				if werr := os.WriteFile(path, old, 0o600); werr == nil {
@@ -130,12 +173,18 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 			}
 		}
 	}
+
 	if raw, err := os.ReadFile(path); err == nil {
-		if key := strings.TrimSpace(string(raw)); len(key) >= 32 {
+		if customPath != "" {
+			if key, perr := parseJWTKeyMaterial(string(raw)); perr == nil {
+				log.Printf("[auth] loaded JWT key from %s", path)
+				return key, nil
+			}
+		} else if key := strings.TrimSpace(string(raw)); len(key) >= minJWTKeyBytes {
 			return []byte(key), nil
 		}
 	}
-	key, err := randomToken(32)
+	key, err := randomToken(minJWTKeyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("generate jwt key: %w", err)
 	}
@@ -589,7 +638,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		Password   string `json:"password"`
 		SetupToken string `json:"setup_token"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, authErrBadRequest)
 		return
 	}
@@ -669,7 +718,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, authErrBadRequest)
 		return
 	}
@@ -736,7 +785,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		TOTP     string `json:"totp"`
 	}
-	if err := decode(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, authErrBadRequest)
 		return
 	}

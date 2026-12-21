@@ -119,10 +119,21 @@ WHERE profile_id=$1`, profileID).Scan(
 	return &acc, nil
 }
 
-// DeleteLLMOAuthAccount removes the OAuth link for profileID.
+// DeleteLLMOAuthAccount atomically removes the primary OAuth link and all
+// secondary pool accounts belonging to profileID.
 func (d *DB) DeleteLLMOAuthAccount(ctx context.Context, profileID int64) error {
-	_, err := d.ExecContext(ctx, `DELETE FROM llm_oauth_accounts WHERE profile_id=$1`, profileID)
-	return err
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_oauth_pool_accounts WHERE profile_id=$1`, profileID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_oauth_accounts WHERE profile_id=$1`, profileID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // LLMOAuthPoolAccount stores one secondary encrypted OAuth credential belonging

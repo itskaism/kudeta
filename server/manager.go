@@ -201,14 +201,14 @@ func (t *Task) llmStateSnapshot() taskLLMState {
 // (#85), advancing a strict round-robin cursor. Every other role — and failover
 // ordering — keeps using the active head; rotation only spreads worker lanes.
 func (t *Task) nextRotatedProfile() (int64, bool) {
-	t.rotateMu.Lock()
-	defer t.rotateMu.Unlock()
-	ids := t.LLMProfileIDs
+	ids := t.llmStateSnapshot().ProfileIDs
 	if len(ids) == 0 {
 		return 0, false
 	}
+	t.rotateMu.Lock()
 	pick := ids[t.rotateNext%len(ids)]
 	t.rotateNext++
+	t.rotateMu.Unlock()
 	return pick, true
 }
 

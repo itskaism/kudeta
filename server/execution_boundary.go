@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,103 @@ import (
 	"github.com/itskaism/kudeta/scope"
 	"github.com/itskaism/kudeta/traffic"
 )
+
+const boundaryPeerLookupTimeout = 500 * time.Millisecond
+
+var (
+	boundaryPeerHostnames = []string{"edge", "socks", "postgres", "impersonate"}
+	boundaryPeerLookup    = func(ctx context.Context, host string) ([]net.IP, error) {
+		return net.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+)
+
+// resolveControlPlanePeers resolves Docker compose control-plane service names
+// once when opening an execution boundary, retaining only private/link-local
+// peer addresses so an authorized private lab CIDR cannot reach container peers.
+func resolveControlPlanePeers(ctx context.Context) map[netip.Addr]struct{} {
+	lookupCtx, cancel := context.WithTimeout(ctx, boundaryPeerLookupTimeout)
+	defer cancel()
+
+	var (
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+		peers = make(map[netip.Addr]struct{})
+	)
+	for _, host := range boundaryPeerHostnames {
+		wg.Add(1)
+		go func(h string) {
+			defer wg.Done()
+			ips, err := boundaryPeerLookup(lookupCtx, h)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, ip := range ips {
+				addr, ok := netip.AddrFromSlice(ip)
+				if !ok {
+					continue
+				}
+				addr = addr.Unmap()
+				if addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+					peers[addr] = struct{}{}
+				}
+			}
+		}(host)
+	}
+	wg.Wait()
+	return peers
+}
+
+func isStaticControlPlanePort(port string) bool {
+	switch port {
+	case "8787", "8788", "1080", "5432", "8081":
+		return true
+	default:
+		return false
+	}
+}
+
+func isContainerPeerPort(port string) bool {
+	switch port {
+	case "80", "443", "1080", "5432", "8081", "8787", "8788":
+		return true
+	default:
+		return false
+	}
+}
+
+func isContainerPeerHostname(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	for _, peer := range boundaryPeerHostnames {
+		if h == peer {
+			return true
+		}
+	}
+	return false
+}
+
+func isControlPlaneDestination(address string, peerIPs map[netip.Addr]struct{}) bool {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	if isContainerPeerHostname(host) && isContainerPeerPort(port) {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if (addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()) && isStaticControlPlanePort(port) {
+		return true
+	}
+	if _, isPeer := peerIPs[addr]; isPeer && isContainerPeerPort(port) {
+		return true
+	}
+	return false
+}
 
 func (s *Server) openExecutionBoundary(ctx context.Context, info agent.RunInfo, workdir string) (*agent.ExecutionSession, error) {
 	if info.TaskID <= 0 || s.m == nil || s.m.pg == nil {
@@ -93,6 +191,7 @@ func (s *Server) openExecutionBoundary(ctx context.Context, info agent.RunInfo, 
 	if err != nil {
 		return nil, err
 	}
+	controlPlanePeers := resolveControlPlanePeers(ctx)
 	gateway, err := egress.New(egress.Options{Policy: policySource, Observe: func(ex egress.Exchange) {
 		if s.m.traffic == nil {
 			return
@@ -111,10 +210,8 @@ func (s *Server) openExecutionBoundary(ctx context.Context, info agent.RunInfo, 
 			log.Printf("[egress] capture task=%d retest=%d: %v", info.TaskID, info.RetestID, rerr)
 		}
 	}, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, _ := net.SplitHostPort(address)
-		ip := net.ParseIP(host)
 		// The agent cannot turn engagement scope into control-plane access.
-		if ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) && (port == "8787" || port == "8788" || port == "5432" || port == "8081") {
+		if isControlPlaneDestination(address, controlPlanePeers) {
 			return nil, errors.New("control-plane destination is not an executor target")
 		}
 		return dial(ctx, network, address)

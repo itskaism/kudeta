@@ -243,25 +243,25 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Key precedence: the form value, then the stored profile key or OAuth injector.
+	// Key precedence: the form value, then the stored profile key or shared OAuth pool.
 	apiKey := strings.TrimSpace(req.APIKey)
-	var oauthInjector func(*http.Request) error
-	if apiKey == "" && req.ProfileID != nil {
+	var oauthPool *llmauth.CredentialPool
+	if apiKey == "" && req.ProfileID != nil && *req.ProfileID > 0 && s.m != nil && s.m.pg != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			apiKey = p.APIKey
 		}
 		if apiKey == "" {
-			if acc, err := s.m.pg.GetLLMOAuthAccount(r.Context(), *req.ProfileID); err == nil && acc != nil && strings.TrimSpace(acc.AccessToken) != "" {
-				oauthInjector = llmauth.NewAuthInjector(acc.ProviderID, &pgOAuthStore{pg: s.m.pg, profileID: *req.ProfileID}, s.oauthHTTPClient)
-				if acc.APIEndpoint != "" && strings.TrimSpace(req.BaseURL) == "" {
-					req.BaseURL = acc.APIEndpoint
+			if pool, err := s.oauthPoolForProfile(r.Context(), s.m.pg, *req.ProfileID); err == nil && pool != nil {
+				oauthPool = pool
+				if sel, err := pool.Select(r.Context(), ""); err == nil && sel.Credentials.APIEndpoint != "" && strings.TrimSpace(req.BaseURL) == "" {
+					req.BaseURL = sel.Credentials.APIEndpoint
 				}
 			}
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)
 	// Ollama and OAuth-linked profiles serve the list without a static key.
-	if apiKey == "" && oauthInjector == nil && provider != "ollama" {
+	if apiKey == "" && oauthPool == nil && provider != "ollama" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": errMgmtNoAPIKey})
 		return
 	}
@@ -277,12 +277,16 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	bearerHdr := func() http.Header {
 		h := http.Header{}
-		h.Set("Authorization", "Bearer "+apiKey)
+		if apiKey != "" {
+			h.Set("Authorization", "Bearer "+apiKey)
+		}
 		return h
 	}
 	anthropicHdr := func() http.Header {
 		h := http.Header{}
-		h.Set("x-api-key", apiKey)
+		if apiKey != "" {
+			h.Set("x-api-key", apiKey)
+		}
 		h.Set("anthropic-version", "2023-06-01")
 		return h
 	}
@@ -330,12 +334,17 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
 	if p := strings.TrimSpace(req.Proxy); p != "" {
 		if pu, err := url.Parse(p); err == nil {
 			transport.Proxy = http.ProxyURL(pu)
 		}
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	var rt http.RoundTripper = transport
+	if oauthPool != nil {
+		rt = oauthPool.WrapTransport(transport)
+	}
+	client := &http.Client{Transport: rt, Timeout: 30 * time.Second}
 
 	// First non-empty list wins.
 	var lastErr string
@@ -346,13 +355,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			lastErr = "failed to build request: " + err.Error()
 			continue
 		}
-		httpReq.Header = c.hdr
-		if oauthInjector != nil {
-			if ierr := oauthInjector(httpReq); ierr != nil {
-				lastErr = "OAuth authentication failed: " + ierr.Error()
-				continue
-			}
-		}
+		httpReq.Header = c.hdr.Clone()
 		resp, err := client.Do(httpReq)
 		if err != nil {
 			lastErr = "request failed: " + err.Error()

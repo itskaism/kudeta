@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
@@ -34,6 +35,7 @@ type ChatAgent struct {
 	proxyCACert    string
 	webSearch      WebSearchOpts
 	guard          *guard.Guard // optional; nil disables intercept hooks for chat
+	todoDB         *db.DB       // optional; persists ChatAgent todos across turns
 	nonStreamingFn func() bool  // resolver: non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn   func() bool  // resolver: experimental noa compaction? (nil = off)
 	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = no cap)
@@ -71,6 +73,9 @@ func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
 // SetGuard attaches a guard with user intercept rules. Call before Chat; repeat
 // calls replace it.
 func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
+
+// SetDB attaches the database used to hydrate and persist conversation todos.
+func (c *ChatAgent) SetDB(d *db.DB) { c.todoDB = d }
 
 // chatWorkDirSpec appends the working-directory notice to every chat prompt.
 // Same intent as artifactSpec, minus pentest-specific wording.
@@ -119,6 +124,16 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 			maxDuration = 20 * time.Minute
 		}
 	}
+	todos := actool.NewTodoStore()
+	if c.todoDB != nil && strings.TrimSpace(sessionID) != "" {
+		todoKey := "chat:" + strings.TrimSpace(sessionID)
+		hadInitialTodos := false
+		if saved, tErr := c.todoDB.LoadAgentTodos(todoKey); tErr == nil && len(saved) > 0 {
+			hydrateTodoStore(todos, saved)
+			hadInitialTodos = true
+		}
+		defer persistDBAgentTodos(c.todoDB, todoKey, todos, hadInitialTodos)
+	}
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SystemPrompt:    system,
@@ -132,7 +147,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		MaxTurns:        maxTurns,
 		MaxDuration:     maxDuration,
 		Compaction:      compactionConfig(c.window),
-		Todos:           actool.NewTodoStore(),
+		Todos:           todos,
 		ToolOutputDir:   filepath.Join(sessionWorkDir, "cmd-output"),
 		Settlement:      wrapupSettlement(agentKey, nil),
 		NonStreaming:    c.nonStreaming(),

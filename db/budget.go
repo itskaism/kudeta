@@ -7,6 +7,8 @@ import (
 	"errors"
 	"math"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // TaskBudget configures optional cost (USD) and total-token ceilings for one
@@ -86,9 +88,10 @@ RETURNING exploration_id, max_cost_usd, max_total_tokens, updated_at`,
 	return out, nil
 }
 
-// ComputeTaskBudgetUsage aggregates result-row tokens for explorationID,
-// computes USD spend from the linked LLM profile's per-million token rates
-// (falling back to the default profile), calculates prompt-cache hit rate as
+// ComputeTaskBudgetUsage aggregates result and usage-row tokens for
+// explorationID (including side vision/utility calls), computes USD spend per
+// profile when llm_usage rows exist (falling back to the task's linked or
+// default LLM profile), calculates prompt-cache hit rate as
 // cache_read / (input + cache_read), and evaluates configured ceilings.
 func (d *DB) ComputeTaskBudgetUsage(ctx context.Context, explorationID int64) (*TaskBudgetUsage, error) {
 	if explorationID <= 0 {
@@ -109,7 +112,7 @@ SELECT COALESCE(SUM(input_tokens), 0),
        COALESCE(SUM(cache_read_tokens), 0),
        COALESCE(SUM(cache_write_tokens), 0)
 FROM activity
-WHERE exploration_id = $1 AND kind = 'result'`, explorationID).Scan(
+WHERE exploration_id = $1 AND kind IN ('result', 'usage')`, explorationID).Scan(
 		&usage.InputTokens,
 		&usage.OutputTokens,
 		&usage.CacheReadTokens,
@@ -158,6 +161,75 @@ LIMIT 1`).Scan(&profID, &profName, &priceIn, &priceOut, &priceCacheRead, &priceC
 	if profID.Valid {
 		usage.ProfileID = profID.Int64
 		usage.ProfileName = profName.String
+	}
+
+	// Prefer per-profile pricing from llm_usage when metered rows exist for this
+	// exploration so multi-profile / rotated / failover tasks price each call at
+	// the profile that actually served it.
+	var (
+		llmRows   int64
+		llmIn     int64
+		llmOut    int64
+		llmCR     int64
+		llmCW     int64
+		llmSpend  float64
+		usedMulti bool
+	)
+	multiErr := d.QueryRowContext(ctx, `
+SELECT COUNT(*),
+       COALESCE(SUM(u.input_tokens), 0),
+       COALESCE(SUM(u.output_tokens), 0),
+       COALESCE(SUM(u.cache_read), 0),
+       COALESCE(SUM(u.cache_write), 0),
+       COALESCE(SUM(
+         (u.input_tokens * COALESCE(p.price_input_per_m::double precision, $2) +
+          u.output_tokens * COALESCE(p.price_output_per_m::double precision, $3) +
+          u.cache_read * COALESCE(p.price_cache_read_per_m::double precision, $4) +
+          u.cache_write * COALESCE(p.price_cache_write_per_m::double precision, $5)) / 1000000.0
+       ), 0)::double precision
+FROM llm_usage u
+LEFT JOIN LATERAL (
+    SELECT price_input_per_m, price_output_per_m, price_cache_read_per_m, price_cache_write_per_m
+    FROM llm_profiles
+    WHERE name = u.profile_name
+    ORDER BY id DESC
+    LIMIT 1
+) p ON u.profile_name IS NOT NULL AND u.profile_name <> ''
+WHERE u.exploration_id = $1`,
+		explorationID, priceIn, priceOut, priceCacheRead, priceCacheWrite,
+	).Scan(&llmRows, &llmIn, &llmOut, &llmCR, &llmCW, &llmSpend)
+	if multiErr == nil && llmRows > 0 {
+		usedMulti = true
+		usage.SpendUSD = llmSpend
+		// Price any unmetered activity tokens (e.g. side usage rows without an
+		// llm_usage entry) at the task's active profile rate without double-counting.
+		if profID.Valid {
+			var extraIn, extraOut, extraCR, extraCW int64
+			if usage.InputTokens > llmIn {
+				extraIn = usage.InputTokens - llmIn
+			}
+			if usage.OutputTokens > llmOut {
+				extraOut = usage.OutputTokens - llmOut
+			}
+			if usage.CacheReadTokens > llmCR {
+				extraCR = usage.CacheReadTokens - llmCR
+			}
+			if usage.CacheWriteTokens > llmCW {
+				extraCW = usage.CacheWriteTokens - llmCW
+			}
+			usage.SpendUSD += (float64(extraIn)*priceIn +
+				float64(extraOut)*priceOut +
+				float64(extraCR)*priceCacheRead +
+				float64(extraCW)*priceCacheWrite) / 1e6
+		}
+	} else if multiErr != nil {
+		var pgErr *pgconn.PgError
+		if !errors.As(multiErr, &pgErr) || pgErr.Code != "42P01" {
+			return nil, multiErr
+		}
+	}
+
+	if !usedMulti && profID.Valid {
 		usage.SpendUSD = (float64(usage.InputTokens)*priceIn +
 			float64(usage.OutputTokens)*priceOut +
 			float64(usage.CacheReadTokens)*priceCacheRead +

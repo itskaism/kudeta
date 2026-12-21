@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +20,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/scope"
 )
 
 // jsonResult serializes a value into a JSON text result.
@@ -432,7 +436,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					if restricted && parent.CreatedBy != actor {
 						return actool.Errorf(fmt.Sprintf("parent task #%s belongs to another user", args.ParentRef)), nil
 					}
-					pin = parent.LLMProfileID
+					pin = parent.llmStateSnapshot().ProfileID
 				}
 			}
 			var llmIDs []int64
@@ -464,18 +468,141 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			hasScope := false
 			if s.m != nil && s.m.pg != nil {
 				if src, _, scErr := s.m.pg.GetTaskScope(t.ExpID); scErr == nil && strings.TrimSpace(src) != "" {
-					hasScope = true
+					if p, pErr := scope.Compile(src); pErr == nil && !p.Open() {
+						hasScope = true
+					}
 				}
 			}
-			// Do not auto-seed an active worker intent into a guaranteed
-			// scope-gate failure when no operator-pinned authorized_scope exists.
-			seedNow := args.SeedFirstIntent && hasScope
-			s.launchTask(t, args.Description+" "+args.Goal, seedNow)
+			seedText := args.Description + " " + args.Goal
 			if !hasScope {
-				return actool.Text(fmt.Sprintf("task created: %s (authorized_scope not yet pinned: operator must save explicit scope in the UI/API before Bash or WebFetch can run)", t.ID)), nil
+				// Never auto-authorize scope from an AI tool call. Seed root asset
+				// metadata only and keep the task paused so Planner/Workers do not
+				// burn tokens against the scope gate before an operator confirms scope.
+				if s.engine != nil && s.engine.beginTaskOperation(t.ID) {
+					s.seed(t, seedText)
+					s.engine.decInflight(t.ID)
+				}
+				if s.engine != nil {
+					s.engine.Pause(t.ID, agent.Causef(
+						"awaiting_authorized_scope",
+						"Task paused awaiting operator authorized scope",
+						"Agent-created tasks remain paused until an operator pins explicit authorized_scope rules.",
+					))
+				}
+				if err := s.m.SetTaskPaused(t.ID, true); err != nil {
+					log.Printf("[task] pause scope-pending subtask %s: %v", t.ID, err)
+				}
+				s.notifyTaskEvents(t.ID)
+				return actool.Text(formatScopePendingSpawnReply(t.ID, extractScopeCandidates(seedText, s.llmHost()))), nil
 			}
+			s.launchTask(t, seedText, args.SeedFirstIntent)
 			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
 		})
+}
+
+var (
+	reScopeCandidateURL  = regexp.MustCompile(`https?://[^\s<>"'()\[\]{}]+`)
+	reScopeCandidateCIDR = regexp.MustCompile(`\b(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)\b`)
+	reScopeCandidateHost = regexp.MustCompile(`(?:\*\.)?(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}`)
+)
+
+var scopeSkipFileExts = map[string]bool{
+	"apk": true, "asp": true, "aspx": true, "bak": true, "bin": true, "cfg": true,
+	"class": true, "conf": true, "cpp": true, "css": true, "csv": true, "db": true,
+	"dll": true, "doc": true, "docx": true, "env": true, "exe": true, "gif": true,
+	"go": true, "gz": true, "har": true, "htm": true, "html": true, "ico": true,
+	"ini": true, "jar": true, "java": true, "jpeg": true, "jpg": true, "js": true,
+	"json": true, "jsp": true, "jsx": true, "key": true, "lock": true, "log": true,
+	"map": true, "md": true, "mjs": true, "pdf": true, "pem": true, "php": true,
+	"pl": true, "png": true, "py": true, "rb": true, "rs": true, "sh": true,
+	"so": true, "sql": true, "svg": true, "tar": true, "tgz": true, "tmp": true,
+	"toml": true, "ts": true, "tsx": true, "txt": true, "war": true, "wasm": true,
+	"webp": true, "xml": true, "yaml": true, "yml": true, "zip": true,
+}
+
+func extractScopeCandidates(text, excludeHost string) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	excludeHost = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(excludeHost), "."))
+	seen := map[string]bool{}
+	var out []string
+	add := func(cand string) {
+		cand = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cand), "."))
+		if cand == "" || cand == excludeHost || seen[cand] || len(out) >= 5 {
+			return
+		}
+		if p, err := scope.Compile("allow " + cand); err != nil || p.Open() {
+			return
+		}
+		seen[cand] = true
+		out = append(out, cand)
+	}
+
+	buf := []byte(text)
+	mask := func(start, end int) {
+		for i := start; i < end && i < len(buf); i++ {
+			buf[i] = ' '
+		}
+	}
+
+	for _, loc := range reScopeCandidateURL.FindAllStringIndex(text, -1) {
+		raw := strings.TrimRight(text[loc[0]:loc[1]], ".,;:!?)}\\]")
+		if u, err := url.Parse(raw); err == nil {
+			if host := u.Hostname(); host != "" {
+				add(host)
+				mask(loc[0], loc[1])
+			}
+		}
+	}
+
+	afterURL := string(buf)
+	for _, loc := range reScopeCandidateCIDR.FindAllStringIndex(afterURL, -1) {
+		cand := afterURL[loc[0]:loc[1]]
+		if strings.Contains(cand, "/") {
+			if _, ipNet, err := net.ParseCIDR(cand); err == nil && ipNet != nil {
+				add(cand)
+				mask(loc[0], loc[1])
+			}
+		} else if ip := net.ParseIP(cand); ip != nil && ip.To4() != nil {
+			add(ip.String())
+			mask(loc[0], loc[1])
+		}
+	}
+
+	afterIP := string(buf)
+	for _, loc := range reScopeCandidateHost.FindAllStringIndex(afterIP, -1) {
+		if loc[0] > 0 {
+			prev := afterIP[loc[0]-1]
+			if prev == '@' || prev == '/' || prev == '\\' {
+				continue
+			}
+		}
+		cand := strings.ToLower(afterIP[loc[0]:loc[1]])
+		if dot := strings.LastIndexByte(cand, '.'); dot >= 0 {
+			tld := cand[dot+1:]
+			if scopeSkipFileExts[tld] {
+				continue
+			}
+		}
+		add(cand)
+	}
+	return out
+}
+
+func formatScopePendingSpawnReply(taskID string, candidates []string) string {
+	if len(candidates) == 0 {
+		return fmt.Sprintf("task created: %s (paused awaiting operator authorized_scope; operator must confirm scope rules in UI before tools can run)", taskID)
+	}
+	if len(candidates) == 1 {
+		return fmt.Sprintf("task created: %s (paused awaiting operator authorized_scope; suggested rule: allow %s; operator must confirm in UI before tools can run)", taskID, candidates[0])
+	}
+	rules := make([]string, len(candidates))
+	for i, c := range candidates {
+		rules[i] = "allow " + c
+	}
+	return fmt.Sprintf("task created: %s (paused awaiting operator authorized_scope; suggested rules: %s; operator must confirm in UI before tools can run)", taskID, strings.Join(rules, ", "))
 }
 
 func (s *Server) toolPauseTask() actool.CoreTool {

@@ -22,6 +22,11 @@ type taskScopeDTO struct {
 	Open   bool   `json:"open"` // lexical policy has no allow rules; network execution still fails closed
 }
 
+type taskScopePutDTO struct {
+	taskScopeDTO
+	Resumed bool `json:"resumed"`
+}
+
 func (s *Server) scopeTask(w http.ResponseWriter, r *http.Request) (*Task, bool) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -125,8 +130,9 @@ func (s *Server) putTaskScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Source string `json:"source"`
-		Digest string `json:"digest"`
+		Source     string `json:"source"`
+		Digest     string `json:"digest"`
+		AutoResume bool   `json:"auto_resume"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -142,6 +148,16 @@ func (s *Server) putTaskScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.engine.decInflight(t.ID)
+
+	priorSource, _, _ := s.m.pg.GetTaskScope(t.ExpID)
+	hadEmptyScope := strings.TrimSpace(priorSource) == ""
+	if !hadEmptyScope {
+		if prev, pErr := scope.Compile(priorSource); pErr == nil && prev.Open() {
+			hadEmptyScope = true
+		}
+	}
+	wasPaused := t.lifecycleSnapshot().Paused || (s.engine != nil && s.engine.IsPaused(t.ID))
+
 	if err := s.m.pg.SetTaskScope(t.ExpID, policy.Source(), policy.Digest(), req.Digest); err != nil {
 		if err == db.ErrScopeDigestStale {
 			writeErr(w, 409, "Scope changed since it was loaded. Reload and try again.")
@@ -150,5 +166,17 @@ func (s *Server) putTaskScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, taskScopeDTO{Source: policy.Source(), Digest: policy.Digest(), Open: policy.Open()})
+
+	resumed := false
+	if !policy.Open() && (req.AutoResume || (hadEmptyScope && wasPaused)) {
+		// Ignore harmless conflicts when the task is already running or terminal.
+		if _, rErr := s.applyTaskControl(t, "resume"); rErr == nil {
+			resumed = true
+		}
+	}
+	s.notifyTaskEvents(t.ID)
+	writeJSON(w, 200, taskScopePutDTO{
+		taskScopeDTO: taskScopeDTO{Source: policy.Source(), Digest: policy.Digest(), Open: policy.Open()},
+		Resumed:      resumed,
+	})
 }

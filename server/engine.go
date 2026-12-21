@@ -145,6 +145,8 @@ type Engine struct {
 	resolve              func(*Task) (*agent.Planner, *agent.Worker)
 	resolveAuthoritative bool
 	readiness            func() bool
+	cancelChat           func(taskID string, cause error) bool
+	onTaskEvent          func(taskID string)
 }
 
 type taskRuntime struct {
@@ -279,6 +281,9 @@ func (e *Engine) IsDeleting(taskID string) bool {
 }
 
 func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, count int) *taskRuntime {
+	if parent == nil {
+		parent = context.Background()
+	}
 	e.runtimeMu.Lock()
 	defer e.runtimeMu.Unlock()
 	runtime := e.runtimes[taskID]
@@ -342,6 +347,14 @@ func (e *Engine) StopTask(taskID string) {
 		delete(e.workerWake, taskID)
 	}
 	e.workerWakeMu.Unlock()
+	prefix := taskID + ":"
+	e.claimLimitMu.Lock()
+	for k := range e.claimLimitLog {
+		if strings.HasPrefix(k, prefix) {
+			delete(e.claimLimitLog, k)
+		}
+	}
+	e.claimLimitMu.Unlock()
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -372,6 +385,9 @@ func (e *Engine) Resume(t *Task) {
 }
 
 func (e *Engine) execContextFor(parent context.Context, taskID string) context.Context {
+	if parent == nil {
+		parent = context.Background()
+	}
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 	if e.IsPaused(taskID) {
@@ -422,11 +438,13 @@ func (e *Engine) EndLLMCall(taskID string) {
 	e.bumpLLMCallGen(taskID)
 	slot, ok := e.llmCalls.Load(taskID)
 	if !ok {
+		e.notifyTaskEvent(taskID)
 		return
 	}
 	if atomic.AddInt64(slot.(*int64), -1) < 0 {
 		atomic.StoreInt64(slot.(*int64), 0)
 	}
+	e.notifyTaskEvent(taskID)
 }
 
 func (e *Engine) bumpLLMCallGen(taskID string) {
@@ -617,6 +635,21 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 	return msg, true
 }
 
+// SteerIntent queues a live mid-flight steering message for a running worker intent.
+func (e *Engine) SteerIntent(intentID int64, msg string) error {
+	return e.SteerWork(intentID, msg)
+}
+
+// StopIntent cancels a running worker intent and waits for it to settle.
+// Returns errWorkControlConflict when no active worker holds the intent.
+func (e *Engine) StopIntent(ctx context.Context, intentID int64, pause bool) error {
+	action := "cancel"
+	if pause {
+		action = "pause"
+	}
+	return e.ControlWork(ctx, intentID, action)
+}
+
 // KillWork terminates the running intent from the planner.
 func (e *Engine) KillWork(intentID int64) error {
 	e.workMu.Lock()
@@ -774,6 +807,16 @@ func (e *Engine) appendActivity(t *Task, activity db.Activity) (int64, error) {
 // ------------------------------------------------------------------ resolvers
 
 func (e *Engine) SetReadiness(fn func() bool) { e.readiness = fn }
+
+func (e *Engine) SetChatCanceler(fn func(taskID string, cause error) bool) { e.cancelChat = fn }
+
+func (e *Engine) SetTaskEventNotifier(fn func(taskID string)) { e.onTaskEvent = fn }
+
+func (e *Engine) notifyTaskEvent(taskID string) {
+	if e != nil && e.onTaskEvent != nil && taskID != "" {
+		e.onTaskEvent(taskID)
+	}
+}
 
 func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
 	e.resolve = fn
@@ -952,6 +995,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 
 		emit := func(activity db.Activity) { e.emitActivity(t, activity) }
 		roundCtx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false)
+		roundCtx = agent.WithAwaitWake(roundCtx, func() { e.spawnAwaitHelperWorker(ctx, t) })
 		if roundCtx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
@@ -964,6 +1008,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.BeginLLMCall(t.ID)
 		met, reason, planErr := planner.Plan(roundCtx, taskID, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
+		agent.NotifyRuntimeEvent(t.ExpID)
+		e.notifyTaskEvent(t.ID)
 
 		switch {
 		case planErr != nil && roundCtx.Err() == nil:
@@ -1071,8 +1117,12 @@ func (e *Engine) spawnAwaitHelperWorker(loopCtx context.Context, t *Task) {
 			}
 		}()
 		helperName := fmt.Sprintf("work#await-%d", helperID)
+		helperCtx := loopCtx
+		if runtime != nil && runtime.ctx != nil {
+			helperCtx = runtime.ctx
+		}
 		for {
-			if loopCtx.Err() != nil || e.IsDeleting(t.ID) || e.IsPaused(t.ID) || e.isSettling(t.ID) {
+			if helperCtx.Err() != nil || e.IsDeleting(t.ID) || e.IsPaused(t.ID) || e.isSettling(t.ID) {
 				return
 			}
 			if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
@@ -1082,10 +1132,10 @@ func (e *Engine) spawnAwaitHelperWorker(loopCtx context.Context, t *Task) {
 			if w == nil {
 				return
 			}
-			if exceeded, _, _ := e.checkTaskBudget(loopCtx, t.ID); exceeded {
+			if exceeded, _, _ := e.checkTaskBudget(helperCtx, t.ID); exceeded {
 				return
 			}
-			claimed, _ := e.runWorkerStep(loopCtx, t, helperName, w)
+			claimed, _ := e.runWorkerStep(helperCtx, t, helperName, w)
 			if !claimed {
 				return
 			}
@@ -1243,9 +1293,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if err := t.Store.CompleteRuntimeAgent(actor, "open", "", nil); err != nil {
 			log.Printf("[worker %s] task %s intent #%d claim rollback failed: %v", agentName, t.ID, intent.ID, err)
 		}
+		agent.NotifyRuntimeEvent(t.ExpID)
+		e.notifyTaskEvent(t.ID)
 		return true
 	}
 
+	e.notifyTaskEvent(t.ID)
 	workCtx, workCancel := context.WithCancelCause(taskCtx)
 	e.registerWork(intent.ID, workCancel)
 
@@ -1271,6 +1324,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			ids = append(ids, m.ID)
 		}
 		runLog.hold(ids)
+		agent.NotifyRuntimeEvent(t.ExpID)
+		e.notifyTaskEvent(t.ID)
 	} else if err != nil {
 		log.Printf("[worker %s] task %s intent #%d mailbox delivery: %v", agentName, t.ID, intent.ID, err)
 	}
@@ -1287,6 +1342,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				ids = append(ids, m.ID)
 			}
 			runLog.consume(ids...)
+			agent.NotifyRuntimeEvent(t.ExpID)
+			e.notifyTaskEvent(t.ID)
 			return agent.RenderMailbox(msgs), true
 		},
 		commit: runLog.markConsumed,
@@ -1425,16 +1482,23 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 // fails for a reason other than a superseded generation.
 func (e *Engine) completeRuntime(t *Task, run *runtimeWork, intentID int64, state, result string) error {
 	if run == nil {
-		return transitionIntentState(t.Store, intentID, "running", state)
+		err := transitionIntentState(t.Store, intentID, "running", state)
+		agent.NotifyRuntimeEvent(t.ExpID)
+		e.notifyTaskEvent(t.ID)
+		return err
 	}
 	consumed := run.consumed()
 	err := t.Store.CompleteRuntimeAgent(run.actor, state, result, consumed)
 	if err != nil && !errors.Is(err, db.ErrRuntimeLease) {
 		log.Printf("[worker] intent #%d completion failed (%v); falling back to a raw state write", intentID, err)
 		if ferr := transitionIntentState(t.Store, intentID, "running", state); ferr != nil {
+			agent.NotifyRuntimeEvent(t.ExpID)
+			e.notifyTaskEvent(t.ID)
 			return ferr
 		}
 	}
+	agent.NotifyRuntimeEvent(t.ExpID)
+	e.notifyTaskEvent(t.ID)
 	return err
 }
 

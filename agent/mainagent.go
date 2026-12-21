@@ -163,6 +163,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 				if commitErr = ts.CompleteRuntimeAgent(actor, "idle", "", consumed); commitErr != nil {
 					log.Printf("[mainagent] exp %d runtime completion: %v", ts.ID(), commitErr)
 				}
+				NotifyRuntimeEvent(ts.ID())
 			}()
 			if msgs, dErr := ts.DeliverRuntimeMessages(actor, 50); dErr != nil {
 				log.Printf("[mainagent] exp %d mailbox delivery: %v", ts.ID(), dErr)
@@ -183,6 +184,16 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
+	todos := actool.NewTodoStore()
+	if ts != nil && ts.ID() > 0 {
+		todoKey := fmt.Sprintf("main:%d", ts.ID())
+		hadInitialTodos := false
+		if saved, tErr := ts.LoadAgentTodos(todoKey); tErr == nil && len(saved) > 0 {
+			hydrateTodoStore(todos, saved)
+			hadInitialTodos = true
+		}
+		defer persistStoreAgentTodos(ts, todoKey, todos, hadInitialTodos)
+	}
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,
@@ -196,7 +207,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		ToolOutputDir:   cmdOutDir(mainDir),
 		MaxTurns:        m.maxTurns,
 		Compaction:      compactionConfig(m.compactionWindow()),
-		Todos:           actool.NewTodoStore(),
+		Todos:           todos,
 		Settlement:      wrapupSettlement("mainagent", nil),
 		NonStreaming:    m.nonStreaming(),
 		MaxTokens:       m.maxTokens(),
@@ -231,4 +242,42 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		}
 	})
 	return text, err
+}
+
+func todoStoreItems(store *actool.TodoStore) []db.PlannerTodo {
+	if store == nil {
+		return nil
+	}
+	list := store.List()
+	items := make([]db.PlannerTodo, 0, len(list))
+	for _, it := range list {
+		items = append(items, db.PlannerTodo{Content: it.Content, Status: string(it.Status)})
+	}
+	return items
+}
+
+func persistStoreAgentTodos(ts *db.ExplorationStore, ownerKey string, store *actool.TodoStore, hadInitial bool) {
+	if ts == nil || ownerKey == "" || store == nil {
+		return
+	}
+	items := todoStoreItems(store)
+	if !hadInitial && len(items) == 0 {
+		return
+	}
+	if err := ts.SaveAgentTodos(ownerKey, items); err != nil {
+		log.Printf("[todos] persist %s: %v", ownerKey, err)
+	}
+}
+
+func persistDBAgentTodos(pg *db.DB, ownerKey string, store *actool.TodoStore, hadInitial bool) {
+	if pg == nil || ownerKey == "" || store == nil {
+		return
+	}
+	items := todoStoreItems(store)
+	if !hadInitial && len(items) == 0 {
+		return
+	}
+	if err := pg.SaveAgentTodos(ownerKey, items); err != nil {
+		log.Printf("[todos] persist %s: %v", ownerKey, err)
+	}
 }

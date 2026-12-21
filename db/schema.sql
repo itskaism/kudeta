@@ -318,9 +318,10 @@ CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, tool_us
 CREATE INDEX IF NOT EXISTS idx_act_worker ON activity(exploration_id, worker, id);
 CREATE INDEX IF NOT EXISTS idx_act_main_seg ON activity(exploration_id, main_seg, id)
     WHERE worker='mainagent';
+DROP INDEX IF EXISTS idx_act_result_usage;
 CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id)
     INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
-    WHERE kind='result';
+    WHERE kind IN ('result', 'usage');
 CREATE INDEX IF NOT EXISTS idx_act_latest ON activity(exploration_id, created_at DESC);
 
 -- Segment 0 is implicit; only explicit "new session" segments (seq >= 1) exist.
@@ -1238,7 +1239,7 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
 
--- Optional token prices in EUR per 1M tokens; cost is computed only when set.
+-- Optional token prices in USD per 1M tokens; cost is computed only when set.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS price_input_per_m NUMERIC(12,6);
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS price_output_per_m NUMERIC(12,6);
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS price_cache_read_per_m NUMERIC(12,6);
@@ -1566,6 +1567,13 @@ CREATE INDEX IF NOT EXISTS idx_run_checkpoints_conversation ON run_checkpoints(c
 -- W. Durable planner scratchpad (survives restarts across wake-ups) --------
 CREATE TABLE IF NOT EXISTS planner_todos (
     exploration_id      BIGINT PRIMARY KEY REFERENCES explorations(id) ON DELETE CASCADE,
+    items               JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (jsonb_typeof(items) = 'array' AND octet_length(items::text) <= 65536)
+);
+
+CREATE TABLE IF NOT EXISTS agent_todos (
+    owner_key           TEXT PRIMARY KEY,
     items               JSONB NOT NULL DEFAULT '[]'::jsonb,
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (jsonb_typeof(items) = 'array' AND octet_length(items::text) <= 65536)

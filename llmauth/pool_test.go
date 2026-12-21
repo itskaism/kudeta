@@ -273,14 +273,15 @@ func TestCredentialPoolWrapTransportAutoFailoverOn429(t *testing.T) {
 	ctx := transcript.WithSessionID(context.Background(), "sess-sticky")
 	req1, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
 	resp1, err := rt.RoundTrip(req1)
-	if err != nil || resp1.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("req1 status=%v err=%v", resp1, err)
+	if err != nil || resp1.StatusCode != http.StatusOK {
+		t.Fatalf("req1 expected immediate in-loop failover to 200, got status=%v err=%v", resp1, err)
 	}
 	_ = resp1.Body.Close()
 	if !pool.IsCoolingDown("primary") {
 		t.Fatal("expected primary placed on cooldown after 429")
 	}
 
+	// Subsequent request stays sticky on pool:2 without hitting primary again.
 	req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
 	resp2, err := rt.RoundTrip(req2)
 	if err != nil || resp2.StatusCode != http.StatusOK {
@@ -288,8 +289,8 @@ func TestCredentialPoolWrapTransportAutoFailoverOn429(t *testing.T) {
 	}
 	_ = resp2.Body.Close()
 
-	if len(seenAuth) != 2 || seenAuth[0] != "Bearer tok-1" || seenAuth[1] != "Bearer tok-2" {
-		t.Fatalf("expected seamless failover from tok-1 to tok-2, got %v", seenAuth)
+	if len(seenAuth) != 3 || seenAuth[0] != "Bearer tok-1" || seenAuth[1] != "Bearer tok-2" || seenAuth[2] != "Bearer tok-2" {
+		t.Fatalf("expected immediate failover from tok-1 to tok-2 then sticky tok-2, got %v", seenAuth)
 	}
 }
 

@@ -63,7 +63,7 @@ func NewVisionClient(cfg Config) (*VisionClient, error) {
 	if cfg.NeedsAPIKey() && strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, fmt.Errorf("vision: API key is required for provider %q", cfg.Provider())
 	}
-	httpClient, err := quotaAwareHTTPClient(cfg.Proxy, cfg.SessionHeaderKey, cfg.AuthInjector)
+	httpClient, err := quotaAwareHTTPClient(cfg.Proxy, cfg.SessionHeaderKey, cfg.AuthInjector, cfg.TransportWrapper)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +233,7 @@ func (c *VisionClient) buildWireRequest(mediaType, b64, prompt, system string, m
 			body["max_tokens"] = maxTokens
 		}
 
-		if c.cfg.AuthInjector == nil {
+		if c.cfg.AuthInjector == nil && c.cfg.TransportWrapper == nil {
 			key := strings.TrimSpace(c.cfg.APIKey)
 			if key == "" && c.cfg.Format == FormatOllama {
 				key = ollamaPlaceholderKey
@@ -271,7 +271,7 @@ func (c *VisionClient) buildWireRequest(mediaType, b64, prompt, system string, m
 		if system != "" {
 			body["instructions"] = system
 		}
-		if c.cfg.AuthInjector == nil && strings.TrimSpace(c.cfg.APIKey) != "" {
+		if c.cfg.AuthInjector == nil && c.cfg.TransportWrapper == nil && strings.TrimSpace(c.cfg.APIKey) != "" {
 			headers["Authorization"] = "Bearer " + strings.TrimSpace(c.cfg.APIKey)
 		}
 		raw, err := json.Marshal(body)
@@ -318,7 +318,7 @@ func (c *VisionClient) buildWireRequest(mediaType, b64, prompt, system string, m
 			body["system"] = system
 		}
 		headers["anthropic-version"] = anthropicAPIVersion
-		if c.cfg.AuthInjector == nil && strings.TrimSpace(c.cfg.APIKey) != "" {
+		if c.cfg.AuthInjector == nil && c.cfg.TransportWrapper == nil && strings.TrimSpace(c.cfg.APIKey) != "" {
 			headers["x-api-key"] = strings.TrimSpace(c.cfg.APIKey)
 		}
 		raw, err := json.Marshal(body)

@@ -356,13 +356,24 @@ func (g *Guard) block(tool, reason, cmd string) hook.Result {
 	return hook.Result{Decision: "block", Message: reason}
 }
 
+const maxAuditEntries = 2000
+
 func (g *Guard) record(tool, action, reason, cmd string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.audit = append(g.audit, AuditEntry{TS: time.Now().Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd})
-	if len(g.audit) > 2000 {
-		g.audit = g.audit[len(g.audit)-2000:]
+	entry := AuditEntry{TS: time.Now().Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd}
+	if len(g.audit) < maxAuditEntries {
+		g.audit = append(g.audit, entry)
+		return
 	}
+	// Shift retained entries to index 0 so evicted head elements are overwritten
+	// instead of remaining pinned in the backing array.
+	copy(g.audit, g.audit[len(g.audit)-(maxAuditEntries-1):])
+	g.audit[maxAuditEntries-1] = entry
+	for i := maxAuditEntries; i < len(g.audit); i++ {
+		g.audit[i] = AuditEntry{}
+	}
+	g.audit = g.audit[:maxAuditEntries]
 }
 
 // Audit returns a snapshot of recent gated calls (most recent last).

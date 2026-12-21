@@ -39,7 +39,7 @@ func testDSN(t *testing.T) string {
 	return dsn
 }
 
-func doScope(t *testing.T, s *Server, method, body string) (*httptest.ResponseRecorder, taskScopeDTO) {
+func doScope(t *testing.T, s *Server, method, body string) (*httptest.ResponseRecorder, taskScopePutDTO) {
 	t.Helper()
 	req := httptest.NewRequest(method, "/api/tasks/t1/authorized-scope", strings.NewReader(body))
 	req.SetPathValue("id", "t1")
@@ -49,7 +49,7 @@ func doScope(t *testing.T, s *Server, method, body string) (*httptest.ResponseRe
 	} else {
 		s.getTaskScope(rec, req)
 	}
-	var dto taskScopeDTO
+	var dto taskScopePutDTO
 	_ = json.Unmarshal(rec.Body.Bytes(), &dto)
 	return rec, dto
 }
@@ -197,5 +197,126 @@ func TestTaskScope_ConcurrentCASHasOneWinner(t *testing.T) {
 				t.Fatal("stored scope is not the single winning revision")
 			}
 		})
+	}
+}
+
+func TestTaskScope_AutoResumeOnFirstPinAndExplicitFlag(t *testing.T) {
+	m, s := newTestServer(t)
+	s.engine = NewEngine(m)
+	ctx, cancel := context.WithCancel(context.Background())
+	s.ctx = ctx
+
+	task, err := m.CreateTask("scope auto resume", "verify auto resume", nil, 0, 300)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		s.engine.StopTask(task.ID)
+		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
+	})
+
+	// Pause the task before any scope is pinned (mirrors agent-spawned subtask).
+	if err := m.SetTaskPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	s.engine.Pause(task.ID, nil)
+
+	// 1. Saving a valid non-empty scope on an empty-scope paused task auto-resumes it.
+	req := httptest.NewRequest("PUT", "/api/tasks/"+task.ID+"/authorized-scope",
+		strings.NewReader(`{"source":"allow app.example.com"}`))
+	req.SetPathValue("id", task.ID)
+	rec := httptest.NewRecorder()
+	s.putTaskScope(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("first PUT status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var dto taskScopePutDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if !dto.Resumed || dto.Open {
+		t.Fatalf("expected resumed=true open=false, got %+v", dto)
+	}
+	if task.lifecycleSnapshot().Paused {
+		t.Fatal("expected task to be unpaused after first scope pin")
+	}
+
+	// 2. Subsequent PUT on an already-running task with auto_resume=true succeeds without error and reports resumed=false.
+	body2, _ := json.Marshal(map[string]any{
+		"source":      "allow api.example.com",
+		"digest":      dto.Digest,
+		"auto_resume": true,
+	})
+	req2 := httptest.NewRequest("PUT", "/api/tasks/"+task.ID+"/authorized-scope", strings.NewReader(string(body2)))
+	req2.SetPathValue("id", task.ID)
+	rec2 := httptest.NewRecorder()
+	s.putTaskScope(rec2, req2)
+	if rec2.Code != 200 {
+		t.Fatalf("second PUT status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var dto2 taskScopePutDTO
+	if err := json.Unmarshal(rec2.Body.Bytes(), &dto2); err != nil {
+		t.Fatal(err)
+	}
+	if dto2.Resumed {
+		t.Fatalf("expected resumed=false when already running, got %+v", dto2)
+	}
+
+	// 3. Pause again (now with existing scope); PUT without auto_resume stays paused, PUT with auto_resume=true resumes.
+	if err := m.SetTaskPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	s.engine.Pause(task.ID, nil)
+
+	body3, _ := json.Marshal(map[string]any{"source": "allow web.example.com", "digest": dto2.Digest})
+	req3 := httptest.NewRequest("PUT", "/api/tasks/"+task.ID+"/authorized-scope", strings.NewReader(string(body3)))
+	req3.SetPathValue("id", task.ID)
+	rec3 := httptest.NewRecorder()
+	s.putTaskScope(rec3, req3)
+	if rec3.Code != 200 {
+		t.Fatalf("third PUT status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	var dto3 taskScopePutDTO
+	_ = json.Unmarshal(rec3.Body.Bytes(), &dto3)
+	if dto3.Resumed || !task.lifecycleSnapshot().Paused {
+		t.Fatalf("expected task to remain paused when scope already existed and auto_resume=false: %+v", dto3)
+	}
+
+	body4, _ := json.Marshal(map[string]any{"source": "allow web2.example.com", "digest": dto3.Digest, "auto_resume": true})
+	req4 := httptest.NewRequest("PUT", "/api/tasks/"+task.ID+"/authorized-scope", strings.NewReader(string(body4)))
+	req4.SetPathValue("id", task.ID)
+	rec4 := httptest.NewRecorder()
+	s.putTaskScope(rec4, req4)
+	if rec4.Code != 200 {
+		t.Fatalf("fourth PUT status=%d body=%s", rec4.Code, rec4.Body.String())
+	}
+	var dto4 taskScopePutDTO
+	_ = json.Unmarshal(rec4.Body.Bytes(), &dto4)
+	if !dto4.Resumed || task.lifecycleSnapshot().Paused {
+		t.Fatalf("expected explicit auto_resume=true to resume paused task: %+v", dto4)
+	}
+}
+
+func TestTaskScope_ExtractCandidatesAndFormatPendingReply(t *testing.T) {
+	got := extractScopeCandidates("Assess https://app.acme.test:8443/login and 10.20.30.0/24 plus api.acme.test, ignore main.go and user@mail.acme.test and gw.llm.test", "gw.llm.test")
+	want := []string{"app.acme.test", "10.20.30.0/24", "api.acme.test"}
+	if len(got) != len(want) {
+		t.Fatalf("candidates=%v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("candidates[%d]=%q, want %q", i, got[i], want[i])
+		}
+	}
+
+	reply1 := formatScopePendingSpawnReply("42", []string{"app.acme.test"})
+	if !strings.Contains(reply1, "paused awaiting operator authorized_scope") || !strings.Contains(reply1, "suggested rule: allow app.acme.test") {
+		t.Fatalf("unexpected single reply: %q", reply1)
+	}
+	reply0 := formatScopePendingSpawnReply("42", nil)
+	if !strings.Contains(reply0, "paused awaiting operator authorized_scope") {
+		t.Fatalf("unexpected empty reply: %q", reply0)
 	}
 }

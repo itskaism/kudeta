@@ -34,6 +34,8 @@ services:
       KUDETA_CORS_ORIGINS: ${KUDETA_CORS_ORIGINS:-}
       # Optional base64 32-byte key; when empty the app keeps data/secret.key.
       KUDETA_SECRET_KEY: ${KUDETA_SECRET_KEY:-}
+      # Optional persistent JWT signing key (>=32 chars); survives container recreations without mounting jwt.key into data/.
+      KUDETA_JWT_KEY: ${KUDETA_JWT_KEY:-}
     ports:
       - "8787:8787"
       - "127.0.0.1:8788:8788"

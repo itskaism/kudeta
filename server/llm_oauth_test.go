@@ -12,11 +12,16 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/itskaism/kudeta/agent"
+	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/llmauth"
 )
 
 type oauthTestRT func(*http.Request) (*http.Response, error)
@@ -655,4 +660,330 @@ func TestLLMOAuthDockerLoopbackUnreachableRoute(t *testing.T) {
 		t.Fatalf("expected loopback port %s to stay unbound in Docker mode, got bind error: %v", freeAddr, err)
 	}
 	_ = ln.Close()
+}
+
+func TestOAuthRoutesRegistrationAdminGateAndBodyLimit(t *testing.T) {
+	// Verify ServeMux registration of both new account routes alongside existing DELETE route.
+	s := &Server{
+		m:      &Manager{},
+		jwtKey: []byte("0123456789abcdef0123456789abcdef"),
+	}
+	h := s.Handler()
+
+	// Unauthenticated requests to new OAuth account routes must be rejected with 401.
+	for _, path := range []string{
+		"/api/llm/oauth/1/accounts/pool:2/refresh",
+		"/api/llm/oauth/1/accounts/pool:2/clear-cooldown",
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		if !adminOnlyRequest(req) {
+			t.Fatalf("expected %s to be admin-only", path)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("POST %s without auth status=%d, want 401", path, rec.Code)
+		}
+	}
+
+	// Non-admin operator tokens must not pass adminOnlyRequest for the new routes.
+	opReq := httptest.NewRequest(http.MethodPost, "/api/llm/oauth/1/accounts/primary/refresh", nil)
+	if !adminOnlyRequest(opReq) {
+		t.Fatal("expected primary account refresh route to require admin role")
+	}
+
+	// Verify account ID normalization rejects invalid values cleanly.
+	if got, err := normalizeOAuthPoolAccountID("primary"); err != nil || got != "primary" {
+		t.Fatalf("normalize primary got=%q err=%v", got, err)
+	}
+	if got, err := normalizeOAuthPoolAccountID("pool:42"); err != nil || got != "pool:42" {
+		t.Fatalf("normalize pool:42 got=%q err=%v", got, err)
+	}
+	if got, err := normalizeOAuthPoolAccountID("42"); err != nil || got != "pool:42" {
+		t.Fatalf("normalize 42 got=%q err=%v", got, err)
+	}
+	for _, bad := range []string{"", "pool:0", "pool:-1", "invalid"} {
+		if got, err := normalizeOAuthPoolAccountID(bad); err == nil {
+			t.Fatalf("expected error for %q, got %q", bad, got)
+		}
+	}
+
+	// Verify 1 MiB body limit rejects oversized JSON payloads on OAuth endpoints.
+	oversized := `{"provider_id":"anthropic","profile_name":"` + strings.Repeat("a", maxOAuthRequestBytes+1024) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/llm/oauth/start", strings.NewReader(oversized))
+	rec := httptest.NewRecorder()
+	var dst map[string]any
+	if ok := decodeOAuthJSON(rec, req, &dst); ok {
+		t.Fatal("expected decodeOAuthJSON to reject payload exceeding 1 MiB")
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized decode status=%d, want 413", rec.Code)
+	}
+
+	// Verify pgOAuthPoolStore satisfies PoolCooldownStore and treats primary as a clean no-op.
+	store := &pgOAuthPoolStore{profileID: 1}
+	now := time.Now().UTC().Add(time.Minute)
+	if err := store.SaveCooldown(context.Background(), "primary", &now, "HTTP 429"); err != nil {
+		t.Fatalf("SaveCooldown(primary) should succeed as no-op, got %v", err)
+	}
+}
+
+type visionPoolTestStore struct {
+	accounts []llmauth.PoolAccount
+}
+
+func (s *visionPoolTestStore) LoadPool(context.Context) ([]llmauth.PoolAccount, error) {
+	out := make([]llmauth.PoolAccount, len(s.accounts))
+	copy(out, s.accounts)
+	return out, nil
+}
+
+func (s *visionPoolTestStore) SaveAccount(context.Context, string, llmauth.Credentials) error {
+	return nil
+}
+
+func TestOAuthVisionClientPoolFailover(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var seenAuth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		seenAuth = append(seenAuth, auth)
+		mu.Unlock()
+		if auth == "Bearer vision-tok-1" {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"claude-sonnet-4-5","content":[{"type":"text","text":"Account 2 vision OK"}]}`))
+	}))
+	defer srv.Close()
+
+	store := &visionPoolTestStore{
+		accounts: []llmauth.PoolAccount{
+			{
+				ID:        "primary",
+				IsPrimary: true,
+				Credentials: llmauth.Credentials{
+					ProviderID:  "anthropic",
+					AuthMode:    llmauth.AuthOAuthPKCE,
+					AccessToken: "vision-tok-1",
+					ExpiresAt:   now.Add(time.Hour),
+				},
+			},
+			{
+				ID:        "pool:2",
+				IsPrimary: false,
+				Credentials: llmauth.Credentials{
+					ProviderID:  "anthropic",
+					AuthMode:    llmauth.AuthOAuthPKCE,
+					AccessToken: "vision-tok-2",
+					ExpiresAt:   now.Add(time.Hour),
+				},
+			},
+		},
+	}
+	pool := llmauth.NewCredentialPool("anthropic", store, nil)
+	pool.SetClock(func() time.Time { return now })
+
+	vc, err := agent.NewVisionClient(agent.Config{
+		Format:           llm.FormatAnthropic,
+		BaseURL:          srv.URL,
+		Model:            "claude-sonnet-4-5",
+		AuthInjector:     pool.AuthInjector(),
+		TransportWrapper: pool.WrapTransport,
+	})
+	if err != nil {
+		t.Fatalf("NewVisionClient: %v", err)
+	}
+
+	png := []byte{
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+	}
+	ctx := transcript.WithSessionID(context.Background(), "vision-pool-sess")
+	res, err := vc.AnalyzeImage(ctx, agent.VisionRequest{Image: png, Prompt: "describe"})
+	if err != nil {
+		t.Fatalf("AnalyzeImage failover failed: %v", err)
+	}
+	if !strings.Contains(res.Text, "Account 2 vision OK") {
+		t.Fatalf("unexpected vision response: %q", res.Text)
+	}
+	if !pool.IsCoolingDown("primary") {
+		t.Fatal("expected primary account cooled down after vision 429")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenAuth) != 2 || seenAuth[0] != "Bearer vision-tok-1" || seenAuth[1] != "Bearer vision-tok-2" {
+		t.Fatalf("expected failover from vision-tok-1 to vision-tok-2, got %v", seenAuth)
+	}
+}
+
+func TestOAuthPoolSecondaryRefreshClearCooldownPersistAndListModels(t *testing.T) {
+	m, s := newTestServer(t)
+	var seq atomic.Int32
+	oauthSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := seq.Add(1)
+		if body["grant_type"] == "refresh_token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  fmt.Sprintf("refreshed-access-%d", n),
+				"refresh_token": fmt.Sprintf("refreshed-refresh-%d", n),
+				"expires_in":    7200,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  fmt.Sprintf("init-access-%d", n),
+			"refresh_token": fmt.Sprintf("init-refresh-%d", n),
+			"expires_in":    3600,
+			"account": map[string]any{
+				"uuid":          fmt.Sprintf("acct-%d", n),
+				"email_address": fmt.Sprintf("pool%d@example.com", n),
+			},
+		})
+	}))
+	defer oauthSrv.Close()
+
+	u, _ := url.Parse(oauthSrv.URL)
+	s.oauthHTTPClient = &http.Client{
+		Transport: oauthTestRT(func(req *http.Request) (*http.Response, error) {
+			clone := req.Clone(req.Context())
+			clone.URL.Scheme = u.Scheme
+			clone.URL.Host = u.Host
+			return oauthSrv.Client().Transport.RoundTrip(clone)
+		}),
+	}
+
+	completePKCE := func(payload string) (string, string) {
+		t.Helper()
+		stRec := httptest.NewRecorder()
+		s.pgStartLLMOAuth(stRec, httptest.NewRequest(http.MethodPost, "/api/llm/oauth/start", strings.NewReader(payload)))
+		if stRec.Code != http.StatusOK {
+			t.Fatalf("start status=%d body=%s", stRec.Code, stRec.Body)
+		}
+		var st struct {
+			SessionID    string `json:"session_id"`
+			AuthorizeURL string `json:"authorize_url"`
+		}
+		_ = json.Unmarshal(stRec.Body.Bytes(), &st)
+		au, _ := url.Parse(st.AuthorizeURL)
+		compRec := httptest.NewRecorder()
+		s.pgCompleteLLMOAuth(compRec, httptest.NewRequest(http.MethodPost, "/api/llm/oauth/complete",
+			strings.NewReader(fmt.Sprintf(`{"session_id":%q,"code":"c#%s"}`, st.SessionID, au.Query().Get("state")))))
+		if compRec.Code != http.StatusOK {
+			t.Fatalf("complete status=%d body=%s", compRec.Code, compRec.Body)
+		}
+		var out struct {
+			Profile       LLMProfileDTO `json:"profile"`
+			PoolAccountID string        `json:"pool_account_id"`
+		}
+		_ = json.Unmarshal(compRec.Body.Bytes(), &out)
+		return out.Profile.ID, out.PoolAccountID
+	}
+
+	profIDStr, _ := completePKCE(`{"provider_id":"anthropic","profile_name":"Secondary Ops Pool"}`)
+	profID, _ := strconv.ParseInt(profIDStr, 10, 64)
+	t.Cleanup(func() {
+		_ = m.pg.DeleteLLMOAuthAccount(context.Background(), profID)
+		_ = m.pg.DeleteProfile(profID)
+	})
+	_, poolAccID := completePKCE(fmt.Sprintf(`{"provider_id":"anthropic","profile_id":%q,"add_to_pool":true}`, profIDStr))
+	poolRowID, err := parsePoolAccountID(poolAccID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure shared pool exists and persist a cooldown on the secondary account.
+	pool, err := s.oauthPoolForProfile(context.Background(), m.pg, profID)
+	if err != nil || pool == nil {
+		t.Fatalf("oauthPoolForProfile pool=%v err=%v", pool, err)
+	}
+	pool.ReportRateLimitWithReason(poolAccID, 5*time.Minute, "HTTP 429 from upstream")
+
+	row, err := m.pg.GetLLMOAuthPoolAccount(context.Background(), profID, poolRowID)
+	if err != nil || row == nil || row.CooldownUntil == nil || row.LastError != "HTTP 429 from upstream" {
+		t.Fatalf("expected persisted cooldown on secondary account, got %+v err=%v", row, err)
+	}
+
+	// Clear cooldown via HTTP route and confirm both memory and DB are cleared.
+	clrReq := httptest.NewRequest(http.MethodPost, "/api/llm/oauth/"+profIDStr+"/accounts/"+poolAccID+"/clear-cooldown", nil)
+	clrReq.SetPathValue("id", profIDStr)
+	clrReq.SetPathValue("accountID", poolAccID)
+	clrRec := httptest.NewRecorder()
+	s.pgClearLLMOAuthAccountCooldown(clrRec, clrReq)
+	if clrRec.Code != http.StatusOK {
+		t.Fatalf("clear-cooldown status=%d body=%s", clrRec.Code, clrRec.Body)
+	}
+	if pool.IsCoolingDown(poolAccID) {
+		t.Fatal("expected cooldown cleared in memory")
+	}
+	rowAfterClear, err := m.pg.GetLLMOAuthPoolAccount(context.Background(), profID, poolRowID)
+	if err != nil || rowAfterClear == nil || rowAfterClear.CooldownUntil != nil || rowAfterClear.LastError != "" {
+		t.Fatalf("expected persisted cooldown cleared in DB, got %+v err=%v", rowAfterClear, err)
+	}
+
+	// Refresh secondary account via HTTP route and confirm only secondary rotated.
+	refReq := httptest.NewRequest(http.MethodPost, "/api/llm/oauth/"+profIDStr+"/accounts/"+poolAccID+"/refresh", nil)
+	refReq.SetPathValue("id", profIDStr)
+	refReq.SetPathValue("accountID", poolAccID)
+	refRec := httptest.NewRecorder()
+	s.pgRefreshLLMOAuthAccount(refRec, refReq)
+	if refRec.Code != http.StatusOK {
+		t.Fatalf("secondary refresh status=%d body=%s", refRec.Code, refRec.Body)
+	}
+	rowAfterRefresh, err := m.pg.GetLLMOAuthPoolAccount(context.Background(), profID, poolRowID)
+	if err != nil || rowAfterRefresh == nil || !strings.HasPrefix(rowAfterRefresh.AccessToken, "refreshed-access-") {
+		t.Fatalf("expected secondary token refreshed, got %+v err=%v", rowAfterRefresh, err)
+	}
+	primRow, err := m.pg.GetLLMOAuthAccount(context.Background(), profID)
+	if err != nil || primRow == nil || !strings.HasPrefix(primRow.AccessToken, "init-access-") {
+		t.Fatalf("expected primary token untouched, got %+v err=%v", primRow, err)
+	}
+
+	// pgListModels uses the shared CredentialPool and fails over to secondary on 429.
+	var seenModelAuth []string
+	modelsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		seenModelAuth = append(seenModelAuth, auth)
+		if auth == "Bearer "+primRow.AccessToken {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-5"}]}`))
+	}))
+	defer modelsSrv.Close()
+
+	listReq := httptest.NewRequest(http.MethodPost, "/api/llm/models",
+		strings.NewReader(fmt.Sprintf(`{"provider":"anthropic","base_url":%q,"profile_id":%d}`, modelsSrv.URL, profID)))
+	listRec := httptest.NewRecorder()
+	s.pgListModels(listRec, listReq)
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), "claude-sonnet-4-5") {
+		t.Fatalf("pgListModels status=%d body=%s", listRec.Code, listRec.Body)
+	}
+	if len(seenModelAuth) != 2 || seenModelAuth[1] != "Bearer "+rowAfterRefresh.AccessToken {
+		t.Fatalf("expected pgListModels failover via shared pool, got auths=%v", seenModelAuth)
+	}
+
+	// Disconnect atomically deletes both primary and secondary pool rows.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/llm/oauth/"+profIDStr, nil)
+	delReq.SetPathValue("id", profIDStr)
+	delRec := httptest.NewRecorder()
+	s.pgDisconnectLLMOAuth(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("disconnect status=%d body=%s", delRec.Code, delRec.Body)
+	}
+	secAfter, err := m.pg.ListLLMOAuthPoolAccounts(context.Background(), profID)
+	if err != nil || len(secAfter) != 0 {
+		t.Fatalf("expected zero orphaned secondary pool accounts after disconnect, got %+v err=%v", secAfter, err)
+	}
+	_ = db.RoleAdmin // keep db import explicitly used
 }

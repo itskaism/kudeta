@@ -186,6 +186,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
+	s.engine.SetChatCanceler(s.cancelTaskChat)
+	s.engine.SetTaskEventNotifier(s.notifyTaskEvents)
 	// Warm the stored password; on a blank database seed it from
 	// KUDETA_ADMIN_PASSWORD or mint the first-run setup token.
 	s.bootstrapAuth()
@@ -544,6 +546,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
+	s.chatAgent.SetDB(s.m.PG())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental noa compaction, read per run
@@ -560,12 +563,12 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	return nil
 }
 
-// loadProfileConfig builds a config from one profile id. ok is false when the
-// profile is missing or lacks a key the format requires.
-func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
+// loadProfileConfigRow returns the stored profile row together with its parsed
+// config so callers like providerForProfile avoid a duplicate ProfileByID query.
+func (s *Server) loadProfileConfigRow(id int64) (*db.LLMProfile, agent.Config, bool) {
 	p, err := s.m.pg.ProfileByID(id)
 	if err != nil || p == nil {
-		return agent.Config{}, false
+		return nil, agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
@@ -580,9 +583,16 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 		s.attachProfileOAuth(context.Background(), p.ID, &cfg)
 	}
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
-		return cfg, false
+		return p, cfg, false
 	}
-	return cfg, true
+	return p, cfg, true
+}
+
+// loadProfileConfig builds a config from one profile id. ok is false when the
+// profile is missing or lacks a key the format requires.
+func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
+	_, cfg, ok := s.loadProfileConfigRow(id)
+	return cfg, ok
 }
 
 // effectiveProfileForAgent picks the profile an agent runs on: its binding wins,
@@ -637,7 +647,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	generation := s.provCacheGen
 	s.provCacheMu.Unlock()
-	cfg, ok := s.loadProfileConfig(id)
+	p, cfg, ok := s.loadProfileConfigRow(id)
 	if !ok {
 		return nil, agent.Config{}, false
 	}
@@ -647,7 +657,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		return nil, agent.Config{}, false
 	}
 	// Record with the profile name attached.
-	if p, _ := s.m.pg.ProfileByID(id); p != nil {
+	if p != nil {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
@@ -684,6 +694,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
+	ca.SetDB(s.m.PG())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental noa compaction, read per run
@@ -827,13 +838,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
 	s.registerLLMOAuthRoutes(mux)
-	budgetMux := http.NewServeMux()
-	s.registerBudgetRoutes(budgetMux)
-	mux.Handle("GET /api/tasks/{id}/budget", budgetMux)
-	mux.HandleFunc("PUT /api/tasks/{id}/budget", func(w http.ResponseWriter, r *http.Request) {
-		budgetMux.ServeHTTP(w, r)
-		s.notifyTaskEvents(r.PathValue("id"))
-	})
+	s.registerBudgetRoutes(mux)
 	s.registerTaskEventRoutes(mux)
 	s.registerArtifactRoutes(mux)
 	s.registerChatAttachmentRoutes(mux)
@@ -1232,7 +1237,7 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1259,7 +1264,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action string `json:"action"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1300,7 +1305,7 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"` // cancel only: deletion reason
 		Mode   string `json:"mode"`   // cancel only: soft (default) or hard (cascades into exclusively-owned descendants)
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
@@ -1458,7 +1463,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		ThinkingType    string  `json:"thinking_type"`
 		ReasoningEffort string  `json:"reasoning_effort"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1518,7 +1523,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		Streaming        *bool  `json:"streaming"`          // omitted = stream, matching profile save defaults
 		SessionHeaderKey string `json:"session_header_key"` // non-empty sends the header with a throwaway session id
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1651,7 +1656,7 @@ type taskCredentialReq struct {
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
@@ -1787,7 +1792,7 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 		LLMProfileIDs      []int64 `json:"llm_profile_ids"`
 		ActiveLLMProfileID *int64  `json:"active_llm_profile_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
@@ -1980,6 +1985,13 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "task is being deleted; cannot send a new message")
 		return
 	}
+	if s.m != nil && s.m.pg != nil {
+		if usage, bErr := s.m.pg.ComputeTaskBudgetUsage(r.Context(), t.ExpID); bErr == nil && usage != nil && usage.Exceeded {
+			_, _, _ = s.checkTaskBudget(r.Context(), t.ID)
+			writeErr(w, http.StatusConflict, "Task is paused because its budget ceiling was exceeded. Raise or clear the budget before sending new messages.")
+			return
+		}
+	}
 	// A paused task still accepts main-agent chat: orchestration is independent
 	// of the planner/worker pause, which only aborts the turn in flight (see control()).
 	var req struct {
@@ -1987,7 +1999,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		Attachments []chatAttachment `json:"attachments,omitempty"` // uploads relative to the task work dir
 		Seg         *int             `json:"seg,omitempty"`         // target segment; omitted = newest
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -2058,8 +2070,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			wakeCtx := s.ctx
+			if wakeCtx == nil {
+				wakeCtx = ctx
+			}
+			chatCtx := agent.WithAwaitWake(ctx, func() { s.engine.spawnAwaitHelperWorker(wakeCtx, t) })
+			_, err := ma.Chat(chatCtx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
+			_, _, _ = s.checkTaskBudget(wakeCtx, t.ID)
+			s.notifyTaskEvents(t.ID)
 			if err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "(main agent error: " + err.Error() + ")", MainSeg: segPtr})
 			}

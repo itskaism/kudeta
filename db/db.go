@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,7 +36,26 @@ const schemaMigrationLockKey int64 = 7337741001
 // yet stays above the deepest nested checkout (the startup lock connection plus
 // a seed query), so startup can never starve itself. Past the cap, callers
 // queue for an idle connection instead of failing with "too many clients".
-const maxOpenConns = 32
+const (
+	maxOpenConns        = 32
+	defaultMaxIdleConns = 12
+	pgMaxConnsEnv       = "KUDETA_PG_MAX_CONNS"
+)
+
+func configuredMaxOpenConns() int {
+	raw := strings.TrimSpace(os.Getenv(pgMaxConnsEnv))
+	if raw == "" {
+		return maxOpenConns
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 4 {
+		return maxOpenConns
+	}
+	if n > 256 {
+		return 256
+	}
+	return n
+}
 
 // schemaDeadlockRetryDelays is the backoff after a 40P01 during DDL. Deadlocks
 // there are transient: a concurrent archive transaction holds rows the CREATE
@@ -191,8 +211,13 @@ func Open(dsn string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	sqlDB.SetMaxOpenConns(maxOpenConns)
-	sqlDB.SetMaxIdleConns(maxOpenConns)
+	openCap := configuredMaxOpenConns()
+	idleCap := defaultMaxIdleConns
+	if idleCap > openCap {
+		idleCap = openCap
+	}
+	sqlDB.SetMaxOpenConns(openCap)
+	sqlDB.SetMaxIdleConns(idleCap)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {

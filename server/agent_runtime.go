@@ -5,7 +5,9 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,6 +61,7 @@ func (s *Server) registerAgentRuntimeRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}/messages", s.listTaskRuntimeMessages)
 	mux.HandleFunc("GET /api/tasks/{id}/agents/{agentID}/messages", s.listRuntimeAgentMessages)
 	mux.HandleFunc("POST /api/tasks/{id}/agents/{agentID}/messages", s.sendRuntimeAgentMessage)
+	mux.HandleFunc("POST /api/tasks/{id}/agents/{agentID}/control", s.controlRuntimeAgent)
 }
 
 // runtimeTask resolves the route task and refuses a deleting one.
@@ -77,7 +80,7 @@ func (s *Server) runtimeTask(w http.ResponseWriter, r *http.Request) (*Task, boo
 
 func (s *Server) runtimeAgent(w http.ResponseWriter, t *Task, raw string) (db.RuntimeAgent, bool) {
 	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || id <= 0 {
+	if err != nil || id <= 0 || t == nil || t.Store == nil {
 		writeErr(w, http.StatusNotFound, "agent not found")
 		return db.RuntimeAgent{}, false
 	}
@@ -347,7 +350,11 @@ func (s *Server) spawnRuntimeAgent(w http.ResponseWriter, r *http.Request) {
 		} else {
 			t.Notify()
 		}
+		if s.engine != nil {
+			s.engine.WakeWorkers(t.ID)
+		}
 		s.notifyTaskEvents(t.ID)
+		agent.NotifyRuntimeEvent(t.ExpID)
 	}
 	code := http.StatusOK
 	if created {
@@ -525,17 +532,208 @@ func (s *Server) sendRuntimeAgentMessage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if created {
-		t.Notify()
+		if input.Resume || (ag.AgentKey == db.RuntimeKeyWorker && ag.State == db.RuntimeStateIdle) {
+			s.reviveAfterMessage(t)
+		} else {
+			t.Notify()
+		}
+		if s.engine != nil {
+			s.engine.WakeWorkers(t.ID)
+		}
 		s.notifyTaskEvents(t.ID)
-	}
-	if input.Resume {
-		s.reviveAfterMessage(t)
+		agent.NotifyRuntimeEvent(t.ExpID)
 	}
 	code := http.StatusOK
 	if created {
 		code = http.StatusCreated
 	}
 	writeJSON(w, code, map[string]any{"message": msg, "created": created})
+}
+
+func randomSteerClientID() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("steer-%d", time.Now().UnixNano())
+	}
+	return "steer-" + hex.EncodeToString(buf[:])
+}
+
+func (s *Server) transitionRuntimeAgentControlState(ctx context.Context, t *Task, ag db.RuntimeAgent, targetState string) error {
+	if s.m == nil || s.m.pg == nil {
+		return fmt.Errorf("%w: database unavailable", db.ErrRuntimeInvalid)
+	}
+	tx, err := s.m.pg.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if targetState == db.RuntimeStatePaused {
+		res, err := tx.ExecContext(ctx, `UPDATE runtime_agents
+SET state=$3, lease_owner='', lease_expires_at=NULL, updated_at=now()
+WHERE exploration_id=$1 AND id=$2 AND state <> $4`,
+			t.ExpID, ag.ID, db.RuntimeStatePaused, db.RuntimeStateStopped)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return fmt.Errorf("%w: agent %s is stopped", db.ErrRuntimeConflict, ag.Name)
+		}
+		if ag.IntentID > 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+SET state='paused', owner=NULL, content_version=content_version+1
+WHERE exploration_id=$1 AND id=$2 AND kind=$3 AND state IN ('open','running')`,
+				t.ExpID, ag.IntentID, db.KindIntent); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE runtime_agents
+SET state=$3, lease_owner='', lease_expires_at=NULL, updated_at=now()
+WHERE exploration_id=$1 AND id=$2`,
+			t.ExpID, ag.ID, db.RuntimeStateStopped); err != nil {
+			return err
+		}
+		if ag.IntentID > 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+SET state='stopped', owner=NULL, completed_at=COALESCE(completed_at, now()), content_version=content_version+1
+WHERE exploration_id=$1 AND id=$2 AND kind=$3 AND state IN ('open','running','paused')`,
+				t.ExpID, ag.IntentID, db.KindIntent); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// controlRuntimeAgent handles operator lifecycle control for one runtime agent:
+// mid-flight steer (plus durable mailbox message), pause, or permanent stop.
+func (s *Server) controlRuntimeAgent(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.runtimeTask(w, r)
+	if !ok {
+		return
+	}
+	ag, ok := s.runtimeAgent(w, t, r.PathValue("agentID"))
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRuntimeMessageBody)
+	var req struct {
+		Action  string `json:"action"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "steer":
+		msgText := strings.TrimSpace(req.Message)
+		if msgText == "" {
+			writeErr(w, http.StatusBadRequest, "message is required for steer")
+			return
+		}
+		limit := db.DefaultRuntimeLimits().MaxMessageBytes
+		if len([]byte(msgText)) > limit {
+			writeErr(w, http.StatusBadRequest, "message exceeds the byte budget")
+			return
+		}
+		if !s.validateMentionOwnership(w, t, msgText) {
+			return
+		}
+		expanded := msgText
+		if s.m != nil && s.m.pg != nil {
+			var err error
+			expanded, err = composeChatMentionMessageBounded(s.m.pg, msgText, limit)
+			if err != nil {
+				status := http.StatusInternalServerError
+				var inputErr *chatMentionInputError
+				if errors.As(err, &inputErr) {
+					status = http.StatusBadRequest
+				}
+				writeErr(w, status, err.Error())
+				return
+			}
+		}
+		actor := db.RuntimeActor{Operator: operatorNameFrom(r)}
+		msg, created, err := t.Store.SendRuntimeMessage(actor, ag.ID, randomSteerClientID(), expanded, 0, false)
+		if err != nil {
+			aerr(w, err)
+			return
+		}
+		steeredLive := false
+		if ag.IntentID > 0 && s.engine != nil {
+			if sErr := s.engine.SteerIntent(ag.IntentID, expanded); sErr == nil {
+				steeredLive = true
+			}
+		}
+		if created {
+			if ag.AgentKey == db.RuntimeKeyWorker && ag.State == db.RuntimeStateIdle {
+				s.reviveAfterMessage(t)
+			} else {
+				t.Notify()
+			}
+			if s.engine != nil {
+				s.engine.WakeWorkers(t.ID)
+			}
+			s.notifyTaskEvents(t.ID)
+			agent.NotifyRuntimeEvent(t.ExpID)
+		}
+		updated, uErr := t.Store.RuntimeAgentByID(ag.ID)
+		if uErr != nil {
+			updated = ag
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"agent":        updated,
+			"message":      msg,
+			"steered_live": steeredLive,
+		})
+
+	case "pause", "stop":
+		if action == "pause" && ag.State == db.RuntimeStateStopped {
+			writeErr(w, http.StatusConflict, "cannot pause a stopped agent")
+			return
+		}
+		if s.engine != nil {
+			if !s.engine.beginTaskOperation(t.ID) {
+				writeErr(w, http.StatusConflict, errTaskBeingDeleted)
+				return
+			}
+			defer s.engine.decInflight(t.ID)
+		}
+		if ag.AgentKey == db.RuntimeKeyMainAgent {
+			s.cancelTaskChat(t.ID, agent.AbortChatStoppedByUser)
+		} else if ag.IntentID > 0 && s.engine != nil {
+			if err := s.engine.StopIntent(r.Context(), ag.IntentID, action == "pause"); err != nil && !errors.Is(err, errWorkControlConflict) {
+				writeErr(w, http.StatusConflict, err.Error())
+				return
+			}
+		}
+		targetState := db.RuntimeStatePaused
+		if action == "stop" {
+			targetState = db.RuntimeStateStopped
+		}
+		if err := s.transitionRuntimeAgentControlState(r.Context(), t, ag, targetState); err != nil {
+			aerr(w, err)
+			return
+		}
+		if action == "stop" {
+			t.Notify()
+		}
+		s.notifyTaskEvents(t.ID)
+		agent.NotifyRuntimeEvent(t.ExpID)
+		updated, uErr := t.Store.RuntimeAgentByID(ag.ID)
+		if uErr != nil {
+			updated = ag
+			updated.State = targetState
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": updated})
+
+	default:
+		writeErr(w, http.StatusBadRequest, "action must be pause, stop, or steer")
+	}
 }
 
 // recoverAgentRuntime is the startup helper for restoreTaskRuntimes: running

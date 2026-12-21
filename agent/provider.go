@@ -15,12 +15,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
@@ -80,6 +82,126 @@ type Config struct {
 	// HTTP transport to inject credentials and trigger automatic 429/402
 	// multi-account failover.
 	TransportWrapper func(http.RoundTripper) http.RoundTripper
+	// SharedTransport, when non-nil, reuses an existing base http.Transport
+	// connection pool across derived provider instances for the same profile.
+	SharedTransport *http.Transport
+	// SharedRateLimiter, when non-nil, enforces one shared request-rate budget
+	// across derived provider instances instead of allocating per-instance buckets.
+	SharedRateLimiter *RateLimiter
+}
+
+// RateLimiter enforces per-second and per-minute request budgets across
+// multiple Provider instances sharing one profile.
+type RateLimiter struct {
+	sec *rateBucket
+	min *rateBucket
+}
+
+type rateBucket struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+// NewRateLimiter returns a shared limiter for perSecond/perMinute, or nil when
+// both windows are disabled.
+func NewRateLimiter(perSecond, perMinute float64) *RateLimiter {
+	if perSecond <= 0 && perMinute <= 0 {
+		return nil
+	}
+	l := &RateLimiter{}
+	if perSecond > 0 {
+		l.sec = newRateBucket(perSecond, max(perSecond, 1.0))
+	}
+	if perMinute > 0 {
+		l.min = newRateBucket(perMinute/60.0, max(perMinute, 1.0))
+	}
+	return l
+}
+
+func newRateBucket(rate, burst float64) *rateBucket {
+	return &rateBucket{rate: rate, burst: burst, tokens: burst, last: time.Now()}
+}
+
+func (b *rateBucket) reserve() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	b.tokens += now.Sub(b.last).Seconds() * b.rate
+	if b.tokens > b.burst {
+		b.tokens = b.burst
+	}
+	b.last = now
+	b.tokens--
+	if b.tokens >= 0 {
+		return 0
+	}
+	return time.Duration(-b.tokens / b.rate * float64(time.Second))
+}
+
+// Wait blocks until one logical request is permitted by every configured window
+// or ctx is cancelled.
+func (l *RateLimiter) Wait(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	var d time.Duration
+	if l.sec != nil {
+		d = l.sec.reserve()
+	}
+	if l.min != nil {
+		if dm := l.min.reserve(); dm > d {
+			d = dm
+		}
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type managedProvider struct {
+	llm.Provider
+	transport *http.Transport
+	limiter   *RateLimiter
+}
+
+func (m *managedProvider) SharedTransport() *http.Transport { return m.transport }
+func (m *managedProvider) SharedRateLimiter() *RateLimiter  { return m.limiter }
+
+func (m *managedProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	if m.limiter == nil {
+		return m.Provider.Stream(ctx, req)
+	}
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if err := m.limiter.Wait(ctx); err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
+		for ev, err := range m.Provider.Stream(ctx, req) {
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+func (m *managedProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if m.limiter != nil {
+		if err := m.limiter.Wait(ctx); err != nil {
+			return llm.Message{}, "", llm.Usage{}, err
+		}
+	}
+	return m.Provider.Complete(ctx, req)
 }
 
 // RetryConfig holds retry parameters for every layer. Attempts: 0 keeps the
@@ -218,7 +340,7 @@ func FromEnv() (Config, bool) {
 		}
 	default:
 		c.Format, c.APIKey = llm.FormatAnthropic, anthropicKey
-		c.defaultModel("claude-opus-4-8")
+		c.defaultModel("claude-sonnet-4-5")
 	}
 	if c.APIKey == "" && c.NeedsAPIKey() {
 		return Config{}, false
@@ -268,7 +390,7 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 	default:
 		c.Format = llm.FormatAnthropic
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/v1/messages"), "/")
-		c.defaultModel("claude-opus-4-8")
+		c.defaultModel("claude-sonnet-4-5")
 	}
 	return c
 }
@@ -295,13 +417,19 @@ func (c Config) Provider() string {
 	return "anthropic"
 }
 
-// NewProvider constructs the SDK provider. The rate limiter, when configured,
-// is attached to this one instance so all agents sharing it share the bound.
+// NewProvider constructs the SDK provider. When SharedTransport or
+// SharedRateLimiter are supplied, derived effort providers reuse the profile's
+// connection pool and rate budget rather than allocating duplicates.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.AuthInjector, c.TransportWrapper)
-	if err != nil {
-		return nil, err
+	tr := c.SharedTransport
+	if tr == nil {
+		var err error
+		tr, err = NewHTTPTransport(c.Proxy)
+		if err != nil {
+			return nil, err
+		}
 	}
+	client := quotaAwareHTTPClientWithTransport(tr, c.SessionHeaderKey, c.AuthInjector, c.TransportWrapper)
 	wireFormat, baseURL, apiKey := c.Format, c.BaseURL, c.APIKey
 	if wireFormat == FormatOllama {
 		// Speak OpenAI on the wire while pinning both keyless defaults, so none
@@ -332,10 +460,15 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		EmptyResponseRetries:  c.Retry.EmptyAttempts,
 		EmptyResponseInterval: c.Retry.EmptyInterval,
 	}
-	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
-		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
+	limiter := c.SharedRateLimiter
+	if limiter == nil && (c.RatePerSecond > 0 || c.RatePerMinute > 0) {
+		limiter = NewRateLimiter(c.RatePerSecond, c.RatePerMinute)
 	}
-	return llm.NewProvider(lc)
+	prov, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	return &managedProvider{Provider: prov, transport: tr, limiter: limiter}, nil
 }
 
 // nonFailoverStatus names an auth or server failure, which never rotates even
@@ -450,6 +583,30 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+// NewHTTPTransport clones http.DefaultTransport and applies proxy settings.
+// An empty proxy disables environment proxy lookup; malformed schemes fail closed.
+func NewHTTPTransport(proxy string) (*http.Transport, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" {
+		transport.Proxy = nil
+		return transport, nil
+	}
+	proxyURL, err := url.Parse(proxy)
+	if err != nil {
+		return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+	}
+	switch proxyURL.Scheme {
+	case "http", "https", "socks5":
+	case "":
+		return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+	default:
+		return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
+	}
+	transport.Proxy = http.ProxyURL(proxyURL)
+	return transport, nil
+}
+
 // quotaAwareHTTPClient builds the transport. An empty proxy disables all
 // environment proxy lookup; a malformed or unsupported proxy is an error.
 // When a transportWrapper is supplied (e.g. llmauth.CredentialPool.WrapTransport),
@@ -457,24 +614,14 @@ func requestBodySnapshot(req *http.Request) string {
 // happen before the wrapper handles 429/402 account failover; quotaAwareTransport
 // skips authInjector in that mode so auth is injected once by the wrapper.
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string, authInjector func(*http.Request) error, transportWrappers ...func(http.RoundTripper) http.RoundTripper) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	proxy = strings.TrimSpace(proxy)
-	if proxy == "" {
-		transport.Proxy = nil
-	} else {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
-		}
-		switch proxyURL.Scheme {
-		case "http", "https", "socks5":
-		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
-		default:
-			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
+	transport, err := NewHTTPTransport(proxy)
+	if err != nil {
+		return nil, err
 	}
+	return quotaAwareHTTPClientWithTransport(transport, sessionHeaderKey, authInjector, transportWrappers...), nil
+}
+
+func quotaAwareHTTPClientWithTransport(transport http.RoundTripper, sessionHeaderKey string, authInjector func(*http.Request) error, transportWrappers ...func(http.RoundTripper) http.RoundTripper) *http.Client {
 	var wrapper func(http.RoundTripper) http.RoundTripper
 	for _, w := range transportWrappers {
 		if w != nil {
@@ -492,7 +639,7 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string, authInjector func(*htt
 		qt.authInjector = nil
 		rt = wrapper(qt)
 	}
-	return &http.Client{Transport: rt}, nil
+	return &http.Client{Transport: rt}
 }
 
 // logTestConnection leaves a diagnosable trace of a connection test: each raw

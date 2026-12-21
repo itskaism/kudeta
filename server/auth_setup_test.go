@@ -3,8 +3,13 @@ package server
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -242,5 +247,121 @@ func TestClientKeyUsesTCPPeerAndLogsForwardedFor(t *testing.T) {
 	plain.RemoteAddr = "198.51.100.8:1234"
 	if got := clientLogID(plain); got != plain.RemoteAddr {
 		t.Fatalf("log identity without a forwarded header = %q, want %q", got, plain.RemoteAddr)
+	}
+}
+
+func TestLoadOrCreateJWTKeyEnvAndFileOverride(t *testing.T) {
+	raw32 := bytes.Repeat([]byte{0x5a}, 32)
+
+	t.Run("env_std_base64", func(t *testing.T) {
+		t.Setenv(jwtKeyEnv, base64.StdEncoding.EncodeToString(raw32))
+		t.Setenv(jwtKeyFileEnv, "")
+		key, err := loadOrCreateJWTKey(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(key, raw32) {
+			t.Fatalf("decoded key len=%d, want 32 exact bytes", len(key))
+		}
+	})
+
+	t.Run("env_raw_base64", func(t *testing.T) {
+		t.Setenv(jwtKeyEnv, base64.RawStdEncoding.EncodeToString(raw32))
+		t.Setenv(jwtKeyFileEnv, "")
+		key, err := loadOrCreateJWTKey(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(key, raw32) {
+			t.Fatalf("raw base64 decoded mismatch")
+		}
+	})
+
+	t.Run("env_hex", func(t *testing.T) {
+		t.Setenv(jwtKeyEnv, hex.EncodeToString(raw32))
+		t.Setenv(jwtKeyFileEnv, "")
+		key, err := loadOrCreateJWTKey(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(key, raw32) {
+			t.Fatalf("hex decoded mismatch")
+		}
+	})
+
+	t.Run("env_raw_string", func(t *testing.T) {
+		secret := "raw-secret-string-that-is-over-32-bytes!"
+		t.Setenv(jwtKeyEnv, secret)
+		t.Setenv(jwtKeyFileEnv, "")
+		key, err := loadOrCreateJWTKey(t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(key) != secret {
+			t.Fatalf("raw key=%q, want %q", string(key), secret)
+		}
+	})
+
+	t.Run("env_too_short_errors", func(t *testing.T) {
+		t.Setenv(jwtKeyEnv, "too-short")
+		t.Setenv(jwtKeyFileEnv, "")
+		if _, err := loadOrCreateJWTKey(t.TempDir(), t.TempDir()); err == nil {
+			t.Fatal("expected error for short KUDETA_JWT_KEY")
+		}
+	})
+
+	t.Run("file_override_existing_and_create", func(t *testing.T) {
+		keyDir := t.TempDir()
+		overridePath := filepath.Join(t.TempDir(), "custom-jwt.key")
+		t.Setenv(jwtKeyEnv, "")
+		t.Setenv(jwtKeyFileEnv, overridePath)
+
+		created, err := loadOrCreateJWTKey(keyDir, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(created) < 32 {
+			t.Fatalf("created key len=%d, want >= 32", len(created))
+		}
+		if _, err := os.Stat(overridePath); err != nil {
+			t.Fatalf("override key file not written: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(keyDir, jwtKeyFilename)); !os.IsNotExist(err) {
+			t.Fatalf("default keyDir/jwt.key should not be created when override is set")
+		}
+
+		// Reload returns the exact persisted key from overridePath.
+		reloaded, err := loadOrCreateJWTKey(keyDir, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(reloaded, created) {
+			t.Fatal("reloaded key from KUDETA_JWT_KEY_FILE did not match")
+		}
+
+		// KUDETA_JWT_KEY takes precedence over KUDETA_JWT_KEY_FILE.
+		t.Setenv(jwtKeyEnv, hex.EncodeToString(raw32))
+		fromEnv, err := loadOrCreateJWTKey(keyDir, t.TempDir())
+		if err != nil || !bytes.Equal(fromEnv, raw32) {
+			t.Fatalf("env did not override file: err=%v", err)
+		}
+	})
+}
+
+func TestDecodeBodyRejectsOversizedPayload(t *testing.T) {
+	oversized := `{"password":"` + strings.Repeat("a", maxJSONBodyBytes+64) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(oversized))
+	rec := httptest.NewRecorder()
+	var body map[string]string
+	err := decodeBody(rec, req, &body)
+	var maxErr *http.MaxBytesError
+	if !errors.As(err, &maxErr) {
+		t.Fatalf("expected *http.MaxBytesError, got %v", err)
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(oversized))
+	err = decode(req2, &body)
+	if !errors.As(err, &maxErr) {
+		t.Fatalf("decode() expected *http.MaxBytesError, got %v", err)
 	}
 }

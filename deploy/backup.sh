@@ -16,9 +16,13 @@ cd "$(dirname "$0")/.."
 # Pick up POSTGRES_* and compose project vars from the deployment's .env.
 if [ "${1:-}" = cron ]; then
   at="${2:-03:30}"
+  if ! [[ "$at" =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]]; then
+    echo "cron: invalid time '$at' (expected HH:MM in 24-hour format, e.g. 03:30)" >&2
+    exit 1
+  fi
   script=$(realpath "$0")
-  cronline="0 $at * * * $script >>$(dirname "$script")/backup.cron.log 2>&1"
-  ( crontab -l 2>/dev/null | grep -v "$script" || true; echo "$cronline" ) | crontab -
+  cronline="${at#*:} ${at%:*} * * * $script >>$(dirname "$script")/backup.cron.log 2>&1"
+  ( crontab -l 2>/dev/null | grep -Fv "$script" || true; echo "$cronline" ) | crontab -
   echo "cron: daily backup at $at installed ($cronline)"
   exit 0
 fi
@@ -52,6 +56,32 @@ dec() {
 list_dump() {
   docker compose exec -T postgres pg_restore --list < "$1" > /dev/null
 }
+secret_key_exists() {
+  if [ -e data/secret.key ]; then
+    return 0
+  fi
+  if sudo -n true 2>/dev/null && sudo -n test -e data/secret.key; then
+    return 0
+  fi
+  return 1
+}
+archive_has_secret_key() {
+  tar -tzf "$1" | grep -Eq '^(\./)?data/secret\.key$'
+}
+verify_data_archive() {
+  local archive=$1 out=$2
+  case "$archive" in
+    *.enc) dec "$archive" "$out" ;;
+    *) cp "$archive" "$out" ;;
+  esac
+  tar -tzf "$out" > /dev/null
+  if [ -z "${KUDETA_SECRET_KEY:-}" ]; then
+    if ! archive_has_secret_key "$out"; then
+      echo "verify: $archive is missing data/secret.key (required when KUDETA_SECRET_KEY is unset)" >&2
+      exit 1
+    fi
+  fi
+}
 
 # --- verify mode ----------------------------------------------------------------
 if [ "${1:-}" = verify ]; then
@@ -61,11 +91,49 @@ if [ "${1:-}" = verify ]; then
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   case "$dump" in
+    *.tgz.enc|*.tgz)
+      verify_data_archive "$dump" "$tmp/data.tgz"
+      echo "verify OK: $dump (tar listing succeeded)"
+      exit 0
+      ;;
     *.enc) dec "$dump" "$tmp/dump" ;;
     *) cp "$dump" "$tmp/dump" ;;
   esac
   list_dump "$tmp/dump"
-  echo "verify OK: $dump ($(wc -c < "$tmp/dump") bytes, pg_restore --list succeeded)"
+
+  dump_dir=$(dirname "$dump")
+  dump_base=$(basename "$dump")
+  data_archive=""
+  case "$dump_base" in
+    db-*.dump.enc)
+      ts_part=${dump_base#db-}
+      ts_part=${ts_part%.dump.enc}
+      if [ -f "$dump_dir/data-$ts_part.tgz.enc" ]; then
+        data_archive="$dump_dir/data-$ts_part.tgz.enc"
+      fi
+      ;;
+    db-*.dump)
+      ts_part=${dump_base#db-}
+      ts_part=${ts_part%.dump}
+      if [ -f "$dump_dir/data-$ts_part.tgz.enc" ]; then
+        data_archive="$dump_dir/data-$ts_part.tgz.enc"
+      elif [ -f "$dump_dir/data-$ts_part.tgz" ]; then
+        data_archive="$dump_dir/data-$ts_part.tgz"
+      fi
+      ;;
+  esac
+  if [ -z "$data_archive" ] && [ -z "${2:-}" ]; then
+    data_archive=$(ls -t "$dump_dir"/data-*.tgz.enc 2>/dev/null | head -1 || true)
+  fi
+  if [ -n "$data_archive" ]; then
+    verify_data_archive "$data_archive" "$tmp/data.tgz"
+    echo "verify OK: $dump ($(wc -c < "$tmp/dump") bytes, pg_restore --list succeeded); $data_archive verified"
+  elif [ -z "${KUDETA_SECRET_KEY:-}" ]; then
+    echo "verify: matching data-*.tgz.enc not found for $dump (required to verify data/secret.key when KUDETA_SECRET_KEY is unset)" >&2
+    exit 1
+  else
+    echo "verify OK: $dump ($(wc -c < "$tmp/dump") bytes, pg_restore --list succeeded)"
+  fi
   exit 0
 fi
 
@@ -88,13 +156,31 @@ list_dump "$stage/db-$ts.dump"
 
 tar_data() {
   local out=$1
+  local use_sudo=0
+  if sudo -n true 2>/dev/null; then
+    use_sudo=1
+  fi
+  local need_secret_key=0
+  if [ -z "${KUDETA_SECRET_KEY:-}" ] && secret_key_exists; then
+    need_secret_key=1
+    if [ "$use_sudo" -eq 1 ]; then
+      sudo -n test -r data/secret.key || { echo "backup: data/secret.key is not readable even with sudo" >&2; exit 1; }
+    elif [ ! -r data/secret.key ]; then
+      echo "backup: KUDETA_SECRET_KEY is unset and data/secret.key is unreadable; grant passwordless sudo or run as the key owner" >&2
+      exit 1
+    fi
+  fi
   # data/.opsec is root-owned 0700 (written by the container), so a plain user tar
   # skips it. Use sudo when it is available without a password; stream through gzip
   # so the archive itself stays user-owned.
-  if sudo -n true 2>/dev/null; then
+  if [ "$use_sudo" -eq 1 ]; then
     sudo -n tar -c --ignore-failed-read --exclude='./backups' data | gzip -c > "$out"
   else
     tar -c --ignore-failed-read --exclude='./backups' data | gzip -c > "$out"
+  fi
+  if [ "$need_secret_key" -eq 1 ] && ! archive_has_secret_key "$out"; then
+    echo "backup: data/secret.key is missing from $out; refusing to finish an unrecoverable backup" >&2
+    exit 1
   fi
 }
 
@@ -103,10 +189,18 @@ tar_data "$stage/data-$ts.tgz"
 enc "$stage/db-$ts.dump"
 enc "$stage/data-$ts.tgz"
 
-# Belt and braces: the encrypted dump must decrypt and list before older copies go.
+# Belt and braces: the encrypted dump and data archive must decrypt cleanly before older copies go.
 dec "$stage/db-$ts.dump.enc" "$stage/verify.dump"
 list_dump "$stage/verify.dump"
 rm -f "$stage/verify.dump"
+
+dec "$stage/data-$ts.tgz.enc" "$stage/verify.tgz"
+tar -tzf "$stage/verify.tgz" > /dev/null
+if [ -z "${KUDETA_SECRET_KEY:-}" ] && secret_key_exists && ! archive_has_secret_key "$stage/verify.tgz"; then
+  echo "backup: decrypted data archive is missing data/secret.key" >&2
+  exit 1
+fi
+rm -f "$stage/verify.tgz"
 
 mv "$stage/db-$ts.dump.enc" "$BACKUP_DIR/db-$ts.dump.enc"
 mv "$stage/data-$ts.tgz.enc" "$BACKUP_DIR/data-$ts.tgz.enc"

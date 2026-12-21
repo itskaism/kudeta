@@ -3,6 +3,7 @@
 package server
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/llmpool"
 	"github.com/itskaism/kudeta/llmrec"
 )
 
@@ -109,35 +112,85 @@ func isQuotaExhaustedError(err error) bool {
 // otherwise burn the same-provider budget on every call. After this many
 // consecutive failures the chain advances with the real error as the reason.
 // No downgrade happens in the other direction; an operator resets the chain.
-const llmFailStreakThreshold = 3
+const (
+	llmFailStreakThreshold  = 3
+	maxLLMFailStreakEntries = 1024
+	llmFailStreakTTL        = 30 * time.Minute
+)
+
+type llmFailStreakEntry struct {
+	count     int
+	updatedAt time.Time
+}
 
 var llmFailStreaks = struct {
 	sync.Mutex
-	m map[string]int
-}{m: map[string]int{}}
+	m   map[string]llmFailStreakEntry
+	now func() time.Time
+}{
+	m:   map[string]llmFailStreakEntry{},
+	now: time.Now,
+}
 
 func llmFailKey(taskID string, profileID int64) string {
 	return taskID + ":" + strconv.FormatInt(profileID, 10)
 }
 
+func pruneLLMFailStreaksLocked(now time.Time) {
+	for k, e := range llmFailStreaks.m {
+		if now.Sub(e.updatedAt) >= llmFailStreakTTL {
+			delete(llmFailStreaks.m, k)
+		}
+	}
+	for len(llmFailStreaks.m) >= maxLLMFailStreakEntries {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, e := range llmFailStreaks.m {
+			if oldestKey == "" || e.updatedAt.Before(oldestAt) {
+				oldestKey, oldestAt = k, e.updatedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(llmFailStreaks.m, oldestKey)
+	}
+}
+
 // noteLLMCallFailure increments the streak and reports the trip, consuming the
-// counter. Successes delete it, so it only counts consecutive failures.
+// counter. Successes delete it, so it only counts consecutive failures. Stale
+// entries expire and the map is bounded so completed/deleted tasks cannot leak.
 func noteLLMCallFailure(taskID string, profileID int64) bool {
 	llmFailStreaks.Lock()
 	defer llmFailStreaks.Unlock()
-	key := llmFailKey(taskID, profileID)
-	llmFailStreaks.m[key]++
-	if llmFailStreaks.m[key] < llmFailStreakThreshold {
-		return false
+	nowFn := llmFailStreaks.now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
-	delete(llmFailStreaks.m, key)
-	return true
+	now := nowFn()
+	key := llmFailKey(taskID, profileID)
+	cur, exists := llmFailStreaks.m[key]
+	if exists && now.Sub(cur.updatedAt) >= llmFailStreakTTL {
+		cur.count = 0
+	}
+	cur.count++
+	cur.updatedAt = now
+	if cur.count >= llmFailStreakThreshold {
+		delete(llmFailStreaks.m, key)
+		return true
+	}
+	if !exists && len(llmFailStreaks.m) >= maxLLMFailStreakEntries {
+		pruneLLMFailStreaksLocked(now)
+	}
+	llmFailStreaks.m[key] = cur
+	return false
 }
 
 // resetLLMFailStreaksForTest clears the package-global counters.
 func resetLLMFailStreaksForTest() {
 	llmFailStreaks.Lock()
-	llmFailStreaks.m = map[string]int{}
+	llmFailStreaks.m = map[string]llmFailStreakEntry{}
+	llmFailStreaks.now = time.Now
 	llmFailStreaks.Unlock()
 }
 
@@ -245,23 +298,70 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 }
 
 // effortProviderCache memoizes derived providers when a spawned child requests
-// a different reasoning_effort than the profile's default. Keying on ProfileID,
-// auth mode, retry config, recording wrapper presence, and the full endpoint +
-// API key digest prevents cross-profile OAuth collisions and stale retry settings.
+// a different reasoning_effort than the profile's default. Entries evict by
+// LRU instead of wiping the whole table, and sibling effort tiers for the same
+// profile share one http.Transport and rate limiter so limits do not multiply.
+type effortCacheEntry struct {
+	key       string
+	sharedKey string
+	basePool  *llmpool.Pool
+	prov      llm.Provider
+	elem      *list.Element
+}
+
+type effortProfileShared struct {
+	transport *http.Transport
+	limiter   *agent.RateLimiter
+	ownedTR   bool
+	refs      int
+}
+
+type sharedProviderResources interface {
+	SharedTransport() *http.Transport
+	SharedRateLimiter() *agent.RateLimiter
+}
+
 var effortProviderCache = struct {
 	sync.Mutex
-	m map[string]llm.Provider
-}{m: map[string]llm.Provider{}}
+	m      map[string]*effortCacheEntry
+	lru    *list.List
+	shared map[string]*effortProfileShared
+}{
+	m:      map[string]*effortCacheEntry{},
+	lru:    list.New(),
+	shared: map[string]*effortProfileShared{},
+}
 
 const maxEffortProviderCacheEntries = 64
 
 // ClearEffortProviderCache drops all cached derived effort providers so
 // profile edits, credential rotations, or OAuth pool changes take effect
-// immediately.
+// immediately, closing idle connections on cache-owned transports.
 func ClearEffortProviderCache() {
 	effortProviderCache.Lock()
-	effortProviderCache.m = map[string]llm.Provider{}
+	var ownedTransports []*http.Transport
+	for _, sh := range effortProviderCache.shared {
+		if sh.ownedTR && sh.transport != nil {
+			ownedTransports = append(ownedTransports, sh.transport)
+		}
+	}
+	effortProviderCache.m = map[string]*effortCacheEntry{}
+	effortProviderCache.lru = list.New()
+	effortProviderCache.shared = map[string]*effortProfileShared{}
 	effortProviderCache.Unlock()
+
+	for _, tr := range ownedTransports {
+		tr.CloseIdleConnections()
+	}
+}
+
+func effortProfileResourceKey(cfg agent.Config) string {
+	keyHash := sha256.Sum256([]byte(cfg.APIKey))
+	return fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%g\x00%g\x00%t\x00%t\x00%s",
+		cfg.ProfileID, cfg.Format, cfg.BaseURL, cfg.Proxy,
+		cfg.RatePerSecond, cfg.RatePerMinute,
+		cfg.AuthInjector != nil, cfg.TransportWrapper != nil,
+		hex.EncodeToString(keyHash[:16]))
 }
 
 func effortProviderKey(cfg agent.Config, effort string, recorded bool) string {
@@ -275,6 +375,91 @@ func effortProviderKey(cfg agent.Config, effort string, recorded bool) string {
 		cfg.Retry.EmptyAttempts, cfg.Retry.EmptyInterval,
 		cfg.Retry.StreamAttempts, cfg.Retry.StreamInterval,
 		hex.EncodeToString(keyHash[:16]))
+}
+
+func acquireEffortProfileShared(base llm.Provider, cfg agent.Config, cacheable bool) (sharedKey string, tr *http.Transport, lim *agent.RateLimiter, err error) {
+	var baseTR *http.Transport
+	var baseLim *agent.RateLimiter
+	if sr, ok := base.(sharedProviderResources); ok && sr != nil {
+		baseTR = sr.SharedTransport()
+		baseLim = sr.SharedRateLimiter()
+	}
+	if !cacheable {
+		return "", baseTR, baseLim, nil
+	}
+
+	sharedKey = effortProfileResourceKey(cfg)
+	effortProviderCache.Lock()
+	if sh, ok := effortProviderCache.shared[sharedKey]; ok {
+		sh.refs++
+		tr, lim = sh.transport, sh.limiter
+		effortProviderCache.Unlock()
+		return sharedKey, tr, lim, nil
+	}
+	effortProviderCache.Unlock()
+
+	ownedTR := false
+	tr = baseTR
+	if tr == nil {
+		tr, err = agent.NewHTTPTransport(cfg.Proxy)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		ownedTR = true
+	}
+	lim = baseLim
+	if lim == nil && (cfg.RatePerSecond > 0 || cfg.RatePerMinute > 0) {
+		lim = agent.NewRateLimiter(cfg.RatePerSecond, cfg.RatePerMinute)
+	}
+
+	effortProviderCache.Lock()
+	if sh, ok := effortProviderCache.shared[sharedKey]; ok {
+		sh.refs++
+		existingTR, existingLim := sh.transport, sh.limiter
+		effortProviderCache.Unlock()
+		if ownedTR && tr != nil {
+			tr.CloseIdleConnections()
+		}
+		return sharedKey, existingTR, existingLim, nil
+	}
+	effortProviderCache.shared[sharedKey] = &effortProfileShared{
+		transport: tr,
+		limiter:   lim,
+		ownedTR:   ownedTR,
+		refs:      1,
+	}
+	effortProviderCache.Unlock()
+	return sharedKey, tr, lim, nil
+}
+
+func releaseEffortProfileSharedLocked(sharedKey string) *http.Transport {
+	if sharedKey == "" {
+		return nil
+	}
+	sh, ok := effortProviderCache.shared[sharedKey]
+	if !ok {
+		return nil
+	}
+	sh.refs--
+	if sh.refs > 0 {
+		return nil
+	}
+	delete(effortProviderCache.shared, sharedKey)
+	if sh.ownedTR {
+		return sh.transport
+	}
+	return nil
+}
+
+func evictOldestEffortCacheEntryLocked() *http.Transport {
+	oldest := effortProviderCache.lru.Back()
+	if oldest == nil {
+		return nil
+	}
+	entry := oldest.Value.(*effortCacheEntry)
+	effortProviderCache.lru.Remove(oldest)
+	delete(effortProviderCache.m, entry.key)
+	return releaseEffortProfileSharedLocked(entry.sharedKey)
 }
 
 func (s *Server) effortProfileName(profileID int64) string {
@@ -299,7 +484,15 @@ func (s *Server) applyEffortOverride(base llm.Provider, cfg agent.Config, effort
 			return bindSideProvider(p, derived, derived.ProfileID, profName)
 		}
 	}
-	return applyEffortOverrideWithWrap(base, cfg, effort, wrap)
+	var health *llmpool.Registry
+	var memberCfg func(int64) (agent.Config, bool)
+	if s != nil {
+		health = s.llmHealth
+		if s.m != nil && s.m.pg != nil {
+			memberCfg = s.loadProfileConfig
+		}
+	}
+	return applyEffortOverrideInternal(base, cfg, effort, health, memberCfg, wrap)
 }
 
 func applyEffortOverride(base llm.Provider, cfg agent.Config, effort string) llm.Provider {
@@ -307,8 +500,119 @@ func applyEffortOverride(base llm.Provider, cfg agent.Config, effort string) llm
 }
 
 func applyEffortOverrideWithWrap(base llm.Provider, cfg agent.Config, effort string, wrap func(llm.Provider, agent.Config) llm.Provider) llm.Provider {
+	return applyEffortOverrideInternal(base, cfg, effort, nil, nil, wrap)
+}
+
+func applyEffortOverrideInternal(
+	base llm.Provider,
+	cfg agent.Config,
+	effort string,
+	health *llmpool.Registry,
+	memberCfg func(int64) (agent.Config, bool),
+	wrap func(llm.Provider, agent.Config) llm.Provider,
+) llm.Provider {
 	norm, err := db.NormalizeRuntimeEffort(effort)
-	if err != nil || norm == "" || norm == cfg.ReasoningEffort || cfg.Model == "" {
+	if err != nil || norm == "" {
+		return base
+	}
+	if pool, ok := base.(*llmpool.Pool); ok {
+		return applyEffortOverridePool(pool, cfg, norm, health, memberCfg, wrap)
+	}
+	return applySingleEffortOverride(base, cfg, norm, wrap)
+}
+
+func applyEffortOverridePool(
+	pool *llmpool.Pool,
+	headCfg agent.Config,
+	norm string,
+	health *llmpool.Registry,
+	memberCfg func(int64) (agent.Config, bool),
+	wrap func(llm.Provider, agent.Config) llm.Provider,
+) llm.Provider {
+	members := pool.Members()
+	if len(members) == 0 {
+		return pool
+	}
+	cacheable := headCfg.ProfileID != 0 || (headCfg.AuthInjector == nil && headCfg.TransportWrapper == nil)
+	var poolCacheKey string
+	if cacheable {
+		poolCacheKey = fmt.Sprintf("pool\x00%p\x00%s\x00%t\x00%s", pool, norm, wrap != nil, effortProviderKey(headCfg, norm, wrap != nil))
+		effortProviderCache.Lock()
+		if entry, ok := effortProviderCache.m[poolCacheKey]; ok && entry.basePool == pool {
+			effortProviderCache.lru.MoveToFront(entry.elem)
+			prov := entry.prov
+			effortProviderCache.Unlock()
+			return prov
+		}
+		effortProviderCache.Unlock()
+	}
+
+	derivedMembers := make([]*llmpool.Member, len(members))
+	changed := false
+	for i, m := range members {
+		cp := *m
+		var mCfg agent.Config
+		hasCfg := false
+		if i == 0 && (headCfg.ProfileID == 0 || m.ID == headCfg.ProfileID) {
+			mCfg = headCfg
+			if mCfg.ProfileID == 0 {
+				mCfg.ProfileID = m.ID
+			}
+			hasCfg = true
+		} else if memberCfg != nil && m.ID > 0 {
+			if loaded, ok := memberCfg(m.ID); ok {
+				if loaded.ProfileID == 0 {
+					loaded.ProfileID = m.ID
+				}
+				mCfg = loaded
+				hasCfg = true
+			}
+		}
+		if hasCfg {
+			mProv := applySingleEffortOverride(m.Prov, mCfg, norm, wrap)
+			if mProv != m.Prov {
+				cp.Prov = mProv
+				changed = true
+			}
+		}
+		derivedMembers[i] = &cp
+	}
+	if !changed {
+		return pool
+	}
+	derivedPool := llmpool.New(derivedMembers, health)
+	if derivedPool == nil {
+		return pool
+	}
+	if cacheable {
+		var evictedTR *http.Transport
+		effortProviderCache.Lock()
+		if existing, ok := effortProviderCache.m[poolCacheKey]; ok && existing.basePool == pool {
+			effortProviderCache.lru.MoveToFront(existing.elem)
+			prov := existing.prov
+			effortProviderCache.Unlock()
+			return prov
+		}
+		if len(effortProviderCache.m) >= maxEffortProviderCacheEntries {
+			evictedTR = evictOldestEffortCacheEntryLocked()
+		}
+		entry := &effortCacheEntry{
+			key:      poolCacheKey,
+			basePool: pool,
+			prov:     derivedPool,
+		}
+		entry.elem = effortProviderCache.lru.PushFront(entry)
+		effortProviderCache.m[poolCacheKey] = entry
+		effortProviderCache.Unlock()
+		if evictedTR != nil {
+			evictedTR.CloseIdleConnections()
+		}
+	}
+	return derivedPool
+}
+
+func applySingleEffortOverride(base llm.Provider, cfg agent.Config, norm string, wrap func(llm.Provider, agent.Config) llm.Provider) llm.Provider {
+	if norm == "" || norm == cfg.ReasoningEffort || cfg.Model == "" {
 		return base
 	}
 	// Ad-hoc OAuth configs without a ProfileID carry opaque closures that cannot
@@ -318,29 +622,70 @@ func applyEffortOverrideWithWrap(base llm.Provider, cfg agent.Config, effort str
 	if cacheable {
 		cacheKey = effortProviderKey(cfg, norm, wrap != nil)
 		effortProviderCache.Lock()
-		if cached, ok := effortProviderCache.m[cacheKey]; ok {
+		if entry, ok := effortProviderCache.m[cacheKey]; ok {
+			effortProviderCache.lru.MoveToFront(entry.elem)
+			prov := entry.prov
 			effortProviderCache.Unlock()
-			return cached
+			return prov
 		}
 		effortProviderCache.Unlock()
 	}
 
+	sharedKey, sharedTR, sharedLim, err := acquireEffortProfileShared(base, cfg, cacheable)
+	if err != nil {
+		return base
+	}
 	derived := cfg
 	derived.ReasoningEffort = norm
+	derived.SharedTransport = sharedTR
+	derived.SharedRateLimiter = sharedLim
 	prov, err := derived.NewProvider()
 	if err != nil {
+		if sharedKey != "" {
+			effortProviderCache.Lock()
+			evictedTR := releaseEffortProfileSharedLocked(sharedKey)
+			effortProviderCache.Unlock()
+			if evictedTR != nil {
+				evictedTR.CloseIdleConnections()
+			}
+		}
 		return base
 	}
 	if wrap != nil {
 		prov = wrap(prov, derived)
 	}
 	if cacheable {
+		var toClose []*http.Transport
 		effortProviderCache.Lock()
-		if len(effortProviderCache.m) >= maxEffortProviderCacheEntries {
-			effortProviderCache.m = map[string]llm.Provider{}
+		if existing, ok := effortProviderCache.m[cacheKey]; ok {
+			// Another goroutine won the race; release our extra shared ref.
+			effortProviderCache.lru.MoveToFront(existing.elem)
+			if tr := releaseEffortProfileSharedLocked(sharedKey); tr != nil {
+				toClose = append(toClose, tr)
+			}
+			out := existing.prov
+			effortProviderCache.Unlock()
+			for _, tr := range toClose {
+				tr.CloseIdleConnections()
+			}
+			return out
 		}
-		effortProviderCache.m[cacheKey] = prov
+		if len(effortProviderCache.m) >= maxEffortProviderCacheEntries {
+			if tr := evictOldestEffortCacheEntryLocked(); tr != nil {
+				toClose = append(toClose, tr)
+			}
+		}
+		entry := &effortCacheEntry{
+			key:       cacheKey,
+			sharedKey: sharedKey,
+			prov:      prov,
+		}
+		entry.elem = effortProviderCache.lru.PushFront(entry)
+		effortProviderCache.m[cacheKey] = entry
 		effortProviderCache.Unlock()
+		for _, tr := range toClose {
+			tr.CloseIdleConnections()
+		}
 	}
 	return prov
 }
@@ -813,6 +1158,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+	}
+	if s.taskAgents == nil {
+		s.taskAgents = map[string]*taskAgentBundle{}
 	}
 	s.taskAgents[t.ID] = bundle
 	return bundle

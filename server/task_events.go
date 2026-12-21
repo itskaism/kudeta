@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	defaultTaskEventPollInterval     = 2500 * time.Millisecond
-	defaultTaskEventIdlePollInterval = 6 * time.Second
-	taskEventMessageRingCap          = 512
+	defaultTaskEventPollInterval       = 2500 * time.Millisecond
+	defaultTaskEventIdlePollInterval   = 15 * time.Second
+	defaultTaskEventBudgetFallbackTick = 30 * time.Second
+	taskEventMessageRingCap            = 512
 )
 
 var (
@@ -41,10 +42,17 @@ type taskEventSub struct {
 }
 
 type taskEventChannel struct {
-	hub             *taskEventHub
-	taskID          string
-	runningInterval time.Duration
-	idleInterval    time.Duration
+	hub                    *taskEventHub
+	taskID                 string
+	runningInterval        time.Duration
+	idleInterval           time.Duration
+	budgetFallbackInterval time.Duration
+
+	// Producer-local state (touched only by ch.run).
+	coordinatorEnsured bool
+	lastLLMCallGen     int64
+	lastBudgetGen      int64
+	lastBudgetCheck    time.Time
 
 	// Guarded by hub.mu.
 	subs         map[*taskEventSub]struct{}
@@ -75,17 +83,20 @@ type taskEventChannel struct {
 type taskEventHub struct {
 	s *Server
 
-	mu       sync.Mutex
-	channels map[string]*taskEventChannel
+	mu        sync.Mutex
+	channels  map[string]*taskEventChannel
+	budgetGen map[string]int64
 
 	producersStarted atomic.Int64
 	pollsExecuted    atomic.Int64
+	budgetQueries    atomic.Int64
 }
 
 func newTaskEventHub(s *Server) *taskEventHub {
 	return &taskEventHub{
-		s:        s,
-		channels: make(map[string]*taskEventChannel),
+		s:         s,
+		channels:  make(map[string]*taskEventChannel),
+		budgetGen: make(map[string]int64),
 	}
 }
 
@@ -96,6 +107,26 @@ func (s *Server) getTaskEventHub() *taskEventHub {
 		s.taskEvents = newTaskEventHub(s)
 	}
 	return s.taskEvents
+}
+
+// bumpTaskBudgetVersion marks taskID's budget configuration dirty so active SSE
+// producers recompute ComputeTaskBudgetUsage on their next wake even when no
+// LLM call completed.
+func (s *Server) bumpTaskBudgetVersion(taskID string) {
+	if s == nil || taskID == "" {
+		return
+	}
+	hub := s.getTaskEventHub()
+	hub.mu.Lock()
+	hub.budgetGen[taskID]++
+	hub.mu.Unlock()
+}
+
+func (h *taskEventHub) budgetGeneration(taskID string) int64 {
+	h.mu.Lock()
+	v := h.budgetGen[taskID]
+	h.mu.Unlock()
+	return v
 }
 
 // notifyTaskEvents wakes any active SSE producer goroutine for taskID so
@@ -176,18 +207,23 @@ func (h *taskEventHub) subscribe(t *Task) (*taskEventChannel, *taskEventSub) {
 		baseCtx = h.s.ctx
 	}
 	pollCtx, pollCancel := context.WithCancel(baseCtx)
+	budgetFallback := defaultTaskEventBudgetFallbackTick
+	if running < defaultTaskEventPollInterval {
+		budgetFallback = running * 2
+	}
 	ch = &taskEventChannel{
-		hub:             h,
-		taskID:          t.ID,
-		runningInterval: running,
-		idleInterval:    idle,
-		subs:            map[*taskEventSub]struct{}{sub: {}},
-		wake:            make(chan struct{}, 1),
-		ready:           make(chan struct{}),
-		stop:            make(chan struct{}),
-		deletedCh:       make(chan struct{}),
-		done:            make(chan struct{}),
-		cancel:          pollCancel,
+		hub:                    h,
+		taskID:                 t.ID,
+		runningInterval:        running,
+		idleInterval:           idle,
+		budgetFallbackInterval: budgetFallback,
+		subs:                   map[*taskEventSub]struct{}{sub: {}},
+		wake:                   make(chan struct{}, 1),
+		ready:                  make(chan struct{}),
+		stop:                   make(chan struct{}),
+		deletedCh:              make(chan struct{}),
+		done:                   make(chan struct{}),
+		cancel:                 pollCancel,
 	}
 	h.channels[t.ID] = ch
 	h.producersStarted.Add(1)
@@ -278,7 +314,7 @@ func (ch *taskEventChannel) run(ctx context.Context, initialTask *Task) {
 			}
 			return
 		case <-timer.C:
-			nextTask, alive := ch.pollIncremental(ctx)
+			nextTask, alive := ch.pollIncremental(ctx, true)
 			if !alive {
 				return
 			}
@@ -290,7 +326,7 @@ func (ch *taskEventChannel) run(ctx context.Context, initialTask *Task) {
 				default:
 				}
 			}
-			nextTask, alive := ch.pollIncremental(ctx)
+			nextTask, alive := ch.pollIncremental(ctx, false)
 			if !alive {
 				return
 			}
@@ -312,8 +348,22 @@ func (ch *taskEventChannel) pollInitial(ctx context.Context, fallback *Task) (*T
 
 	ch.hub.pollsExecuted.Add(1)
 
-	agentsPayload, agentsDigest, agentsErr := s.buildTaskAgentsEventPayload(t)
-	budgetPayload, budgetDigest, budgetOK := s.buildTaskBudgetEventPayload(ctx, t)
+	agentsPayload, agentsDigest, agentsErr := s.buildTaskAgentsEventPayload(t, !ch.coordinatorEnsured)
+	if agentsErr == nil && t.Store != nil {
+		ch.coordinatorEnsured = true
+	}
+
+	curLLMGen := int64(0)
+	if s.engine != nil {
+		curLLMGen = s.engine.llmCallGeneration(t.ID)
+	}
+	curBudgetGen := ch.hub.budgetGeneration(t.ID)
+	budgetPayload, budgetDigest, budgetOK := ch.queryBudget(ctx, t)
+	if budgetOK {
+		ch.lastLLMCallGen = curLLMGen
+		ch.lastBudgetGen = curBudgetGen
+		ch.lastBudgetCheck = time.Now()
+	}
 
 	var maxID int64
 	if t.Store != nil && s.m != nil && s.m.pg != nil {
@@ -347,7 +397,16 @@ func (ch *taskEventChannel) pollInitial(ctx context.Context, fallback *Task) (*T
 	return t, true
 }
 
-func (ch *taskEventChannel) pollIncremental(ctx context.Context) (*Task, bool) {
+func (ch *taskEventChannel) queryBudget(ctx context.Context, t *Task) ([]byte, [32]byte, bool) {
+	s := ch.hub.s
+	if s.m == nil || s.m.pg == nil {
+		return nil, [32]byte{}, false
+	}
+	ch.hub.budgetQueries.Add(1)
+	return s.buildTaskBudgetEventPayload(ctx, t)
+}
+
+func (ch *taskEventChannel) pollIncremental(ctx context.Context, fromTimer bool) (*Task, bool) {
 	s := ch.hub.s
 	t, exists := s.m.Task(ch.taskID)
 	if !exists || (s.engine != nil && s.engine.IsDeleting(ch.taskID)) {
@@ -360,9 +419,13 @@ func (ch *taskEventChannel) pollIncremental(ctx context.Context) (*Task, bool) {
 	h := ch.hub
 	h.mu.Lock()
 	prevMaxMsgID := ch.maxMsgID
+	hasBudget := ch.hasBudget
 	h.mu.Unlock()
 
-	agentsPayload, agentsDigest, agentsErr := s.buildTaskAgentsEventPayload(t)
+	agentsPayload, agentsDigest, agentsErr := s.buildTaskAgentsEventPayload(t, !ch.coordinatorEnsured)
+	if agentsErr == nil && t.Store != nil {
+		ch.coordinatorEnsured = true
+	}
 	var (
 		newMsgs []db.RuntimeMessage
 		msgsErr error
@@ -370,7 +433,29 @@ func (ch *taskEventChannel) pollIncremental(ctx context.Context) (*Task, bool) {
 	if t.Store != nil {
 		newMsgs, msgsErr = t.Store.RuntimeMessages(hubRuntimeActor, prevMaxMsgID, runtimeRosterPage)
 	}
-	budgetPayload, budgetDigest, budgetOK := s.buildTaskBudgetEventPayload(ctx, t)
+
+	curLLMGen := int64(0)
+	if s.engine != nil {
+		curLLMGen = s.engine.llmCallGeneration(t.ID)
+	}
+	curBudgetGen := h.budgetGeneration(t.ID)
+	needBudget := !hasBudget || curLLMGen != ch.lastLLMCallGen || curBudgetGen != ch.lastBudgetGen
+	if !needBudget && fromTimer && ch.budgetFallbackInterval > 0 && time.Since(ch.lastBudgetCheck) >= ch.budgetFallbackInterval {
+		needBudget = true
+	}
+	var (
+		budgetPayload []byte
+		budgetDigest  [32]byte
+		budgetOK      bool
+	)
+	if needBudget {
+		budgetPayload, budgetDigest, budgetOK = ch.queryBudget(ctx, t)
+		if budgetOK {
+			ch.lastLLMCallGen = curLLMGen
+			ch.lastBudgetGen = curBudgetGen
+			ch.lastBudgetCheck = time.Now()
+		}
+	}
 
 	h.mu.Lock()
 	changed := false
@@ -551,13 +636,17 @@ func (s *Server) streamTaskEvents(w http.ResponseWriter, r *http.Request) {
 
 	if needInitialDB {
 		if payload, nextAfter, count, err := s.buildTaskMessagesEventPayload(t, actor, lastMsgID); err == nil {
+			prevLast := lastMsgID
 			lastMsgID = nextAfter
 			var eventID int64
 			if count > 0 {
 				eventID = nextAfter
 			}
 			writeEvent("messages", eventID, payload)
-			if count == runtimeRosterPage {
+			hub.mu.Lock()
+			moreUnread := !ch.deleted && lastMsgID < ch.maxMsgID
+			hub.mu.Unlock()
+			if count == runtimeRosterPage || (nextAfter > prevLast && moreUnread) {
 				select {
 				case sub.notify <- struct{}{}:
 				default:
@@ -637,9 +726,13 @@ func (s *Server) streamTaskEvents(w http.ResponseWriter, r *http.Request) {
 					t = current
 					if payload, nextAfter, count, err := s.buildTaskMessagesEventPayload(t, actor, lastMsgID); err == nil {
 						if count > 0 {
+							prevLast := lastMsgID
 							lastMsgID = nextAfter
 							writeEvent("messages", nextAfter, payload)
-							if count == runtimeRosterPage {
+							hub.mu.Lock()
+							moreUnread := !ch.deleted && lastMsgID < ch.maxMsgID
+							hub.mu.Unlock()
+							if count == runtimeRosterPage || (nextAfter > prevLast && moreUnread) {
 								select {
 								case sub.notify <- struct{}{}:
 								default:
@@ -686,11 +779,13 @@ func marshalTaskMessagesPayload(msgs []db.RuntimeMessage, after int64) ([]byte, 
 	return payload, next, nil
 }
 
-func (s *Server) buildTaskAgentsEventPayload(t *Task) ([]byte, [32]byte, error) {
+func (s *Server) buildTaskAgentsEventPayload(t *Task, ensureCoordinator bool) ([]byte, [32]byte, error) {
 	entries := []runtimeAgentEntry{}
 	if t.Store != nil {
-		if _, err := t.Store.EnsureRuntimeCoordinator(); err != nil {
-			return nil, [32]byte{}, err
+		if ensureCoordinator {
+			if _, err := t.Store.EnsureRuntimeCoordinator(); err != nil {
+				return nil, [32]byte{}, err
+			}
 		}
 		rows, err := t.Store.ListRuntimeAgents()
 		if err != nil {

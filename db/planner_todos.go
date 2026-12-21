@@ -37,12 +37,7 @@ func (s *ExplorationStore) LoadPlannerTodos() ([]PlannerTodo, error) {
 	return items, nil
 }
 
-// SavePlannerTodos atomically replaces the exploration's persisted planner
-// scratchpad so serial chains survive control-plane restarts.
-func (s *ExplorationStore) SavePlannerTodos(items []PlannerTodo) error {
-	if s == nil || s.db == nil || s.expID <= 0 {
-		return nil
-	}
+func sanitizePlannerTodos(items []PlannerTodo) []PlannerTodo {
 	cleaned := make([]PlannerTodo, 0, len(items))
 	for _, it := range items {
 		content := strings.TrimSpace(utf8Clean(it.Content))
@@ -60,7 +55,16 @@ func (s *ExplorationStore) SavePlannerTodos(items []PlannerTodo) error {
 			break
 		}
 	}
-	raw, err := json.Marshal(cleaned)
+	return cleaned
+}
+
+// SavePlannerTodos atomically replaces the exploration's persisted planner
+// scratchpad so serial chains survive control-plane restarts.
+func (s *ExplorationStore) SavePlannerTodos(items []PlannerTodo) error {
+	if s == nil || s.db == nil || s.expID <= 0 {
+		return nil
+	}
+	raw, err := json.Marshal(sanitizePlannerTodos(items))
 	if err != nil {
 		return err
 	}
@@ -70,4 +74,60 @@ VALUES ($1, $2, now())
 ON CONFLICT (exploration_id) DO UPDATE
 SET items = EXCLUDED.items, updated_at = now()`, s.expID, jsonbClean(raw))
 	return err
+}
+
+// LoadAgentTodos returns the persisted todo scratchpad for ownerKey
+// (e.g. "main:<expID>", "worker:<expID>:<agentID>", or "chat:<convID>").
+func (d *DB) LoadAgentTodos(ownerKey string) ([]PlannerTodo, error) {
+	ownerKey = strings.TrimSpace(ownerKey)
+	if d == nil || ownerKey == "" {
+		return nil, nil
+	}
+	var raw []byte
+	err := d.QueryRow(`SELECT items FROM agent_todos WHERE owner_key=$1`, ownerKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var items []PlannerTodo
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// SaveAgentTodos atomically replaces the persisted todo scratchpad for ownerKey.
+func (d *DB) SaveAgentTodos(ownerKey string, items []PlannerTodo) error {
+	ownerKey = strings.TrimSpace(ownerKey)
+	if d == nil || ownerKey == "" {
+		return nil
+	}
+	raw, err := json.Marshal(sanitizePlannerTodos(items))
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`
+INSERT INTO agent_todos (owner_key, items, updated_at)
+VALUES ($1, $2, now())
+ON CONFLICT (owner_key) DO UPDATE
+SET items = EXCLUDED.items, updated_at = now()`, ownerKey, jsonbClean(raw))
+	return err
+}
+
+// LoadAgentTodos delegates to the underlying DB for exploration-scoped agents.
+func (s *ExplorationStore) LoadAgentTodos(ownerKey string) ([]PlannerTodo, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	return s.db.LoadAgentTodos(ownerKey)
+}
+
+// SaveAgentTodos delegates to the underlying DB for exploration-scoped agents.
+func (s *ExplorationStore) SaveAgentTodos(ownerKey string, items []PlannerTodo) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.SaveAgentTodos(ownerKey, items)
 }

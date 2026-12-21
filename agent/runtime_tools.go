@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -22,6 +23,84 @@ const (
 	runtimeAwaitMax     = 120 * time.Second
 	runtimeMessageLimit = 50
 )
+
+var (
+	runtimeAwaitFallbackTick = 5 * time.Second
+	runtimeAwaitNoExpTick    = 500 * time.Millisecond
+
+	runtimeWakeMu  sync.Mutex
+	runtimeWakeMap = map[int64]*runtimeWakeEntry{}
+)
+
+type runtimeWakeEntry struct {
+	ch      chan struct{}
+	waiters int
+}
+
+// NotifyRuntimeEvent wakes all await_agent/await_agents callers waiting on
+// exploration expID so they re-scan mailboxes immediately instead of waiting
+// for the fallback tick.
+func NotifyRuntimeEvent(expID int64) {
+	if expID <= 0 {
+		return
+	}
+	runtimeWakeMu.Lock()
+	if entry := runtimeWakeMap[expID]; entry != nil {
+		close(entry.ch)
+		entry.ch = make(chan struct{})
+	}
+	runtimeWakeMu.Unlock()
+}
+
+func registerRuntimeWaiter(expID int64) func() {
+	if expID <= 0 {
+		return func() {}
+	}
+	runtimeWakeMu.Lock()
+	entry := runtimeWakeMap[expID]
+	if entry == nil {
+		entry = &runtimeWakeEntry{ch: make(chan struct{})}
+		runtimeWakeMap[expID] = entry
+	}
+	entry.waiters++
+	runtimeWakeMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			runtimeWakeMu.Lock()
+			if cur := runtimeWakeMap[expID]; cur == entry {
+				cur.waiters--
+				if cur.waiters <= 0 {
+					delete(runtimeWakeMap, expID)
+				}
+			}
+			runtimeWakeMu.Unlock()
+		})
+	}
+}
+
+func runtimeWakeChan(expID int64) <-chan struct{} {
+	if expID <= 0 {
+		return nil
+	}
+	runtimeWakeMu.Lock()
+	entry := runtimeWakeMap[expID]
+	if entry == nil {
+		entry = &runtimeWakeEntry{ch: make(chan struct{})}
+		runtimeWakeMap[expID] = entry
+	}
+	ch := entry.ch
+	runtimeWakeMu.Unlock()
+	return ch
+}
+
+func (t *ToolSet) runtimeExplorationID(ctx context.Context) int64 {
+	if t != nil && t.ts != nil && t.ts.ID() > 0 {
+		return t.ts.ID()
+	}
+	return RunInfoFrom(ctx).ExplorationID
+}
 
 // runtimeClientID mints a correlation id when the model omits one. Transport
 // retries replay the tool call with the same arguments only by chance; a minted
@@ -258,8 +337,16 @@ func (t *ToolSet) spawnAgent() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(runtimeToolError(err)), nil
 			}
-			if created && t.notify != nil {
-				t.notify()
+			if created {
+				if t.resumeTask != nil {
+					t.resumeTask()
+				}
+				if t.notify != nil {
+					t.notify()
+				}
+				if expID := t.runtimeExplorationID(ctx); expID > 0 {
+					NotifyRuntimeEvent(expID)
+				}
 			}
 			return runtimeResult(runtimeAgentSummary(ag, created))
 		})
@@ -359,8 +446,13 @@ func (t *ToolSet) sendAgentMessage() actool.CoreTool {
 					}
 					sent = append(sent, map[string]any{"id": msg.ID, "recipient_id": peer.ID, "recipient_name": peer.Name, "created": created, "state": msg.State})
 				}
-				if anyCreated && t.notify != nil {
-					t.notify()
+				if anyCreated {
+					if t.notify != nil {
+						t.notify()
+					}
+					if expID := t.runtimeExplorationID(ctx); expID > 0 {
+						NotifyRuntimeEvent(expID)
+					}
 				}
 				return runtimeResult(map[string]any{"broadcast": true, "sent": sent, "skipped": skipped})
 			}
@@ -388,8 +480,13 @@ func (t *ToolSet) sendAgentMessage() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(runtimeToolError(err)), nil
 			}
-			if created && t.notify != nil {
-				t.notify()
+			if created {
+				if t.notify != nil {
+					t.notify()
+				}
+				if expID := t.runtimeExplorationID(ctx); expID > 0 {
+					NotifyRuntimeEvent(expID)
+				}
 			}
 			return runtimeResult(map[string]any{
 				"id":                  msg.ID,
@@ -561,14 +658,25 @@ func (t *ToolSet) awaitAgent() actool.CoreTool {
 					wait = runtimeAwaitMax
 				}
 			}
+			expID := t.runtimeExplorationID(ctx)
+			tickDur := runtimeAwaitNoExpTick
+			if expID > 0 {
+				tickDur = runtimeAwaitFallbackTick
+				unsubWake := registerRuntimeWaiter(expID)
+				defer unsubWake()
+			}
 			deadline := time.NewTimer(wait)
 			defer deadline.Stop()
-			tick := time.NewTicker(500 * time.Millisecond)
+			tick := time.NewTicker(tickDur)
 			defer tick.Stop()
 			initialAfter := input.After
 			seenMsgIDs := map[int64]bool{}
 			woken := false
 			for {
+				var wakeCh <-chan struct{}
+				if expID > 0 {
+					wakeCh = runtimeWakeChan(expID)
+				}
 				msg, err := t.scanResults(store, actor, input.AgentID, initialAfter, seenMsgIDs)
 				if err != nil {
 					return actool.Errorf("mailbox read failed: " + runtimeToolError(err)), nil
@@ -585,6 +693,7 @@ func (t *ToolSet) awaitAgent() actool.CoreTool {
 					return runtimeResult(map[string]any{"state": "pending", "reason": ctx.Err().Error(), "after": initialAfter})
 				case <-deadline.C:
 					return runtimeResult(map[string]any{"state": "pending", "after": initialAfter})
+				case <-wakeCh:
 				case <-tick.C:
 				}
 				ag, err := store.RuntimeAgentByID(input.AgentID)
@@ -682,9 +791,16 @@ func (t *ToolSet) awaitAgents() actool.CoreTool {
 					wait = runtimeAwaitMax
 				}
 			}
+			expID := t.runtimeExplorationID(ctx)
+			tickDur := runtimeAwaitNoExpTick
+			if expID > 0 {
+				tickDur = runtimeAwaitFallbackTick
+				unsubWake := registerRuntimeWaiter(expID)
+				defer unsubWake()
+			}
 			deadline := time.NewTimer(wait)
 			defer deadline.Stop()
-			tick := time.NewTicker(500 * time.Millisecond)
+			tick := time.NewTicker(tickDur)
 			defer tick.Stop()
 
 			want := make(map[int64]bool, len(ids))
@@ -738,6 +854,10 @@ func (t *ToolSet) awaitAgents() actool.CoreTool {
 			}
 
 			for {
+				var wakeCh <-chan struct{}
+				if expID > 0 {
+					wakeCh = runtimeWakeChan(expID)
+				}
 				seenMax, err := t.scanResultsBatch(store, actor, want, receipts, seenMsgIDs, initialAfter)
 				if err != nil {
 					return actool.Errorf("mailbox read failed: " + runtimeToolError(err)), nil
@@ -763,6 +883,7 @@ func (t *ToolSet) awaitAgents() actool.CoreTool {
 					return runtimeResult(buildPayload(ctx.Err().Error()))
 				case <-deadline.C:
 					return runtimeResult(buildPayload("timeout"))
+				case <-wakeCh:
 				case <-tick.C:
 				}
 				allResting := true

@@ -4,16 +4,23 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/llmpool"
 )
 
 func TestApplyEffortOverrideWiresOpenAIAndAnthropicAndCaches(t *testing.T) {
@@ -339,5 +346,336 @@ func TestAwaitAgentsBatchAnyAllAndErrorSurfacing(t *testing.T) {
 	}
 	if !resStale.IsError {
 		t.Fatalf("expected stale generation to return tool error, got: %s", resStale.Content[0].Text)
+	}
+}
+
+func TestEffortOverridePreservesLLMPoolAndSharesTransportAndLimiter(t *testing.T) {
+	ClearEffortProviderCache()
+	t.Cleanup(ClearEffortProviderCache)
+
+	// 1. Preserve llmpool failover and shared health registry across effort overrides.
+	var mu sync.Mutex
+	var headEfforts []string
+	var fallbackEfforts []string
+
+	headSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		if v, ok := body["reasoning_effort"].(string); ok {
+			headEfforts = append(headEfforts, v)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream overloaded"}}`))
+	}))
+	defer headSrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		if v, ok := body["reasoning_effort"].(string); ok {
+			fallbackEfforts = append(fallbackEfforts, v)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"fallback-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`))
+	}))
+	defer fallbackSrv.Close()
+
+	headCfg := agent.Config{
+		ProfileID:       10,
+		Format:          llm.FormatOpenAI,
+		BaseURL:         headSrv.URL,
+		APIKey:          "key-head",
+		Model:           "gpt-head",
+		ReasoningEffort: "high",
+		Retry:           agent.RetryConfig{ConnectAttempts: -1},
+	}
+	fallbackCfg := agent.Config{
+		ProfileID:       20,
+		Format:          llm.FormatOpenAI,
+		BaseURL:         fallbackSrv.URL,
+		APIKey:          "key-fallback",
+		Model:           "gpt-fallback",
+		ReasoningEffort: "high",
+		Retry:           agent.RetryConfig{ConnectAttempts: -1},
+	}
+	headProv, err := headCfg.NewProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackProv, err := fallbackCfg.NewProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := llmpool.NewRegistry(nil, nil)
+	basePool := llmpool.New([]*llmpool.Member{
+		{ID: 10, Name: "head", Model: "gpt-head", Format: "openai", Rank: llmpool.RankActive, Prov: headProv},
+		{ID: 20, Name: "fallback", Model: "gpt-fallback", Format: "openai", Rank: 1, Prov: fallbackProv},
+	}, reg)
+
+	memberLoader := func(id int64) (agent.Config, bool) {
+		if id == 20 {
+			return fallbackCfg, true
+		}
+		return agent.Config{}, false
+	}
+	derived := applyEffortOverrideInternal(basePool, headCfg, "low", reg, memberLoader, nil)
+	if _, ok := derived.(*llmpool.Pool); !ok {
+		t.Fatalf("expected *llmpool.Pool after effort override, got %T", derived)
+	}
+	msg, _, _, err := derived.Complete(context.Background(), llm.CompletionRequest{
+		Messages: []llm.Message{llm.UserText("ping")},
+	})
+	if err != nil {
+		t.Fatalf("pool effort override Complete failed: %v", err)
+	}
+	if len(msg.Content) == 0 || msg.Content[0].Text != "fallback-ok" {
+		t.Fatalf("unexpected fallback message: %+v", msg)
+	}
+	mu.Lock()
+	if len(headEfforts) != 1 || headEfforts[0] != "low" {
+		t.Fatalf("expected head called with effort=low, got %v", headEfforts)
+	}
+	if len(fallbackEfforts) != 1 || fallbackEfforts[0] != "low" {
+		t.Fatalf("expected fallback called with effort=low, got %v", fallbackEfforts)
+	}
+	mu.Unlock()
+	snap := reg.Snapshot()
+	if snap[10].Fails != 1 {
+		t.Fatalf("expected shared health registry to record head failure, got %+v", snap[10])
+	}
+
+	// 2. Shared http.Transport and shared RateLimiter across base and all effort tiers.
+	var okCalls atomic.Int32
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		okCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`))
+	}))
+	defer okSrv.Close()
+
+	limitedCfg := agent.Config{
+		ProfileID:       77,
+		Format:          llm.FormatOpenAI,
+		BaseURL:         okSrv.URL,
+		APIKey:          "key-limited",
+		Model:           "gpt-limited",
+		ReasoningEffort: "high",
+		RatePerSecond:   0.5, // burst=1; second request must wait ~2s
+	}
+	limitedBase, err := limitedCfg.NewProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowProv := applyEffortOverride(limitedBase, limitedCfg, "low")
+	medProv := applyEffortOverride(limitedBase, limitedCfg, "medium")
+
+	baseSR, ok1 := limitedBase.(sharedProviderResources)
+	lowSR, ok2 := lowProv.(sharedProviderResources)
+	medSR, ok3 := medProv.(sharedProviderResources)
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("expected sharedProviderResources on base/low/med (%v/%v/%v)", ok1, ok2, ok3)
+	}
+	if baseSR.SharedTransport() == nil || lowSR.SharedTransport() != baseSR.SharedTransport() || medSR.SharedTransport() != baseSR.SharedTransport() {
+		t.Fatal("expected base, low, and medium providers to share the same *http.Transport")
+	}
+	if baseSR.SharedRateLimiter() == nil || lowSR.SharedRateLimiter() != baseSR.SharedRateLimiter() || medSR.SharedRateLimiter() != baseSR.SharedRateLimiter() {
+		t.Fatal("expected base, low, and medium providers to share the same *agent.RateLimiter")
+	}
+
+	// Consume the single burst token on lowProv; an immediate call on medProv with a short deadline must block/timeout.
+	if _, _, _, err := lowProv.Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("one")}}); err != nil {
+		t.Fatalf("first limited call failed: %v", err)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if _, _, _, err := medProv.Complete(shortCtx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("two")}}); err == nil {
+		t.Fatal("expected medProv to be throttled by the shared rate limiter after lowProv consumed burst")
+	}
+	if okCalls.Load() != 1 {
+		t.Fatalf("expected only 1 upstream call across shared limiter, got %d", okCalls.Load())
+	}
+
+	// Wrapped base (simulating llmrec/bindSideProvider) still shares one owned transport & limiter across derived tiers.
+	wrappedCfg := limitedCfg
+	wrappedCfg.ProfileID = 78
+	wrappedBase := struct{ llm.Provider }{Provider: limitedBase}
+	wLow := applyEffortOverride(wrappedBase, wrappedCfg, "low")
+	wMed := applyEffortOverride(wrappedBase, wrappedCfg, "medium")
+	wLowSR := wLow.(sharedProviderResources)
+	wMedSR := wMed.(sharedProviderResources)
+	if wLowSR.SharedTransport() == nil || wLowSR.SharedTransport() != wMedSR.SharedTransport() {
+		t.Fatal("expected derived tiers of wrapped base to share one owned *http.Transport")
+	}
+	if wLowSR.SharedRateLimiter() == nil || wLowSR.SharedRateLimiter() != wMedSR.SharedRateLimiter() {
+		t.Fatal("expected derived tiers of wrapped base to share one *agent.RateLimiter")
+	}
+}
+
+func TestEffortCacheLRUEvictionAndFailStreakBounds(t *testing.T) {
+	ClearEffortProviderCache()
+	t.Cleanup(ClearEffortProviderCache)
+
+	baseCfg := agent.Config{
+		Format:          llm.FormatOpenAI,
+		BaseURL:         "http://127.0.0.1:1",
+		APIKey:          "lru-key",
+		Model:           "gpt-lru",
+		ReasoningEffort: "high",
+	}
+	wrappedBase := struct{ llm.Provider }{}
+
+	// Populate exactly maxEffortProviderCacheEntries (64) entries.
+	provs := make([]llm.Provider, maxEffortProviderCacheEntries)
+	for i := range maxEffortProviderCacheEntries {
+		cfg := baseCfg
+		cfg.ProfileID = int64(1000 + i)
+		provs[i] = applyEffortOverride(wrappedBase, cfg, "low")
+	}
+	// Touch entry 0 so it moves to MRU; entry 1 is now LRU.
+	cfg0 := baseCfg
+	cfg0.ProfileID = 1000
+	if got0 := applyEffortOverride(wrappedBase, cfg0, "low"); got0 != provs[0] {
+		t.Fatal("expected cache hit for entry 0 before overflow")
+	}
+
+	// Insert one more entry (#64): only LRU entry 1 should be evicted, NOT all 64.
+	cfgOverflow := baseCfg
+	cfgOverflow.ProfileID = 2000
+	_ = applyEffortOverride(wrappedBase, cfgOverflow, "low")
+
+	effortProviderCache.Lock()
+	cacheLen := len(effortProviderCache.m)
+	sharedLen := len(effortProviderCache.shared)
+	effortProviderCache.Unlock()
+	if cacheLen != maxEffortProviderCacheEntries {
+		t.Fatalf("expected LRU cache size %d after single eviction, got %d", maxEffortProviderCacheEntries, cacheLen)
+	}
+	if sharedLen != maxEffortProviderCacheEntries {
+		t.Fatalf("expected shared resource map size %d after evicting unshared entry, got %d", maxEffortProviderCacheEntries, sharedLen)
+	}
+	if got0After := applyEffortOverride(wrappedBase, cfg0, "low"); got0After != provs[0] {
+		t.Fatal("expected MRU entry 0 to survive LRU eviction")
+	}
+	cfg1 := baseCfg
+	cfg1.ProfileID = 1001
+	if got1After := applyEffortOverride(wrappedBase, cfg1, "low"); got1After == provs[1] {
+		t.Fatal("expected LRU entry 1 to be evicted")
+	}
+
+	// Verify llmFailStreaks bounding and TTL expiry.
+	resetLLMFailStreaksForTest()
+	t.Cleanup(resetLLMFailStreaksForTest)
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	llmFailStreaks.Lock()
+	llmFailStreaks.now = func() time.Time { return now }
+	llmFailStreaks.Unlock()
+
+	for i := range maxLLMFailStreakEntries + 50 {
+		now = now.Add(time.Millisecond)
+		if tripped := noteLLMCallFailure("task-"+strconv.Itoa(i), 1); tripped {
+			t.Fatalf("single failure on task-%d should not trip", i)
+		}
+	}
+	llmFailStreaks.Lock()
+	streakCount := len(llmFailStreaks.m)
+	llmFailStreaks.Unlock()
+	if streakCount > maxLLMFailStreakEntries {
+		t.Fatalf("llmFailStreaks exceeded cap %d: got %d", maxLLMFailStreakEntries, streakCount)
+	}
+
+	// Advance clock past TTL -> stale streak resets instead of tripping on the next failure.
+	resetLLMFailStreaksForTest()
+	llmFailStreaks.Lock()
+	llmFailStreaks.now = func() time.Time { return now }
+	llmFailStreaks.Unlock()
+	if noteLLMCallFailure("ttl-task", 9) || noteLLMCallFailure("ttl-task", 9) {
+		t.Fatal("first two failures should not trip")
+	}
+	now = now.Add(llmFailStreakTTL + time.Minute)
+	if noteLLMCallFailure("ttl-task", 9) {
+		t.Fatal("expired streak should reset instead of tripping on 3rd failure after TTL")
+	}
+}
+
+func TestExecutionBoundaryControlPlaneDestinations(t *testing.T) {
+	origLookup := boundaryPeerLookup
+	t.Cleanup(func() { boundaryPeerLookup = origLookup })
+
+	boundaryPeerLookup = func(_ context.Context, host string) ([]net.IP, error) {
+		switch host {
+		case "edge":
+			return []net.IP{net.ParseIP("172.20.0.2"), net.ParseIP("127.0.0.1")}, nil
+		case "socks":
+			return []net.IP{net.ParseIP("172.20.0.3")}, nil
+		case "postgres":
+			return []net.IP{net.ParseIP("172.20.0.4")}, nil
+		case "impersonate":
+			return []net.IP{net.ParseIP("172.20.0.5"), net.ParseIP("93.184.216.34")}, nil
+		default:
+			return nil, fmt.Errorf("nxdomain: %s", host)
+		}
+	}
+
+	peers := resolveControlPlanePeers(context.Background())
+	for _, wantPrivate := range []string{"172.20.0.2", "172.20.0.3", "172.20.0.4", "172.20.0.5"} {
+		if _, ok := peers[netip.MustParseAddr(wantPrivate)]; !ok {
+			t.Fatalf("expected peer IP %s in resolved control-plane peers", wantPrivate)
+		}
+	}
+	for _, mustSkip := range []string{"127.0.0.1", "93.184.216.34"} {
+		if _, ok := peers[netip.MustParseAddr(mustSkip)]; ok {
+			t.Fatalf("did not expect non-private IP %s in peer set", mustSkip)
+		}
+	}
+
+	blocked := []string{
+		"127.0.0.1:1080",
+		"10.0.0.5:1080",
+		"169.254.1.2:1080",
+		"[::1]:1080",
+		"[::ffff:127.0.0.1]:1080",
+		"127.0.0.1:8787",
+		"127.0.0.1:8788",
+		"10.0.0.5:5432",
+		"10.0.0.5:8081",
+		"172.20.0.2:80",
+		"172.20.0.2:443",
+		"[::ffff:172.20.0.2]:443",
+		"172.20.0.3:1080",
+		"172.20.0.4:5432",
+		"172.20.0.5:8081",
+		"edge:80",
+		"edge:443",
+		"socks:1080",
+		"postgres:5432",
+		"impersonate:8081",
+	}
+	for _, addr := range blocked {
+		if !isControlPlaneDestination(addr, peers) {
+			t.Errorf("expected control-plane destination %q to be blocked", addr)
+		}
+	}
+
+	allowed := []string{
+		"10.10.10.50:80",
+		"10.10.10.50:443",
+		"172.20.0.99:443",
+		"127.0.0.1:80",
+		"127.0.0.1:443",
+		"127.0.0.1:38421",
+		"93.184.216.34:443",
+		"93.184.216.34:1080",
+		"172.20.0.2:8443",
+	}
+	for _, addr := range allowed {
+		if isControlPlaneDestination(addr, peers) {
+			t.Errorf("expected legitimate destination %q to be allowed", addr)
+		}
 	}
 }
