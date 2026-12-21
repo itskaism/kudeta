@@ -117,7 +117,7 @@ func (r *runLifecycle) setCachedCheckpoint(cp *db.RunCheckpoint) {
 }
 
 func (r *runLifecycle) recordToolResultNotices(name string, input []byte, resultBody string, isErr bool) []string {
-	if r == nil || !r.activeSession || r.loopGuard == nil {
+	if r == nil || !r.activeSession || r.loopGuard == nil || name == "checkpoint_context" {
 		return nil
 	}
 	notices := r.loopGuard.RecordOutcome(name, input, resultBody, isErr)
@@ -379,7 +379,7 @@ func (p *runStateProvider) compactNotice(state *checkpointSnapshot, includeAllPr
 		ScopePinned:   state.Scope.Pinned,
 		ScopeError:    state.Scope.Error,
 		Decisions:     notice.Decisions,
-		ActiveProcs:   procs,
+		ActiveProcs:   notice.Processes,
 	}
 	rawKey, _ := json.Marshal(digestKey)
 	sum := sha256.Sum256(rawKey)
