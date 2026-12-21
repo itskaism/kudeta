@@ -65,15 +65,32 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					continue
 				}
 				var tools []actool.CoreTool
-				if m.Name == "browser" && m.Transport == "stdio" {
-					tools, err = agent.DiscoverBrowserTools(ctx, m.Command, jsonStrSlice(m.Args), jsonStrMap(m.Env))
-					if err != nil {
-						log.Printf("[mcp] %s isolated discovery failed: %v", m.Name, err)
-						_ = pg.UpdateMCPHealth(m.ID, false, "discovery: "+err.Error())
-						continue
+				if isIsolatedBrowserMCP(m) {
+					cmdArgs := jsonStrSlice(m.Args)
+					cmdEnv := jsonStrMap(m.Env)
+					if hasCachedToolSchemas(m.CachedTools) {
+						stubs := make([]agent.CachedToolSchema, 0, len(m.CachedTools))
+						for _, ct := range m.CachedTools {
+							stubs = append(stubs, agent.CachedToolSchema{
+								Name:        ct.Name,
+								Description: ct.Description,
+								InputSchema: ct.InputSchema,
+							})
+						}
+						tools = agent.CachedBrowserToolStubs(stubs)
+					} else {
+						tools, err = agent.DiscoverBrowserToolsNamed(ctx, m.Name, m.Command, cmdArgs, cmdEnv)
+						if err != nil {
+							log.Printf("[mcp] %s isolated discovery failed: %v", m.Name, err)
+							_ = pg.UpdateMCPHealth(m.ID, false, "discovery: "+err.Error())
+							continue
+						}
+						_ = pg.UpdateMCPHealth(m.ID, true, "")
+						if saveErr := pg.SaveMCPTools(m.ID, mcpToolsFromCore(tools)); saveErr != nil {
+							log.Printf("[mcp] %s schema cache save failed: %v", m.Name, saveErr)
+						}
 					}
-					_ = pg.UpdateMCPHealth(m.ID, true, "")
-					tools = agent.IsolateBrowserTools(ctx, tools, m.Command, jsonStrSlice(m.Args), jsonStrMap(m.Env))
+					tools = agent.IsolateBrowserToolsNamed(ctx, m.Name, tools, m.Command, cmdArgs, cmdEnv)
 				} else {
 					cl, err := connectMCP(ctx, m)
 					if err != nil {

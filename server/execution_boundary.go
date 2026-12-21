@@ -3,6 +3,8 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"log"
 	"net"
@@ -30,6 +32,27 @@ var (
 	boundaryPeerHostnames = []string{"edge", "socks", "postgres", "impersonate"}
 	boundaryPeerLookup    = func(ctx context.Context, host string) ([]net.IP, error) {
 		return net.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+	publicFetchLookup = func(ctx context.Context, host string) ([]net.IP, error) {
+		return net.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+	blockedPublicPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+		netip.MustParsePrefix("::/96"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("100::/64"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("ff00::/8"),
 	}
 )
 
@@ -295,4 +318,182 @@ func (s *Server) openExecutionBoundary(ctx context.Context, info agent.RunInfo, 
 		}
 	}()
 	return session, nil
+}
+
+func isBlockedPublicHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || strings.ContainsAny(h, "\x00\r\n/%") {
+		return true
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".home.arpa") {
+		return true
+	}
+	return isContainerPeerHostname(h)
+}
+
+func isBlockedPublicIP(addr netip.Addr, peerIPs map[netip.Addr]struct{}) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() {
+		return true
+	}
+	for _, p := range blockedPublicPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	if _, isPeer := peerIPs[addr]; isPeer {
+		return true
+	}
+	return false
+}
+
+type publicFetchRoundTripper struct {
+	base    *http.Transport
+	peerIPs map[netip.Addr]struct{}
+}
+
+func (p *publicFetchRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("public web fetch requires a valid URL")
+	}
+	if req.Method != http.MethodGet {
+		return nil, errors.New("public web fetch only permits HTTP GET")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return nil, errors.New("public web fetch requires HTTPS")
+	}
+	if req.URL.User != nil || req.URL.Opaque != "" {
+		return nil, errors.New("public web fetch rejects URLs with credentials or opaque targets")
+	}
+	if req.Header.Get("Authorization") != "" || req.Header.Get("Proxy-Authorization") != "" {
+		return nil, errors.New("public web fetch does not permit authorization headers")
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(req.URL.Hostname())), ".")
+	if isBlockedPublicHost(host) {
+		return nil, errors.New("public web fetch blocked destination host")
+	}
+	if portStr := req.URL.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, errors.New("public web fetch invalid target port")
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok || isBlockedPublicIP(addr, p.peerIPs) {
+			return nil, errors.New("public web fetch blocked non-public IP address")
+		}
+	}
+	return p.base.RoundTrip(req)
+}
+
+func newPublicFetchTransport(
+	ctx context.Context,
+	proxyURL string,
+	lookup func(context.Context, string) ([]net.IP, error),
+	peerIPs map[netip.Addr]struct{},
+	roots *x509.CertPool,
+	overrideDial func(context.Context, string, string) (net.Conn, error),
+) (http.RoundTripper, func() error, error) {
+	if lookup == nil {
+		lookup = publicFetchLookup
+	}
+	var (
+		baseDial func(context.Context, string, string) (net.Conn, error)
+		err      error
+	)
+	if overrideDial != nil {
+		baseDial = overrideDial
+	} else {
+		proxyTrim := strings.TrimSpace(proxyURL)
+		baseDial, err = egress.FixedDialer(proxyTrim, proxyTrim == "")
+		if err != nil {
+			return nil, nil, errors.New("public web fetch proxy configuration is invalid")
+		}
+	}
+
+	dial := func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, errors.New("public web fetch invalid target address")
+		}
+		if isBlockedPublicHost(host) {
+			return nil, errors.New("public web fetch blocked destination host")
+		}
+		var ips []net.IP
+		if parsed := net.ParseIP(host); parsed != nil {
+			ips = []net.IP{parsed}
+		} else {
+			ips, err = lookup(dialCtx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, errors.New("DNS lookup failed")
+			}
+		}
+		pinnedAddrs := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			addr, ok := netip.AddrFromSlice(ip)
+			if !ok || isBlockedPublicIP(addr, peerIPs) {
+				return nil, errors.New("public web fetch blocked non-public resolved IP address")
+			}
+			pinnedAddrs = append(pinnedAddrs, net.JoinHostPort(addr.Unmap().String(), port))
+		}
+		var lastErr error
+		for _, pinned := range pinnedAddrs {
+			if dialCtx.Err() != nil {
+				return nil, dialCtx.Err()
+			}
+			conn, derr := baseDial(dialCtx, network, pinned)
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("public web fetch dial failed")
+	}
+
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dial,
+		DisableKeepAlives:     true,
+		TLSClientConfig:       tlsCfg,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	var once sync.Once
+	closeFn := func() error {
+		once.Do(func() {
+			tr.CloseIdleConnections()
+		})
+		return nil
+	}
+	return &publicFetchRoundTripper{base: tr, peerIPs: peerIPs}, closeFn, nil
+}
+
+// openPublicFetchBoundary opens an SSRF-hardened, HTTPS-only GET transport for
+// unscoped chat runs when web_search is enabled. Tasks must always use
+// openExecutionBoundary instead.
+func (s *Server) openPublicFetchBoundary(ctx context.Context, info agent.RunInfo) (http.RoundTripper, func() error, error) {
+	if info.TaskID > 0 {
+		return nil, nil, errors.New("public fetch boundary is only for unscoped chat; tasks must use the engagement gateway")
+	}
+	if s == nil || s.m == nil {
+		return nil, nil, errors.New("public web fetch is unavailable")
+	}
+	on, _, _, _, proxy := s.m.WebSearch()
+	if !on {
+		return nil, nil, errors.New("public web fetch requires web search to be enabled")
+	}
+	peerIPs := resolveControlPlanePeers(ctx)
+	return newPublicFetchTransport(ctx, proxy, publicFetchLookup, peerIPs, nil, nil)
 }

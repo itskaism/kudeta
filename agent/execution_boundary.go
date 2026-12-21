@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -34,6 +32,11 @@ type ExecutionSession struct {
 // OpenExecutionBoundary is installed by the control plane. No hook means no
 // external execution, not an unsandboxed compatibility mode.
 var OpenExecutionBoundary func(context.Context, RunInfo, string) (*ExecutionSession, error)
+
+// OpenPublicFetchBoundary is installed by the control plane for read-only
+// HTTPS-only public WebFetch in unscoped chat when web_search is enabled.
+var OpenPublicFetchBoundary func(ctx context.Context, info RunInfo) (http.RoundTripper, func() error, error)
+
 var externalToolKinds sync.Map
 
 // RegisterExternalTool identifies a DB-defined executor whose name is not an
@@ -42,15 +45,19 @@ func RegisterExternalTool(name, kind string) { externalToolKinds.Store(execution
 func executionName(name string) string       { return strings.ReplaceAll(strings.ToLower(name), "_", "") }
 
 type executionState struct {
-	mu                sync.Mutex
-	ctx               context.Context
-	info              RunInfo
-	session           *ExecutionSession
-	tasks             *actool.Manager
-	jobs              *executionJobs
-	backgroundAllowed bool
-	workdir           string
-	closed            bool
+	mu                 sync.Mutex
+	ctx                context.Context
+	info               RunInfo
+	session            *ExecutionSession
+	publicFetchAllowed bool
+	publicTransport    http.RoundTripper
+	publicClose        func() error
+	cookieJar          *originCookieJar
+	tasks              *actool.Manager
+	jobs               *executionJobs
+	backgroundAllowed  bool
+	workdir            string
+	closed             bool
 }
 
 func (s *executionState) get(tc *actool.ToolContext) (*ExecutionSession, error) {
@@ -88,6 +95,57 @@ func (s *executionState) get(tc *actool.ToolContext) (*ExecutionSession, error) 
 	s.session, s.workdir = session, dir
 	return session, nil
 }
+func (s *executionState) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *executionState) getPublicFetch() (http.RoundTripper, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errors.New("execution session is closed")
+	}
+	if s.info.TaskID > 0 {
+		return nil, errors.New("tasks must use the engagement execution gateway")
+	}
+	if !s.publicFetchAllowed {
+		return nil, errors.New("external execution requires an authorized task; unscoped chat is offline")
+	}
+	if s.publicTransport != nil {
+		return s.publicTransport, nil
+	}
+	if OpenPublicFetchBoundary == nil {
+		return nil, errors.New("public web fetch is not configured")
+	}
+	tr, closeFn, err := OpenPublicFetchBoundary(s.ctx, s.info)
+	if err != nil {
+		return nil, err
+	}
+	if tr == nil {
+		if closeFn != nil {
+			_ = closeFn()
+		}
+		return nil, errors.New("invalid public fetch transport")
+	}
+	s.publicTransport = tr
+	s.publicClose = closeFn
+	return tr, nil
+}
+
+func (s *executionState) fetchJar() (*originCookieJar, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errors.New("execution session is closed")
+	}
+	if s.cookieJar == nil {
+		s.cookieJar = newOriginCookieJar()
+	}
+	return s.cookieJar, nil
+}
+
 func (s *executionState) close() {
 	s.mu.Lock()
 	if s.closed {
@@ -95,13 +153,19 @@ func (s *executionState) close() {
 		return
 	}
 	s.closed = true
-	jobs, tasks, session := s.jobs, s.tasks, s.session
+	jobs, tasks, session, publicClose := s.jobs, s.tasks, s.session, s.publicClose
+	s.publicTransport = nil
+	s.publicClose = nil
+	s.cookieJar = nil
 	s.mu.Unlock()
 	if jobs != nil {
 		jobs.close()
 	}
 	if tasks != nil {
 		tasks.Cleanup()
+	}
+	if publicClose != nil {
+		_ = publicClose()
 	}
 	if session != nil && session.Close != nil {
 		_ = session.Close()
@@ -122,6 +186,9 @@ func applyExecutionBoundary(ctx context.Context, tools []actool.CoreTool) ([]act
 	for i, t := range tools {
 		if adapter := containedNetwork(t); adapter != nil {
 			contained[adapter] = struct{}{}
+			if state.info.TaskID <= 0 && executionName(t.Name()) == "websearch" {
+				state.publicFetchAllowed = true
+			}
 			continue
 		}
 		name := executionName(t.Name())
@@ -164,9 +231,23 @@ type executionTool struct {
 
 func (t *executionTool) Description() string {
 	if t.kind == "fetch" {
-		return "Fetch HTTP(S) through the engagement gateway; every request, redirect, resolved IP and rate budget is checked. Returns status and bounded raw content; no direct fallback."
+		return webFetchDescription
 	}
 	return t.CoreTool.Description()
+}
+
+func (t *executionTool) Prompt() string {
+	if t.kind == "fetch" {
+		return webFetchDescription
+	}
+	return t.CoreTool.Prompt()
+}
+
+func (t *executionTool) InputSchema() map[string]any {
+	if t.kind == "fetch" {
+		return webFetchSchema()
+	}
+	return t.CoreTool.InputSchema()
 }
 
 func (t *executionTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
@@ -176,41 +257,12 @@ func (t *executionTool) Call(ctx context.Context, in json.RawMessage, tc *actool
 	if t.kind == "configuration" {
 		return actool.Errorf("KUDETA platform control: agent runs cannot install or change trusted platform configuration; use the administrator API"), nil
 	}
+	if t.kind == "fetch" {
+		return t.callWebFetch(ctx, in, tc)
+	}
 	session, err := t.state.get(tc)
 	if err != nil {
 		return actool.Errorf("KUDETA platform control: " + err.Error()), nil
-	}
-	if t.kind == "fetch" {
-		var req struct {
-			URL string `json:"url"`
-		}
-		if json.Unmarshal(in, &req) != nil {
-			return actool.Errorf("invalid fetch input"), nil
-		}
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		r, err := http.NewRequestWithContext(cctx, http.MethodGet, req.URL, nil)
-		if err != nil {
-			return actool.Errorf("invalid fetch URL"), nil
-		}
-		client := &http.Client{Transport: session.Transport, Timeout: 30 * time.Second}
-		resp, err := client.Do(r)
-		if err != nil {
-			return actool.Errorf("bounded fetch failed; no direct retry was attempted"), nil
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
-		if err != nil {
-			return actool.Errorf("fetch body read failed"), nil
-		}
-		truncated := ""
-		if len(body) > 2<<20 {
-			body = body[:2<<20]
-			truncated = "\n[response truncated at 2 MiB]"
-		}
-		result := actool.Text(fmt.Sprintf("HTTP %d\n%s%s", resp.StatusCode, body, truncated))
-		result.IsError = resp.StatusCode >= 400
-		return result, nil
 	}
 	copyTC := *tc
 	copyTC.Env = append(append([]string(nil), tc.Env...), session.Environment()...)

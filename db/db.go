@@ -349,7 +349,7 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
 	// nodriver reaches gated challenge pages without Playwright's control plane.
-	const nodriverEnv = `{"CHROME_PATH":"/root/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome","KUDETA_DATA_DIR":"/app/data","NODRIVER_PLATFORM":"Win32","NODRIVER_TZ":"Asia/Jakarta","NODRIVER_LOCALE":"id-ID"}`
+	const nodriverEnv = `{"CHROME_PATH":"/opt/kudeta-browser/chrome","KUDETA_DATA_DIR":"/app/data","NODRIVER_PLATFORM":"Win32","NODRIVER_TZ":"Asia/Jakarta","NODRIVER_LOCALE":"id-ID"}`
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
 VALUES ('nodriver', 'stdio', 'python3', $1, $2, false)
@@ -361,6 +361,11 @@ ON CONFLICT (name) DO NOTHING`,
 UPDATE mcp_servers SET env = $1
 WHERE name = 'nodriver' AND env::text NOT LIKE '%NODRIVER_TZ%'`, nodriverEnv); err != nil {
 		return fmt.Errorf("upgrade nodriver mcp env: %w", err)
+	}
+	if _, err := d.Exec(`
+UPDATE mcp_servers SET env = jsonb_set(env, '{CHROME_PATH}', '"/opt/kudeta-browser/chrome"'::jsonb, true)
+WHERE name = 'nodriver' AND env::text LIKE '%ms-playwright%'`); err != nil {
+		return fmt.Errorf("upgrade nodriver chrome path: %w", err)
 	}
 	// The ScopeSentry placeholder is seeded by schema.sql because a raw psql
 	// import must produce it too.

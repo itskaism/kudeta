@@ -4,8 +4,21 @@ package db
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestDefaultBrowserArgsOmitsStaleUserAgent(t *testing.T) {
+	var args []string
+	if err := json.Unmarshal([]byte(defaultBrowserArgs), &args); err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range args {
+		if arg == "--user-agent" || strings.Contains(arg, "Chrome/140.0.0.0") {
+			t.Fatalf("defaultBrowserArgs must not pin stale user-agent: %v", args)
+		}
+	}
+}
 
 func TestBrowserMigrationPreservesOperatorConfiguration(t *testing.T) {
 	d := openTest(t)
@@ -26,13 +39,27 @@ func TestBrowserMigrationPreservesOperatorConfiguration(t *testing.T) {
 	}
 	legacyWithProxy = append(legacyWithProxy, "--proxy-server", "http://operator-proxy:8080")
 	proxyJSON, _ := json.Marshal(legacyWithProxy)
+
+	var staleUAWithProxy []string
+	if err := json.Unmarshal([]byte(staleUABrowserArgs), &staleUAWithProxy); err != nil {
+		t.Fatal(err)
+	}
+	staleUAWithProxy = append(staleUAWithProxy, "--proxy-server", "http://operator-proxy:8080")
+	staleUAProxyJSON, _ := json.Marshal(staleUAWithProxy)
+
+	const customOperatorUA = `["--headless","--isolated","--executable-path","/opt/kudeta-browser/chrome","--user-agent","OperatorCustomAgent/1.0","--viewport-size","1366x768"]`
+
 	for _, test := range []struct {
 		name, command, args string
 		enabled, migrate    bool
+		keepRoute           bool
 	}{
 		{name: "minimal-disabled", command: "npx", args: `["@playwright/mcp","--headless"]`, migrate: true},
 		{name: "invalid-enabled", command: "npx", args: invalidBrowserArgs, enabled: true, migrate: true},
-		{name: "legacy-with-route", command: "npx", args: string(proxyJSON), enabled: true, migrate: true},
+		{name: "legacy-with-route", command: "npx", args: string(proxyJSON), enabled: true, migrate: true, keepRoute: true},
+		{name: "stale-ua-default", command: "playwright-mcp", args: staleUABrowserArgs, enabled: true, migrate: true},
+		{name: "stale-ua-with-route", command: "playwright-mcp", args: string(staleUAProxyJSON), enabled: true, migrate: true, keepRoute: true},
+		{name: "custom-ua-preserved", command: "playwright-mcp", args: customOperatorUA, enabled: true},
 		{name: "custom-arguments", command: "npx", args: `["@playwright/mcp","--channel","chrome"]`, enabled: true},
 		{name: "custom-launcher", command: "operator-browser", args: invalidBrowserArgs},
 	} {
@@ -59,7 +86,7 @@ func TestBrowserMigrationPreservesOperatorConfiguration(t *testing.T) {
 			if test.migrate {
 				wantCommand = "playwright-mcp"
 				_ = json.Unmarshal([]byte(defaultBrowserArgs), &wantArgs)
-				if test.name == "legacy-with-route" {
+				if test.keepRoute {
 					wantArgs = append(wantArgs, "--proxy-server", "http://operator-proxy:8080")
 				}
 			} else {

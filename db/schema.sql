@@ -781,6 +781,7 @@ CREATE TABLE IF NOT EXISTS mcp_tools_cache (
     discovered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (server_id, tool_name)
 );
+ALTER TABLE mcp_tools_cache ADD COLUMN IF NOT EXISTS input_schema JSONB;
 
 -- G. Visibility and usage ledgers ------------------------------------------
 

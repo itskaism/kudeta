@@ -492,3 +492,365 @@ func TestWebSearchLiveRuntime(t *testing.T) {
 		t.Fatal("no grounded go.dev source was returned")
 	}
 }
+
+func TestCachedBrowserToolStubsFailClosedAndIsolate(t *testing.T) {
+	stubs := CachedBrowserToolStubs([]CachedToolSchema{
+		{
+			Name:        mcp.ToolName("browser", "browser_navigate"),
+			Description: "Navigate to a URL",
+			InputSchema: json.RawMessage(`{"type":"object","required":["url"],"properties":{"url":{"type":"string"}}}`),
+		},
+		{
+			Name:        mcp.ToolName("nodriver", "browser_start"),
+			Description: "Start nodriver Chrome",
+			InputSchema: json.RawMessage(`{"type":"object","required":["url"],"properties":{"url":{"type":"string"}}}`),
+		},
+	})
+	if len(stubs) != 2 {
+		t.Fatalf("expected 2 stubs, got %d", len(stubs))
+	}
+	if stubs[0].Name() != "mcp__browser__browser_navigate" || stubs[1].Name() != "mcp__nodriver__browser_start" {
+		t.Fatalf("unexpected stub names: %q, %q", stubs[0].Name(), stubs[1].Name())
+	}
+	props, _ := stubs[0].InputSchema()["properties"].(map[string]any)
+	if _, ok := props["url"]; !ok {
+		t.Fatalf("cached schema properties lost: %+v", stubs[0].InputSchema())
+	}
+
+	// Direct host execution of a raw stub MUST fail closed.
+	res, err := stubs[0].Call(t.Context(), json.RawMessage(`{"url":"https://example.com"}`), &actool.ToolContext{WorkingDir: t.TempDir()})
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "cannot execute without the isolated browser wrapper") {
+		t.Fatalf("raw stub did not fail closed: res=%+v err=%v", res, err)
+	}
+
+	// Wrapping with IsolateBrowserToolsNamed satisfies containedNetworkTool for both browser and nodriver.
+	browserWrapped := IsolateBrowserToolsNamed(t.Context(), "browser", stubs[:1], "playwright-mcp", nil, nil)
+	nodriverWrapped := IsolateBrowserToolsNamed(t.Context(), "nodriver", stubs[1:], "python3", []string{"/app/tools/nodriver-mcp/server.py"}, nil)
+	combined := append(browserWrapped, nodriverWrapped...)
+	bounded, closeBoundary := applyExecutionBoundary(t.Context(), combined)
+	defer closeBoundary()
+	for _, tool := range bounded {
+		if containedNetwork(tool) == nil {
+			t.Fatalf("tool %s was not recognized as a contained network tool", tool.Name())
+		}
+		if _, isUncontainedWrapper := tool.(*executionTool); isUncontainedWrapper {
+			t.Fatalf("tool %s was wrongly wrapped as uncontained executionTool", tool.Name())
+		}
+	}
+}
+
+func TestBrowserTimeoutRecyclesProcessWithoutBrickingSession(t *testing.T) {
+	prevBoundary := OpenExecutionBoundary
+	t.Cleanup(func() { OpenExecutionBoundary = prevBoundary })
+
+	var sessionClosed atomic.Bool
+	OpenExecutionBoundary = func(_ context.Context, _ RunInfo, workdir string) (*ExecutionSession, error) {
+		stateDir := filepath.Join(workdir, ".executor-recycle")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			return nil, err
+		}
+		return &ExecutionSession{
+			SocketPath: filepath.Join(stateDir, "proxy.sock"),
+			ProxyURL:   "http://127.0.0.1:18181",
+			CACert:     filepath.Join(stateDir, "ca.pem"),
+			StateDir:   stateDir,
+			Transport:  http.DefaultTransport,
+			Close: func() error {
+				sessionClosed.Store(true)
+				return nil
+			},
+		}, nil
+	}
+
+	stubs := CachedBrowserToolStubs([]CachedToolSchema{
+		{
+			Name:        mcp.ToolName("browser", "browser_navigate"),
+			Description: "Navigate",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}}}`),
+		},
+	})
+	wrapped := IsolateBrowserToolsNamed(t.Context(), "browser", stubs, "playwright-mcp", nil, nil)
+	iso := wrapped[0].(*isolatedBrowserTool)
+	iso.browser.actionTimeout = 60 * time.Millisecond
+
+	var starts atomic.Int32
+	iso.browser.startFn = func(_ *actool.ToolContext, _ *ExecutionSession) error {
+		n := starts.Add(1)
+		iso.browser.tools = map[string]actool.CoreTool{
+			mcp.ToolName("browser", "browser_navigate"): actool.Build(actool.Spec{
+				Name:        mcp.ToolName("browser", "browser_navigate"),
+				Description: "Navigate",
+				Schema:      map[string]any{"type": "object"},
+				Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+					if n == 1 {
+						<-ctx.Done()
+						return actool.Errorf("timed out"), nil
+					}
+					if n == 3 {
+						<-ctx.Done()
+						return actool.Errorf("cancelled"), nil
+					}
+					return actool.Text(fmt.Sprintf("ok on instance %d", n)), nil
+				},
+			}),
+		}
+		return nil
+	}
+
+	tc := &actool.ToolContext{WorkingDir: t.TempDir()}
+
+	// 1. Per-action timeout while parent ctx is alive recycles the process without closing the run.
+	res1, err := iso.Call(t.Context(), json.RawMessage(`{"url":"https://example.com"}`), tc)
+	if err != nil || !res1.IsError {
+		t.Fatalf("expected timeout error on first call, got res=%+v err=%v", res1, err)
+	}
+	if !strings.Contains(res1.Flatten(), "timed out") || !strings.Contains(res1.Flatten(), "recycled") {
+		t.Fatalf("unexpected timeout message: %s", res1.Flatten())
+	}
+	if sessionClosed.Load() {
+		t.Fatal("per-action timeout closed the execution gateway session")
+	}
+	if iso.browser.closed {
+		t.Fatal("per-action timeout permanently bricked browserSession.closed")
+	}
+
+	// 2. Subsequent call transparently restarts the browser and succeeds.
+	res2, err := iso.Call(t.Context(), json.RawMessage(`{"url":"https://example.com"}`), tc)
+	if err != nil || res2.IsError {
+		t.Fatalf("expected second call after recycle to succeed, got res=%+v err=%v", res2, err)
+	}
+	if !strings.Contains(res2.Flatten(), "ok on instance 2") || starts.Load() != 2 {
+		t.Fatalf("expected fresh instance 2, got %q (starts=%d)", res2.Flatten(), starts.Load())
+	}
+
+	// 3. Parent context cancellation permanently closes the session.
+	iso.browser.resetLocked()
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancelRun()
+	}()
+	res3, err := iso.Call(runCtx, json.RawMessage(`{"url":"https://example.com"}`), tc)
+	if err != nil || !res3.IsError || !strings.Contains(res3.Flatten(), "closed") {
+		t.Fatalf("expected permanent close on parent cancel, got res=%+v err=%v", res3, err)
+	}
+	if !iso.browser.closed || !sessionClosed.Load() {
+		t.Fatalf("expected session permanently closed: browser.closed=%v sessionClosed=%v", iso.browser.closed, sessionClosed.Load())
+	}
+
+	// 4. Calls after permanent close stay rejected.
+	res4, err := iso.Call(t.Context(), json.RawMessage(`{"url":"https://example.com"}`), tc)
+	if err != nil || !res4.IsError || !strings.Contains(res4.Flatten(), "browser session is closed") {
+		t.Fatalf("expected closed error after cancel, got res=%+v err=%v", res4, err)
+	}
+}
+
+func TestIsolatedBrowserPostProcessesSnapshotsAndScreenshots(t *testing.T) {
+	prevBoundary := OpenExecutionBoundary
+	t.Cleanup(func() { OpenExecutionBoundary = prevBoundary })
+
+	OpenExecutionBoundary = func(_ context.Context, _ RunInfo, workdir string) (*ExecutionSession, error) {
+		stateDir := filepath.Join(workdir, ".executor-post")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			return nil, err
+		}
+		return &ExecutionSession{
+			SocketPath: filepath.Join(stateDir, "proxy.sock"),
+			ProxyURL:   "http://127.0.0.1:18181",
+			CACert:     filepath.Join(stateDir, "ca.pem"),
+			StateDir:   stateDir,
+			Transport:  http.DefaultTransport,
+			Close:      func() error { return nil },
+		}, nil
+	}
+
+	navName := mcp.ToolName("browser", "browser_navigate")
+	snapName := mcp.ToolName("browser", "browser_snapshot")
+	shotName := mcp.ToolName("browser", "browser_take_screenshot")
+	closeName := mcp.ToolName("browser", "browser_close")
+
+	stubs := CachedBrowserToolStubs([]CachedToolSchema{
+		{Name: navName, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: snapName, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: shotName, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: closeName, InputSchema: json.RawMessage(`{"type":"object"}`)},
+	})
+	wrapped := IsolateBrowserToolsNamed(t.Context(), "browser", stubs, "playwright-mcp", nil, nil)
+	defer wrapped[0].(*isolatedBrowserTool).closeNetwork()
+
+	bloated := buildBloatedPlaywrightSnapshot("https://example.com/panel", 35, 10)
+	bloatedChanged := strings.Replace(bloated, `alert [ref=e3]: System status nominal`, `alert [ref=e3]: Settings saved`, 1)
+
+	var snapCalls atomic.Int32
+	b := wrapped[0].(*isolatedBrowserTool).browser
+	b.startFn = func(_ *actool.ToolContext, _ *ExecutionSession) error {
+		b.tools = map[string]actool.CoreTool{
+			navName: actool.Build(actool.Spec{
+				Name: navName, Schema: map[string]any{"type": "object"},
+				Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+					return actool.Text(bloated), nil
+				},
+			}),
+			snapName: actool.Build(actool.Spec{
+				Name: snapName, Schema: map[string]any{"type": "object"},
+				Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+					switch snapCalls.Add(1) {
+					case 1:
+						return actool.Text(bloated), nil
+					case 2:
+						return actool.Text(bloatedChanged), nil
+					default:
+						return actool.Text(bloatedChanged), nil
+					}
+				},
+			}),
+			shotName: actool.Build(actool.Spec{
+				Name: shotName, Schema: map[string]any{"type": "object"},
+				Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+					return actool.Text("- [Screenshot of viewport](browser-post/panel.png)"), nil
+				},
+			}),
+			closeName: actool.Build(actool.Spec{
+				Name: closeName, Schema: map[string]any{"type": "object"},
+				Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+					return actool.Text("Browser closed."), nil
+				},
+			}),
+		}
+		return nil
+	}
+
+	tc := &actool.ToolContext{WorkingDir: t.TempDir()}
+
+	// 1. Navigate returns compacted snapshot (< 16 KiB) with all interactive refs preserved.
+	navRes, err := wrapped[0].Call(t.Context(), json.RawMessage(`{}`), tc)
+	if err != nil || navRes.IsError {
+		t.Fatalf("navigate failed: %+v %v", navRes, err)
+	}
+	if len(navRes.Flatten()) > 16<<10 || !strings.Contains(navRes.Flatten(), `[ref=e77]`) {
+		t.Fatalf("navigate snapshot not properly compacted: len=%d", len(navRes.Flatten()))
+	}
+
+	// 2. Identical snapshot on same URL emits concise unchanged notice.
+	snap1, err := wrapped[1].Call(t.Context(), json.RawMessage(`{}`), tc)
+	if err != nil || snap1.IsError || !strings.Contains(snap1.Flatten(), "Snapshot unchanged") {
+		t.Fatalf("expected unchanged snapshot notice, got: %s", snap1.Flatten())
+	}
+
+	// 3. Slightly changed snapshot on same URL emits unified delta.
+	snap2, err := wrapped[1].Call(t.Context(), json.RawMessage(`{}`), tc)
+	if err != nil || snap2.IsError || !strings.Contains(snap2.Flatten(), "Snapshot delta") || !strings.Contains(snap2.Flatten(), "+  - alert [ref=e3]: Settings saved") {
+		t.Fatalf("expected unified snapshot delta, got: %s", snap2.Flatten())
+	}
+
+	// 4. Screenshot appends inspect_image visual verification hint.
+	shotRes, err := wrapped[2].Call(t.Context(), json.RawMessage(`{}`), tc)
+	if err != nil || shotRes.IsError || !strings.Contains(shotRes.Flatten(), `inspect_image(path="browser-post/panel.png")`) {
+		t.Fatalf("expected inspect_image hint, got: %s", shotRes.Flatten())
+	}
+
+	// 5. Closing resets snapshot cache so next snapshot is emitted in full.
+	if _, err := wrapped[3].Call(t.Context(), json.RawMessage(`{}`), tc); err != nil {
+		t.Fatal(err)
+	}
+	snap3, err := wrapped[1].Call(t.Context(), json.RawMessage(`{}`), tc)
+	if err != nil || snap3.IsError || strings.Contains(snap3.Flatten(), "Snapshot unchanged") || !strings.Contains(snap3.Flatten(), "```yaml") {
+		t.Fatalf("expected full snapshot after browser_close, got: %s", snap3.Flatten())
+	}
+}
+
+func TestDiscoverNodriverIsolatedNoPlaywrightFlagsAndAllowlistedEnv(t *testing.T) {
+	shellPath, err := filepath.Abs(filepath.Join("..", "deploy", "opsec", "opsec-bash"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(shellPath); err != nil {
+		t.Skipf("executor shell script unavailable: %v", err)
+	}
+	hostNetNS, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Skip("linux network namespaces unavailable")
+	}
+
+	t.Setenv("KUDETA_EXECUTOR_SHELL", shellPath)
+	t.Setenv("KUDETA_DISCOVERY_SECRET_CANARY", "sentinel-host-secret-value")
+
+	fakeNodriver := `
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "nodriver", "version": "1.0"}}}
+    elif method == "tools/list":
+        probe = {
+            "argv": sys.argv[1:],
+            "has_canary": "KUDETA_DISCOVERY_SECRET_CANARY" in os.environ,
+            "has_db_password": "DB_PASSWORD" in os.environ,
+            "chrome_path": os.environ.get("CHROME_PATH", ""),
+            "platform": os.environ.get("NODRIVER_PLATFORM", ""),
+            "tz": os.environ.get("NODRIVER_TZ", ""),
+            "locale": os.environ.get("NODRIVER_LOCALE", ""),
+            "out_dir": os.environ.get("KUDETA_BROWSER_OUTPUT_DIR", ""),
+            "uid": os.getuid(),
+            "net_ns": os.readlink("/proc/self/ns/net"),
+        }
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "browser_start", "description": json.dumps(probe), "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}}]}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tools, err := DiscoverBrowserToolsNamed(ctx, "nodriver", "/usr/bin/python3", []string{"-u", "-c", fakeNodriver}, map[string]string{
+		"DB_PASSWORD":       "must-not-be-forwarded",
+		"CHROME_PATH":       "/opt/kudeta-browser/chrome",
+		"NODRIVER_PLATFORM": "Win32",
+		"NODRIVER_TZ":       "Asia/Jakarta",
+		"NODRIVER_LOCALE":   "id-ID",
+	})
+	if err != nil {
+		t.Fatalf("DiscoverBrowserToolsNamed(nodriver) failed: %v", err)
+	}
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 discovered nodriver tool, got %d", len(tools))
+	}
+	if tools[0].Name() != "mcp__nodriver__browser_start" {
+		t.Fatalf("tool name = %q, want mcp__nodriver__browser_start", tools[0].Name())
+	}
+	var probe struct {
+		Argv          []string `json:"argv"`
+		HasCanary     bool     `json:"has_canary"`
+		HasDBPassword bool     `json:"has_db_password"`
+		ChromePath    string   `json:"chrome_path"`
+		Platform      string   `json:"platform"`
+		TZ            string   `json:"tz"`
+		Locale        string   `json:"locale"`
+		OutDir        string   `json:"out_dir"`
+		UID           int      `json:"uid"`
+		NetNS         string   `json:"net_ns"`
+	}
+	if err := json.Unmarshal([]byte(tools[0].Description()), &probe); err != nil {
+		t.Fatalf("unmarshal nodriver probe %q: %v", tools[0].Description(), err)
+	}
+	if len(probe.Argv) != 0 {
+		t.Fatalf("Playwright CLI flags leaked into nodriver argv: %v", probe.Argv)
+	}
+	if probe.HasCanary || probe.HasDBPassword {
+		t.Fatalf("secret leaked into nodriver namespace: canary=%v db_password=%v", probe.HasCanary, probe.HasDBPassword)
+	}
+	if probe.ChromePath != "/opt/kudeta-browser/chrome" || probe.Platform != "Win32" || probe.TZ != "Asia/Jakarta" || probe.Locale != "id-ID" || probe.OutDir == "" {
+		t.Fatalf("allowlisted nodriver env missing: %+v", probe)
+	}
+	if probe.UID != 1000 {
+		t.Fatalf("expected browser namespace UID 1000, got %d", probe.UID)
+	}
+	if probe.NetNS == "" || probe.NetNS == hostNetNS {
+		t.Fatalf("nodriver discovery ran in host network namespace: host=%s discovery=%s", hostNetNS, probe.NetNS)
+	}
+}

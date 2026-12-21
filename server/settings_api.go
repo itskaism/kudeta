@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	actool "github.com/Autumn-27/norma/tool"
+	"github.com/itskaism/kudeta/agent"
 )
 
 // getSettings returns the runtime switches the UI edits. Secret search keys
@@ -437,6 +437,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			on = *req.WebSearchEnabled
 		}
 		if req.WebSearchBackend != nil {
+			if !validWebSearchBackend(*req.WebSearchBackend) {
+				writeErr(w, 400, "invalid web_search_backend (expected ddgs, public, brave-free, tavily, or deepseek)")
+				return
+			}
 			backend = *req.WebSearchBackend
 		}
 		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
@@ -480,7 +484,11 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
 	if strings.TrimSpace(req.Backend) != "" {
-		backend = req.Backend
+		backend = strings.ToLower(strings.TrimSpace(req.Backend))
+	}
+	if !validWebSearchBackend(backend) {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "invalid web_search_backend (expected ddgs, public, brave-free, tavily, or deepseek)", "backend": backend})
+		return
 	}
 	// The proxy is used as typed (empty means direct) so the test matches what is
 	// on screen, including an intentional direct test before saving a clear.
@@ -494,7 +502,13 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.TavilyKey) != "" {
 		tavilyKey = req.TavilyKey
 	}
-	cfg := actool.WebSearchConfig{Backend: backend, BraveAPIKey: braveKey, TavilyAPIKey: tavilyKey, Proxy: proxy}
+	opts := agent.WebSearchOpts{
+		Enabled:   true,
+		Backend:   backend,
+		BraveKey:  braveKey,
+		TavilyKey: tavilyKey,
+		Proxy:     proxy,
+	}
 	// A hard wall keeps a stuck proxy from hanging the request.
 	wall := 30 * time.Second
 	// DeepSeek credentials are not in the form; they come from the active
@@ -502,8 +516,8 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	// is relaxed here only. The profile is not pre-checked: this test exists so the
 	// user can confirm, and a real error says more than any pre-check.
 	probeQuery := "test"
-	if strings.TrimSpace(backend) == deepSeekWebSearchBackend {
-		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
+	if backend == deepSeekWebSearchBackend {
+		opts.DeepSeekBaseURL, opts.DeepSeekAPIKey, opts.DeepSeekModel = s.m.deepSeekSearchCreds()
 		wall = 120 * time.Second
 		// The model picks the actual term; "test" is too vague and it would skip
 		// the search.
@@ -511,14 +525,21 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wall)
 	defer cancel()
-	results, err := actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
+	resp, err := agent.ProbeWebSearch(ctx, opts, probeQuery, 3)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
 		return
 	}
-	if len(results) == 0 {
+	if len(resp.Results) == 0 {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "search returned 0 results (possibly rate-limited or the proxy is unreachable)", "backend": backend})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "count": len(results), "backend": backend})
+	payload := map[string]any{"ok": true, "count": len(resp.Results), "backend": backend}
+	if resp.UsedProvider != "" {
+		payload["provider"] = resp.UsedProvider
+	}
+	if len(resp.Notes) > 0 {
+		payload["notes"] = resp.Notes
+	}
+	writeJSON(w, 200, payload)
 }

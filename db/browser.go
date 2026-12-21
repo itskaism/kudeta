@@ -9,7 +9,11 @@ import (
 	"strings"
 )
 
-const defaultBrowserArgs = `["--headless","--isolated","--executable-path","/opt/kudeta-browser/chrome","--user-agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36","--viewport-size","1366x768"]`
+const defaultBrowserArgs = `["--headless","--isolated","--executable-path","/opt/kudeta-browser/chrome","--viewport-size","1366x768"]`
+
+// Previous shipped default pinned a stale Chrome/140.0.0.0 User-Agent that
+// conflicted with Patchright Chromium's real binary version and Client Hints.
+const staleUABrowserArgs = `["--headless","--isolated","--executable-path","/opt/kudeta-browser/chrome","--user-agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36","--viewport-size","1366x768"]`
 
 // These shipped defaults passed Chromium flags to the MCP parser, which exits
 // before its handshake. Recognize only that known configuration when upgrading.
@@ -30,14 +34,15 @@ ON CONFLICT (name) DO NOTHING`, defaultBrowserArgs); err != nil {
 		}
 		return err
 	}
-	if command != "npx" || transport != "stdio" {
+	if transport != "stdio" || (command != "npx" && command != "playwright-mcp") {
 		return nil
 	}
-	var args, invalid, defaults []string
+	var args, invalid, staleUA, defaults []string
 	if json.Unmarshal(original, &args) != nil {
 		return nil
 	}
 	_ = json.Unmarshal([]byte(invalidBrowserArgs), &invalid)
+	_ = json.Unmarshal([]byte(staleUABrowserArgs), &staleUA)
 	_ = json.Unmarshal([]byte(defaultBrowserArgs), &defaults)
 	var base, routing []string
 	for i := 0; i < len(args); i++ {
@@ -52,7 +57,13 @@ ON CONFLICT (name) DO NOTHING`, defaultBrowserArgs); err != nil {
 		}
 		base = append(base, args[i])
 	}
-	if !slices.Equal(base, []string{"@playwright/mcp", "--headless"}) && !slices.Equal(base, invalid) {
+	knownDefault := false
+	if command == "npx" {
+		knownDefault = slices.Equal(base, []string{"@playwright/mcp", "--headless"}) || slices.Equal(base, invalid)
+	} else if command == "playwright-mcp" {
+		knownDefault = slices.Equal(base, staleUA)
+	}
+	if !knownDefault {
 		return nil
 	}
 	replacement, err := json.Marshal(append(defaults, routing...))

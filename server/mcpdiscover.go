@@ -3,8 +3,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/norma/mcp"
@@ -22,6 +24,44 @@ type mcpClient interface {
 	Close() error
 }
 
+func isIsolatedBrowserMCP(m *db.MCPServer) bool {
+	return m != nil && m.Transport == "stdio" && (m.Name == "browser" || m.Name == "nodriver")
+}
+
+func mcpToolsFromCore(ts []actool.CoreTool) []db.MCPTool {
+	tools := make([]db.MCPTool, 0, len(ts))
+	for _, t := range ts {
+		var rawSchema json.RawMessage
+		if schema := t.InputSchema(); len(schema) > 0 {
+			if encoded, err := json.Marshal(schema); err == nil {
+				rawSchema = encoded
+			}
+		}
+		tools = append(tools, db.MCPTool{
+			Name:        t.Name(),
+			Description: t.Description(),
+			InputSchema: rawSchema,
+		})
+	}
+	return tools
+}
+
+func hasCachedToolSchemas(tools []db.MCPTool) bool {
+	if len(tools) == 0 {
+		return false
+	}
+	for _, t := range tools {
+		if strings.TrimSpace(t.Name) == "" || len(t.InputSchema) == 0 {
+			return false
+		}
+		var obj map[string]any
+		if json.Unmarshal(t.InputSchema, &obj) != nil || len(obj) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // connectMCP dials one server. Callers own Close.
 func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	switch m.Transport {
@@ -29,8 +69,8 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if m.Command == "" {
 			return nil, fmt.Errorf("%s", errMCPStdioNoCommand)
 		}
-		if m.Name == "browser" {
-			return agent.OpenIsolatedBrowserDiscovery(ctx, m.Command, jsonStrSlice(m.Args), jsonStrMap(m.Env))
+		if isIsolatedBrowserMCP(m) {
+			return agent.OpenIsolatedBrowserDiscoveryNamed(ctx, m.Name, m.Command, jsonStrSlice(m.Args), jsonStrMap(m.Env))
 		}
 		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
 
@@ -49,9 +89,9 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	}
 }
 
-// discoverAndCacheMCP lists one server's tools and persists the names, so the
-// UI can render them without a live connection. Health is recorded on both
-// outcomes.
+// discoverAndCacheMCP lists one server's tools and persists names, descriptions,
+// and JSON input schemas so both the UI and session assembly can reuse them
+// without spawning a live connection. Health is recorded on both outcomes.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
 	cl, err := connectMCP(ctx, m)
 	if err != nil {
@@ -65,10 +105,7 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 		return err
 	}
 	_ = s.m.pg.UpdateMCPHealth(m.ID, true, "")
-	tools := make([]db.MCPTool, 0, len(ts))
-	for _, t := range ts {
-		tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})
-	}
+	tools := mcpToolsFromCore(ts)
 	if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
 		return err
 	}
@@ -77,8 +114,9 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 }
 
 // discoverEmptyMCPsOnStartup fills the cache for enabled servers that have none
-// yet. Sequential on purpose: spawning many stdio servers at once is expensive.
-// Best effort, never blocks startup.
+// yet (or isolated browser MCPs missing persisted schemas). Sequential on
+// purpose: spawning many stdio servers at once is expensive. Best effort, never
+// blocks startup.
 func (s *Server) discoverEmptyMCPsOnStartup() {
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
@@ -86,7 +124,10 @@ func (s *Server) discoverEmptyMCPsOnStartup() {
 		return
 	}
 	for _, m := range servers {
-		if !m.Enabled || len(m.Tools) > 0 {
+		if !m.Enabled {
+			continue
+		}
+		if len(m.Tools) > 0 && (!isIsolatedBrowserMCP(m) || hasCachedToolSchemas(m.CachedTools)) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)

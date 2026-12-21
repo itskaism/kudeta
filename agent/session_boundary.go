@@ -42,7 +42,7 @@ func executionBaseTools(base []actool.CoreTool) []actool.CoreTool {
 	for _, t := range base {
 		existing[executionName(t.Name())] = true
 	}
-	extras := []actool.CoreTool{actool.NewWebFetch(actool.WebFetchConfig{})}
+	extras := []actool.CoreTool{newWebFetchBaseTool()}
 	if !actool.BackgroundTasksDisabled() {
 		extras = append(extras, actool.NewMonitor(), actool.NewTaskOutput(), actool.NewTaskList(), actool.NewTaskStop())
 	}

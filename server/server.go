@@ -273,6 +273,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		agent.AntiSlopEnabled = m.AntiSlopResponsesEnabled
 		sidequestion.AntiSlopEnabled = m.AntiSlopResponsesEnabled
 		agent.OpenExecutionBoundary = s.openExecutionBoundary
+		agent.OpenPublicFetchBoundary = s.openPublicFetchBoundary
 		recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		recoveryErr := m.pg.RecoverExecutionJobs(recoveryCtx)
 		recoveryCancel()
@@ -472,12 +473,31 @@ func (s *Server) reapplyActiveProfile() {
 	log.Printf("[engine] LLM reapplied from active profile: %s / %s", cfg.Provider(), cfg.Model)
 }
 
-// webSearchFor keeps the global search backend and key but lets the agent's own
-// web_search flag decide whether search is on.
+// webSearchFor keeps the global search backend and key. When global search is
+// enabled and at least one agent has an explicit per-agent web_search=true
+// setting, per-agent gating applies (agents with web_search=false stay opted
+// out). When no agent has enabled per-agent web_search yet (all rows still at
+// the schema default false), global web_search_enabled takes effect directly so
+// operators are not double-gated.
 func (s *Server) webSearchFor(key string) agent.WebSearchOpts {
 	o := s.m.WebSearchOpts()
-	if a, err := s.m.pg.GetAgentByKey(key); err != nil || a == nil || !a.WebSearch {
-		o.Enabled = false
+	if !o.Enabled || s.m.pg == nil {
+		return o
+	}
+	a, err := s.m.pg.GetAgentByKey(key)
+	if err != nil || a == nil {
+		return o
+	}
+	if a.WebSearch {
+		return o
+	}
+	if agents, err := s.m.pg.ListAgents(); err == nil {
+		for _, other := range agents {
+			if other != nil && other.WebSearch {
+				o.Enabled = false
+				return o
+			}
+		}
 	}
 	return o
 }

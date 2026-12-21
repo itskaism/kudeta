@@ -197,3 +197,99 @@ func TestNetworkNamesCannotGrantAuthority(t *testing.T) {
 		})
 	}
 }
+
+func TestWebSearchSchemaRecencyFormattingAndProbeGatewayParity(t *testing.T) {
+	t.Run("schema exposes recency enum and rejects invalid recency", func(t *testing.T) {
+		tools := appendWebSearch(nil, WebSearchOpts{Enabled: true, Backend: "public"})
+		if len(tools) != 1 {
+			t.Fatalf("expected 1 tool, got %d", len(tools))
+		}
+		schema := tools[0].InputSchema()
+		props, _ := schema["properties"].(map[string]any)
+		rec, ok := props["recency"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing recency property in schema: %+v", props)
+		}
+		enumVals, _ := rec["enum"].([]any)
+		if len(enumVals) != 4 {
+			t.Fatalf("recency enum = %v, want 4 values", enumVals)
+		}
+		if desc := tools[0].Description(); !strings.Contains(desc, "recency") || !strings.Contains(desc, "site:") {
+			t.Fatalf("description missing operator guidance: %q", desc)
+		}
+
+		res, err := tools[0].Call(t.Context(), json.RawMessage(`{"query":"golang","recency":"century"}`), &actool.ToolContext{})
+		if err != nil || !res.IsError {
+			t.Fatalf("expected invalid recency error, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("ProbeWebSearch enforces identical HTTPS-only SSRF-pinned gateway", func(t *testing.T) {
+		var escaped atomic.Int32
+		outside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			escaped.Add(1)
+			fmt.Fprint(w, "OUTSIDE")
+		}))
+		defer outside.Close()
+
+		provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			switch {
+			case strings.Contains(string(body), "downgrade-probe"):
+				http.Redirect(w, r, "http://"+r.Host+r.URL.Path, http.StatusTemporaryRedirect)
+				return
+			case strings.Contains(string(body), "outside-probe"):
+				http.Redirect(w, r, outside.URL, http.StatusTemporaryRedirect)
+				return
+			case strings.Contains(string(body), "auth-fail-probe"):
+				http.Error(w, "raw leak super-secret-probe-key", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"web_search_tool_result\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Probe Hit\",\"url\":\"https://example.org/probe\",\"page_age\":\"2026-06-10\"}]}}\n\n")
+		}))
+		defer provider.Close()
+
+		roots := x509.NewCertPool()
+		roots.AddCert(provider.Certificate())
+
+		// Plaintext HTTP rejected.
+		if _, err := ProbeWebSearch(t.Context(), WebSearchOpts{Backend: "deepseek", DeepSeekBaseURL: outside.URL, DeepSeekAPIKey: "super-secret-probe-key", DeepSeekModel: "m"}, "test", 3); err == nil {
+			t.Fatal("expected plaintext HTTP probe to fail")
+		}
+		// Untrusted certificate rejected.
+		if _, err := ProbeWebSearch(t.Context(), WebSearchOpts{Backend: "deepseek", DeepSeekBaseURL: provider.URL, DeepSeekAPIKey: "super-secret-probe-key", DeepSeekModel: "m"}, "test", 3); err == nil {
+			t.Fatal("expected untrusted cert probe to fail")
+		}
+		// Same-port downgrade rejected.
+		if _, err := probeWebSearchWithRoots(t.Context(), WebSearchOpts{Backend: "deepseek", DeepSeekBaseURL: provider.URL, DeepSeekAPIKey: "super-secret-probe-key", DeepSeekModel: "m"}, roots, "downgrade-probe", 3); err == nil {
+			t.Fatal("expected HTTP downgrade redirect probe to fail")
+		}
+		// Outside redirect rejected and never reached.
+		if _, err := probeWebSearchWithRoots(t.Context(), WebSearchOpts{Backend: "deepseek", DeepSeekBaseURL: provider.URL, DeepSeekAPIKey: "super-secret-probe-key", DeepSeekModel: "m"}, roots, "outside-probe", 3); err == nil {
+			t.Fatal("expected outside redirect probe to fail")
+		}
+		if escaped.Load() != 0 {
+			t.Fatal("probe redirect escaped the pinned endpoint")
+		}
+		// Auth error redacted (no secret leak).
+		_, err := probeWebSearchWithRoots(t.Context(), WebSearchOpts{Backend: "deepseek", DeepSeekBaseURL: provider.URL, DeepSeekAPIKey: "super-secret-probe-key", DeepSeekModel: "m"}, roots, "auth-fail-probe", 3)
+		if err == nil || strings.Contains(err.Error(), "super-secret-probe-key") || strings.Contains(err.Error(), "raw leak") {
+			t.Fatalf("expected sanitized 401 probe error, got %v", err)
+		}
+		// Valid HTTPS probe succeeds.
+		resp, err := probeWebSearchWithRoots(t.Context(), WebSearchOpts{Backend: "deepseek", DeepSeekBaseURL: provider.URL, DeepSeekAPIKey: "super-secret-probe-key", DeepSeekModel: "m"}, roots, "valid-probe", 3)
+		if err != nil {
+			t.Fatalf("expected valid probe to succeed, got %v", err)
+		}
+		if len(resp.Results) != 1 || resp.Results[0].Title != "Probe Hit" || resp.Results[0].Published != "2026-06-10" {
+			t.Fatalf("unexpected probe response: %+v", resp)
+		}
+		formatted := formatSearchResponse(resp)
+		for _, want := range []string{"1. Probe Hit", "URL: https://example.org/probe", "Published: 2026-06-10"} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("formatted output missing %q:\n%s", want, formatted)
+			}
+		}
+	})
+}

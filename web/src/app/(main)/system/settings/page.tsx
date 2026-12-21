@@ -567,9 +567,10 @@ export default function SystemSettingsPage() {
                   Master switch and source config. Agents can enable web_search only while this is on. Search returns
                   titles, links, and snippets; WebFetch fetches page bodies. Search does not use the recording proxy.
                   <br />
-                  Sources: <b>DuckDuckGo (ddgs)</b>, no key; <b>Brave free tier</b>, key required; <b>Tavily</b>, key
-                  required; <b>DeepSeek</b>, reuses the active LLM config. With the master switch off, per-agent search
-                  switches are unavailable.
+                  Sources: <b>DuckDuckGo (ddgs)</b> or <b>Public meta-search</b> (DuckDuckGo, Startpage, Mojeek, HN), no
+                  key; <b>Brave free tier</b>, key required; <b>Tavily</b>, key required; <b>DeepSeek</b>, reuses the
+                  active LLM config. Keyed sources fall back automatically to public meta-search on rate limits. With
+                  the master switch off, per-agent search switches are unavailable.
                 </CardDescription>
               </CardHeader>
               <CardContent className="flex flex-col gap-4">
@@ -606,6 +607,7 @@ export default function SystemSettingsPage() {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="ddgs">DuckDuckGo (ddgs · free, no key)</SelectItem>
+                        <SelectItem value="public">Public meta-search (multi-engine · free)</SelectItem>
                         <SelectItem value="brave-free">Brave (free tier · requires key)</SelectItem>
                         <SelectItem value="tavily">Tavily (requires key)</SelectItem>
                         <SelectItem value="deepseek">DeepSeek (official)</SelectItem>

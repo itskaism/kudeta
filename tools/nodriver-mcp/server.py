@@ -34,8 +34,8 @@ except ImportError:  # mcp 1.x
 import nodriver as uc
 from nodriver import cdp
 
-DEFAULT_CHROME = "/usr/bin/google-chrome"
-FALLBACK_CHROME = "/root/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome"
+DEFAULT_CHROME = "/opt/kudeta-browser/chrome"
+FALLBACK_CHROME = "/usr/bin/google-chrome"
 MAX_TEXT = 60_000
 NAV_TIMEOUT = 30.0
 
@@ -95,7 +95,19 @@ def profile_root() -> Path:
 
 
 def shots_root() -> Path:
+    out_dir = os.environ.get("KUDETA_BROWSER_OUTPUT_DIR", "").strip()
+    if out_dir:
+        return Path(out_dir).expanduser()
     return data_root() / "browser-screenshots"
+
+
+def egress_proxy() -> str:
+    """Return the mandatory egress proxy when configured by the sandbox."""
+    for key in ("KUDETA_EGRESS_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    return ""
 
 
 def chrome_major(executable: str) -> str | None:
@@ -187,6 +199,9 @@ class BrowserSession:
             "--disable-infobars",
             "--window-size=1366,768",
         ]
+        proxy = egress_proxy()
+        if proxy:
+            args.append(f"--proxy-server={proxy}")
         ua = user_agent(executable)
         if ua:
             args.append(f"--user-agent={ua}")
@@ -346,16 +361,30 @@ async def select(tab: Any, selector: str, timeout: float = 10) -> Any:
 
 
 async def screenshot(tab: Any, path: str | None) -> dict[str, Any]:
-    if path:
+    out_dir = os.environ.get("KUDETA_BROWSER_OUTPUT_DIR", "").strip()
+    if out_dir:
+        root = Path(out_dir).expanduser().resolve()
+        if path:
+            requested = Path(path).expanduser()
+            candidate = (requested if requested.is_absolute() else root / requested).resolve()
+            if candidate.is_relative_to(root):
+                target = candidate
+            else:
+                name = requested.name
+                if not name or name in {".", ".."}:
+                    raise ToolFailure("invalid screenshot path")
+                target = root / name
+        else:
+            target = root / f"{time.time_ns()}.png"
+    elif path:
         target = Path(path).expanduser()
         if not target.is_absolute():
             target = Path.cwd() / target
-        fmt = "jpeg" if target.suffix.lower() in {".jpg", ".jpeg"} else "png"
-        if not target.suffix:
-            target = target.with_suffix(".png")
     else:
         target = shots_root() / f"{time.time_ns()}.png"
-        fmt = "png"
+    fmt = "jpeg" if target.suffix.lower() in {".jpg", ".jpeg"} else "png"
+    if not target.suffix:
+        target = target.with_suffix(".png")
     target.parent.mkdir(parents=True, exist_ok=True)
     await enable_page(tab)
     saved = await tab.save_screenshot(str(target), format=fmt)
