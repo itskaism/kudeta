@@ -80,30 +80,21 @@ func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, tot
 }
 
 // gcBlobs deletes blobs no remaining exchange references and removes emptied
-// buckets. Live references come from blob_refs, so no body is read. Best-effort:
-// walk errors only skip the affected entry. Callers hold wmu.
+// buckets. Live references are snapshotted under wmu, then the filesystem walk
+// and unlinks run lock-free while honoring blobGCGrace so concurrent spill()
+// writes are never unlinked before commit. Callers must not hold wmu.
 func (t *Traffic) gcBlobs() error {
-	refs := make(map[string]struct{})
-	rows, err := t.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
+	refs, legacy, err := t.snapshotLiveBlobRefs()
 	if err != nil {
 		return err
 	}
-	for rows.Next() {
-		var hash string
-		if err := rows.Scan(&hash); err != nil {
-			rows.Close()
+	if legacy > 0 {
+		if err := t.legacyBlobRefs(refs); err != nil {
 			return err
 		}
-		refs[hash] = struct{}{}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := t.legacyBlobRefs(refs); err != nil {
-		return err
 	}
 
+	cutoff := t.nowTime().Add(-t.blobGCGrace)
 	root := filepath.Join(t.dir, "_blobs", "sha256")
 	var buckets []string
 	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -116,9 +107,20 @@ func (t *Traffic) gcBlobs() error {
 			}
 			return nil
 		}
-		if _, live := refs[strings.TrimSuffix(entry.Name(), ".bin")]; !live {
-			os.Remove(path)
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".bin") {
+			return nil
 		}
+		if _, live := refs[strings.TrimSuffix(name, ".bin")]; live {
+			return nil
+		}
+		if t.blobGCGrace > 0 {
+			info, err := entry.Info()
+			if err != nil || info.ModTime().After(cutoff) {
+				return nil
+			}
+		}
+		os.Remove(path)
 		return nil
 	}); err != nil {
 		return err
@@ -132,17 +134,37 @@ func (t *Traffic) gcBlobs() error {
 	return nil
 }
 
-// legacyBlobRefs adds hashes that pre-SQLite .http files still point at, so the
-// first collection after an upgrade cannot delete them. The tree walk is skipped
-// once no legacy row remains.
-func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
+func (t *Traffic) snapshotLiveBlobRefs() (map[string]struct{}, int, error) {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+
+	refs := make(map[string]struct{})
+	rows, err := t.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
+	if err != nil {
+		return nil, 0, err
+	}
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		refs[hash] = struct{}{}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
 	var legacy int
 	if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE path<>''`).Scan(&legacy); err != nil {
-		return err
+		return nil, 0, err
 	}
-	if legacy == 0 {
-		return nil
-	}
+	return refs, legacy, nil
+}
+
+// legacyBlobRefs adds hashes that pre-SQLite .http files still point at, so the
+// first collection after an upgrade cannot delete them.
+func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 	pointer := regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
 	return filepath.WalkDir(t.dir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || entry == nil {

@@ -118,8 +118,14 @@ func TestWrapupOverrides(t *testing.T) {
 	}
 
 	WrapupMaxTurnsOverride = func(string) (int, bool) { return 0, true }
-	if got := resolveWrapupTurns("worker"); got != 10 {
-		t.Fatalf("non-positive turns must use the default, got %d", got)
+	if got := resolveWrapupTurns("worker"); got != 4 {
+		t.Fatalf("non-positive turns must use the worker default 4, got %d", got)
+	}
+	if got := WrapupTurnsDefault("planner"); got != 3 {
+		t.Fatalf("planner wrapup default = %d, want 3", got)
+	}
+	if got := WrapupTurnsDefault("mainagent"); got != 2 {
+		t.Fatalf("mainagent wrapup default = %d, want 2", got)
 	}
 }
 

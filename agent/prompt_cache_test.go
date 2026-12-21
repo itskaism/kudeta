@@ -47,20 +47,53 @@ func TestPromptCachePrepareAcrossTurns(t *testing.T) {
 	p := runStateProvider{run: &runLifecycle{info: info, startedAt: time.Now(), checkpointAllowed: true}}
 	for _, names := range [][]string{nil, {"mcp__fixture__read"}} {
 		system, boundary := deferredSystem("session", DeferredInfo{GlobalNames: names})
-		base := llm.CompletionRequest{System: system, DynamicBoundary: boundary}
 		prefix := slices.Clone(system)
-		for turn := range 2 {
-			p.run.eventSequence = uint64(turn)
-			got, err := p.prepare(t.Context(), base)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.DynamicBoundary != len(prefix) || len(got.System) != len(prefix)+1 || !slices.Equal(got.System[:got.DynamicBoundary], prefix) {
-				t.Fatalf("turn %d: boundary=%d system=%v", turn, got.DynamicBoundary, got.System)
-			}
-			if !strings.Contains(got.System[got.DynamicBoundary], fmt.Sprintf(`"checkpoint_needed":%t`, turn == 1)) {
-				t.Fatalf("turn %d: runtime suffix did not reflect the new checkpoint state", turn)
-			}
+		p = runStateProvider{run: &runLifecycle{info: info, startedAt: time.Now(), checkpointAllowed: true}}
+
+		// Turn 1: initial user message gets compact runtime notice; System stays immutable.
+		req1 := llm.CompletionRequest{
+			System:          slices.Clone(system),
+			DynamicBoundary: boundary,
+			Messages:        []llm.Message{llm.UserText("turn 1 prompt")},
+		}
+		got1, err := p.prepare(t.Context(), req1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got1.DynamicBoundary != len(prefix) || !slices.Equal(got1.System, prefix) {
+			t.Fatalf("turn 1 mutated System: boundary=%d system=%v want=%v", got1.DynamicBoundary, got1.System, prefix)
+		}
+		if !strings.Contains(got1.Messages[0].Text(), runtimeStatusNoticePrefix) {
+			t.Fatalf("turn 1 missing runtime status notice on trailing user message: %q", got1.Messages[0].Text())
+		}
+		if strings.Contains(got1.Messages[0].Text(), `"processes":[]`) || strings.Contains(got1.Messages[0].Text(), `"operator_decisions":[]`) {
+			t.Fatalf("turn 1 notice should omit empty processes/operator_decisions arrays: %q", got1.Messages[0].Text())
+		}
+
+		// Turn 2: routine tool call increments eventSequence only -> System AND Turn 1 stay
+		// byte-identical, and no redundant notice is appended to Turn 2's tool result.
+		p.run.eventSequence = 1
+		req2 := llm.CompletionRequest{
+			System:          slices.Clone(system),
+			DynamicBoundary: boundary,
+			Messages: []llm.Message{
+				llm.UserText("turn 1 prompt"),
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("checking")}},
+				llm.UserText("tool output"),
+			},
+		}
+		got2, err := p.prepare(t.Context(), req2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got2.DynamicBoundary != len(prefix) || !slices.Equal(got2.System, prefix) {
+			t.Fatalf("turn 2 mutated System: boundary=%d system=%v want=%v", got2.DynamicBoundary, got2.System, prefix)
+		}
+		if got2.Messages[0].Text() != got1.Messages[0].Text() {
+			t.Fatalf("turn 2 mutated turn 1 prefix message (breaks KV cache):\nturn1=%q\nturn2=%q", got1.Messages[0].Text(), got2.Messages[0].Text())
+		}
+		if strings.Contains(got2.Messages[2].Text(), runtimeStatusNoticePrefix) {
+			t.Fatalf("turn 2 routine unchanged turn should not append duplicate status notice: %q", got2.Messages[2].Text())
 		}
 	}
 }

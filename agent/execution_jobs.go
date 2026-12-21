@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"os"
@@ -312,10 +313,6 @@ func (g *executionJobs) start(ctx context.Context, input commandJobInput, monito
 }
 
 func (g *executionJobs) finish(job *executionJob, output *boundedJobOutput, state *os.ProcessState, processErr error, reason string) {
-	if err := output.file.Sync(); err != nil && output.err == nil {
-		output.err = err
-		reason = "output_error"
-	}
 	if err := output.file.Close(); err != nil && output.err == nil {
 		output.err = err
 		reason = "output_error"
@@ -581,6 +578,202 @@ func (g *executionJobs) readOutput(record db.ExecutionJob, offset, maxBytes int6
 	return result, nil
 }
 
+// jsonTextTailPage returns the longest UTF-8 suffix of data whose JSON-escaped
+// length fits within budget bytes.
+func jsonTextTailPage(data []byte, budget int) []byte {
+	if budget <= 0 || len(data) == 0 {
+		return nil
+	}
+	if len(data) <= budget/6 {
+		return data
+	}
+	i := len(data)
+	for i > 0 {
+		r, n := utf8.DecodeLastRune(data[:i])
+		var cost int
+		switch {
+		case r == '"' || r == '\\':
+			cost = 2
+		case r < 0x20 || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029':
+			cost = 6
+		default:
+			cost = n
+		}
+		if budget-cost < 0 {
+			return data[i:]
+		}
+		budget -= cost
+		i -= n
+	}
+	return data
+}
+
+func isPrintableUTF8(data []byte) bool {
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0x7f) >= 0 {
+		return false
+	}
+	if len(data) == 0 {
+		return true
+	}
+	ctrl := 0
+	for _, b := range data {
+		if b == 0 {
+			return false
+		}
+		if b < 0x20 && b != '\n' && b != '\r' && b != '\t' && b != 0x1b {
+			ctrl++
+		}
+	}
+	return ctrl*20 <= len(data) // <= 5% control bytes
+}
+
+// readInitialOutput reads output right after command() finishes. Because
+// boundedJobOutput already computed OutputSHA256 in-process, it verifies the
+// artifact size and skips a redundant full-file re-hash. When printable UTF-8
+// output exceeds maxBytes, it slices 60% head + 40% tail so EOF errors and
+// summaries are immediately visible.
+func (g *executionJobs) readInitialOutput(record db.ExecutionJob, maxBytes int64) (executionJobResult, error) {
+	result := executionJobResult{Job: record, Verdict: "unverified", ReceiptPersisted: true, Offset: 0, Integrity: "unsealed"}
+	budget, err := result.outputBudget()
+	if err != nil {
+		return result, err
+	}
+	maxBytes = min(maxBytes, int64(budget))
+	file, err := g.root.OpenFile(record.OutputPath, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return result, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return result, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > executionOutputLimit {
+		return result, errors.New("output is not a bounded regular artifact or offset is past its end")
+	}
+	if record.OutputSHA256 != "" {
+		if info.Size() != record.OutputBytes {
+			return result, errors.New("output artifact no longer matches its terminal receipt")
+		}
+		result.ObservedBytes = info.Size()
+		result.ObservedSHA256 = record.OutputSHA256
+		result.Integrity = "verified"
+	} else {
+		result.ObservedBytes = info.Size()
+	}
+
+	if info.Size() <= maxBytes {
+		data, err := io.ReadAll(io.LimitReader(file, info.Size()))
+		if err != nil {
+			return result, err
+		}
+		if utf8.Valid(data) && bytes.IndexByte(data, 0x7f) < 0 {
+			data = jsonTextPage(data, budget)
+			result.Encoding = "utf-8"
+			result.Output = string(data)
+		} else {
+			data = data[:min(len(data), budget/4*3)]
+			result.Encoding = "base64"
+			result.Output = base64.StdEncoding.EncodeToString(data)
+		}
+		result.NextOffset = int64(len(data))
+		result.Truncated = result.NextOffset < info.Size()
+		return result, nil
+	}
+
+	// Output exceeds maxBytes: probe head (60%) and tail (40%).
+	headRawLen := (maxBytes * 60) / 100
+	tailRawLen := maxBytes - headRawLen
+	headBuf := make([]byte, headRawLen)
+	headN, err := io.ReadFull(io.NewSectionReader(file, 0, headRawLen), headBuf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return result, err
+	}
+	headBuf = headBuf[:headN]
+
+	tailStart := info.Size() - tailRawLen
+	if tailStart < int64(headN) {
+		tailStart = int64(headN)
+	}
+	tailBuf := make([]byte, info.Size()-tailStart)
+	tailN, err := io.ReadFull(io.NewSectionReader(file, tailStart, int64(len(tailBuf))), tailBuf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return result, err
+	}
+	tailBuf = tailBuf[:tailN]
+
+	// Trim partial UTF-8 runes at slice boundaries before checking printability.
+	headClean := trimIncompleteUTF8End(headBuf)
+	tailClean := trimIncompleteUTF8Start(tailBuf)
+
+	if isPrintableUTF8(headClean) && isPrintableUTF8(tailClean) {
+		const markerOverhead = 96
+		avail := budget - markerOverhead
+		if avail < 64 {
+			avail = budget
+		}
+		headBudget := (avail * 60) / 100
+		tailBudget := avail - headBudget
+		headSlice := jsonTextPage(headClean, headBudget)
+		tailSlice := jsonTextTailPage(tailClean, tailBudget)
+		omitted := info.Size() - int64(len(headSlice)) - int64(len(tailSlice))
+		if omitted < 0 {
+			omitted = 0
+		}
+		marker := fmt.Sprintf("\n...[%d bytes omitted; use TaskOutput(offset_bytes=%d) to read middle]...\n", omitted, len(headSlice))
+		result.Encoding = "utf-8"
+		result.Output = string(headSlice) + marker + string(tailSlice)
+		result.NextOffset = int64(len(headSlice))
+		result.Truncated = true
+		return result, nil
+	}
+
+	// Binary or control-heavy stream: keep exact sequential head paging so
+	// callers paginating with TaskOutput(offset_bytes=next_offset_bytes) lose
+	// zero bytes.
+	seqBuf := make([]byte, maxBytes)
+	seqN, err := io.ReadFull(io.NewSectionReader(file, 0, maxBytes), seqBuf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return result, err
+	}
+	data := seqBuf[:seqN]
+	if utf8.Valid(data) && bytes.IndexByte(data, 0x7f) < 0 {
+		data = jsonTextPage(data, budget)
+		result.Encoding = "utf-8"
+		result.Output = string(data)
+	} else {
+		data = data[:min(len(data), budget/4*3)]
+		result.Encoding = "base64"
+		result.Output = base64.StdEncoding.EncodeToString(data)
+	}
+	result.NextOffset = int64(len(data))
+	result.Truncated = result.NextOffset < info.Size()
+	return result, nil
+}
+
+func trimIncompleteUTF8End(b []byte) []byte {
+	n := len(b)
+	for i := 1; i <= 4 && i <= n; i++ {
+		if utf8.RuneStart(b[n-i]) {
+			r, size := utf8.DecodeRune(b[n-i:])
+			if r == utf8.RuneError && size == 1 && i < 4 {
+				return b[:n-i]
+			}
+			return b
+		}
+	}
+	return b
+}
+
+func trimIncompleteUTF8Start(b []byte) []byte {
+	for i := 0; i < len(b) && i < 4; i++ {
+		if utf8.RuneStart(b[i]) {
+			return b[i:]
+		}
+	}
+	return b
+}
+
 func (g *executionJobs) command(ctx context.Context, in json.RawMessage, monitor bool, tc *actool.ToolContext) (actool.Result, error) {
 	var input commandJobInput
 	if err := decodeJobInput(in, &input); err != nil {
@@ -591,7 +784,7 @@ func (g *executionJobs) command(ctx context.Context, in json.RawMessage, monitor
 		return actool.Errorf("KUDETA platform control: " + err.Error()), nil
 	}
 	if !monitor && !input.Background {
-		wait := 10 * time.Second
+		wait := 30 * time.Second
 		if input.YieldMS != nil {
 			wait = time.Duration(*input.YieldMS) * time.Millisecond
 		}
@@ -606,7 +799,7 @@ func (g *executionJobs) command(ctx context.Context, in json.RawMessage, monitor
 	record, persistErr := job.snapshot()
 	result := executionJobResult{Job: record, Verdict: "unverified", ReceiptPersisted: persistErr == nil}
 	if record.Status != "running" {
-		result, err = g.readOutput(record, 0, 16384)
+		result, err = g.readInitialOutput(record, 16384)
 		result.ReceiptPersisted = persistErr == nil
 	}
 	if persistErr != nil {
@@ -638,6 +831,9 @@ func (g *executionJobs) lookup(ctx context.Context, in json.RawMessage, stop boo
 	wait := int64(30000)
 	if input.TimeoutMS != nil {
 		wait = *input.TimeoutMS
+		if !stop && wait > 0 {
+			input.Block = true
+		}
 	}
 	maxBytes := int64(16384)
 	if input.MaxBytes != nil {
@@ -719,7 +915,12 @@ func (g *executionJobs) unsettled() ([]*executionJob, []string) {
 			if job.record.Status == "running" {
 				running = append(running, job)
 			} else if !job.inspected {
-				unread = append(unread, id)
+				// Skip unread-receipt Stop rejection for silent 0-byte exit_code==0 jobs.
+				if job.record.Status == "completed" && job.record.OutputBytes == 0 && job.record.ExitCode != nil && *job.record.ExitCode == 0 {
+					// Nothing to inspect.
+				} else {
+					unread = append(unread, id)
+				}
 			}
 		}
 		job.mu.Unlock()

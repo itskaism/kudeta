@@ -3,6 +3,7 @@
 package db
 
 import (
+	"database/sql"
 	"sort"
 	"strconv"
 	"time"
@@ -45,6 +46,8 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts    ON llm_usage(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_worker_ts ON llm_usage(worker, ts DESC) WHERE worker = 'judge';
 `
 
 // EnsureLLMUsageTable creates the ledger table under the schema-migration lock.
@@ -81,14 +84,29 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 // TokenByModel aggregates one task's spend per model, busiest first. An empty
 // or NULL model is reported as "(unknown)".
 func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {
-	rows, err := d.Query(`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if taskID == "" {
+		rows, err = d.Query(`
 SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*),
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
-WHERE COALESCE(task_id,'') = $1
+WHERE task_id IS NULL OR task_id = ''
+GROUP BY COALESCE(NULLIF(model,''),'(unknown)')
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1`)
+	} else {
+		rows, err = d.Query(`
+SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*),
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage
+WHERE task_id = $1
 GROUP BY COALESCE(NULLIF(model,''),'(unknown)')
 ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1`, taskID)
+	}
 	if err != nil {
 		return nil, err
 	}

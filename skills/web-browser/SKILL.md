@@ -24,6 +24,7 @@ Search uses the administrator's search provider and its dedicated route. Page fe
 - Save a screenshot at the decisive state and keep its actual workspace artifact path with the source URL. Verify decisive screenshots visually by calling `inspect_image(path="<saved-path>", question="<specific visual check>")`. Do not use `Read` on a PNG/JPEG/WEBP file for visual inspection; `Read` is for text snapshots and logs, whereas `inspect_image` performs multimodal visual inspection.
 - If a single browser action times out, the isolated browser process is automatically recycled and ready for the next call; re-navigate and capture a fresh snapshot before continuing.
 - Close the browser when finished. Runtime cleanup also closes all owned tabs and removes the ephemeral profile. Screenshots remain in this run's workspace.
+- Isolated Chromium launches with a standard desktop User-Agent (not `HeadlessChrome`) unless a custom `--user-agent` is configured. If a page presents an interactive CAPTCHA or verification gate, or fails to load a third-party challenge CDN (for example `challenges.cloudflare.com`) blocked by task egress scope (`ERR_BLOCKED_BY_ORB` or scope denial), stop retrying, report the exact blocked host and error, and call `ask_operator` for clearance or scope guidance. Never automate solving CAPTCHAs or interactive anti-bot challenges.
 
 ## Ownership and boundaries
 

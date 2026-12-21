@@ -20,6 +20,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		return permission.Allowed()
 	}
 	readOnly := func(json.RawMessage) bool { return true }
+	concurrent := func(json.RawMessage) bool { return true }
 
 	search := actool.Build(actool.Spec{
 		Name:        "traffic_search",
@@ -36,6 +37,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			"required": []any{"host"},
 		},
 		ReadOnly:    readOnly,
+		Concurrent:  concurrent,
 		Permissions: allow,
 		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var args struct {
@@ -81,6 +83,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			"required":   []any{"id"},
 		},
 		ReadOnly:    readOnly,
+		Concurrent:  concurrent,
 		Permissions: allow,
 		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var args struct{ ID string }
@@ -106,6 +109,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			"required": []any{"hash"},
 		},
 		ReadOnly:    readOnly,
+		Concurrent:  concurrent,
 		Permissions: allow,
 		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var args struct {

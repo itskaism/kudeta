@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -533,5 +534,344 @@ func TestGatewayConditionalPathAmbiguity(t *testing.T) {
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("ambiguous request against URL-prefix deny reached upstream: hits=%d", hits.Load())
+	}
+}
+
+func TestGatewayKeepAliveConnectionReuse(t *testing.T) {
+	t.Run("HTTP keep-alive reuses pooled upstream socket", func(t *testing.T) {
+		var hits atomic.Int32
+		var dials atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			fmt.Fprint(w, "ok")
+		}))
+		defer target.Close()
+
+		_, client := gatewayClient(t, Options{
+			Policy: testPolicy(t, "allow "+target.URL),
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				dials.Add(1)
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			},
+		})
+		for i := range 5 {
+			req, err := http.NewRequest(http.MethodGet, target.URL+"/ping", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 2 {
+				// Even a client sending Connection: close should not defeat upstream pooling.
+				req.Close = true
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 200 || string(body) != "ok" {
+				t.Fatalf("req %d = %d %q", i, resp.StatusCode, body)
+			}
+		}
+		if hits.Load() != 5 {
+			t.Fatalf("hits=%d, want 5", hits.Load())
+		}
+		if dials.Load() != 1 {
+			t.Fatalf("dials=%d, want 1 (upstream keep-alive not reused)", dials.Load())
+		}
+	})
+
+	t.Run("HTTPS CONNECT reuses pooled upstream TLS connection", func(t *testing.T) {
+		var hits atomic.Int32
+		var dials atomic.Int32
+		target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			fmt.Fprint(w, "tls-ok")
+		}))
+		defer target.Close()
+		roots := x509.NewCertPool()
+		roots.AddCert(target.Certificate())
+
+		_, client := gatewayClient(t, Options{
+			Policy: testPolicy(t, "allow "+target.URL),
+			Roots:  roots,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				dials.Add(1)
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			},
+		})
+		for i := range 5 {
+			if status, body := response(t, client, http.MethodGet, target.URL+"/tls"); status != 200 || body != "tls-ok" {
+				t.Fatalf("tls req %d = %d %q", i, status, body)
+			}
+		}
+		if hits.Load() != 5 {
+			t.Fatalf("hits=%d, want 5", hits.Load())
+		}
+		if dials.Load() != 1 {
+			t.Fatalf("tls dials=%d, want 1 (upstream TLS keep-alive not reused)", dials.Load())
+		}
+	})
+}
+
+func TestGatewayLeafCertCache(t *testing.T) {
+	now := time.Now()
+	g, err := New(Options{Policy: testPolicy(t, "allow example.com")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	g.now = func() time.Time { return now }
+
+	c1, err := g.certificate("App.Example.COM.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := g.certificate("app.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := x509.ParseCertificate(c1.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := x509.ParseCertificate(c2.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1.SerialNumber.Cmp(p2.SerialNumber) != 0 {
+		t.Fatal("cached leaf cert was regenerated inside 45m TTL")
+	}
+	if len(p1.DNSNames) != 1 || p1.DNSNames[0] != "app.example.com" {
+		t.Fatalf("DNSNames = %v, want [app.example.com]", p1.DNSNames)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(g.ca)
+	if _, err := p1.Verify(x509.VerifyOptions{DNSName: "app.example.com", Roots: roots, CurrentTime: now}); err != nil {
+		t.Fatalf("leaf cert failed CA verification: %v", err)
+	}
+
+	// IP literal preserves IP SAN and shares gateway leaf keypair.
+	ipCert, err := g.certificate("192.0.2.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pIP, err := x509.ParseCertificate(ipCert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pIP.IPAddresses) != 1 || pIP.IPAddresses[0].String() != "192.0.2.10" {
+		t.Fatalf("IPAddresses = %v, want [192.0.2.10]", pIP.IPAddresses)
+	}
+	if c1.PrivateKey != ipCert.PrivateKey {
+		t.Fatal("leaf certs did not reuse gateway leaf keypair")
+	}
+
+	// Advancing past 45m TTL mints a fresh leaf cert.
+	now = now.Add(leafCertTTL + time.Second)
+	c3, err := g.certificate("app.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3, err := x509.ParseCertificate(c3.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1.SerialNumber.Cmp(p3.SerialNumber) == 0 {
+		t.Fatal("expired leaf cert was reused past 45m TTL")
+	}
+
+	// LRU cache stays bounded at maxCertCache.
+	for i := range maxCertCache + 10 {
+		if _, err := g.certificate(fmt.Sprintf("host-%d.example.com", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.certMu.Lock()
+	size := len(g.certEntries)
+	g.certMu.Unlock()
+	if size > maxCertCache {
+		t.Fatalf("cert cache size=%d, want <= %d", size, maxCertCache)
+	}
+}
+
+func TestGatewayDNSCacheRevalidatesPolicyAndBlocksRebinding(t *testing.T) {
+	var hits atomic.Int32
+	var dials atomic.Int32
+	var lookups atomic.Int32
+	var dialedMu sync.Mutex
+	var dialedAddrs []string
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, "ok")
+	}))
+	defer target.Close()
+	tu, _ := url.Parse(target.URL)
+	_, port, _ := net.SplitHostPort(tu.Host)
+
+	var clockMu sync.Mutex
+	now := time.Unix(1_700_000_000, 0)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var policyMu sync.RWMutex
+	curPolicy, err := scope.Compile("allow rebind.test:" + port + "\nallow 203.0.113.0/24:" + port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setPolicy := func(text string) {
+		p, err := scope.Compile(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policyMu.Lock()
+		curPolicy = p
+		policyMu.Unlock()
+	}
+
+	var dnsMu sync.Mutex
+	resolvedIPs := []net.IP{net.ParseIP("203.0.113.10")}
+	setIPs := func(ips ...string) {
+		dnsMu.Lock()
+		resolvedIPs = resolvedIPs[:0]
+		for _, ip := range ips {
+			resolvedIPs = append(resolvedIPs, net.ParseIP(ip))
+		}
+		dnsMu.Unlock()
+	}
+
+	gw, client := gatewayClient(t, Options{
+		DNSCacheTTL: 10 * time.Second,
+		Policy: func(context.Context) (*scope.Policy, error) {
+			policyMu.RLock()
+			defer policyMu.RUnlock()
+			return curPolicy, nil
+		},
+		Lookup: func(context.Context, string) ([]net.IP, error) {
+			lookups.Add(1)
+			dnsMu.Lock()
+			defer dnsMu.Unlock()
+			return cloneIPs(resolvedIPs), nil
+		},
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			dials.Add(1)
+			dialedMu.Lock()
+			dialedAddrs = append(dialedAddrs, address)
+			dialedMu.Unlock()
+			return (&net.Dialer{}).DialContext(ctx, network, tu.Host)
+		},
+	})
+	gw.now = getNow
+
+	reqURL := "http://rebind.test:" + port + "/x"
+	// Request 1 populates DNS cache and transport pool.
+	if status, body := response(t, client, http.MethodGet, reqURL); status != 200 || body != "ok" {
+		t.Fatalf("req 1 = %d %q", status, body)
+	}
+	// Request 2 within 10s hits both DNS cache and keep-alive transport.
+	advance(5 * time.Second)
+	if status, body := response(t, client, http.MethodGet, reqURL); status != 200 || body != "ok" {
+		t.Fatalf("req 2 = %d %q", status, body)
+	}
+	if lookups.Load() != 1 || dials.Load() != 1 {
+		t.Fatalf("within TTL: lookups=%d dials=%d, want 1 and 1", lookups.Load(), dials.Load())
+	}
+
+	// Policy narrows while DNS is still cached: must block before reusing pooled transport.
+	setPolicy("allow rebind.test:" + port + "\nallow 203.0.113.0/24:" + port + "\ndeny 203.0.113.10:" + port)
+	if status, _ := response(t, client, http.MethodGet, reqURL); status != 403 {
+		t.Fatalf("policy denial with cached DNS/transport admitted: %d", status)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("denied request reached upstream: hits=%d", hits.Load())
+	}
+
+	// Restore policy, expire DNS TTL, and rebind hostname to internal 127.0.0.1.
+	setPolicy("allow rebind.test:" + port + "\nallow 203.0.113.0/24:" + port)
+	setIPs("127.0.0.1")
+	advance(11 * time.Second)
+	if status, _ := response(t, client, http.MethodGet, reqURL); status != 403 {
+		t.Fatalf("DNS rebinding to loopback admitted: %d", status)
+	}
+	if lookups.Load() != 2 || hits.Load() != 2 {
+		t.Fatalf("after rebind block: lookups=%d hits=%d", lookups.Load(), hits.Load())
+	}
+
+	// Rebind to another authorized IP: must dial the new pinned IP, never reuse old socket.
+	setIPs("203.0.113.20")
+	advance(11 * time.Second)
+	if status, body := response(t, client, http.MethodGet, reqURL); status != 200 || body != "ok" {
+		t.Fatalf("new authorized IP = %d %q", status, body)
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("dials=%d, want 2 (new pinned IP must not reuse old IP socket)", dials.Load())
+	}
+	dialedMu.Lock()
+	gotAddrs := append([]string(nil), dialedAddrs...)
+	dialedMu.Unlock()
+	want0 := net.JoinHostPort("203.0.113.10", port)
+	want1 := net.JoinHostPort("203.0.113.20", port)
+	if len(gotAddrs) != 2 || gotAddrs[0] != want0 || gotAddrs[1] != want1 {
+		t.Fatalf("dialed=%v, want [%s %s]", gotAddrs, want0, want1)
+	}
+
+	// DNS LRU stays bounded at maxDNSCache.
+	for i := range maxDNSCache + 10 {
+		if _, err := gw.lookupHost(context.Background(), fmt.Sprintf("h%d.example.test", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw.dnsMu.Lock()
+	dnsSize := len(gw.dnsEntries)
+	gw.dnsMu.Unlock()
+	if dnsSize > maxDNSCache {
+		t.Fatalf("dns cache size=%d, want <= %d", dnsSize, maxDNSCache)
+	}
+}
+
+func TestGatewayCloseCleansUpPooledTransports(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	defer target.Close()
+
+	gw, client := gatewayClient(t, Options{Policy: testPolicy(t, "allow "+target.URL)})
+	if status, _ := response(t, client, http.MethodGet, target.URL+"/a"); status != 200 {
+		t.Fatalf("status=%d", status)
+	}
+
+	// Bound transport LRU at maxTransportCache.
+	for i := range maxTransportCache + 10 {
+		if _, err := gw.transportFor("example.com", fmt.Sprintf("203.0.113.%d:80", i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw.trMu.Lock()
+	trSize := len(gw.trEntries)
+	gw.trMu.Unlock()
+	if trSize > maxTransportCache {
+		t.Fatalf("transport cache size=%d, want <= %d", trSize, maxTransportCache)
+	}
+
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gw.trMu.Lock()
+	afterClose := len(gw.trEntries)
+	gw.trMu.Unlock()
+	if afterClose != 0 {
+		t.Fatalf("pooled transports remaining after Close: %d", afterClose)
+	}
+	if _, err := gw.transportFor("example.com", "203.0.113.1:80"); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("transportFor after Close err=%v, want net.ErrClosed", err)
 	}
 }

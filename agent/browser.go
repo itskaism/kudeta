@@ -270,6 +270,7 @@ func nodriverInnerEnvArgs(sandboxEnv, browserEnv map[string]string) []string {
 type browserSession struct {
 	mu            sync.Mutex
 	state         *executionState
+	sharedState   bool
 	serverName    string
 	command       string
 	args          []string
@@ -281,6 +282,19 @@ type browserSession struct {
 	lastSnapText  string
 	actionTimeout time.Duration
 	startFn       func(tc *actool.ToolContext, session *ExecutionSession) error
+}
+
+func (b *browserSession) attachSharedState(state *executionState) {
+	if b == nil || state == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.client != nil {
+		return
+	}
+	b.state = state
+	b.sharedState = true
 }
 
 type isolatedBrowserTool struct {
@@ -298,8 +312,17 @@ func IsolateBrowserTools(ctx context.Context, tools []actool.CoreTool, command s
 // IsolateBrowserToolsNamed wraps discovered or cached schemas for a named
 // isolated browser MCP server ("browser" or "nodriver").
 func IsolateBrowserToolsNamed(ctx context.Context, serverName string, tools []actool.CoreTool, command string, args []string, env map[string]string) []actool.CoreTool {
+	var state *executionState
+	shared := false
+	if run := lifecycleFrom(ctx); run != nil && run.execution != nil {
+		state = run.execution
+		shared = true
+	} else {
+		state = &executionState{ctx: ctx, info: RunInfoFrom(ctx)}
+	}
 	browser := &browserSession{
-		state:         &executionState{ctx: ctx, info: RunInfoFrom(ctx)},
+		state:         state,
+		sharedState:   shared,
 		serverName:    normalizeBrowserServerName(serverName, command, args),
 		command:       command,
 		args:          append([]string(nil), args...),
@@ -319,6 +342,12 @@ func (t *isolatedBrowserTool) Call(ctx context.Context, in json.RawMessage, tc *
 	defer b.mu.Unlock()
 	if b.closed {
 		return actool.Errorf("browser session is closed"), nil
+	}
+	if !b.sharedState {
+		if run := lifecycleFrom(ctx); run != nil && run.execution != nil {
+			b.state = run.execution
+			b.sharedState = true
+		}
 	}
 	session, err := b.state.get(tc)
 	if err != nil {
@@ -436,7 +465,9 @@ func (b *browserSession) closeLocked() {
 	}
 	b.closed = true
 	b.resetLocked()
-	b.state.close()
+	if !b.sharedState && b.state != nil {
+		b.state.close()
+	}
 }
 
 func (b *browserSession) start(tc *actool.ToolContext, session *ExecutionSession) error {
@@ -486,8 +517,7 @@ func (b *browserSession) start(tc *actool.ToolContext, session *ExecutionSession
 		args = append(args, browserArguments(b.args)...)
 	} else {
 		args = append(args, b.command)
-		args = append(args, browserArguments(b.args)...)
-		args = append(args, "--isolated", "--sandbox", "--proxy-server", session.ProxyURL, "--output-dir", output, "--block-service-workers", "--no-webmcp", "--image-responses", "omit")
+		args = append(args, playwrightLaunchArgs(b.args, session.ProxyURL, output)...)
 	}
 	ctx, cancel := context.WithTimeout(b.state.ctx, 45*time.Second)
 	defer cancel()
@@ -520,6 +550,31 @@ mkdir -p "$HOME/.pki/nssdb" &&
 certutil -N --empty-password -d "sql:$HOME/.pki/nssdb" &&
 certutil -A -d "sql:$HOME/.pki/nssdb" -n kudeta-egress -t 'C,,' -i "$KUDETA_EGRESS_CA" &&
 exec "$@"`
+
+func hasCustomUserAgentArg(args []string) bool {
+	for _, a := range args {
+		name, _, _ := strings.Cut(a, "=")
+		if name == "--user-agent" {
+			return true
+		}
+	}
+	return false
+}
+
+func playwrightLaunchArgs(userArgs []string, proxyURL, outputDir string) []string {
+	out := browserArguments(userArgs)
+	if !hasCustomUserAgentArg(out) {
+		out = append(out, "--user-agent", defaultBrowserUserAgent)
+	}
+	out = append(out,
+		"--isolated", "--sandbox",
+		"--proxy-server", proxyURL,
+		"--output-dir", outputDir,
+		"--block-service-workers", "--no-webmcp",
+		"--image-responses", "omit",
+	)
+	return out
+}
 
 func browserArguments(args []string) []string {
 	out := make([]string, 0, len(args))

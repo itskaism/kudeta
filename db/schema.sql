@@ -235,6 +235,8 @@ BEGIN
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS idx_expnodes_part     ON exploration_nodes(exploration_id, kind);
+CREATE INDEX IF NOT EXISTS idx_expnodes_exp_kind_id    ON exploration_nodes(exploration_id, kind, id DESC);
+CREATE INDEX IF NOT EXISTS idx_expnodes_exp_kind_state ON exploration_nodes(exploration_id, kind, state);
 CREATE INDEX IF NOT EXISTS idx_expnodes_frontier ON exploration_nodes(exploration_id, priority DESC)
     WHERE kind='intent' AND state='open';
 DROP TRIGGER IF EXISTS trg_expnodes_upd ON exploration_nodes;
@@ -319,9 +321,13 @@ CREATE INDEX IF NOT EXISTS idx_act_worker ON activity(exploration_id, worker, id
 CREATE INDEX IF NOT EXISTS idx_act_main_seg ON activity(exploration_id, main_seg, id)
     WHERE worker='mainagent';
 DROP INDEX IF EXISTS idx_act_result_usage;
-CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id)
+CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id, kind)
     INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
     WHERE kind IN ('result', 'usage');
+CREATE INDEX IF NOT EXISTS idx_act_kind_created ON activity(created_at DESC)
+    INCLUDE (input_tokens, output_tokens, cache_read_tokens)
+    WHERE kind = 'result';
+CREATE INDEX IF NOT EXISTS idx_act_node_id_fk ON activity(node_id) WHERE node_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_act_latest ON activity(exploration_id, created_at DESC);
 
 -- Segment 0 is implicit; only explicit "new session" segments (seq >= 1) exist.
@@ -996,6 +1002,7 @@ CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DES
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS idx_findings_node_id_fk ON findings(node_id) WHERE node_id IS NOT NULL;
 
 -- A retest is its own session; its verdict never overwrites the finding status.
 CREATE TABLE IF NOT EXISTS finding_retests (
@@ -1451,6 +1458,8 @@ CREATE INDEX IF NOT EXISTS idx_runtime_messages_outbox
     ON runtime_agent_messages(exploration_id, sender_id, id);
 CREATE INDEX IF NOT EXISTS idx_runtime_messages_state
     ON runtime_agent_messages(exploration_id, state, id);
+CREATE INDEX IF NOT EXISTS idx_runtime_messages_unread
+    ON runtime_agent_messages(exploration_id, recipient_id, id) WHERE state <> 'acknowledged';
 
 -- S. Independent finding verification -------------------------------------
 
@@ -1514,6 +1523,7 @@ CREATE INDEX IF NOT EXISTS idx_operator_questions_workspace ON operator_question
 CREATE INDEX IF NOT EXISTS idx_operator_questions_task ON operator_questions(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_operator_questions_conversation ON operator_questions(conversation_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_operator_questions_pending ON operator_questions(task_id, conversation_id) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_operator_questions_decided ON operator_questions(workspace_key, created_at DESC) WHERE state IN ('delivered','declined');
 
 
 -- U. Durable sandbox process receipts -----------------------------------
@@ -1545,6 +1555,8 @@ BEGIN
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS idx_execution_jobs_workspace ON execution_jobs(workspace_key, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_execution_jobs_ws_running ON execution_jobs(workspace_key, (state='running') DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_execution_jobs_running ON execution_jobs(id) WHERE state = 'running';
 CREATE INDEX IF NOT EXISTS idx_execution_jobs_task ON execution_jobs(task_id);
 CREATE INDEX IF NOT EXISTS idx_execution_jobs_conversation ON execution_jobs(conversation_id);
 
@@ -1627,4 +1639,19 @@ CREATE TABLE IF NOT EXISTS task_budgets (
     max_total_tokens  BIGINT NOT NULL DEFAULT 0 CHECK (max_total_tokens >= 0),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Hot indexes for late-migrated ledger tables when already present on upgrade.
+DO $$
+BEGIN
+    IF to_regclass('llm_usage') IS NOT NULL THEN
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts DESC)';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_worker_ts ON llm_usage(worker, ts DESC) WHERE worker = ''judge''';
+    END IF;
+    IF to_regclass('llm_records') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'llm_records' AND column_name = 'task_id'
+    ) THEN
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_records_task ON llm_records(task_id, ts DESC) WHERE task_id IS NOT NULL';
+    END IF;
+END $$;
 

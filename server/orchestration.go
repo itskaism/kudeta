@@ -50,17 +50,18 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 		ConfigProvider: s.resolveVisionLLMConfig,
 		OnUsage:        s.recordVisionUsage,
 	}))
-	custom, err := s.customTools()
+	rows, err := cachedCustomTools(s.m.pg)
 	if err != nil {
 		log.Printf("[custom-tool] load failed: %v", err)
 		return tools, nil
 	}
-	tools = append(tools, custom...)
 	deferred := map[string][]string{}
-	rows, _ := s.m.pg.ListCustomTools()
-	for _, t := range rows {
-		if t.Deferred && t.Enabled {
-			deferred[t.Key] = t.Agents
+	for _, row := range rows {
+		if row.Kind != "shell" {
+			tools = append(tools, s.buildCustomTool(row))
+		}
+		if row.Deferred && row.Enabled {
+			deferred[row.Key] = row.Agents
 		}
 	}
 	return tools, deferred
@@ -1006,6 +1007,9 @@ func (s *Server) seedReporterAgent() {
 	}
 	if err := s.m.pg.SeedPromptIfEmpty(a.ID, agent.ReporterDefaultPrompt); err != nil {
 		log.Printf("[reporter] seed prompt failed: %v", err)
+	}
+	if defTurns := db.DefaultBuiltinMaxTurns["reporter"]; defTurns > 0 {
+		_ = s.m.pg.SetAgentMaxTurns("reporter", defTurns)
 	}
 	// Parallel with no merge: one run per finding. The cap bounds LLM calls.
 	if err := s.m.pg.SetAgentTriggerBehavior("reporter", "parallel", "none", 5); err != nil {

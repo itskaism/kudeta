@@ -5,6 +5,7 @@ package egress
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -31,12 +32,17 @@ import (
 // Options deliberately has no environment-proxy fallback or transparent tunnel.
 // Each request is re-admitted, resolved, and dialed using that exact numeric IP.
 type Options struct {
-	Policy  func(context.Context) (*scope.Policy, error)
-	Lookup  func(context.Context, string) ([]net.IP, error)
-	Dial    func(context.Context, string, string) (net.Conn, error)
-	Wait    func(context.Context, string) error
-	Roots   *x509.CertPool
-	Observe func(Exchange)
+	Policy        func(context.Context) (*scope.Policy, error)
+	Lookup        func(context.Context, string) ([]net.IP, error)
+	Dial          func(context.Context, string, string) (net.Conn, error)
+	Wait          func(context.Context, string) error
+	Roots         *x509.CertPool
+	Observe       func(Exchange)
+	UpstreamProxy string
+	// DNSCacheTTL overrides the short-TTL host resolution cache. When zero, the
+	// default resolver caches for 10s while custom Lookup hooks bypass caching.
+	// A negative value disables caching explicitly.
+	DNSCacheTTL time.Duration
 }
 
 // Exchange is one completed exchange the gateway actually forwarded. Bodies are
@@ -54,29 +60,83 @@ type Exchange struct {
 }
 
 // captureLimit bounds each stored side; the client still receives every byte.
-const captureLimit = 4 << 20
+const (
+	captureLimit       = 4 << 20
+	maxTransportCache  = 64
+	maxCertCache       = 256
+	leafCertTTL        = 45 * time.Minute
+	maxDNSCache        = 512
+	defaultDNSCacheTTL = 10 * time.Second
+)
+
+type transportKey struct {
+	serverName    string
+	pinnedAddr    string
+	upstreamProxy string
+}
+
+type transportEntry struct {
+	key transportKey
+	tr  *http.Transport
+}
+
+type certEntry struct {
+	host      string
+	cert      tls.Certificate
+	expiresAt time.Time
+}
+
+type dnsCacheEntry struct {
+	host      string
+	ips       []net.IP
+	expiresAt time.Time
+}
 
 type Gateway struct {
-	opts   Options
-	ca     *x509.Certificate
-	key    *ecdsa.PrivateKey
-	root   []byte
+	opts    Options
+	ca      *x509.Certificate
+	key     *ecdsa.PrivateKey
+	leafKey *ecdsa.PrivateKey
+	root    []byte
+	now     func() time.Time
+
+	dnsTTL time.Duration
+
 	mu     sync.Mutex
 	closed bool
 	conns  map[net.Conn]struct{}
+
+	trMu      sync.Mutex
+	trEntries map[transportKey]*list.Element
+	trOrder   *list.List
+
+	certMu      sync.Mutex
+	certEntries map[string]*list.Element
+	certOrder   *list.List
+
+	dnsMu      sync.Mutex
+	dnsEntries map[string]*list.Element
+	dnsOrder   *list.List
 }
 
 func New(opts Options) (*Gateway, error) {
 	if opts.Policy == nil {
 		return nil, errors.New("egress requires an engagement policy")
 	}
+	dnsTTL := opts.DNSCacheTTL
 	if opts.Lookup == nil {
+		if dnsTTL == 0 {
+			dnsTTL = defaultDNSCacheTTL
+		}
 		opts.Lookup = func(ctx context.Context, host string) ([]net.IP, error) {
 			return net.DefaultResolver.LookupIP(ctx, "ip", host)
 		}
 	}
+	if dnsTTL < 0 {
+		dnsTTL = 0
+	}
 	if opts.Dial == nil {
-		opts.Dial = (&net.Dialer{Timeout: 15 * time.Second}).DialContext
+		opts.Dial = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	}
 	if opts.Roots == nil {
 		// Trust only the system roots; an unknown private CA fails closed, never
@@ -86,6 +146,10 @@ func New(opts Options) (*Gateway, error) {
 		}
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +167,22 @@ func New(opts Options) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Gateway{opts: opts, ca: ca, key: key, root: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), conns: make(map[net.Conn]struct{})}, nil
+	return &Gateway{
+		opts:        opts,
+		ca:          ca,
+		key:         key,
+		leafKey:     leafKey,
+		root:        pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		now:         time.Now,
+		dnsTTL:      dnsTTL,
+		conns:       make(map[net.Conn]struct{}),
+		trEntries:   make(map[transportKey]*list.Element),
+		trOrder:     list.New(),
+		certEntries: make(map[string]*list.Element),
+		certOrder:   list.New(),
+		dnsEntries:  make(map[string]*list.Element),
+		dnsOrder:    list.New(),
+	}, nil
 }
 
 func (g *Gateway) RootPEM() []byte { return append([]byte(nil), g.root...) }
@@ -111,11 +190,176 @@ func (g *Gateway) RootPEM() []byte { return append([]byte(nil), g.root...) }
 func (g *Gateway) Close() error {
 	g.mu.Lock()
 	g.closed = true
+	conns := make([]net.Conn, 0, len(g.conns))
 	for c := range g.conns {
-		_ = c.Close()
+		conns = append(conns, c)
 	}
 	g.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+
+	g.trMu.Lock()
+	transports := make([]*http.Transport, 0, len(g.trEntries))
+	for elem := g.trOrder.Front(); elem != nil; elem = elem.Next() {
+		transports = append(transports, elem.Value.(*transportEntry).tr)
+	}
+	g.trEntries = make(map[transportKey]*list.Element)
+	g.trOrder.Init()
+	g.trMu.Unlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
 	return nil
+}
+
+func (g *Gateway) nowTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func (g *Gateway) isClosed() bool {
+	g.mu.Lock()
+	closed := g.closed
+	g.mu.Unlock()
+	return closed
+}
+
+// lookupHost resolves host through the short-TTL LRU cache when enabled.
+// Callers still re-validate every returned IP against policy on every request.
+func (g *Gateway) lookupHost(ctx context.Context, host string) ([]net.IP, error) {
+	if g.dnsTTL <= 0 {
+		return g.opts.Lookup(ctx, host)
+	}
+	now := g.nowTime()
+	g.dnsMu.Lock()
+	if elem, ok := g.dnsEntries[host]; ok {
+		entry := elem.Value.(*dnsCacheEntry)
+		if now.Before(entry.expiresAt) {
+			g.dnsOrder.MoveToFront(elem)
+			ips := cloneIPs(entry.ips)
+			g.dnsMu.Unlock()
+			return ips, nil
+		}
+		g.dnsOrder.Remove(elem)
+		delete(g.dnsEntries, host)
+	}
+	g.dnsMu.Unlock()
+
+	ips, err := g.opts.Lookup(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return ips, err
+	}
+	cached := cloneIPs(ips)
+	expiresAt := g.nowTime().Add(g.dnsTTL)
+
+	g.dnsMu.Lock()
+	if elem, ok := g.dnsEntries[host]; ok {
+		entry := elem.Value.(*dnsCacheEntry)
+		entry.ips = cached
+		entry.expiresAt = expiresAt
+		g.dnsOrder.MoveToFront(elem)
+	} else {
+		elem := g.dnsOrder.PushFront(&dnsCacheEntry{host: host, ips: cached, expiresAt: expiresAt})
+		g.dnsEntries[host] = elem
+		for g.dnsOrder.Len() > maxDNSCache {
+			oldest := g.dnsOrder.Back()
+			if oldest == nil {
+				break
+			}
+			g.dnsOrder.Remove(oldest)
+			delete(g.dnsEntries, oldest.Value.(*dnsCacheEntry).host)
+		}
+	}
+	g.dnsMu.Unlock()
+	return cloneIPs(cached), nil
+}
+
+func cloneIPs(ips []net.IP) []net.IP {
+	out := make([]net.IP, len(ips))
+	for i, ip := range ips {
+		if ip != nil {
+			out[i] = append(net.IP(nil), ip...)
+		}
+	}
+	return out
+}
+
+// transportFor returns a pooled transport strictly pinned to pinnedAddr so
+// keep-alive connections can never re-resolve or switch destinations.
+func (g *Gateway) transportFor(serverName, pinnedAddr string) (*http.Transport, error) {
+	if g.isClosed() {
+		return nil, net.ErrClosed
+	}
+	key := transportKey{
+		serverName:    strings.TrimSuffix(strings.ToLower(serverName), "."),
+		pinnedAddr:    pinnedAddr,
+		upstreamProxy: g.opts.UpstreamProxy,
+	}
+
+	g.trMu.Lock()
+	if elem, ok := g.trEntries[key]; ok {
+		g.trOrder.MoveToFront(elem)
+		tr := elem.Value.(*transportEntry).tr
+		g.trMu.Unlock()
+		return tr, nil
+	}
+	g.trMu.Unlock()
+
+	pinned := key.pinnedAddr
+	created := &http.Transport{
+		Proxy:                 nil,
+		DisableKeepAlives:     false,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       30 * time.Second,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: key.serverName,
+			RootCAs:    g.opts.Roots,
+		},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return g.opts.Dial(ctx, network, pinned)
+		},
+	}
+
+	var evicted []*http.Transport
+	g.trMu.Lock()
+	if g.isClosed() {
+		g.trMu.Unlock()
+		created.CloseIdleConnections()
+		return nil, net.ErrClosed
+	}
+	if elem, ok := g.trEntries[key]; ok {
+		g.trOrder.MoveToFront(elem)
+		existing := elem.Value.(*transportEntry).tr
+		g.trMu.Unlock()
+		created.CloseIdleConnections()
+		return existing, nil
+	}
+	elem := g.trOrder.PushFront(&transportEntry{key: key, tr: created})
+	g.trEntries[key] = elem
+	for g.trOrder.Len() > maxTransportCache {
+		oldest := g.trOrder.Back()
+		if oldest == nil {
+			break
+		}
+		g.trOrder.Remove(oldest)
+		entry := oldest.Value.(*transportEntry)
+		delete(g.trEntries, entry.key)
+		evicted = append(evicted, entry.tr)
+	}
+	g.trMu.Unlock()
+
+	for _, tr := range evicted {
+		tr.CloseIdleConnections()
+	}
+	return created, nil
 }
 
 // h2cOnly recognizes offers that can be downgraded by stripping hop headers.
@@ -218,7 +462,7 @@ func (g *Gateway) admit(ctx context.Context, u *url.URL) (string, error) {
 	}
 	ips := []net.IP{net.ParseIP(host)}
 	if ips[0] == nil {
-		ips, err = g.opts.Lookup(ctx, host)
+		ips, err = g.lookupHost(ctx, host)
 		if err != nil || len(ips) == 0 {
 			return "", errors.New("target resolution failed; no connection attempted")
 		}
@@ -287,6 +531,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 	}
 	out := r.Clone(r.Context())
 	out.URL, out.RequestURI, out.Host = &u, "", u.Host
+	out.Close = false
 	out.Header = r.Header.Clone()
 	stripHopHeaders(out.Header)
 	// The request is read once: upstream and the evidence observer must see the
@@ -297,13 +542,22 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 		denied(w, 413, "request body exceeds the 16 MiB gateway bound")
 		return
 	}
-	out.Body = io.NopCloser(bytes.NewReader(requestBody))
+	if len(requestBody) == 0 {
+		out.Body = http.NoBody
+		out.ContentLength = 0
+		out.TransferEncoding = nil
+	} else {
+		out.Body = io.NopCloser(bytes.NewReader(requestBody))
+		out.ContentLength = int64(len(requestBody))
+		out.TransferEncoding = nil
+	}
 	reqCaptured, reqTruncated := capturePrefix(requestBody)
 	started := time.Now()
-	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: u.Hostname(), RootCAs: g.opts.Roots}, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return g.opts.Dial(ctx, network, address)
-	}}
-	defer tr.CloseIdleConnections()
+	tr, err := g.transportFor(u.Hostname(), address)
+	if err != nil {
+		denied(w, 502, "upstream request failed; command was not retried")
+		return
+	}
 	resp, err := tr.RoundTrip(out)
 	if err != nil {
 		denied(w, 502, "upstream request failed; command was not retried")
@@ -387,25 +641,73 @@ func sameAuthority(a, b string, defaultPort int) bool {
 }
 
 func (g *Gateway) certificate(host string) (tls.Certificate, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return tls.Certificate{}, err
+	normHost := strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	now := g.nowTime()
+
+	g.certMu.Lock()
+	if elem, ok := g.certEntries[normHost]; ok {
+		entry := elem.Value.(*certEntry)
+		if now.Before(entry.expiresAt) {
+			g.certOrder.MoveToFront(elem)
+			cert := entry.cert
+			g.certMu.Unlock()
+			return cert, nil
+		}
+		g.certOrder.Remove(elem)
+		delete(g.certEntries, normHost)
 	}
+	g.certMu.Unlock()
+
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: host}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	if ip := net.ParseIP(host); ip != nil {
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: normHost},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(normHost); ip != nil {
 		tmpl.IPAddresses = []net.IP{ip}
 	} else {
-		tmpl.DNSNames = []string{host}
+		tmpl.DNSNames = []string{normHost}
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, g.ca, &key.PublicKey, g.key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, g.ca, &g.leafKey.PublicKey, g.key)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	return tls.Certificate{Certificate: [][]byte{der, g.ca.Raw}, PrivateKey: key}, nil
+	cert := tls.Certificate{Certificate: [][]byte{der, g.ca.Raw}, PrivateKey: g.leafKey}
+	expiresAt := now.Add(leafCertTTL)
+
+	g.certMu.Lock()
+	if elem, ok := g.certEntries[normHost]; ok {
+		entry := elem.Value.(*certEntry)
+		if now.Before(entry.expiresAt) {
+			g.certOrder.MoveToFront(elem)
+			existing := entry.cert
+			g.certMu.Unlock()
+			return existing, nil
+		}
+		entry.cert = cert
+		entry.expiresAt = expiresAt
+		g.certOrder.MoveToFront(elem)
+	} else {
+		elem := g.certOrder.PushFront(&certEntry{host: normHost, cert: cert, expiresAt: expiresAt})
+		g.certEntries[normHost] = elem
+		for g.certOrder.Len() > maxCertCache {
+			oldest := g.certOrder.Back()
+			if oldest == nil {
+				break
+			}
+			g.certOrder.Remove(oldest)
+			delete(g.certEntries, oldest.Value.(*certEntry).host)
+		}
+	}
+	g.certMu.Unlock()
+	return cert, nil
 }
 
 func (g *Gateway) connect(w http.ResponseWriter, r *http.Request) {

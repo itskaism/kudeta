@@ -68,6 +68,34 @@ func TestDetectStagnationBelowThreshold(t *testing.T) {
 	}
 }
 
+func finishedIntentWithAssets(id int64, summary string, assetIDs []int64) *db.Node {
+	payload, _ := json.Marshal(map[string]any{"summary": summary, "asset_ids": assetIDs})
+	return &db.Node{ID: id, Kind: db.KindIntent, State: "done", Payload: payload}
+}
+
+func TestDetectStagnationJaccardAndAssetOverlap(t *testing.T) {
+	// Paraphrased intents targeting the same asset_id must cluster and trigger stagnation.
+	done := []*db.Node{
+		finishedIntentWithAssets(10, "Check auth bypass on admin API login endpoint", []int64{42}),
+		finishedIntentWithAssets(20, "Test admin API login endpoint for auth bypass", []int64{42}),
+		finishedIntentWithAssets(30, "Verify auth bypass on admin API login endpoint", []int64{42}),
+	}
+	flagged := detectStagnation(done, nil)
+	if len(flagged) != 1 || flagged[0]["repeats"] != 3 || flagged[0]["since"] != int64(10) {
+		t.Fatalf("expected paraphrased shared-asset stagnation, got %+v", flagged)
+	}
+
+	// Same wording across disjoint concrete asset_ids must NOT false-trigger stagnation.
+	disjoint := []*db.Node{
+		finishedIntentWithAssets(10, "Check auth bypass on admin API login endpoint", []int64{41}),
+		finishedIntentWithAssets(20, "Check auth bypass on admin API login endpoint", []int64{42}),
+		finishedIntentWithAssets(30, "Check auth bypass on admin API login endpoint", []int64{43}),
+	}
+	if got := detectStagnation(disjoint, nil); len(got) != 0 {
+		t.Fatalf("disjoint assets wrongly flagged as stagnation: %+v", got)
+	}
+}
+
 func TestDetectStagnationSkipsBlankSummaries(t *testing.T) {
 	done := []*db.Node{
 		finishedIntent(1, "  "),

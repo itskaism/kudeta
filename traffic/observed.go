@@ -97,12 +97,13 @@ func (t *Traffic) RecordObserved(e ObservedExchange, src ExchangeSource) (string
 	}
 
 	responseBytes := decodeObservedBody(e.ResponseBody, e.ResponseHeaders)
+	requestType := e.RequestHeaders.Get("content-type")
+	requestBody := t.spill(e.RequestBody, requestType, indexBodyCap("", requestType))
+	responseBody := t.spill(responseBytes, responseType, indexBodyCap(u.Path, responseType))
 
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
-	requestBody := t.spill(e.RequestBody, e.RequestHeaders.Get("content-type"))
-	responseBody := t.spill(responseBytes, responseType)
 	id := t.nextID(capturedAt)
 	err = t.insertExchange(
 		id, capturedAt.Unix(), u.Hostname(), method, urlTemplateOf(u), u.String(),

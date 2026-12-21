@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/itskaism/kudeta/db"
 )
@@ -68,7 +69,7 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 const factsPageSize = 20
 
 func (t *ToolSet) listFacts() actool.CoreTool {
-	return t.readExpTool("list_facts", "Page through the [exploration facts/conclusions] of this task and directly related tasks, newest first (compact: id+summary+state; overlong summaries are truncated — full text via node_detail(id)). All parameters optional: limit (default 20, max 100), before (cursor; pass the previous page's next_before for an older page; omit/0 = the newest page), q (filter by summary keyword). Returns {facts, total, has_more, next_before}: total is the filtered count; when has_more=true, keep paging with next_before. Related-task entries carry source_task_id/inherited=true and are read-only. For findings see list_findings.",
+	return t.readExpTool("list_facts", "Page through the [exploration facts/conclusions] of this task and directly related tasks, newest first (compact: id+summary+state; overlong summaries are truncated; fetch full text via node_detail(id)). All parameters optional: limit (default 20, max 100), before (cursor; pass the previous page's next_before for an older page; omit/0 = the newest page), q (filter by summary keyword). Returns {facts, total, has_more, next_before}. Related-task entries carry source_task_id/inherited=true and are read-only. For findings see list_findings.",
 		obj(map[string]any{
 			"limit":  intp("number of entries to return, default 20, max 100"),
 			"before": intp("pagination cursor: return only older facts with id below this value; omit or 0 = the newest page"),
@@ -117,7 +118,7 @@ func compactFact(node *db.Node) map[string]any {
 }
 
 func (t *ToolSet) nodeDetail() actool.CoreTool {
-	return t.readExpTool("node_detail", "Fetch the full content of an [exploration graph node] by id from this task or a directly related task. Inherited nodes carry source_task_id/inherited=true and are read-only. Only for exploration node ids returned by list_facts/list_findings/graph_overview; for assets use list_assets/asset_neighbors.",
+	return t.readExpTool("node_detail", "Fetch the full content of an [exploration graph node] by id from this task or a directly related task. Inherited nodes carry source_task_id/inherited=true and are read-only. Only for exploration node ids returned by list_facts/list_findings/graph_overview; for assets use list_assets.",
 		obj(map[string]any{"id": idp("exploration graph node id (not an asset id)")}, "id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var input struct {
@@ -133,7 +134,7 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			if node == nil {
-				return actool.Errorf(fmt.Sprintf("exploration node %d not found. If you meant an asset, use list_assets / asset_neighbors (assets and exploration nodes are different id spaces; an asset id cannot be passed to node_detail).", id)), nil
+				return actool.Errorf(fmt.Sprintf("exploration node %d not found. If you meant an asset, use list_assets (assets and exploration nodes are different id spaces; an asset id cannot be passed to node_detail).", id)), nil
 			}
 			if err := t.ts.PopulateFindingTrafficIDs([]*db.Node{node}); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -190,7 +191,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				if allMet {
 					t.GoalMet = true
 					t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", len(goals), goalID)
-					return actool.Text(fmt.Sprintf("goal %d marked met; all goals of this task are met — the task is automatically judged complete", goalID)), nil
+					return actool.Text(fmt.Sprintf("goal %d marked met; all goals of this task are met, so the task is automatically judged complete", goalID)), nil
 				}
 			}
 			return actool.Text(fmt.Sprintf("goal %d marked met", goalID)), nil
@@ -198,8 +199,8 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "[End the entire task immediately] — call only when you are sure [all of the task's goals are truly met and it is complete overall] (note: the task as a [whole]; having met just one goal / one flag / one finding [does not count] — in that case mark that goal with prove_goal). ⚠️ It is NOT for \"ending this planning round\": if there is no new intent to dispatch this round, or you're waiting on worker output, [just end the round — do NOT call this tool] (0 intents is a perfectly normal outcome). Prefer prove_goal to prove goals one by one; goal_met is only a means to skip per-goal proofs and complete the task globally.",
-		obj(map[string]any{"reason": str("grounds for completion (must be evidence that the goals are truly met, not a round-ending reason like 'no new directions this round')")}, "reason"),
+	return writeTool("goal_met", "[End the entire task immediately] Call only when all task goals are truly met overall (meeting a single goal uses prove_goal instead). Not for ending a planning round: when waiting on work or emitting 0 intents, simply stop without calling this tool.",
+		obj(map[string]any{"reason": str("grounds for completion (evidence that all goals are met)")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var input struct{ Reason string }
 			_ = json.Unmarshal(in, &input)
@@ -213,10 +214,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", "Record a candidate finding with executed, verifiable evidence such as command output and logs. Independent retesting controls machine confirmation; this call does not confirm the finding. In a task context, pass the current intent_id. The returned finding_id is the standalone finding record ID; finding_node_id is the exploration node ID (the first line keeps that node number).", obj(map[string]any{
 		"vulnclass": str("vulnerability class"), "name": str("vulnerability name"), "severity": str("critical|high|medium|low"), "summary": str("finding summary"),
 		"intent_id": idp("the current task's intent id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids"},
-		"evidence":         str("evidence/PoC text"),
-		"evidence_hint_id": idp("optional: the hint node ID in this task corresponding to this finding; automatically carries its structured traffic_refs; cannot reference an inherited hint or another finding's hint"),
-		"traffic_refs": map[string]any{"type": "array", "description": "optional; for HTTP/HTTPS findings, first search and verify entry by entry that the requests/responses actually support the finding's conclusion, then fill in real IDs in reproduction order. For TCP and other non-HTTP findings, or when nothing was captured or no exact record is found, omit or pass [] — it does not block reporting; explain why in evidence and provide other verifiable evidence. Don't guess IDs, infer association by domain/time, or re-probe just to pad the packet count. Roles: baseline = normal control / proof = vulnerability proof / verification = supplementary verification / supporting = auxiliary evidence.",
-			"items": obj(map[string]any{"traffic_id": str("a real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the finding's conclusion")}, "traffic_id")},
+		"evidence":         str("evidence/PoC text including a [Repro Spec] block (URL/method, actor headers or credential ref, runnable request/command, decisive response signal, baseline control)"),
+		"evidence_hint_id": idp("optional: the hint node ID in this task corresponding to this finding; carries its structured traffic_refs"),
+		"traffic_refs": map[string]any{"type": "array", "description": "optional verified traffic references in reproduction order (omit or [] for non-HTTP/no-capture cases). Roles: baseline | proof | verification | supporting.",
+			"items": obj(map[string]any{"traffic_id": str("a real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the finding")}, "traffic_id")},
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var input struct {
 			VulnClass, Name, Severity, Summary, Evidence string
@@ -333,56 +334,73 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "Write an exploration [fact/conclusion] into the exploration graph, linked to the intent that produced it (intent_id). Used to record exploration results — both [positive conclusions] like fingerprinting/enumeration, and [negative conclusions] like 'port closed'/'parameter not injectable'/'no login entry found'.\n"+
-		"⚠️Multiple observations from one exploration must be [consolidated into ONE fact], not split into many; whenever they can be merged into one fact, use one: summary = a one-sentence summary of this conclusion, detail = the related details (may contain multiple concrete items). Example: a fingerprinting intent → one fact {summary:'identified the tech stack and response characteristics of site X', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}, rather than one fact each for status code, fingerprint, and title. One intent usually produces exactly one fact; splitting too finely bloats the graph endlessly.\n"+
-		"★The facts array writes several [mutually distinct] conclusions at once (each may omit intent_id, defaulting to the top-level intent_id). Returns an ids array, same length and order as facts.\n"+
-		"⚠️Write only conclusions you [actually saw] in tool output — don't extrapolate. evidence and confidence keep inaccurate conclusions from polluting the graph:\n"+
-		"  · evidence = [one line] of key evidence supporting this conclusion (the command + the one or two most proving output lines), **keep it brief** — details belong in detail; don't paste large output blocks here.\n"+
-		"  · confidence = observed (seen directly in output) | inferred (inferred from phenomena).\n"+
-		"  · **Negative conclusions** (not injectable / port closed / no entry found, etc.) state only \"observation + tentative reading\" — state what you actually saw; whether to abandon the direction is for the planner to decide globally; always provide evidence, mark inferred when the means weren't exhausted or the evidence is weak (including probed only once, looks-like), and mark observed only when truly exhausted and directly seen.",
-		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": "[use when there are several distinct conclusions] array of facts; element fields same as the top-level fields below (summary/detail/evidence/confidence/intent_id/asset_ids); omitting intent_id falls back to the top-level intent_id. The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
-			"summary":    str("a [one-sentence summary] of this exploration's conclusion (a condensation of detail)"),
-			"intent_id":  idp("the id of the intent that produced this fact (the intent you claimed; the default for each item in batch mode)"),
-			"detail":     str("details related to this fact: write all of this exploration's observations here"),
-			"evidence":   str("[one line] of key evidence: the command + the one or two most proving output lines. Keep it brief; don't paste large output blocks (details go in detail)."),
-			"confidence": str("observed (seen directly in output) | inferred (inferred from phenomena). Always label negative conclusions honestly."),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "related asset ids (optional, 0/1/many): which assets this fact involves"},
-		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var input struct {
-				Facts []factItem `json:"facts"`
-				factItem
+	factProps := map[string]any{
+		"summary":    str("Required: one-sentence summary of the conclusion."),
+		"intent_id":  idp("The intent id that produced this fact (default for batch items)."),
+		"detail":     str("Consolidated observations, endpoints, status codes, and context."),
+		"evidence":   str("One-line proof: command + decisive output line(s); keep brief."),
+		"confidence": str("observed (directly seen) | inferred (inferred or incomplete check)."),
+		"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional related asset ids from list_assets."},
+	}
+	schemaProps := map[string]any{
+		"facts": map[string]any{
+			"type":        "array",
+			"description": "Optional batch array for genuinely independent conclusions; each item requires summary.",
+			"items":       obj(factProps, "summary"),
+		},
+		"summary":    factProps["summary"],
+		"intent_id":  factProps["intent_id"],
+		"detail":     factProps["detail"],
+		"evidence":   factProps["evidence"],
+		"confidence": factProps["confidence"],
+		"asset_ids":  factProps["asset_ids"],
+	}
+	run := t.needExploration("record_fact", func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		var input struct {
+			Facts []factItem `json:"facts"`
+			factItem
+		}
+		_ = json.Unmarshal(in, &input)
+		batch := len(input.Facts) > 0
+		items := input.Facts
+		if !batch {
+			items = []factItem{input.factItem}
+		}
+		defaultIntent := pid(input.factItem.IntentID)
+		ids := make([]int64, len(items))
+		errs := map[string]string{}
+		for i, it := range items {
+			id, err := t.recordOneFact(it, defaultIntent)
+			if err != nil {
+				errs[strconv.Itoa(i)] = err.Error()
+				continue
 			}
-			_ = json.Unmarshal(in, &input)
-			batch := len(input.Facts) > 0
-			items := input.Facts
-			if !batch {
-				items = []factItem{input.factItem}
+			ids[i] = id
+		}
+		if !batch {
+			if message, bad := errs["0"]; bad {
+				return actool.Errorf(message), nil
 			}
-			defaultIntent := pid(input.factItem.IntentID)
-			ids := make([]int64, len(items))
-			errs := map[string]string{}
-			for i, it := range items {
-				id, err := t.recordOneFact(it, defaultIntent)
-				if err != nil {
-					errs[strconv.Itoa(i)] = err.Error()
-					continue
-				}
-				ids[i] = id
-			}
-			if !batch {
-				if message, bad := errs["0"]; bad {
-					return actool.Errorf(message), nil
-				}
-				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
-			}
-			out := map[string]any{"ids": ids}
-			if len(errs) > 0 {
-				out["errors"] = errs
-			}
-			return jsonResult(out)
-		})
+			return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
+		}
+		out := map[string]any{"ids": ids}
+		if len(errs) > 0 {
+			out["errors"] = errs
+		}
+		return jsonResult(out)
+	})
+	// RawInput lets single-fact mode advertise required:["summary"] while still
+	// allowing batch {"facts":[...]} calls without tripping top-level validation.
+	return actool.Build(actool.Spec{
+		Name:        "record_fact",
+		Description: "Write one consolidated exploration fact/conclusion linked to intent_id (positive or negative). Pass summary (required), detail, brief one-line evidence, and confidence (observed|inferred). Use the facts array only for genuinely independent conclusions.",
+		Schema:      obj(schemaProps, "summary"),
+		RawInput:    true,
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision { return permission.Allowed() },
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			return run(ctx, in)
+		},
+	})
 }
 
 type hintItem struct {
@@ -393,7 +411,7 @@ type hintItem struct {
 
 func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	if len(it.TrafficRefs) > 0 && !findingTrafficBindingEnabled() {
-		return 0, fmt.Errorf("automatic agent traffic binding is off; the hint carrying traffic_refs was not saved — enable it in system settings, or hand over text only")
+		return 0, fmt.Errorf("automatic agent traffic binding is off; the hint carrying traffic_refs was not saved (enable it in system settings, or hand over text only)")
 	}
 	if strings.TrimSpace(it.Text) == "" {
 		return 0, fmt.Errorf("text must not be empty")
@@ -526,9 +544,9 @@ func (t *ToolSet) addOneConstraint(it constraintItem) (int64, error) {
 func (t *ToolSet) setConstraints() actool.CoreTool {
 	return writeTool("set_constraints",
 		"Add operation constraints to [this task] to bound exploration: type=allow (operations permitted) or deny (operations forbidden).\n"+
-			"A constraint = a rule about 'which operations may/may not be performed' (e.g. 'test only the current port, don't scan others' / 'no write operations on the production database' / 'passive reconnaissance only') — not a goal, not an attack step.\n"+
-			"★Batch preferred: put multiple constraints in the constraints array in a single submission; the returned ids match it in length and order (failed items get id=0, details in errors). For a single constraint, omit constraints and pass the top-level text/type.\n"+
-			"Register only constraints [explicitly stated] in the task goal/description — don't invent any; when unsure about the type, use deny (more conservative).",
+			"A constraint is a rule about which operations may or may not be performed (e.g. 'test only the current port, don't scan others' / 'no write operations on the production database' / 'passive reconnaissance only'), not a goal or attack step.\n"+
+			"Batch preferred: put multiple constraints in the constraints array in a single submission; the returned ids match it in length and order (failed items get id=0, details in errors). For a single constraint, omit constraints and pass the top-level text/type.\n"+
+			"Register only constraints explicitly stated in the task goal/description; when unsure about the type, use deny.",
 		obj(map[string]any{
 			"constraints": map[string]any{"type": "array", "description": "[Prefer this] array of constraints to add, processed in order. Each element: text (required, one constraint) + type (allow|deny). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
 			"text":        str("[single] the content of one operation constraint"),

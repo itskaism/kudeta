@@ -266,3 +266,100 @@ describe("spilled artifact inspection and image attachments", () => {
     expect(revokeUrl).toHaveBeenCalledWith("blob:thumb-1");
   });
 });
+
+describe("shared intersection observer", () => {
+  it("shares a single IntersectionObserver across many rows in one scroll viewport and cleans up on unmount", async () => {
+    const created: {
+      callback: IntersectionObserverCallback;
+      root: Element | Document | null | undefined;
+      rootMargin: string | undefined;
+      observed: Set<Element>;
+      unobserve: ReturnType<typeof vi.fn<(el: Element) => void>>;
+      disconnect: ReturnType<typeof vi.fn<() => void>>;
+    }[] = [];
+
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root: Element | Document | null;
+      readonly rootMargin: string;
+      readonly thresholds: readonly number[] = [0];
+      private readonly record: (typeof created)[number];
+
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.root = options?.root ?? null;
+        this.rootMargin = options?.rootMargin ?? "0px";
+        this.record = {
+          callback,
+          root: this.root,
+          rootMargin: this.rootMargin,
+          observed: new Set(),
+          unobserve: vi.fn((el: Element) => {
+            this.record.observed.delete(el);
+          }),
+          disconnect: vi.fn(() => {
+            this.record.observed.clear();
+          }),
+        };
+        created.push(this.record);
+      }
+
+      observe(target: Element) {
+        this.record.observed.add(target);
+      }
+
+      unobserve(target: Element) {
+        this.record.unobserve(target);
+      }
+
+      disconnect() {
+        this.record.disconnect();
+      }
+
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+
+    try {
+      const steps: Activity[] = Array.from({ length: 12 }, (_, index) => ({
+        seq: index + 1,
+        worker: "main",
+        ts: "2026-01-01T00:00:00Z",
+        kind: index % 2 === 0 ? "user" : "result",
+        summary: `Summary ${index + 1}`,
+      }));
+      const load = vi.fn(async (seq: number) => `Full detail ${seq}`);
+
+      const { unmount } = render(
+        <div data-slot="scroll-area-viewport">
+          <Transcript activity={steps} fetchDetail={load} />
+        </div>,
+      );
+
+      expect(created).toHaveLength(1);
+      expect(created[0].observed.size).toBe(12);
+      expect(load).not.toHaveBeenCalled();
+
+      const targets = [...created[0].observed];
+      const secondRow = targets[1];
+      await act(async () => {
+        created[0].callback(
+          [{ isIntersecting: true, target: secondRow } as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+
+      expect(await screen.findByText("Full detail 2")).toBeVisible();
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledWith(2);
+      expect(created[0].unobserve).toHaveBeenCalledWith(secondRow);
+      expect(created[0].disconnect).not.toHaveBeenCalled();
+
+      unmount();
+      expect(created[0].disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -645,4 +646,101 @@ func TestMatchAliasesCannotBypassRules(t *testing.T) {
 			t.Errorf("Match(%q) = (%+v, %v), want deny by %s", tc.tool, dec, ok, tc.wantRule)
 		}
 	}
+}
+
+func TestJudgeConfigCacheHitInvalidateAndTTL(t *testing.T) {
+	ic := New(nil)
+	var clockMu sync.Mutex
+	now := time.Unix(1_700_000_000, 0)
+	ic.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var loads atomic.Int32
+	var cfgMu sync.Mutex
+	backing := JudgeConfig{
+		Enabled:           false,
+		Prompt:            DefaultJudgePrompt,
+		TimeoutSeconds:    defaultJudgeTimeoutSecs,
+		FailAction:        defaultJudgeFailAction,
+		AskTimeoutSeconds: defaultJudgeAskTimeoutSecs,
+		AskTimeoutAction:  defaultJudgeAskTimeoutAction,
+	}
+	ic.loadJudgeConfig = func() JudgeConfig {
+		loads.Add(1)
+		cfgMu.Lock()
+		defer cfgMu.Unlock()
+		return backing
+	}
+
+	// Unwired reviewer short-circuits without loading config.
+	if _, ok := ic.Judge(context.Background(), "Bash", json.RawMessage(`{}`)); ok {
+		t.Fatal("unwired judge returned verdict")
+	}
+	if loads.Load() != 0 {
+		t.Fatalf("unwired Judge loaded config %d times, want 0", loads.Load())
+	}
+
+	ic.SetReviewer(func(context.Context, int64, string, ReviewInput) (Decision, error) {
+		return Decision{Action: "allow"}, nil
+	})
+	for range 10 {
+		if _, ok := ic.Judge(context.Background(), "Bash", json.RawMessage(`{}`)); ok {
+			t.Fatal("disabled judge returned verdict")
+		}
+		_ = ic.GetJudgeConfig()
+	}
+	if loads.Load() != 1 {
+		t.Fatalf("repeated Judge/GetJudgeConfig loaded config %d times, want 1", loads.Load())
+	}
+
+	// Invalidation forces immediate reload.
+	cfgMu.Lock()
+	backing.Enabled = true
+	cfgMu.Unlock()
+	ic.invalidateJudgeConfig()
+	if dec, ok := ic.Judge(context.Background(), "Bash", json.RawMessage(`{"command":"id"}`)); !ok || dec.Action != "allow" {
+		t.Fatalf("enabled judge after invalidation = (%+v, %v)", dec, ok)
+	}
+	if loads.Load() != 2 {
+		t.Fatalf("loads after invalidation = %d, want 2", loads.Load())
+	}
+
+	// Invalidate() also drops judge config cache.
+	ic.Invalidate()
+	_ = ic.GetJudgeConfig()
+	if loads.Load() != 3 {
+		t.Fatalf("loads after Invalidate() = %d, want 3", loads.Load())
+	}
+
+	// Advancing past TTL triggers reload even without explicit invalidation.
+	advance(defaultJudgeConfigCacheTTL + time.Second)
+	_ = ic.GetJudgeConfig()
+	if loads.Load() != 4 {
+		t.Fatalf("loads after TTL expiry = %d, want 4", loads.Load())
+	}
+
+	// Concurrent reads and invalidations remain race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				_ = ic.GetJudgeConfig()
+				_, _ = ic.Judge(context.Background(), "Bash", json.RawMessage(`{"command":"ls"}`))
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 20 {
+			ic.invalidateJudgeConfig()
+		}
+	})
+	wg.Wait()
 }

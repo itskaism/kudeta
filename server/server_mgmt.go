@@ -157,12 +157,17 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
+	var deletedExpID int64
+	if existing, ok := s.m.Task(id); ok && existing != nil {
+		deletedExpID = existing.ExpID
+	}
 	result, err := s.m.DeleteTask(id, opts)
 	if err != nil {
 		var committed *taskDeleteCommittedError
 		if errors.As(err, &committed) {
 			// The database half is already gone. Finish runtime teardown and report
 			// the counts plus the post-commit cleanup warning as a 200.
+			s.invalidateScopeCache(deletedExpID)
 			s.engine.StopTask(id)
 			s.taskAgentMu.Lock()
 			delete(s.taskAgents, id)
@@ -177,6 +182,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	// The manager already forgot the task, so no new API call can reach it. Stop
 	// and join the task's Engine goroutines and drop its lifecycle maps before the
 	// delete barrier is released.
+	s.invalidateScopeCache(deletedExpID)
 	s.engine.StopTask(id)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, id)
@@ -273,9 +279,7 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	if err := pg.SeedPromptIfEmpty(a.ID, agent.DefaultAssistantPrompt); err != nil {
 		log.Printf("[agents] failed to seed starter prompt for %s: %v", a.Key, err)
 	}
-	if err := pg.ToggleSkillVisibility(a.ID, "antislop", true); err != nil {
-		log.Printf("[agents] failed to bind antislop skill for %s: %v", a.Key, err)
-	}
+	invalidateAssemblyCache()
 	writeJSON(w, 200, agentDTO(a))
 }
 

@@ -237,37 +237,56 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	return r.currentFor(context.Background())
 }
 
-// currentFor resolves the level this call runs on. A binding wins, then the
-// task chain, then the global configuration. Only the chain path reports a
-// non-zero profile id, which is what allows a quota failure to move the cursor;
-// binding and global failures leave chain state alone.
+// currentFor resolves the level this call runs on using the authoritative
+// in-memory llmStateSnapshot on Task instead of hitting 4-query pg.GetTask on
+// every LLM turn. A binding wins, then the task chain, then the global
+// configuration. Only the chain path reports a non-zero profile id, which is
+// what allows a quota failure to move the cursor; binding and global failures
+// leave chain state alone.
 func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, error) {
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return taskLLMSelection{}, err
 	}
-	row, err := r.s.m.pg.GetTask(taskNum)
-	if err != nil {
-		return taskLLMSelection{}, err
+	var (
+		t          *Task
+		profileIDs []int64
+		activeID   *int64
+		revision   int64
+	)
+	if live, ok := r.s.m.Task(r.taskID); ok && live != nil {
+		t = live
+		state := live.llmStateSnapshot()
+		profileIDs = state.ProfileIDs
+		activeID = state.ActiveID
+		revision = state.ChainRevision
+	} else {
+		row, err := r.s.m.pg.GetTask(taskNum)
+		if err != nil {
+			return taskLLMSelection{}, err
+		}
+		if row == nil {
+			return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
+		}
+		r.s.syncTaskLLMState(row)
+		profileIDs = row.LLMProfileIDs
+		activeID = row.ActiveLLMProfileID
+		revision = row.LLMChainRevision
 	}
-	if row == nil {
-		return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
-	}
-	r.s.syncTaskLLMState(row)
-	t, _ := r.s.m.Task(r.taskID)
-	selection := taskLLMSelection{task: t, revision: row.LLMChainRevision}
+
+	selection := taskLLMSelection{task: t, revision: revision}
 	effort := agent.ReasoningEffortFrom(ctx)
 	if provider, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		selection.provider, selection.retry = r.s.applyEffortOverride(provider, cfg, effort), cfg.Retry
 		return selection, nil
 	}
-	if len(row.LLMProfileIDs) > 0 {
-		if row.ActiveLLMProfileID == nil {
+	if len(profileIDs) > 0 {
+		if activeID == nil {
 			return selection, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
-		selection.profileID = *row.ActiveLLMProfileID
+		selection.profileID = *activeID
 		if pin, ok := llmProfilePinFrom(ctx); ok && pin != selection.profileID {
-			for _, id := range row.LLMProfileIDs {
+			for _, id := range profileIDs {
 				if id == pin {
 					selection.profileID = pin
 					break
@@ -690,23 +709,35 @@ func applySingleEffortOverride(base llm.Provider, cfg agent.Config, norm string,
 	return prov
 }
 
-// activeCfg resolves the configuration the next run would use, following the
-// same precedence read-only. A failover switch becomes visible on the next run,
-// which builds a fresh session.
+// activeCfg resolves the configuration the next run would use from the live
+// in-memory Task state, following the same precedence read-only without hitting
+// pg.GetTask per turn.
 func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return agent.Config{}, false
 	}
-	row, err := r.s.m.pg.GetTask(taskNum)
-	if err != nil || row == nil {
-		return agent.Config{}, false
+	var (
+		profileIDs []int64
+		activeID   *int64
+	)
+	if live, ok := r.s.m.Task(r.taskID); ok && live != nil {
+		state := live.llmStateSnapshot()
+		profileIDs = state.ProfileIDs
+		activeID = state.ActiveID
+	} else {
+		row, err := r.s.m.pg.GetTask(taskNum)
+		if err != nil || row == nil {
+			return agent.Config{}, false
+		}
+		profileIDs = row.LLMProfileIDs
+		activeID = row.ActiveLLMProfileID
 	}
 	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		return cfg, true
 	}
-	if len(row.LLMProfileIDs) > 0 && row.ActiveLLMProfileID != nil {
-		if _, cfg, ok := r.s.providerForProfile(*row.ActiveLLMProfileID); ok {
+	if len(profileIDs) > 0 && activeID != nil {
+		if _, cfg, ok := r.s.providerForProfile(*activeID); ok {
 			return cfg, true
 		}
 	}
@@ -757,8 +788,26 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 	}
 }
 
+func injectPendingPostSteer(ctx context.Context, req llm.CompletionRequest) llm.CompletionRequest {
+	note := formatPostToolSteerNote(drainBufferedPostSteer(ctx))
+	if note == "" {
+		return req
+	}
+	msgs := append([]llm.Message(nil), req.Messages...)
+	if n := len(msgs); n > 0 && msgs[n-1].Role == llm.RoleUser {
+		last := msgs[n-1]
+		last.Content = append(append([]llm.ContentBlock(nil), last.Content...), llm.TextBlock("\n\n"+note))
+		msgs[n-1] = last
+	} else {
+		msgs = append(msgs, llm.UserText(note))
+	}
+	req.Messages = msgs
+	return req
+}
+
 func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
+	req = injectPendingPostSteer(ctx, req)
 	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
 
@@ -766,6 +815,7 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 // failure is safe to replay on the same provider or the next profile.
 func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
+	req = injectPendingPostSteer(ctx, req)
 	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
 
@@ -1009,23 +1059,36 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		return cfg.CompactionWindow()
 	}
-	taskNum, err := parseTaskID(r.taskID)
-	if err != nil {
-		return (agent.Config{}).CompactionWindow()
+	var chainIDs []int64
+	if live, ok := r.s.m.Task(r.taskID); ok && live != nil {
+		chainIDs = live.llmStateSnapshot().ProfileIDs
+	} else {
+		taskNum, err := parseTaskID(r.taskID)
+		if err != nil {
+			return (agent.Config{}).CompactionWindow()
+		}
+		chain, err := r.s.m.pg.TaskLLMProfiles(taskNum)
+		if err != nil {
+			return (agent.Config{}).CompactionWindow()
+		}
+		for _, entry := range chain {
+			chainIDs = append(chainIDs, entry.ProfileID)
+		}
 	}
-	chain, err := r.s.m.pg.TaskLLMProfiles(taskNum)
-	if err != nil {
-		return (agent.Config{}).CompactionWindow()
-	}
-	if len(chain) == 0 {
+	if len(chainIDs) == 0 {
 		if _, cfg, ok := r.s.globalProvider(); ok {
 			return cfg.CompactionWindow()
 		}
 		return (agent.Config{}).CompactionWindow()
 	}
 	minimum := 0
-	for _, entry := range chain {
-		if cfg, ok := r.s.loadProfileConfig(entry.ProfileID); ok {
+	for _, profileID := range chainIDs {
+		if _, cfg, ok := r.s.providerForProfile(profileID); ok {
+			window := cfg.CompactionWindow()
+			if minimum == 0 || window < minimum {
+				minimum = window
+			}
+		} else if cfg, ok := r.s.loadProfileConfig(profileID); ok {
 			window := cfg.CompactionWindow()
 			if minimum == 0 || window < minimum {
 				minimum = window

@@ -241,17 +241,138 @@ func isNonTargetScopeExemptTool(name string) bool {
 	return nonTargetScopeExemptTools[normalizeToolName(name)]
 }
 
+// browserMCPAction splits mcp__browser__<action> and mcp__nodriver__<action>.
+func browserMCPAction(name string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if rest, ok := strings.CutPrefix(lower, "mcp__browser__"); ok && rest != "" {
+		return rest, true
+	}
+	if rest, ok := strings.CutPrefix(lower, "mcp__nodriver__"); ok && rest != "" {
+		return rest, true
+	}
+	return "", false
+}
+
+// browserNonNavigatingActions are isolated browser UI/inspection tools that do
+// not specify an outbound destination URL; any incidental browser egress is
+// still strictly enforced by egress.Gateway.
+var browserNonNavigatingActions = map[string]bool{
+	"browser_console_messages": true, "console_messages": true,
+	"browser_snapshot": true, "snapshot": true,
+	"browser_close": true, "close": true,
+	"browser_click": true, "click": true,
+	"browser_type": true, "type": true,
+	"browser_fill": true, "fill": true,
+	"browser_fill_form": true, "fill_form": true,
+	"browser_take_screenshot": true, "take_screenshot": true,
+	"browser_screenshot": true, "screenshot": true,
+	"browser_text": true, "text": true,
+	"browser_hover": true, "hover": true,
+	"browser_drag": true, "drag": true,
+	"browser_drop": true, "drop": true,
+	"browser_press_key": true, "press_key": true,
+	"browser_select_option": true, "select_option": true,
+	"browser_resize": true, "resize": true,
+	"browser_wait_for": true, "wait_for": true,
+	"browser_handle_dialog": true, "handle_dialog": true,
+	"browser_file_upload": true, "file_upload": true,
+	"browser_emulate_media": true, "emulate_media": true,
+	"browser_find": true, "find": true,
+	"browser_navigate_back": true, "navigate_back": true,
+	"browser_tabs": true, "tabs": true,
+	"browser_network_requests": true, "network_requests": true,
+}
+
+func isBrowserNonNavigatingTool(name string) bool {
+	action, ok := browserMCPAction(name)
+	return ok && browserNonNavigatingActions[action]
+}
+
+func isBrowserNavigatingTool(name string) bool {
+	action, ok := browserMCPAction(name)
+	if !ok {
+		return false
+	}
+	switch action {
+	case "browser_navigate", "navigate", "browser_start", "start":
+		return true
+	}
+	return false
+}
+
+func isBrowserEvalTool(name string) bool {
+	action, ok := browserMCPAction(name)
+	if !ok {
+		return false
+	}
+	switch action {
+	case "browser_run_code", "browser_run_code_unsafe", "run_code",
+		"browser_evaluate", "evaluate":
+		return true
+	}
+	return false
+}
+
+// unwrapExtraTool exposes the deferred tool name and params inside
+// ExecuteExtraTool so scope rules apply to the actual target tool.
+func unwrapExtraTool(ev hook.Event) (string, json.RawMessage, bool) {
+	if normalizeToolName(ev.ToolName) != "executeextratool" {
+		return ev.ToolName, ev.Input, false
+	}
+	var args struct {
+		ToolName string          `json:"tool_name"`
+		Params   json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(ev.Input, &args) != nil || strings.TrimSpace(args.ToolName) == "" {
+		return ev.ToolName, ev.Input, false
+	}
+	return strings.TrimSpace(args.ToolName), args.Params, true
+}
+
 // scopeTargetsForEvent extracts only the destination-bearing fields for known
-// network tools so non-destination prose (Bash description) or request headers
-// (WebFetch Origin/Referer) do not trigger false scope denials.
+// network tools so non-destination prose (Bash description), request headers
+// (WebFetch Origin/Referer), or browser JS options do not trigger false blocks.
 func scopeTargetsForEvent(ev hook.Event) []scope.Target {
-	if !strings.Contains(ev.ToolName, "__") {
-		switch intercept.CanonicalToolName(ev.ToolName) {
+	toolName, input, wrapped := unwrapExtraTool(ev)
+	if wrapped {
+		return scopeTargetsForEvent(hook.Event{ToolName: toolName, Input: input})
+	}
+	if isBrowserNonNavigatingTool(toolName) {
+		return nil
+	}
+	if isBrowserNavigatingTool(toolName) {
+		var in struct {
+			URL string `json:"url"`
+		}
+		if json.Unmarshal(input, &in) == nil && strings.TrimSpace(in.URL) != "" {
+			rawURL := strings.TrimSpace(in.URL)
+			raw, _ := json.Marshal(rawURL)
+			if targets := scope.ExtractTargets(raw); len(targets) > 0 {
+				return targets
+			}
+			// nodriver browser_start accepts bare hosts and assumes https://.
+			if !strings.Contains(rawURL, "://") {
+				rawWithScheme, _ := json.Marshal("https://" + rawURL)
+				if targets := scope.ExtractTargets(rawWithScheme); len(targets) > 0 {
+					return targets
+				}
+			}
+			return nil
+		}
+		return scope.ExtractURLTargets(input)
+	}
+	if isBrowserEvalTool(toolName) {
+		// Isolated Chromium egresses strictly through egress.Gateway; checking
+		// explicit URLs avoids false blocks on JS identifiers and options.
+		return scope.ExtractURLTargets(input)
+	}
+	if !strings.Contains(toolName, "__") {
+		switch intercept.CanonicalToolName(toolName) {
 		case "Bash", "Monitor", "shell_open":
 			var in struct {
 				Command string `json:"command"`
 			}
-			if json.Unmarshal(ev.Input, &in) != nil || strings.TrimSpace(in.Command) == "" {
+			if json.Unmarshal(input, &in) != nil || strings.TrimSpace(in.Command) == "" {
 				return nil
 			}
 			raw, _ := json.Marshal(in.Command)
@@ -260,7 +381,7 @@ func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 			var in struct {
 				Text string `json:"text"`
 			}
-			if json.Unmarshal(ev.Input, &in) != nil || strings.TrimSpace(in.Text) == "" {
+			if json.Unmarshal(input, &in) != nil || strings.TrimSpace(in.Text) == "" {
 				return nil
 			}
 			raw, _ := json.Marshal(in.Text)
@@ -269,7 +390,7 @@ func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 			var in struct {
 				URL string `json:"url"`
 			}
-			if json.Unmarshal(ev.Input, &in) != nil || strings.TrimSpace(in.URL) == "" {
+			if json.Unmarshal(input, &in) != nil || strings.TrimSpace(in.URL) == "" {
 				return nil
 			}
 			raw, _ := json.Marshal(in.URL)
@@ -278,7 +399,7 @@ func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 			var in struct {
 				Host string `json:"host"`
 			}
-			if json.Unmarshal(ev.Input, &in) != nil {
+			if json.Unmarshal(input, &in) != nil {
 				return nil
 			}
 			host := strings.TrimSpace(in.Host)
@@ -292,7 +413,7 @@ func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 			return []scope.Target{{Host: strings.Trim(host, "[]")}}
 		}
 	}
-	return scope.ExtractTargets(ev.Input)
+	return scope.ExtractTargets(input)
 }
 
 // applyScope blocks a call whose targets leave the pinned scope. A resolved
@@ -303,9 +424,11 @@ func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 // points an authorized name at an unauthorized neighbour. Resolution failure
 // (NXDOMAIN, timeout) keeps the hostname verdict.
 func (g *Guard) applyScope(ctx context.Context, ev hook.Event) (hook.Result, bool) {
-	// Verified non-target control-plane, workspace, and public search tools may
-	// mention out-of-scope hosts without contacting them.
-	if isNonTargetScopeExemptTool(ev.ToolName) {
+	// Verified non-target control-plane, workspace, public search, and
+	// non-navigating isolated browser tools may mention out-of-scope hosts
+	// without initiating outbound requests.
+	effectiveTool, _, _ := unwrapExtraTool(ev)
+	if isNonTargetScopeExemptTool(effectiveTool) || isBrowserNonNavigatingTool(effectiveTool) {
 		return hook.Result{}, false
 	}
 	resolve := g.scopeFor
@@ -323,7 +446,7 @@ func (g *Guard) applyScope(ctx context.Context, ev hook.Event) (hook.Result, boo
 	if policy.HasIPRules() {
 		resolved = make(map[string]dnsEntry)
 	}
-	canonical := intercept.CanonicalToolName(ev.ToolName)
+	canonical := intercept.CanonicalToolName(effectiveTool)
 	for _, t := range scopeTargetsForEvent(ev) {
 		var verdict scope.Verdict
 		var why string

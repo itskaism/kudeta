@@ -12,6 +12,7 @@ import {
   FilterXIcon,
   ListChecksIcon,
   RadioTowerIcon,
+  RefreshCwIcon,
   SearchIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -102,6 +103,9 @@ const SORT_FIELDS = ["ts", "status", "resp_len"] as const;
 type SortField = (typeof SORT_FIELDS)[number];
 
 const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
+// Calm idle polling intervals; useResource pauses timers while document.hidden is true.
+const TRAFFIC_POLL_MS = 15_000;
+const HOSTS_POLL_MS = 30_000;
 
 type DeleteTarget =
   | { mode: "filter"; host: string }
@@ -139,7 +143,7 @@ export default function TrafficPage() {
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
   const details = useResource(selected ? String(selected.id) : null, () => api.trafficExchange(selected!.id));
   const detail = details.data;
-  const targets = useResource("traffic-hosts", () => api.trafficHosts(), 15000);
+  const targets = useResource("traffic-hosts", () => api.trafficHosts(), HOSTS_POLL_MS);
   const hosts = targets.data?.hosts ?? [];
   const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]);
   const [pickerOpen, setPickerOpen] = React.useState(false);
@@ -199,9 +203,13 @@ export default function TrafficPage() {
   const list = useResource(
     JSON.stringify([page, size, hostQuery, method, querySettled, filters]),
     () => api.traffic(page, size, hostQuery, method, querySettled, filters),
-    5000,
+    TRAFFIC_POLL_MS,
   );
   const traffic = list.data;
+  const refreshTraffic = () => {
+    list.retry();
+    targets.retry();
+  };
 
   const allHostsSelected = hosts.length > 0 && hosts.every((entry) => selectedHosts.includes(entry.host));
   const sortedHosts = React.useMemo(
@@ -286,25 +294,31 @@ export default function TrafficPage() {
           <h1 className="text-2xl font-semibold tracking-tight">Traffic</h1>
           <p className="text-muted-foreground text-sm">Global recording proxy · all HTTP traffic</p>
         </div>
-        {traffic && (
-          <div className="flex flex-wrap items-center gap-4 text-sm">
-            <span
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium",
-                traffic?.enabled
-                  ? "bg-muted text-status-success-fg"
-                  : "border-transparent bg-muted text-muted-foreground",
-              )}
-            >
-              <RadioTowerIcon className="size-3.5" />
-              {traffic?.enabled ? "Recording" : "Disabled"}
-            </span>
-            {traffic?.proxy ? <span className="font-mono text-xs text-muted-foreground">{traffic.proxy}</span> : null}
-            <span className="text-xs text-muted-foreground">
-              <span className="tabular-nums">{traffic?.count ?? 0}</span> records
-            </span>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          {traffic && (
+            <>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium",
+                  traffic.enabled
+                    ? "bg-muted text-status-success-fg"
+                    : "border-transparent bg-muted text-muted-foreground",
+                )}
+              >
+                <RadioTowerIcon aria-hidden="true" className="size-3.5" />
+                {traffic.enabled ? "Recording" : "Disabled"}
+              </span>
+              {traffic.proxy ? <span className="font-mono text-xs text-muted-foreground">{traffic.proxy}</span> : null}
+              <span className="text-xs text-muted-foreground">
+                <span className="tabular-nums">{traffic.count ?? 0}</span> records
+              </span>
+            </>
+          )}
+          <Button type="button" variant="outline" size="sm" className="h-8" onClick={refreshTraffic}>
+            <RefreshCwIcon aria-hidden="true" className={cn("size-3.5", list.loading && "animate-spin")} />
+            Refresh
+          </Button>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

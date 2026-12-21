@@ -583,7 +583,7 @@ func (d *DB) DeleteTaskCascadePrepared(
 	if deleteAssets {
 		res, err := tx.Exec(`
 WITH candidates AS (
-  SELECT id FROM assets WHERE $1=ANY(task_ids)
+  SELECT id FROM assets WHERE task_ids @> ARRAY[$1]::bigint[]
   UNION
   SELECT anchor.asset_id FROM exploration_anchors anchor
   JOIN exploration_nodes node ON node.id=anchor.node_id
@@ -609,7 +609,7 @@ DELETE FROM assets USING removable WHERE assets.id=removable.id`, id, expID)
 			return result, err
 		}
 		result.AssetsDeleted, _ = res.RowsAffected()
-		res, err = tx.Exec(`UPDATE assets SET task_ids=array_remove(task_ids,$1) WHERE $1=ANY(task_ids)`, id)
+		res, err = tx.Exec(`UPDATE assets SET task_ids=array_remove(task_ids,$1) WHERE task_ids @> ARRAY[$1]::bigint[]`, id)
 		if err != nil {
 			return result, err
 		}
@@ -623,7 +623,7 @@ DELETE FROM assets USING removable WHERE assets.id=removable.id`, id, expID)
 		result.FindingsDeleted, _ = res.RowsAffected()
 	}
 	if deleteLLMRecords {
-		res, err := tx.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
+		res, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(id, 10))
 		if err != nil {
 			return result, err
 		}

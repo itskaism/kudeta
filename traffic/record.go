@@ -28,18 +28,19 @@ type storedBody struct {
 	index  string
 }
 
-// record persists one intercepted exchange under the write lock.
+// record persists one intercepted exchange, hashing and spilling bodies before
+// acquiring the index write lock.
 func (t *Traffic) record(f *mproxy.Flow) {
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
-
 	url := f.Request.URL
 	contentType := f.Response.Header.Get("Content-Type")
 	requestHead := fmt.Sprintf("%s %s %s\n%s", f.Request.Method, url.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	responseHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
-	// Spilling is filesystem work, so it happens before the transaction opens.
-	requestBody := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	responseBody := t.spill(f.Response.Body, contentType)
+	// Hashing and content-addressed blob writes do not need wmu.
+	requestBody := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"), indexBodyCap("", f.Request.Header.Get("Content-Type")))
+	responseBody := t.spill(f.Response.Body, contentType, indexBodyCap(url.Path, contentType))
+
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 
 	now := time.Now()
 	id := t.nextID(now)
@@ -112,12 +113,43 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	return nil
 }
 
+// indexBodyCap returns the FTS indexing cap for one body, capping static
+// assets lower to avoid trigram index bloat on minified bundles.
+func indexBodyCap(urlPath, contentType string) int {
+	if isStaticAsset(urlPath, contentType) {
+		return staticAssetIndexBody
+	}
+	return maxIndexBody
+}
+
+func isStaticAsset(urlPath, contentType string) bool {
+	lowerPath := strings.ToLower(strings.TrimSpace(urlPath))
+	for _, ext := range []string{".js", ".css", ".map", ".svg"} {
+		if strings.HasSuffix(lowerPath, ext) {
+			return true
+		}
+	}
+	mediaType := strings.ToLower(strings.TrimSpace(contentType))
+	if i := strings.IndexByte(mediaType, ';'); i >= 0 {
+		mediaType = strings.TrimSpace(mediaType[:i])
+	}
+	switch mediaType {
+	case "text/javascript", "application/javascript", "application/x-javascript",
+		"text/css", "application/source-map", "image/svg+xml":
+		return true
+	}
+	return false
+}
+
 // spill decides where one body lives. Only bodies above maxInlineBody reach the
-// blob store, and they keep a preview inline; text is indexed in full either
-// way.
-func (t *Traffic) spill(body []byte, contentType string) storedBody {
+// blob store, written atomically via temp file + rename so concurrent callers
+// never need wmu.
+func (t *Traffic) spill(body []byte, contentType string, indexCap int) storedBody {
 	if len(body) == 0 {
 		return storedBody{}
+	}
+	if indexCap <= 0 {
+		indexCap = maxIndexBody
 	}
 	sum := sha256.Sum256(body)
 	sha := hex.EncodeToString(sum[:])
@@ -126,7 +158,7 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		if !text {
 			return ""
 		}
-		return string(clipBytes(body, maxIndexBody))
+		return string(clipBytes(body, indexCap))
 	}
 	if len(body) <= maxInlineBody {
 		return storedBody{inline: body, sha: sha, index: index()}
@@ -139,8 +171,19 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		return storedBody{inline: clipBytes(body, blobPreview), sha: sha, index: index()}
 	}
 	blobPath := filepath.Join(blobDir, hash+".bin")
+	needWrite := false
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
+		needWrite = true
+	} else if err == nil {
+		// Refresh mtime so a lock-free GC pass honors the grace window if a
+		// deleted blob's hash is reused concurrently.
+		now := t.nowTime()
+		if err := os.Chtimes(blobPath, now, now); os.IsNotExist(err) {
+			needWrite = true
+		}
+	}
+	if needWrite {
+		if err := writeBlobAtomic(blobDir, blobPath, body); err != nil {
 			log.Printf("[traffic] failed to write blob %s: %v", hash, err)
 			return storedBody{inline: clipBytes(body, blobPreview), sha: sha, index: index()}
 		}
@@ -152,6 +195,43 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		stored.inline = []byte(binaryTag(contentType, body))
 	}
 	return stored
+}
+
+func (t *Traffic) nowTime() time.Time {
+	if t != nil && t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
+func writeBlobAtomic(blobDir, blobPath string, body []byte) error {
+	tmp, err := os.CreateTemp(blobDir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, blobPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // binaryTypes are prefixes that never enter the full-text index or a text

@@ -565,7 +565,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 	// Subscribe before the replay so nothing in between is lost; the overlap is
 	// dropped by the id<=since check below.
-	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
+	ch, unsub := s.engine.Broadcaster().SubscribeSSE(t.ID)
 	defer unsub()
 
 	// Emit a standard SSE id line so the browser echoes it as Last-Event-ID on
@@ -607,10 +607,11 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
-		case a, ok := <-ch:
+		case ev, ok := <-ch:
 			if !ok {
 				return
 			}
+			a := ev.Activity
 			if a.ID <= since {
 				continue // already replayed
 			}
@@ -618,7 +619,12 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 				continue // scoped session: only this intent's steps
 			}
 			since = a.ID
-			sendSSE(a)
+			if len(ev.SSEFrame) > 0 {
+				_, _ = w.Write(ev.SSEFrame)
+				flusher.Flush()
+			} else {
+				sendSSE(a)
+			}
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()

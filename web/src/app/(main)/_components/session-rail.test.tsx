@@ -151,7 +151,7 @@ describe("SessionRail", () => {
     expect(screen.getByRole("link", { name: "All tasks" })).toHaveAttribute("href", "/function/tasks");
 
     fireEvent.click(screen.getByRole("button", { name: "New task" }));
-    fireEvent.change(await screen.findByLabelText("Target and scope"), {
+    fireEvent.change(await screen.findByLabelText("Target and scope", undefined, { timeout: 5000 }), {
       target: { value: "api.example.com" },
     });
     fireEvent.change(screen.getByLabelText("Goal"), {

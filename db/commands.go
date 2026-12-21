@@ -164,6 +164,7 @@ ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS worker TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS profile_name TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_request TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_response TEXT;
+CREATE INDEX IF NOT EXISTS idx_llm_records_task ON llm_records(task_id, ts DESC) WHERE task_id IS NOT NULL;
 `
 
 // EnsureLLMRecordsTable creates or widens the record table.
@@ -221,7 +222,7 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 		index++
 	}
 	if task != "" {
-		where += fmt.Sprintf(` AND COALESCE(task_id,'')=$%d`, index)
+		where += fmt.Sprintf(` AND task_id=$%d`, index)
 		args = append(args, task)
 		index++
 	}
@@ -291,7 +292,15 @@ WHERE COALESCE(task_id,'')<>'' GROUP BY task_id ORDER BY MAX(id) DESC`)
 
 // DeleteLLMRecords deletes every record for one exact task id.
 func (d *DB) DeleteLLMRecords(task string) (int64, error) {
-	res, err := d.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, task)
+	var (
+		res sql.Result
+		err error
+	)
+	if task == "" {
+		res, err = d.Exec(`DELETE FROM llm_records WHERE task_id IS NULL OR task_id = ''`)
+	} else {
+		res, err = d.Exec(`DELETE FROM llm_records WHERE task_id = $1`, task)
+	}
 	if err != nil {
 		return 0, err
 	}

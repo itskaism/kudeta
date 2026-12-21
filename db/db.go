@@ -252,6 +252,9 @@ func Open(dsn string) (*DB, error) {
 		if err := ensureOperatorSchema(context.Background(), conn); err != nil {
 			return fmt.Errorf("ensure operator schema: %w", err)
 		}
+		if err := ensureHotIndexes(context.Background(), conn); err != nil {
+			return fmt.Errorf("ensure hot indexes: %w", err)
+		}
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
@@ -264,41 +267,96 @@ func Open(dsn string) (*DB, error) {
 	return d, nil
 }
 
+// ensureHotIndexes applies idempotent performance and foreign-key indexes on
+// upgraded databases, including late-created ledger tables when present.
+func ensureHotIndexes(ctx context.Context, conn *sql.Conn) error {
+	const flag = "hot_indexes_v1"
+	var done string
+	if err := conn.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = $1`, flag).Scan(&done); err == nil && done == "done" {
+		return nil
+	}
+	const stmts = `
+CREATE INDEX IF NOT EXISTS idx_act_kind_created ON activity(created_at DESC)
+    INCLUDE (input_tokens, output_tokens, cache_read_tokens)
+    WHERE kind = 'result';
+CREATE INDEX IF NOT EXISTS idx_act_node_id_fk ON activity(node_id) WHERE node_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_node_id_fk ON findings(node_id) WHERE node_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_expnodes_exp_kind_id ON exploration_nodes(exploration_id, kind, id DESC);
+CREATE INDEX IF NOT EXISTS idx_expnodes_exp_kind_state ON exploration_nodes(exploration_id, kind, state);
+CREATE INDEX IF NOT EXISTS idx_runtime_messages_unread ON runtime_agent_messages(exploration_id, recipient_id, id) WHERE state <> 'acknowledged';
+CREATE INDEX IF NOT EXISTS idx_execution_jobs_ws_running ON execution_jobs(workspace_key, (state='running') DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_execution_jobs_running ON execution_jobs(id) WHERE state = 'running';
+CREATE INDEX IF NOT EXISTS idx_operator_questions_decided ON operator_questions(workspace_key, created_at DESC) WHERE state IN ('delivered','declined');
+DO $$
+BEGIN
+    IF to_regclass('llm_usage') IS NOT NULL THEN
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts DESC)';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_worker_ts ON llm_usage(worker, ts DESC) WHERE worker = ''judge''';
+    END IF;
+    IF to_regclass('llm_records') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'llm_records' AND column_name = 'task_id'
+    ) THEN
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_records_task ON llm_records(task_id, ts DESC) WHERE task_id IS NOT NULL';
+    END IF;
+END $$;
+`
+	if _, err := conn.ExecContext(ctx, stmts); err != nil {
+		return err
+	}
+	_, err := conn.ExecContext(ctx,
+		`INSERT INTO settings(key, value) VALUES ($1, 'done') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+		flag)
+	return err
+}
+
 // builtinAgent is one fixed agent and the prompt variables it accepts.
 type builtinAgent struct {
 	key, name, role, desc string
 	vars                  []promptVar
 	interactiveShell      bool // initial switch only; a later user toggle wins
 	runSeconds            *int // initial wall-clock limit; nil = column default, 0 = unlimited
+	maxTurns              int  // initial turn budget on creation; 0 = unlimited
 }
 
 type promptVar struct{ name, desc, example, source string }
 
 // builtinAgents is the fixed agent roster. Built-in tools are code, not rows;
-// only agents and their variable catalog are seeded. interactiveShell here is
-// only the creation default for agents that start switched on — the four
-// runtime agents are switched on wholesale by the one-shot block below.
+// only agents and their variable catalog are seeded. interactiveShell and
+// maxTurns are initial creation defaults; later user edits always win.
 var builtinAgents = []builtinAgent{
 	{"goals", "Goal Decomposer", "goals", "Breaks a penetration testing task's goal into several independent, verifiable sub-goals.", []promptVar{
 		{"EngagementDescription", "Task description (test target/background)", "Test the example.com site", "exploration"},
-	}, false, nil},
+	}, false, nil, 0},
 	{"planner", "Planner", "planner", "Reads the posture, judges goals, and only adds exploration intents when there is a genuinely uncovered new direction (one planning loop per task).", []promptVar{
 		{"Goal", "Overall task goal", "Gain admin access to example.com", "exploration"},
 		{"AssetSummary", "Asset count/type distribution summary (optional)", "domain:3 ip:5 site:2", "distilled"},
-	}, false, nil},
+	}, false, nil, 8},
 	{"mainagent", "Main", "main", "Human-machine interface: observes progress and turns human intent into hints or high-priority intents.", []promptVar{
 		{"Goal", "Current task goal", "Gain admin access to example.com", "exploration"},
 		{"AssetSummary", "Initial posture summary (optional)", "domain:3 ip:5", "distilled"},
 		{"FindingsSummary", "Confirmed vulnerability summary (optional)", "high:1 medium:2", "distilled"},
-	}, false, nil},
+	}, false, nil, 12},
 	{"worker", "Worker", "worker", "Picks up one intent and executes it, writes discovered facts/vulnerabilities back to the knowledge graph, then stops.", []promptVar{
 		{"ProxyAddr", "Recorded proxy address (drives the if/else dual wording)", "127.0.0.1:8080", "runtime"},
 		{"WorkerName", "Worker self-identifier (optional)", "worker-1", "runtime"},
-	}, false, nil},
+	}, true, nil, 25},
 	// auto drives the platform from the chat page instead of the pentest loop.
-	{"auto", "Auto", "assistant", "Platform operations assistant: manages tasks (create/view/pause/hint) and assets with tools, and can create/modify skills, custom tools, and MCP.", nil, false, nil},
+	{"auto", "Auto", "assistant", "Platform operations assistant: manages tasks (create/view/pause/hint) and assets with tools, and can create/modify skills, custom tools, and MCP.", nil, false, nil, 15},
 	// pentest is the solo agent; the interactive shell is its creation default.
-	{"pentest", "Penetration Testing", "assistant", "Solo pentest agent: single-handedly walks the full chain from recon → attack surface → deep exploitation → verification → wrap-up, with its own planning, execution, and adversarial verification.", nil, true, new(0)},
+	{"pentest", "Penetration Testing", "assistant", "Solo pentest agent: single-handedly walks the full chain from recon → attack surface → deep exploitation → verification → wrap-up, with its own planning, execution, and adversarial verification.", nil, true, new(0), 50},
+}
+
+// DefaultBuiltinMaxTurns maps each built-in role to its default turn cap when
+// the stored max_turns value is 0.
+var DefaultBuiltinMaxTurns = map[string]int{
+	"planner":   8,
+	"worker":    25,
+	"mainagent": 12,
+	"reporter":  8,
+	"retester":  12,
+	"auto":      15,
+	"pentest":   50,
 }
 
 // seedBuiltins inserts the agent roster and catalog, then the one-shot default
@@ -307,10 +365,10 @@ func (d *DB) seedBuiltins() error {
 	for _, a := range builtinAgents {
 		var agentID int64
 		err := d.QueryRow(`
-INSERT INTO agents(key, name, description, role, builtin, enabled, interactive_shell, run_seconds)
-VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 1200))
+INSERT INTO agents(key, name, description, role, builtin, enabled, interactive_shell, run_seconds, max_turns)
+VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 1200), $7)
 ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description
-RETURNING id`, a.key, a.name, a.desc, a.role, a.interactiveShell, a.runSeconds).Scan(&agentID)
+RETURNING id`, a.key, a.name, a.desc, a.role, a.interactiveShell, a.runSeconds, a.maxTurns).Scan(&agentID)
 		if err != nil {
 			return fmt.Errorf("agent %s: %w", a.key, err)
 		}
@@ -331,13 +389,32 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	if _, err := d.Exec(`DELETE FROM agent_prompt_vars WHERE var_name IN ('EngagementTitle', 'CoverageGaps', 'Now')`); err != nil {
 		return fmt.Errorf("cleanup renamed vars: %w", err)
 	}
-	// One-shot: switch the interactive shell on for the runtime agents. The goal
-	// decomposer runs once and stays off.
+	// Keep the v1 flag recorded for backward compatibility while only enabling
+	// worker by default; v2 turns interactive_shell off for non-worker roles on
+	// upgraded databases while preserving later user toggles.
 	if v, _, _ := d.GetSetting("interactive_shell_default_v1"); v != "true" {
-		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('planner','worker','mainagent','auto')`); err != nil {
+		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('worker','pentest')`); err != nil {
 			return fmt.Errorf("seed interactive_shell defaults: %w", err)
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
+	}
+	if v, _, _ := d.GetSetting("interactive_shell_default_v2"); v != "true" {
+		if _, err := d.Exec(`UPDATE agents SET interactive_shell=false WHERE key IN ('planner','mainagent','auto','reporter','retester','goals')`); err != nil {
+			return fmt.Errorf("seed interactive_shell defaults v2: %w", err)
+		}
+		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('worker','pentest')`); err != nil {
+			return fmt.Errorf("seed interactive_shell worker defaults v2: %w", err)
+		}
+		_ = d.SetSetting("interactive_shell_default_v2", "true")
+	}
+	// One-shot: backfill sensible max_turns defaults for built-in roles still at 0.
+	if v, _, _ := d.GetSetting("max_turns_default_v1"); v != "true" {
+		for key, limit := range DefaultBuiltinMaxTurns {
+			if _, err := d.Exec(`UPDATE agents SET max_turns=$2 WHERE key=$1 AND max_turns=0`, key, limit); err != nil {
+				return fmt.Errorf("seed max_turns default %s: %w", key, err)
+			}
+		}
+		_ = d.SetSetting("max_turns_default_v1", "true")
 	}
 	// One-shot: the display language is fixed English, so drop any runtime
 	// language row an older install stored. Deleting unconditionally stays
@@ -372,6 +449,9 @@ WHERE name = 'nodriver' AND env::text LIKE '%ms-playwright%'`); err != nil {
 	if err := d.SeedBuiltinSkillVisibility(); err != nil {
 		return fmt.Errorf("seed skill visibility: %w", err)
 	}
+	if err := d.cleanupRetiredDefaultSkillVisibility(); err != nil {
+		return fmt.Errorf("cleanup default skill visibility: %w", err)
+	}
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}
@@ -383,6 +463,9 @@ WHERE name = 'nodriver' AND env::text LIKE '%ms-playwright%'`); err != nil {
 	}
 	if err := d.seedDefaultInterceptRulesV4(); err != nil {
 		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV5(); err != nil {
+		return fmt.Errorf("seed intercept rules v5: %w", err)
 	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
@@ -418,9 +501,24 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // it by default. The files live on disk; only the binding is stored. Skills not
 // listed here ship hidden and are switched on per agent.
 var builtinSkillVisibility = map[string][]string{
-	"antislop":    {"goals", "planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"},
 	"api-recon":   {"auto", "pentest", "worker"},
-	"web-browser": {"goals", "planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"},
+	"web-browser": {"planner", "mainagent", "worker", "auto", "pentest", "retester"},
+}
+
+// cleanupRetiredDefaultSkillVisibility drops default antislop bindings and
+// removes web-browser from goals and reporter once on upgraded databases.
+func (d *DB) cleanupRetiredDefaultSkillVisibility() error {
+	const flag = "skill_visibility_cleanup_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+DELETE FROM agent_skill_visibility
+WHERE skill_name = 'antislop'
+   OR (skill_name = 'web-browser' AND agent_id IN (SELECT id FROM agents WHERE key IN ('goals', 'reporter')))`); err != nil {
+		return err
+	}
+	return d.SetSetting(flag, "done")
 }
 
 // SeedBuiltinSkillVisibility binds shipped skills, insert-if-absent so a later
@@ -607,7 +705,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[built-in] Bulk clear / wipe endpoint paths",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)/(?:clear|wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)(?:[/?#"'\s]|$)`,
+			pattern:  bulkClearEndpointPathPattern,
 			action:   "ask",
 			message:  "Calling bulk-clear or destroy-style endpoints requires operator approval (/clear /wipe /flush /purge etc.)",
 			priority: 80,
@@ -714,4 +812,32 @@ WHERE name IN ('[built-in] Bulk clear / wipe endpoint paths', '[built-in] Delete
 		return fmt.Errorf("downgrade path intercept rules to ask: %w", err)
 	}
 	return d.SetSetting("intercept_default_rules_v4_ask_paths", "done")
+}
+
+// bulkClearEndpointPathPatternV1 is the legacy Rule #17 regex retained only to
+// match untouched built-in rows during the v5 upgrade migration.
+const bulkClearEndpointPathPatternV1 = `(?i)/(?:clear|wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)(?:[/?#"'\s]|$)`
+
+// bulkClearEndpointPathPattern catches destructive wipe/flush/purge/truncate/
+// drop/destroy/reset endpoints on any path and /clear except benign logout
+// paths (/auth/clear, /session/clear, /sessions/clear). Written without
+// lookbehind for Go RE2 linear-time compatibility.
+const bulkClearEndpointPathPattern = `(?i)(?:/(?:wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)|(?:^|[^a-z0-9_-])(?:|[b-rt-z0-9_-][a-z0-9_-]*|a(?:|[a-tv-z0-9_-][a-z0-9_-]*|u(?:|[a-su-z0-9_-][a-z0-9_-]*|t(?:|[a-gi-z0-9_-][a-z0-9_-]*|h[a-z0-9_-]+)))|s(?:|[a-df-z0-9_-][a-z0-9_-]*|e(?:|[a-rt-z0-9_-][a-z0-9_-]*|s(?:|[a-rt-z0-9_-][a-z0-9_-]*|s(?:|[a-hj-z0-9_-][a-z0-9_-]*|i(?:|[a-np-z0-9_-][a-z0-9_-]*|o(?:|[a-mo-z0-9_-][a-z0-9_-]*|n(?:[a-rt-z0-9_-][a-z0-9_-]*|s[a-z0-9_-]+))))))))/clear)(?:[/?#"'\s]|$)`
+
+// seedDefaultInterceptRulesV5 narrows untouched built-in Rule #17 on upgraded
+// databases so read-only /auth/clear and /session/clear logout paths do not
+// false-trigger, while preserving custom user patterns.
+func (d *DB) seedDefaultInterceptRulesV5() error {
+	const flag = "intercept_default_rules_v5_narrow_clear"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE intercept_rules
+SET pattern = $1
+WHERE name = '[built-in] Bulk clear / wipe endpoint paths'
+  AND pattern = $2`, bulkClearEndpointPathPattern, bulkClearEndpointPathPatternV1); err != nil {
+		return fmt.Errorf("narrow bulk clear intercept rule: %w", err)
+	}
+	return d.SetSetting(flag, "done")
 }

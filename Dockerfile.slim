@@ -3,7 +3,7 @@
 # Lightweight core runtime image (~1.5 GB vs ~21 GB full arsenal image).
 # Includes the Kudeta binary, bubblewrap isolated executor, egress relay,
 # file helper, core recon/web CLI utilities, and a single deduplicated Chromium
-# runtime in /opt/kudeta-browser — omitting wine64, android-sdk, azure-cli,
+# runtime in /opt/kudeta-browser, omitting wine64, android-sdk, azure-cli,
 # gcloud, prowler, bbot, radare2, exploitdb, and sliver.
 #
 # Build after preparing the embedded-UI binary:
@@ -41,13 +41,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && node -e "const fs=require('fs'),path=require('path'); const p=require('/usr/lib/node_modules/patchright'); fs.cpSync(path.dirname(p.chromium.executablePath()),'/opt/kudeta-browser',{recursive:true});" \
     && test -x /opt/kudeta-browser/chrome \
     && pip install --no-cache-dir pyyaml \
-    && rm -rf /root/.cache/ms-playwright /var/lib/apt/lists/*
+    && npm cache clean --force \
+    && rm -rf /root/.npm /root/.cache/ms-playwright /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY dist/${TARGETARCH}/kudeta /app/kudeta
-COPY start.sh /app/start.sh
-RUN chmod +x /app/kudeta /app/start.sh
-
 COPY deploy/opsec/opsec-curl /usr/local/opsec/bin/curl
 COPY deploy/opsec/opsec-check /usr/local/opsec/bin/opsec-check
 COPY deploy/opsec/opsec-bash /usr/local/opsec/bin/bash
@@ -66,6 +63,11 @@ COPY --from=executor-relay /kudeta-files /usr/local/bin/kudeta-files
 COPY skills/ /app/skills/
 COPY deploy/arsenal/arsenal.py /usr/local/bin/arsenal
 RUN chmod +x /usr/local/bin/arsenal
+
+# Copy pre-built binary and supervisor entrypoint last so Go rebuilds reuse cached tool layers.
+COPY dist/${TARGETARCH}/kudeta /app/kudeta
+COPY start.sh /app/start.sh
+RUN chmod +x /app/kudeta /app/start.sh
 
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

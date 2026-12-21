@@ -601,8 +601,36 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 	return nil
 }
 
-// SteerWork queues a course correction for the running intent. It is delivered
-// before the next tool call, which is blocked so the model can re-plan.
+// isUrgentStopSteer reports explicit stop/abort/cancel interrupts that must
+// block the next tool call in PreToolUse. Normal course-correction messages
+// (including advice like "stop asking operator, retry probes") return false so
+// valid in-flight tool calls are not aborted and instead receive the guidance
+// via PostToolUse context injection.
+func isUrgentStopSteer(msg string) bool {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	if s == "" {
+		return false
+	}
+	switch s {
+	case "stop", "abort", "cancel", "halt":
+		return true
+	}
+	for _, prefix := range []string{
+		"[stop]", "[abort]", "[cancel]", "[halt]",
+		"stop:", "abort:", "cancel:", "halt:",
+		"stop immediately", "abort immediately", "cancel immediately",
+	} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// SteerWork queues a course correction for the running intent. Standard
+// messages are delivered as non-blocking PostToolUse context injection (or at
+// Stop on text-only turns); explicit stop/abort/cancel interrupts still block
+// in PreToolUse.
 func (e *Engine) SteerWork(intentID int64, msg string) error {
 	if strings.TrimSpace(msg) == "" {
 		return fmt.Errorf("steering message must not be empty")
@@ -635,6 +663,85 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 	return msg, true
 }
 
+func (e *Engine) drainUrgentSteer(intentID int64) (string, bool) {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	queue := e.steerBox[intentID]
+	for i, msg := range queue {
+		if !isUrgentStopSteer(msg) {
+			continue
+		}
+		if len(queue) == 1 {
+			delete(e.steerBox, intentID)
+		} else {
+			e.steerBox[intentID] = append(queue[:i], queue[i+1:]...)
+		}
+		return msg, true
+	}
+	return "", false
+}
+
+func (e *Engine) drainAllSteer(intentID int64) []string {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	queue := e.steerBox[intentID]
+	if len(queue) == 0 {
+		return nil
+	}
+	delete(e.steerBox, intentID)
+	return queue
+}
+
+// postSteerBuffer collects PostToolUse steering messages for unwrapped tools so
+// the next LLM request or Stop hook still delivers them.
+type postSteerBuffer struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (b *postSteerBuffer) add(msgs ...string) {
+	if b == nil || len(msgs) == 0 {
+		return
+	}
+	b.mu.Lock()
+	b.msgs = append(b.msgs, msgs...)
+	b.mu.Unlock()
+}
+
+func (b *postSteerBuffer) drain() []string {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.msgs) == 0 {
+		return nil
+	}
+	out := b.msgs
+	b.msgs = nil
+	return out
+}
+
+type postSteerBufferKey struct{}
+
+func withPostSteerBuffer(ctx context.Context, buf *postSteerBuffer) context.Context {
+	if buf == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, postSteerBufferKey{}, buf)
+}
+
+func drainBufferedPostSteer(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	buf, ok := ctx.Value(postSteerBufferKey{}).(*postSteerBuffer)
+	if !ok || buf == nil {
+		return nil
+	}
+	return buf.drain()
+}
+
 // SteerIntent queues a live mid-flight steering message for a running worker intent.
 func (e *Engine) SteerIntent(intentID int64, msg string) error {
 	return e.SteerWork(intentID, msg)
@@ -662,16 +769,21 @@ func (e *Engine) KillWork(intentID int64) error {
 	return nil
 }
 
-// steerHooks wraps the guard hooks: steering wins over a tool call, while idle
-// turns get a bounded rerun nudge when the guard does not already decide.
+// steerHooks wraps the guard hooks: urgent stop/cancel interrupts block in
+// PreToolUse, standard steer_work guidance injects non-blockingly via
+// PostToolUse (and Stop on text-only turns), and idle turns get a bounded
+// rerun nudge when the guard does not already decide.
 type steerHooks struct {
-	inner   harness.HookRunner
-	drain   func() (string, bool)
-	mailbox func() (string, bool)
-	commit  func()
-	nudges  *atomic.Int64
-	limit   int
-	label   string
+	inner       harness.HookRunner
+	drainUrgent func() (string, bool)
+	drain       func() (string, bool)
+	postBuf     *postSteerBuffer
+	onPostSteer func(string)
+	mailbox     func() (string, bool)
+	commit      func()
+	nudges      *atomic.Int64
+	limit       int
+	label       string
 }
 
 // defaultEmptyTurnNudges matches the SDK's empty-response retry default. The
@@ -698,9 +810,14 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 	if h.commit != nil {
 		h.commit()
 	}
-	if msg, queued := h.drain(); queued {
-		return true, "[Planner real-time steering] " + msg +
-			"\n(This is the planner's immediate instruction for this intent; the tool call was not executed — adjust your next step accordingly. If it conflicts with your current plan, this takes precedence.)", nil
+	if ctx != nil && ctx.Err() != nil {
+		return true, "execution cancelled", nil
+	}
+	if h.drainUrgent != nil {
+		if msg, queued := h.drainUrgent(); queued {
+			return true, "[Planner real-time steering] " + msg +
+				"\n(Urgent stop/cancel instruction from the planner; the tool call was not executed. Adjust immediately.)", nil
+		}
 	}
 	if h.mailbox != nil {
 		if msg, queued := h.mailbox(); queued {
@@ -717,6 +834,20 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
+	if h.drain != nil {
+		for {
+			msg, queued := h.drain()
+			if !queued {
+				break
+			}
+			if h.postBuf != nil {
+				h.postBuf.add(msg)
+			}
+			if h.onPostSteer != nil {
+				h.onPostSteer(msg)
+			}
+		}
+	}
 }
 
 func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
@@ -731,6 +862,22 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	}
 	if prevent || len(blocking) > 0 {
 		return prevent, blocking, message
+	}
+	var pendingSteer []string
+	if h.postBuf != nil {
+		pendingSteer = append(pendingSteer, h.postBuf.drain()...)
+	}
+	if h.drain != nil {
+		for {
+			msg, queued := h.drain()
+			if !queued {
+				break
+			}
+			pendingSteer = append(pendingSteer, msg)
+		}
+	}
+	if note := formatPostToolSteerNote(pendingSteer); note != "" {
+		return false, []string{note}, ""
 	}
 	if h.mailbox != nil {
 		if msg, queued := h.mailbox(); queued {
@@ -1313,30 +1460,60 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	workCtx = agent.WithAwaitWake(workCtx, func() { e.spawnAwaitHelperWorker(ctx, t) })
 	defer e.WakeWorkers(t.ID)
 
+	postSteer := &postSteerBuffer{}
+	workCtx = withPostSteerBuffer(workCtx, postSteer)
+	workCtx = withPostToolSteer(workCtx, func() []string {
+		return append(postSteer.drain(), e.drainAllSteer(intentID)...)
+	})
+
 	// Deliveries happen before the run and at steer checkpoints. Ids are
 	// acknowledged only by the terminal transition, so a crash keeps them queued
-	// for the next generation.
-	var launchMailbox string
-	if msgs, err := t.Store.DeliverRuntimeMessages(actor, 20); err == nil && len(msgs) > 0 {
-		launchMailbox = agent.RenderMailbox(msgs)
-		ids := make([]int64, 0, len(msgs))
-		for _, m := range msgs {
-			ids = append(ids, m.ID)
+	// for the next generation. A per-agent mailbox generation counter lets
+	// PreToolUse skip DeliverRuntimeMessages PG FOR UPDATE transactions while
+	// no new messages have arrived since the last empty delivery.
+	var (
+		launchMailbox   string
+		mailboxClean    atomic.Bool
+		cleanMailboxGen atomic.Uint64
+	)
+	launchGen := db.RuntimeMailboxGeneration(actor.AgentID)
+	if msgs, err := t.Store.DeliverRuntimeMessages(actor, 20); err == nil {
+		if len(msgs) > 0 {
+			launchMailbox = agent.RenderMailbox(msgs)
+			ids := make([]int64, 0, len(msgs))
+			for _, m := range msgs {
+				ids = append(ids, m.ID)
+			}
+			runLog.hold(ids)
+			agent.NotifyRuntimeEvent(t.ExpID)
+			e.notifyTaskEvent(t.ID)
+		} else {
+			cleanMailboxGen.Store(launchGen)
+			mailboxClean.Store(true)
 		}
-		runLog.hold(ids)
-		agent.NotifyRuntimeEvent(t.ExpID)
-		e.notifyTaskEvent(t.ID)
-	} else if err != nil {
+	} else {
 		log.Printf("[worker %s] task %s intent #%d mailbox delivery: %v", agentName, t.ID, intent.ID, err)
 	}
 	hooks := steerHooks{
-		inner: t.Guard.Hooks(),
-		drain: func() (string, bool) { return e.drainSteer(intentID) },
+		inner:       t.Guard.Hooks(),
+		drainUrgent: func() (string, bool) { return e.drainUrgentSteer(intentID) },
+		drain:       func() (string, bool) { return e.drainSteer(intentID) },
+		postBuf:     postSteer,
 		mailbox: func() (string, bool) {
-			msgs, err := t.Store.DeliverRuntimeMessages(actor, 10)
-			if err != nil || len(msgs) == 0 {
+			curGen := db.RuntimeMailboxGeneration(actor.AgentID)
+			if mailboxClean.Load() && curGen == cleanMailboxGen.Load() {
 				return "", false
 			}
+			msgs, err := t.Store.DeliverRuntimeMessages(actor, 10)
+			if err != nil {
+				return "", false
+			}
+			if len(msgs) == 0 {
+				cleanMailboxGen.Store(curGen)
+				mailboxClean.Store(true)
+				return "", false
+			}
+			mailboxClean.Store(false)
 			ids := make([]int64, 0, len(msgs))
 			for _, m := range msgs {
 				ids = append(ids, m.ID)

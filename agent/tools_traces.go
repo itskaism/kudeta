@@ -87,13 +87,13 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 	return t.readExpTool("get_worker_trace",
 		"View an intent (work)'s [execution process] (unlike get_worker_output, which gives only the final conclusion). Three usages:\n"+
 			"① intent_id only → returns a summary stream of the work's steps (summary≤100 chars, with step_id; just an action outline, no full output);\n"+
-			"② intent_id + q → returns only the summaries of steps matching the keyword (searches both summaries and full output; still gives only summary — use ③ for content);\n"+
-			"③ intent_id + step_ids → returns the full content (detail) of those steps; at most 5 per call — extras are dropped after the first 5 and reported in notice/omitted_step_ids.\n"+
+			"2. intent_id + q -> returns only summaries of steps matching the keyword (searches summaries and full output; use step_ids for content);\n"+
+			"3. intent_id + step_ids -> returns full content (detail) of those steps (at most 5 per call; extras are listed in omitted_step_ids).\n"+
 			"Typical flow: locate suspicious steps' step_ids with ①/②, then fetch their full output with ③. Thinking steps are excluded. Historical traces of directly related tasks are supported; their results carry source_task_id/inherited=true and are read-only.",
 		obj(map[string]any{
 			"intent_id": idp("intent id (= the work handle)"),
 			"q":         str("keyword: return only steps whose summary/full output matches it (optional; mutually exclusive with step_ids)"),
-			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "step_ids to fetch full content for (from ①/② returns; at most 5 per call — extras beyond the first 5 are listed in omitted_step_ids)"},
+			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "step_ids to fetch full content for (at most 5 per call; extras beyond the first 5 are listed in omitted_step_ids)"},
 			"limit":     intp("return cap for the summary stream/search (optional)"),
 		}, "intent_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -182,9 +182,8 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 
 func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 	return t.readExpTool("search_all_worker_traces",
-		"[Usually not recommended — the system already provides most of the information] Keyword-search (q) across [the execution processes of this task's other works] — to recover something a worker saw but never wrote into a fact (a path/token/error etc.)."+
-			"Your own intent's steps are automatically excluded (those are already in your context)."+
-			"Returns only the matching steps' summaries (summary≤100 chars), each with its intent_id; then fetch full content via get_worker_trace(intent_id, step_ids=[...]).",
+		"[Usually not recommended: the system already provides most information] Keyword-search (q) across other works' execution steps to recover something a worker saw but never wrote into a fact (path/token/error)."+
+			"Your own intent's steps are excluded. Returns matching step summaries (<=100 chars) with intent_id; fetch full content via get_worker_trace(intent_id, step_ids=[...]).",
 		obj(map[string]any{
 			"q":     str("keyword (searched in all work steps' summaries + full output)"),
 			"limit": intp("return cap, default 100 (optional)"),
@@ -224,9 +223,8 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 
 func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 	return t.readExpTool("list_worker_traces",
-		"[Usually not recommended — the system already provides most of the information] List the index of [works (intents) that have run] in this task: intent_id + one-line direction (summary) + state."+
-			"You (worker) can't see the exploration graph; use it to discover which works are worth reviewing — then view their steps with get_worker_trace(intent_id) and fetch details with get_worker_trace(intent_id, step_ids=[...])."+
-			"Only executed ones are listed (running/done/exhausted/blocked/stopped), not the not-yet-run open ones. Note: your task boundary is still the intent you claimed; looking at other works is only for reusing observations/avoiding duplicate work.",
+		"[Usually not recommended: the system already provides most information] List executed works (intents) in this task: intent_id + summary + state. "+
+			"Use get_worker_trace(intent_id) and get_worker_trace(intent_id, step_ids=[...]) to inspect specific steps. Only executed works are listed; keep your scope bounded to your assigned intent.",
 		obj(map[string]any{
 			"q":     str("filter by summary keyword (optional)"),
 			"limit": intp("return cap, default 50 (optional)"),

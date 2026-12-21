@@ -431,6 +431,9 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	}
 	client := quotaAwareHTTPClientWithTransport(tr, c.SessionHeaderKey, c.AuthInjector, c.TransportWrapper)
 	wireFormat, baseURL, apiKey := c.Format, c.BaseURL, c.APIKey
+	if wireFormat == llm.FormatAnthropic {
+		client.Transport = anthropicCacheTransport{base: client.Transport}
+	}
 	if wireFormat == FormatOllama {
 		// Speak OpenAI on the wire while pinning both keyless defaults, so none
 		// of the SDK's environment fallbacks can apply.
@@ -537,9 +540,11 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		}
 	}
 	// The transport is the last layer that still sees wire bodies; norma builds
-	// and decodes them internally.
+	// and decodes them internally. Only copy the JSON body when capture is on.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	if capt != nil {
+		capt.SetRequest(requestBodySnapshot(req))
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
@@ -547,7 +552,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 	// Tee instead of reading: a 200 is an SSE stream that must keep flowing. The
 	// quota branch below reads through the tee, so its body is captured too.
-	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	if capt != nil {
+		resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	}
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
 	}
@@ -647,12 +654,12 @@ func quotaAwareHTTPClientWithTransport(transport http.RoundTripper, sessionHeade
 func logTestConnection(c Config, capt *llmrec.Capture) {
 	attempts := capt.Attempts()
 	if len(attempts) == 0 {
-		log.Printf("[llm-test] %s / %s @ %s — no HTTP request was ever sent (config resolution or connection setup failed)",
+		log.Printf("[llm-test] %s / %s @ %s: no HTTP request was ever sent (config resolution or connection setup failed)",
 			c.Provider(), c.Model, c.BaseURL)
 		return
 	}
 	for i, attempt := range attempts {
-		log.Printf("[llm-test] %s / %s @ %s — attempt %d/%d HTTP %d\nresponse body: %s",
+		log.Printf("[llm-test] %s / %s @ %s: attempt %d/%d HTTP %d\nresponse body: %s",
 			c.Provider(), c.Model, c.BaseURL, i+1, len(attempts), attempt.Status, clipBody(attempt.Body))
 	}
 }
@@ -691,7 +698,7 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// No token escalation, so a truncated test does not loop.
 	reply, err := agentcore.Run(ctx, sealedSessionOptions(agentcore.Options{
 		Provider:       prov,
-		SystemPrompt:   []string{"You are a connection test. Just output the two characters OK — no thinking, no explanation, nothing else."},
+		SystemPrompt:   []string{"You are a connection test. Just output the two characters OK: no thinking, no explanation, nothing else."},
 		PermissionMode: acperm.ModeBypass,
 		MaxTurns:       1,
 		MaxTokens:      8192,

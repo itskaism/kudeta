@@ -9,8 +9,11 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -18,6 +21,136 @@ import (
 	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/traffic"
 )
+
+const assemblySkillCacheTTL = 15 * time.Second
+
+type cachedToolCatalog struct {
+	db      *db.DB
+	gen     uint64
+	rows    []*db.Tool
+	byKey   map[string]*db.Tool
+	schemas map[string]map[string]any
+}
+
+type cachedSkillDirEntry struct {
+	reg      *skill.Registry
+	dirMtime time.Time
+	loadedAt time.Time
+}
+
+var assemblyCache = struct {
+	mu     sync.RWMutex
+	tools  *cachedToolCatalog
+	skills map[string]cachedSkillDirEntry
+}{
+	skills: map[string]cachedSkillDirEntry{},
+}
+
+// invalidateAssemblyCache drops cached pg.ListTools() snapshots (with
+// pre-parsed schemas) and cached skill.LoadDir() registries. Called explicitly
+// on /api/tools, /api/agents, /api/skills, and /api/settings write paths.
+func invalidateAssemblyCache() {
+	assemblyCache.mu.Lock()
+	assemblyCache.tools = nil
+	assemblyCache.skills = map[string]cachedSkillDirEntry{}
+	assemblyCache.mu.Unlock()
+}
+
+func cachedToolsSnapshot(pg *db.DB) (*cachedToolCatalog, error) {
+	if pg == nil {
+		return nil, nil
+	}
+	gen := db.ToolsGeneration()
+	assemblyCache.mu.RLock()
+	snap := assemblyCache.tools
+	assemblyCache.mu.RUnlock()
+	if snap != nil && snap.db == pg && snap.gen == gen {
+		return snap, nil
+	}
+
+	rows, err := pg.ListTools()
+	if err != nil {
+		return nil, err
+	}
+	byKey := make(map[string]*db.Tool, len(rows))
+	schemas := make(map[string]map[string]any, len(rows))
+	for _, row := range rows {
+		byKey[row.Key] = row
+		if len(row.Schema) > 0 {
+			var parsed map[string]any
+			if json.Unmarshal(row.Schema, &parsed) == nil && parsed != nil {
+				schemas[row.Key] = parsed
+			}
+		}
+	}
+	built := &cachedToolCatalog{
+		db:      pg,
+		gen:     gen,
+		rows:    rows,
+		byKey:   byKey,
+		schemas: schemas,
+	}
+	assemblyCache.mu.Lock()
+	if db.ToolsGeneration() == gen {
+		assemblyCache.tools = built
+	}
+	assemblyCache.mu.Unlock()
+	return built, nil
+}
+
+func cachedListTools(pg *db.DB) ([]*db.Tool, error) {
+	snap, err := cachedToolsSnapshot(pg)
+	if err != nil || snap == nil {
+		return nil, err
+	}
+	return snap.rows, nil
+}
+
+func cachedCustomTools(pg *db.DB) ([]*db.Tool, error) {
+	rows, err := cachedListTools(pg)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*db.Tool, 0)
+	for _, row := range rows {
+		if !row.System {
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+
+func loadSkillsDirCached(skillDir string) (*skill.Registry, error) {
+	if strings.TrimSpace(skillDir) == "" {
+		return nil, nil
+	}
+	var dirMtime time.Time
+	if info, err := os.Stat(skillDir); err == nil {
+		dirMtime = info.ModTime()
+	}
+	now := time.Now()
+	assemblyCache.mu.RLock()
+	entry, ok := assemblyCache.skills[skillDir]
+	assemblyCache.mu.RUnlock()
+	if ok && entry.dirMtime.Equal(dirMtime) && now.Sub(entry.loadedAt) < assemblySkillCacheTTL {
+		return entry.reg, nil
+	}
+	reg, err := skill.LoadDir(skillDir)
+	if err != nil {
+		return nil, err
+	}
+	assemblyCache.mu.Lock()
+	if assemblyCache.skills == nil {
+		assemblyCache.skills = map[string]cachedSkillDirEntry{}
+	}
+	assemblyCache.skills[skillDir] = cachedSkillDirEntry{
+		reg:      reg,
+		dirMtime: dirMtime,
+		loadedAt: now,
+	}
+	assemblyCache.mu.Unlock()
+	return reg, nil
+}
 
 // mcpUntrustedNote is appended to every MCP tool description. Carrying the
 // warning on the tool itself means it reaches the model with the description
@@ -190,7 +323,7 @@ func visibleSkills(pg *db.DB, agentID int64, skillDir string) *skill.Registry {
 	if err != nil || len(names) == 0 {
 		return nil
 	}
-	all, err := skill.LoadDir(skillDir)
+	all, err := loadSkillsDirCached(skillDir)
 	if err != nil || all == nil {
 		return nil
 	}
@@ -233,11 +366,17 @@ func seedPrompts(pg *db.DB) {
 	}
 }
 
-// wireTools seeds builtin and traffic tools and installs the resolver that maps
-// the tools table onto a run: bound+enabled builtin rows survive decorated,
-// task-less domain tools are injected, and shell hints / interactive sandbox
-// tools are added. MCP, skill and host tools have no row and pass through.
+// wireTools seeds builtin and traffic tools and installs the resolver using the
+// synchronous DB recorder (preserving existing test expectations).
 func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
+	wireToolsWithRecorder(pg, domainReg, pg)
+}
+
+// wireToolsWithRecorder seeds builtin and traffic tools and installs the
+// resolver that maps the tools table onto a run using the supplied usage
+// recorder (async batched sink in production, synchronous DB in tests).
+func wireToolsWithRecorder(pg *db.DB, domainReg map[string]actool.CoreTool, recorder toolUsageRecorder) {
+	invalidateAssemblyCache()
 	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
 
 	for _, s := range agent.BuiltinToolSeeds() {
@@ -258,29 +397,24 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	const bashInteractiveShellNote = "\n\nPrograms that need [interactive input] (msfconsole / interactive ssh login / REPLs like mysql, psql, python / password or yes/no prompts / nc reverse shells) must not use Bash (it has no stdin and would hang); open an interactive session with shell_open instead (and shell_close when done). One-shot, non-interactive commands still use Bash."
 
 	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
-		rows, err := pg.ListTools()
-		if err != nil {
+		snap, err := cachedToolsSnapshot(pg)
+		if err != nil || snap == nil {
 			log.Printf("[tools] failed to read tools table, passing through with code defaults: %v", err)
 			return tools
 		}
-		byKey := make(map[string]*db.Tool, len(rows))
-		for _, t := range rows {
-			byKey[t.Key] = t
-		}
+		rows := snap.rows
+		byKey := snap.byKey
 		runInfo := agent.RunInfoFrom(ctx)
 		decorate := func(t actool.CoreTool, row *db.Tool) actool.CoreTool {
-			var schema map[string]any
-			if len(row.Schema) > 0 {
-				_ = json.Unmarshal(row.Schema, &schema)
-			}
-			return meterTool(agent.DecorateTool(t, row.Description, schema), pg, row.Key, agentKey, runInfo)
+			schema := snap.schemas[row.Key]
+			return meterTool(agent.DecorateTool(t, row.Description, schema), recorder, row.Key, agentKey, runInfo)
 		}
 
 		out := tools[:0:0]
 		for _, t := range tools {
 			row, known := byKey[t.Name()]
 			if !known {
-				out = append(out, t)
+				out = append(out, wrapPostToolSteer(t))
 				continue
 			}
 			if !row.Enabled || !contains(row.Agents, agentKey) {

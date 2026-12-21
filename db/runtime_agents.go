@@ -842,7 +842,13 @@ ON CONFLICT DO NOTHING`,
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if agent.ParentID != 0 {
+		MarkRuntimeMailboxDirty(agent.ParentID)
+	}
+	return nil
 }
 
 // transitionClaimedIntent applies the worker's terminal state and returns the

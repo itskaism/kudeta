@@ -539,11 +539,75 @@ func variableHost(host string) bool {
 	return strings.ContainsAny(host, "$`")
 }
 
+// nonTLDExtensions rejects common source, config, and asset file extensions
+// when validating host:port tokens so stack traces (app.js:42) are not treated
+// as network hosts.
+var nonTLDExtensions = map[string]bool{
+	"js": true, "mjs": true, "cjs": true, "ts": true, "tsx": true, "jsx": true,
+	"css": true, "scss": true, "less": true, "map": true, "json": true,
+	"yaml": true, "yml": true, "toml": true, "xml": true, "html": true, "htm": true,
+	"txt": true, "log": true, "csv": true, "sql": true, "bak": true, "tmp": true,
+	"env": true, "conf": true, "cfg": true, "ini": true, "php": true, "rb": true,
+	"java": true, "class": true, "wasm": true, "min": true, "bundle": true,
+}
+
+func validDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		alnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !alnum && !(c == '-' && i > 0 && i < len(label)-1) {
+			return false
+		}
+	}
+	return true
+}
+
+func validAlphaTLD(tld string) bool {
+	if len(tld) < 2 || len(tld) > 63 || nonTLDExtensions[tld] {
+		return false
+	}
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < 'a' || tld[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// validHostPortHost requires a host:port token's host to be an IP literal,
+// localhost, or a dotted hostname with a valid TLD, rejecting JS/JSON/YAML
+// key:number pairs such as width:1366 or timeout:45000.
+func validHostPortHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false
+	}
+	if net.ParseIP(h) != nil || h == "localhost" {
+		return true
+	}
+	if !strings.Contains(h, ".") {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if !validDNSLabel(label) {
+			return false
+		}
+	}
+	return validAlphaTLD(labels[len(labels)-1])
+}
+
 // splitHostPortLoose accepts the compact `host:port` spellings tools emit,
 // including an unbracketed IPv6 address whose last group is a port.
 func splitHostPortLoose(tok string) (string, int, bool) {
 	if host, portStr, err := net.SplitHostPort(tok); err == nil {
-		if n, err := strconv.Atoi(portStr); err == nil && n > 0 && n <= 65535 {
+		if n, err := strconv.Atoi(portStr); err == nil && n > 0 && n <= 65535 && validHostPortHost(host) {
 			return host, n, true
 		}
 	}
@@ -566,12 +630,13 @@ func splitHostPortLoose(tok string) (string, int, bool) {
 	return host, n, true
 }
 
-// scrubShellNonDestinations blanks quoted HTTP header flag values (-H / --header)
-// and plain literal quoted banner arguments to echo / printf so test headers
-// (Origin, Referer, Host, X-Forwarded-Host) and progress labels do not cause
-// false scope denials. Command substitutions ($(...) / `...`), piped or
-// file-redirected echo/printf commands, and transport flags (-x, --proxy,
-// --resolve, --connect-to, --noproxy) are never blanked.
+// scrubShellNonDestinations blanks quoted HTTP header, user-agent, form, and
+// body flag values (-H/--header, -A/--user-agent, -F/--form, -d/--data*,
+// --url-query), quoted query-string fragments (?key=...), and plain literal
+// quoted banner arguments to echo / printf so request payload data and test
+// labels do not cause false scope denials. Command substitutions ($(...) /
+// `...`), piped or file-redirected echo/printf commands, and transport flags
+// (-x, --proxy, --resolve, --connect-to, --noproxy) are never blanked.
 func scrubShellNonDestinations(text string) string {
 	buf := []byte(text)
 	blank := func(start, end int) {
@@ -594,6 +659,32 @@ func scrubShellNonDestinations(text string) string {
 					continue
 				}
 			}
+			if flagKind, qStart, ok := matchPayloadFlagQuote(text, i); ok {
+				if qEnd, inner, closed := scanQuoted(text, qStart); closed {
+					if !hasCommandSubstitution(inner) && allowPayloadFlagBlank(flagKind, commandBeforeFlag(string(buf), i), inner) {
+						blank(qStart, qEnd)
+					}
+					i = qEnd
+					continue
+				}
+			}
+			if text[i] == '\'' || text[i] == '"' {
+				if qEnd, inner, closed := scanQuoted(text, i); closed && !hasCommandSubstitution(inner) {
+					if bStart, bEnd, ok := queryFragmentBlankSpan(i, qEnd, inner); ok {
+						blank(bStart, bEnd)
+						i = qEnd
+						continue
+					}
+				}
+			}
+		} else if i > 0 && text[i-1] == '=' && (text[i] == '\'' || text[i] == '"') {
+			if qEnd, inner, closed := scanQuoted(text, i); closed && !hasCommandSubstitution(inner) {
+				if bStart, bEnd, ok := queryFragmentBlankSpan(i, qEnd, inner); ok {
+					blank(bStart, bEnd)
+					i = qEnd
+					continue
+				}
+			}
 		}
 
 		if isCommandBoundaryBefore(text, i) {
@@ -609,6 +700,280 @@ func scrubShellNonDestinations(text string) string {
 			}
 		}
 
+		i++
+	}
+	return string(buf)
+}
+
+type payloadFlagKind int
+
+const (
+	flagLongPayload payloadFlagKind = iota + 1
+	flagShortUserAgent
+	flagShortForm
+	flagShortData
+)
+
+var longPayloadFlags = []string{
+	"--user-agent",
+	"--form-string",
+	"--form",
+	"--data-urlencode",
+	"--data-binary",
+	"--data-raw",
+	"--data-ascii",
+	"--data",
+	"--url-query",
+}
+
+func matchPayloadFlagQuote(text string, i int) (payloadFlagKind, int, bool) {
+	rest := text[i:]
+	for _, flag := range longPayloadFlags {
+		if !strings.HasPrefix(rest, flag) {
+			continue
+		}
+		j := i + len(flag)
+		if j < len(text) && text[j] == '=' {
+			j++
+			if j < len(text) && (text[j] == '\'' || text[j] == '"') {
+				return flagLongPayload, j, true
+			}
+			return 0, 0, false
+		}
+		if j >= len(text) || (text[j] != ' ' && text[j] != '\t') {
+			continue
+		}
+		for j < len(text) && (text[j] == ' ' || text[j] == '\t') {
+			j++
+		}
+		if j < len(text) && (text[j] == '\'' || text[j] == '"') {
+			return flagLongPayload, j, true
+		}
+		return 0, 0, false
+	}
+
+	var kind payloadFlagKind
+	switch {
+	case strings.HasPrefix(rest, "-A"):
+		kind = flagShortUserAgent
+	case strings.HasPrefix(rest, "-F"):
+		kind = flagShortForm
+	case strings.HasPrefix(rest, "-d"):
+		kind = flagShortData
+	default:
+		return 0, 0, false
+	}
+	j := i + 2
+	if j < len(text) && (text[j] == '\'' || text[j] == '"') {
+		return kind, j, true
+	}
+	if j >= len(text) || (text[j] != ' ' && text[j] != '\t') {
+		return 0, 0, false
+	}
+	for j < len(text) && (text[j] == ' ' || text[j] == '\t') {
+		j++
+	}
+	if j < len(text) && (text[j] == '\'' || text[j] == '"') {
+		return kind, j, true
+	}
+	return 0, 0, false
+}
+
+// allowPayloadFlagBlank gates short flags (-A, -F, -d) by command or payload
+// shape so flags on non-HTTP tools (e.g. nmap -A "host", subfinder -d "host")
+// are never blanked.
+func allowPayloadFlagBlank(kind payloadFlagKind, cmd, inner string) bool {
+	switch kind {
+	case flagLongPayload:
+		return true
+	case flagShortUserAgent:
+		switch cmd {
+		case "curl", "opsec-curl", "wget", "httpx", "ffuf", "gobuster", "feroxbuster", "nikto":
+			return true
+		}
+		return looksLikeUserAgent(inner)
+	case flagShortForm:
+		if cmd == "curl" || cmd == "opsec-curl" {
+			return true
+		}
+		return looksLikeFormField(inner)
+	case flagShortData:
+		switch cmd {
+		case "curl", "opsec-curl", "ffuf", "sqlmap", "wfuzz", "dalfox":
+			return true
+		}
+		return looksLikePayloadData(inner)
+	}
+	return false
+}
+
+func commandBeforeFlag(text string, flagPos int) string {
+	start := 0
+	var quote byte
+	for j := flagPos - 1; j >= 0; j-- {
+		c := text[j]
+		if quote != 0 {
+			if c == quote {
+				if quote == '"' {
+					bs := 0
+					for k := j - 1; k >= 0 && text[k] == '\\'; k-- {
+						bs++
+					}
+					if bs%2 == 1 {
+						continue
+					}
+				}
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '\n', '\r', ';', '&', '|', '(', '{':
+			start = j + 1
+			j = -1
+		}
+	}
+
+	p := start
+	for p < flagPos {
+		for p < flagPos && (text[p] == ' ' || text[p] == '\t') {
+			p++
+		}
+		if p >= flagPos {
+			return ""
+		}
+		tokStart := p
+		for p < flagPos && text[p] != ' ' && text[p] != '\t' {
+			if text[p] == '\'' || text[p] == '"' {
+				if qEnd, _, closed := scanQuoted(text, p); closed && qEnd <= flagPos {
+					p = qEnd
+					continue
+				}
+			}
+			p++
+		}
+		tok := text[tokStart:p]
+		switch tok {
+		case "then", "do", "else", "elif", "if", "while", "until", "!", "sudo", "env", "command", "time", "nohup":
+			continue
+		}
+		if eq := strings.IndexByte(tok, '='); eq > 0 && isShellIdent(tok[:eq]) {
+			continue
+		}
+		if slash := strings.LastIndexByte(tok, '/'); slash >= 0 {
+			tok = tok[slash+1:]
+		}
+		return strings.ToLower(tok)
+	}
+	return ""
+}
+
+func isShellIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func looksLikeFormField(s string) bool {
+	eq := strings.IndexByte(s, '=')
+	if eq <= 0 || strings.Contains(s[:eq], "://") {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '$' || c == ':' || c == '[' || c == ']'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func looksLikePayloadData(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
+		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) ||
+		(strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">")) {
+		return true
+	}
+	return looksLikeFormField(trimmed)
+}
+
+func looksLikeUserAgent(s string) bool {
+	if strings.Contains(s, "://") {
+		return false
+	}
+	slash := strings.IndexByte(s, '/')
+	if slash <= 0 || slash+1 >= len(s) {
+		return false
+	}
+	return s[slash+1] >= '0' && s[slash+1] <= '9'
+}
+
+func looksLikeQueryParam(s string) bool {
+	eq := strings.IndexByte(s, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '[' || c == ']'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// queryFragmentBlankSpan reports the byte range to blank for quoted standalone
+// query strings ("?redirect_uri=https://evil.example") or relative path+query
+// literals ("/auth?redirect_uri=https://evil.example"). Full URLs and
+// protocol-relative references ("//host/...") are never blanked here.
+func queryFragmentBlankSpan(qStart, qEnd int, inner string) (int, int, bool) {
+	if strings.HasPrefix(inner, "?") && looksLikeQueryParam(inner[1:]) {
+		return qStart, qEnd, true
+	}
+	if strings.HasPrefix(inner, "/") && !strings.HasPrefix(inner, "//") {
+		if qIdx := strings.IndexByte(inner, '?'); qIdx > 0 && looksLikeQueryParam(inner[qIdx+1:]) {
+			return qStart + 1 + qIdx, qEnd - 1, true
+		}
+	}
+	return 0, 0, false
+}
+
+func scrubQuotedQueryFragments(text string) string {
+	buf := []byte(text)
+	for i := 0; i < len(text); {
+		if text[i] == '\'' || text[i] == '"' {
+			if qEnd, inner, closed := scanQuoted(text, i); closed {
+				if !hasCommandSubstitution(inner) {
+					if bStart, bEnd, ok := queryFragmentBlankSpan(i, qEnd, inner); ok {
+						for j := bStart; j < bEnd && j < len(buf); j++ {
+							if buf[j] != '\n' {
+								buf[j] = ' '
+							}
+						}
+						i = qEnd
+						continue
+					}
+				}
+			}
+		}
 		i++
 	}
 	return string(buf)
@@ -824,11 +1189,89 @@ func scanEchoPrintfSpans(text string, start int) (int, [][2]int, bool) {
 	return p, spans, valid
 }
 
+func addTarget(out *[]Target, seen map[string]int, t Target) {
+	if t.Host == "" || variableHost(t.Host) {
+		return
+	}
+	if strings.EqualFold(t.Host, "localhost") {
+		t.Host = "127.0.0.1"
+	}
+	hostPort := t.Host + ":" + strconv.Itoa(t.Port)
+	if i, ok := seen[hostPort]; ok {
+		if (*out)[i].Path == "" && t.Path != "" {
+			(*out)[i].Path = t.Path
+		}
+		return
+	}
+	if t.Port != 0 {
+		if i, ok := seen[t.Host+":0"]; ok {
+			(*out)[i].Port = t.Port
+			(*out)[i].Path = t.Path
+			seen[hostPort] = i
+			return
+		}
+	} else {
+		for key, i := range seen {
+			if strings.HasPrefix(key, t.Host+":") {
+				if (*out)[i].Path == "" && t.Path != "" {
+					(*out)[i].Path = t.Path
+				}
+				return
+			}
+		}
+	}
+	seen[hostPort] = len(*out)
+	*out = append(*out, t)
+}
+
+// ExtractURLTargets extracts only explicit URL targets (scheme://host...),
+// avoiding bare code identifiers, key:number options, and version strings.
+// Isolated browser eval tools use this while egress.Gateway enforces the wire.
+func ExtractURLTargets(input json.RawMessage) []Target {
+	var v any
+	if json.Unmarshal(input, &v) != nil {
+		return nil
+	}
+	var sb strings.Builder
+	collectStrings(v, &sb)
+	text := scrubQuotedQueryFragments(sb.String())
+	var out []Target
+	seen := map[string]int{}
+	for _, loc := range urlRE.FindAllStringIndex(text, -1) {
+		raw := text[loc[0]:loc[1]]
+		u, err := url.Parse(strings.TrimRight(raw, ".,;)"))
+		if err == nil && u.Hostname() != "" && !variableHost(u.Hostname()) {
+			addTarget(&out, seen, Target{Host: u.Hostname(), Port: portOf(u), Path: u.EscapedPath()})
+		}
+	}
+	return out
+}
+
+func isWhitespaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// singleCharLabelHostAllowed filters out bare two-label code property accesses
+// such as JS e.id while retaining multi-label hosts (a.example.com) at
+// whitespace boundaries. Explicit URLs and host:port pairs are handled earlier.
+func singleCharLabelHostAllowed(s string, start, end int, host string) bool {
+	if strings.Count(host, ".") < 2 {
+		return false
+	}
+	if start > 0 && !isWhitespaceByte(s[start-1]) {
+		return false
+	}
+	if end < len(s) && !isWhitespaceByte(s[end]) {
+		return false
+	}
+	return true
+}
+
 // ExtractTargets pulls destinations out of a tool call. It is deliberately
 // best-effort: a call with no recognisable host (ls, cat) yields nothing and is
 // never blocked. Fields are read from JSON plus any embedded shell command.
-// Values of exclusion flags, HTTP header flags, echo/printf banners and URL
-// text are not scanned again for literals.
+// Values of exclusion flags, HTTP header/payload flags, echo/printf banners and
+// URL text are not scanned again for literals.
 func ExtractTargets(input json.RawMessage) []Target {
 	var v any
 	if json.Unmarshal(input, &v) != nil {
@@ -840,40 +1283,7 @@ func ExtractTargets(input json.RawMessage) []Target {
 	buf := []byte(text)
 	var out []Target
 	seen := map[string]int{}
-	add := func(t Target) {
-		if t.Host == "" || variableHost(t.Host) {
-			return
-		}
-		if strings.EqualFold(t.Host, "localhost") {
-			t.Host = "127.0.0.1"
-		}
-		hostPort := t.Host + ":" + strconv.Itoa(t.Port)
-		if i, ok := seen[hostPort]; ok {
-			if out[i].Path == "" && t.Path != "" {
-				out[i].Path = t.Path
-			}
-			return
-		}
-		if t.Port != 0 {
-			if i, ok := seen[t.Host+":0"]; ok {
-				out[i].Port = t.Port
-				out[i].Path = t.Path
-				seen[hostPort] = i
-				return
-			}
-		} else {
-			for key, i := range seen {
-				if strings.HasPrefix(key, t.Host+":") {
-					if out[i].Path == "" && t.Path != "" {
-						out[i].Path = t.Path
-					}
-					return
-				}
-			}
-		}
-		seen[hostPort] = len(out)
-		out = append(out, t)
-	}
+	add := func(t Target) { addTarget(&out, seen, t) }
 	blank := func(start, end int) {
 		for i := start; i < end && i < len(buf); i++ {
 			buf[i] = ' '
@@ -902,7 +1312,8 @@ func ExtractTargets(input json.RawMessage) []Target {
 		add(Target{Host: host, Port: port})
 		blank(m[0], m[1])
 	}
-	for _, tok := range strings.FieldsFunc(string(buf), func(r rune) bool {
+	s := string(buf)
+	for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
 		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || strings.ContainsRune(`"'<>(){}|&;,=`, r)
 	}) {
 		tok = strings.Trim(tok, ".,;")
@@ -917,18 +1328,39 @@ func ExtractTargets(input json.RawMessage) []Target {
 			add(Target{Host: tok})
 		}
 	}
-	for _, m := range ipv4RE.FindAllStringSubmatch(string(buf), -1) {
-		host, port := m[0], 0
-		if i := strings.Index(host, ":"); i >= 0 {
-			port, _ = strconv.Atoi(host[i+1:])
-			host = host[:i]
+	for _, loc := range ipv4RE.FindAllStringSubmatchIndex(s, -1) {
+		start, end := loc[0], loc[1]
+		// Skip version strings like Chrome/131.0.0.0 while preserving //10.0.0.1.
+		if start > 0 && s[start-1] == '/' && (start < 2 || s[start-2] != '/') {
+			continue
+		}
+		if (start > 0 && s[start-1] == '.') || (end < len(s) && s[end] == '.' && end+1 < len(s) && s[end+1] >= '0' && s[end+1] <= '9') {
+			continue
+		}
+		raw := s[start:end]
+		host, port := raw, 0
+		if i := strings.IndexByte(raw, ':'); i >= 0 {
+			if n, err := strconv.Atoi(raw[i+1:]); err == nil && n > 0 && n <= 65535 {
+				port = n
+			}
+			host = raw[:i]
+		}
+		if ip := net.ParseIP(host); ip == nil || ip.To4() == nil {
+			continue
 		}
 		add(Target{Host: host, Port: port})
 	}
-	for _, m := range hostPortRE.FindAllStringSubmatch(string(buf), -1) {
-		host := m[1]
-		hasPort := len(m) > 2 && m[2] != ""
+	for _, loc := range hostPortRE.FindAllStringSubmatchIndex(s, -1) {
+		start, end := loc[0], loc[1]
+		host := s[loc[2]:loc[3]]
+		hasPort := loc[4] >= 0 && loc[5] > loc[4]
 		if !hasPort && !knownTLD(host) {
+			continue
+		}
+		if hasPort && !validHostPortHost(host) {
+			continue
+		}
+		if !hasPort && strings.IndexByte(host, '.') == 1 && !singleCharLabelHostAllowed(s, start, end, host) {
 			continue
 		}
 		dup := false
@@ -946,7 +1378,10 @@ func ExtractTargets(input json.RawMessage) []Target {
 		}
 		p := 0
 		if hasPort {
-			p, _ = strconv.Atoi(m[2])
+			n, _ := strconv.Atoi(s[loc[4]:loc[5]])
+			if n > 0 && n <= 65535 {
+				p = n
+			}
 		}
 		add(Target{Host: host, Port: p})
 	}
@@ -967,7 +1402,7 @@ var knownTLDs = map[string]bool{
 	"ru": true, "kr": true, "id": true, "tw": true, "se": true, "ch": true,
 	"it": true, "es": true, "cz": true,
 	// Private and lab suffixes.
-	"test": true, "local": true, "internal": true, "corp": true, "lan": true,
+	"test": true, "example": true, "local": true, "internal": true, "corp": true, "lan": true,
 }
 
 func knownTLD(host string) bool {

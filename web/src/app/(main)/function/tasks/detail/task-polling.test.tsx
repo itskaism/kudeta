@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalRecords } from "@/components/approval-records";
 import type { Activity, InterceptApprovalRow } from "@/lib/types";
 
-import { mergeBySeq } from "./_tabs/sessions-model";
+import { applyActivityBatch, emptyState, mergeBySeq, type SessionStore } from "./_tabs/sessions-model";
 import { TaskLiveProvider, useLiveTask } from "./task-live";
 
 const api = vi.hoisted(() => ({ task: vi.fn(), stats: vi.fn(), interceptTask: vi.fn() }));
@@ -153,6 +153,38 @@ describe("Live task data", () => {
     expect(screen.getByText("Task 42 not found (404).")).toBeVisible();
     expect(screen.queryByText(/Inspection/)).toBeNull();
   });
+  it("keeps task and provider context references stable when poll responses are unchanged", async () => {
+    const snapshots: Array<{ task: unknown; pending: unknown }> = [];
+    function SpyConsumer() {
+      const value = useLiveTask();
+      snapshots.push({ task: value.task, pending: value.pending });
+      return <p>{value.task.name}</p>;
+    }
+
+    render(
+      <TaskLiveProvider id="42">
+        <SpyConsumer />
+      </TaskLiveProvider>,
+    );
+
+    await advance(0);
+    expect(snapshots).toHaveLength(1);
+
+    // Next poll returns fresh JSON clones with identical field values.
+    api.task.mockResolvedValue({ id: "42", name: "Inspection" });
+    api.stats.mockResolvedValue({ active_task: { paused: true } });
+    api.interceptTask.mockResolvedValue([{ status: "approved" }, { status: "pending" }]);
+
+    await advance(5000);
+    expect(api.task).toHaveBeenCalledTimes(2);
+    expect(snapshots).toHaveLength(1);
+
+    // Changing a field triggers a single fresh update.
+    api.stats.mockResolvedValue({ active_task: { paused: false } });
+    await advance(5000);
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots[1].task).not.toBe(snapshots[0].task);
+  });
 });
 
 it("orders a live tail and reconciles overlapping history without duplicate activity", () => {
@@ -168,4 +200,43 @@ it("orders a live tail and reconciles overlapping history without duplicate acti
   const replay = mergeBySeq(live, [item(5, "corrected"), item(3), item(4)]);
   expect(replay.map((row) => row.summary)).toEqual(["1", "2", "3", "4", "corrected"]);
   expect(old.map((row) => row.seq)).toEqual([1, 2]);
+});
+
+it("batches SSE activity updates and skips background-only usage events without cloning state", () => {
+  const initial: SessionStore = {
+    "main:0": { ...emptyState(), loaded: true },
+    "intent:9": { ...emptyState(), loaded: true },
+  };
+  const bgUsage: Activity = {
+    seq: 10,
+    worker: "worker#1",
+    intent_id: "9",
+    ts: "2026-01-01T00:00:01Z",
+    kind: "usage",
+    summary: "",
+    input_tokens: 120,
+    output_tokens: 40,
+  };
+
+  // Pure background usage returns the exact previous reference.
+  const afterBgUsage = applyActivityBatch(initial, [bgUsage], "main:0", true);
+  expect(afterBgUsage).toBe(initial);
+
+  // Active usage and visible background events apply together in one clone.
+  const activeUsage: Activity = { ...bgUsage, seq: 11, worker: "mainagent", intent_id: undefined, main_seg: 0 };
+  const bgTool: Activity = {
+    seq: 12,
+    worker: "worker#1",
+    intent_id: "9",
+    ts: "2026-01-01T00:00:02Z",
+    kind: "tool_use",
+    tool: "Bash",
+    summary: "Bash id",
+  };
+  const next = applyActivityBatch(initial, [bgUsage, activeUsage, bgTool], "main:0", true);
+  expect(next).not.toBe(initial);
+  expect(next["main:0"].items.map((row) => row.seq)).toEqual([11]);
+  expect(next["main:0"].unread).toBe(0);
+  expect(next["intent:9"].items.map((row) => row.seq)).toEqual([10, 12]);
+  expect(next["intent:9"].unread).toBe(1);
 });

@@ -34,21 +34,119 @@ func normalizeDirection(summary string) string {
 	return b.String()
 }
 
-// stagnationMinRepeats is the number of identical directions that makes the
+// stagnationMinRepeats is the number of similar directions that makes the
 // planner look stuck.
 const stagnationMinRepeats = 3
 
+var stagnationStopWords = map[string]bool{
+	"the": true, "a": true, "an": true, "of": true, "on": true, "in": true,
+	"to": true, "for": true, "and": true, "or": true, "with": true, "from": true,
+	"by": true, "at": true, "is": true, "are": true, "this": true, "that": true,
+	"into": true, "via": true, "against": true,
+}
+
+func stagnationTokens(summary string) map[string]bool {
+	norm := normalizeDirection(summary)
+	tokens := map[string]bool{}
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		tok := cur.String()
+		cur.Reset()
+		if len(tok) < 2 || stagnationStopWords[tok] {
+			return
+		}
+		tokens[tok] = true
+	}
+	for _, r := range norm {
+		if (r >= 'a' && r <= 'z') || r == '#' || r == '_' {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+func tokenJaccard(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range a {
+		if b[k] {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func payloadAssetIDSet(payload map[string]any) map[int64]bool {
+	var raw any
+	if v, ok := payload["asset_ids"]; ok && v != nil {
+		raw = v
+	} else if v, ok := payload["target_ids"]; ok && v != nil {
+		raw = v
+	} else if v, ok := payload["target_id"]; ok && v != nil {
+		raw = []any{v}
+	}
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	out := map[int64]bool{}
+	for _, el := range arr {
+		switch v := el.(type) {
+		case float64:
+			if id := int64(v); id > 0 {
+				out[id] = true
+			}
+		case int64:
+			if v > 0 {
+				out[v] = true
+			}
+		case string:
+			if id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && id > 0 {
+				out[id] = true
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func assetSetsOverlap(a, b map[int64]bool) bool {
+	for id := range a {
+		if b[id] {
+			return true
+		}
+	}
+	return false
+}
+
 // detectStagnation reports up to three directions repeated at least
 // stagnationMinRepeats times among finished intents without any finding newer
-// than the first attempt. It is a pure function over nodes.
+// than the first attempt. It clusters by exact normalized direction or token
+// Jaccard similarity combined with asset_ids overlap.
 func detectStagnation(done, findings []*db.Node) []map[string]any {
-	type direction struct {
-		firstID int64
-		repeats int
-		summary string
+	type cluster struct {
+		firstID     int64
+		repeats     int
+		summary     string
+		fingerprint string
+		tokens      map[string]bool
+		assets      map[int64]bool
 	}
-	seen := map[string]*direction{}
-	var order []string
+	var clusters []*cluster
 	for _, node := range done {
 		var payload map[string]any
 		_ = json.Unmarshal(node.Payload, &payload)
@@ -56,31 +154,59 @@ func detectStagnation(done, findings []*db.Node) []map[string]any {
 		if strings.TrimSpace(summary) == "" {
 			continue
 		}
-		fingerprint := normalizeDirection(summary)
-		if fingerprint == "" {
+		fp := normalizeDirection(summary)
+		if fp == "" {
 			continue
 		}
-		d, ok := seen[fingerprint]
-		if !ok {
-			d = &direction{firstID: node.ID, summary: summary}
-			seen[fingerprint] = d
-			order = append(order, fingerprint)
+		toks := stagnationTokens(summary)
+		assets := payloadAssetIDSet(payload)
+
+		var matched *cluster
+		for _, c := range clusters {
+			bothHaveAssets := len(c.assets) > 0 && len(assets) > 0
+			if bothHaveAssets && !assetSetsOverlap(c.assets, assets) {
+				// Distinct concrete targets are not the same stagnating direction.
+				continue
+			}
+			if c.fingerprint == fp {
+				matched = c
+				break
+			}
+			if len(c.tokens) >= 3 && len(toks) >= 3 {
+				sim := tokenJaccard(c.tokens, toks)
+				if (bothHaveAssets && sim >= 0.6) || (!bothHaveAssets && sim >= 0.7) {
+					matched = c
+					break
+				}
+			}
 		}
-		if node.ID < d.firstID {
-			d.firstID = node.ID
-			d.summary = summary
+		if matched == nil {
+			matched = &cluster{
+				firstID:     node.ID,
+				summary:     summary,
+				fingerprint: fp,
+				tokens:      toks,
+				assets:      map[int64]bool{},
+			}
+			clusters = append(clusters, matched)
 		}
-		d.repeats++
+		for id := range assets {
+			matched.assets[id] = true
+		}
+		if node.ID < matched.firstID {
+			matched.firstID = node.ID
+			matched.summary = summary
+		}
+		matched.repeats++
 	}
 	var out []map[string]any
-	for _, fingerprint := range order {
-		d := seen[fingerprint]
-		if d.repeats < stagnationMinRepeats {
+	for _, c := range clusters {
+		if c.repeats < stagnationMinRepeats {
 			continue
 		}
 		yielded := false
 		for _, finding := range findings {
-			if finding.ID > d.firstID {
+			if finding.ID > c.firstID {
 				yielded = true
 				break
 			}
@@ -88,7 +214,7 @@ func detectStagnation(done, findings []*db.Node) []map[string]any {
 		if yielded {
 			continue
 		}
-		out = append(out, map[string]any{"direction": d.summary, "repeats": d.repeats, "since": d.firstID})
+		out = append(out, map[string]any{"direction": c.summary, "repeats": c.repeats, "since": c.firstID})
 		if len(out) >= 3 {
 			break
 		}
@@ -329,10 +455,10 @@ func jsonResult(v any) (actool.Result, error) {
 	return actool.Text(string(b)), nil
 }
 
-// graphOverview is the planner's first situational read.
+// graphOverview is the situational read for task exploration state.
 func (t *ToolSet) graphOverview() actool.CoreTool {
 	return t.readExpTool("graph_overview",
-		"(Exploration graph) distilled situational summary: asset counts, sites without endpoints, frontier, findings, hints (strategic hints from the human/main agent — must be incorporated when generating intents). Call it first when planning.",
+		"(Exploration graph) distilled situational summary: task description/goal, goals and states, hints (strategic hints from the operator/main agent), open/running/recent_done intents, facts, findings, coverage, and task credentials.",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			return jsonResult(t.graphOverviewData())
@@ -423,7 +549,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if stale := detectStagnation(recentDone, findingNodes); len(stale) > 0 {
 		out["stagnation_warning"] = map[string]any{
 			"directions":  stale,
-			"instruction": "these directions were dispatched repeatedly with zero findings produced since their first attempt — do NOT re-dispatch the same approach again; open a materially different direction, or judge the goal on the existing evidence instead of grinding",
+			"instruction": "these directions were dispatched repeatedly with zero findings produced since their first attempt; do NOT re-dispatch the same approach again, open a materially different direction, or judge the goal on the existing evidence instead of grinding",
 		}
 	}
 
@@ -492,7 +618,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				coverage["denominator"] = cov.Denominator
 				coverage["tested"] = cov.Tested
 				coverage["by_type"] = cov.ByType
-				coverage["note"] = "coverage = asset test coverage (including endpoints and all kinds of related assets), a rough estimate for reference only: includes the current task's and directly related tasks' asset-coverage scopes and fact anchors; related scopes are read-only. Container-type assets/mass enumeration skew it low — don't take it as fully tested; use add_task_scope to extend this task's asset-coverage tracking scope (this does NOT change the operator-pinned authorized execution scope), list_untested_assets to see untested assets [usually no need to call list_untested_assets; just proceed with the task];"
+				coverage["note"] = "coverage = asset test coverage (including endpoints and related assets), a rough estimate for reference only: includes the current task's and directly related tasks' asset-coverage scopes and fact anchors; related scopes are read-only. Container-type assets/mass enumeration skew it low, so do not take it as fully tested; use add_task_scope to extend this task's asset-coverage tracking scope (this does NOT change the operator-pinned authorized execution scope), and list_untested_assets to see untested assets."
 				if cov.Denominator == 0 {
 					coverage["pct"] = nil
 					coverage["status"] = "scope not anchored"
@@ -535,9 +661,9 @@ func (t *ToolSet) expandTaskScopeOverview(rows []db.TaskScope) []map[string]any 
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		entry := map[string]any{
-			"id":     row.ID,
-			"kind":   row.Kind,
-			"source": row.Source,
+			"scope_row_id": row.ID,
+			"kind":         row.Kind,
+			"source":       row.Source,
 		}
 		if row.Reason != "" {
 			entry["reason"] = row.Reason
@@ -950,6 +1076,23 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	}
 	anchors := pidList(it.AssetIDs)
 	if t.as != nil && len(anchors) > 0 {
+		existing, err := t.as.GetByIDs(anchors)
+		if err != nil {
+			return 0, fmt.Errorf("validate asset_ids failed: %w", err)
+		}
+		found := make(map[int64]bool, len(existing))
+		for _, a := range existing {
+			found[a.ID] = true
+		}
+		var missing []int64
+		for _, aid := range anchors {
+			if !found[aid] {
+				missing = append(missing, aid)
+			}
+		}
+		if len(missing) > 0 {
+			return 0, fmt.Errorf("invalid asset_ids %v: not found in assets table (use asset ids from list_assets, never scope_row_id or exploration node ids)", missing)
+		}
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
 		if err != nil {
 			return 0, fmt.Errorf("asset interception check failed: %w", err)
@@ -983,13 +1126,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
-	return t.writeExpTool("add_intent", "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n"+
-		"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.",
+	return t.writeExpTool("add_intent", "Submit new exploration intents into the frontier. Prefer one batch call via intents (max 4 items); returns matching ids array and errors map. For a single intent, pass top-level summary.",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
-			"summary":    str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
-			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
+			"intents":    map[string]any{"type": "array", "description": "Batch array of intents (each: summary, asset_ids, parent_ids, priority).", "items": map[string]any{"type": "object"}},
+			"summary":    str("[single] one sentence describing the target, action, and why"),
+			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Target asset ids from list_assets (never scope_row_id or exploration node ids). Pass whenever targeting concrete assets."},
+			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional upstream fact/finding node ids only (never intents/goals/hints). Omit for top-level recon."},
 			"priority":   intp("priority 0-10, default 5"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1028,6 +1170,11 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
+				res, err := jsonResult(out)
+				if err == nil {
+					res.IsError = true
+				}
+				return res, err
 			}
 			return jsonResult(out)
 		})
@@ -1063,7 +1210,7 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 	return t.writeExpTool("steer_work", "Inject a course-correction instruction into a running intent (work) in real time, without interrupting it or losing progress: the worker receives your instruction before its next action and adjusts accordingly. For [in-intent] corrections like 'stop doing X, focus on Y'; if the whole direction is wrong, use kill_work and dispatch a new intent instead. Check what it's doing with get_worker_output first.",
 		obj(map[string]any{
 			"intent_id": idp("the id of the intent to steer (= the work handle)"),
-			"message":   str("the course-correction instruction for the worker — state clearly what to stop and what to turn to"),
+			"message":   str("the course-correction instruction for the worker: state clearly what to stop and what to turn to"),
 		}, "intent_id", "message"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.steerWork == nil {
@@ -1093,11 +1240,13 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 }
 
 // PlannerTools is the read, intent-generation and goal-judgement set.
+// graph_overview and list_goals are omitted because the planner receives the
+// fresh overview (including all goals and states) directly in each round input.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		t.addFinding(),
 		t.listCompanies(),

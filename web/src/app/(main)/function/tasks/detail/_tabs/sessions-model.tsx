@@ -103,6 +103,83 @@ export function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[
   return [...bySeq.values()].sort((left, right) => left.seq - right.seq);
 }
 
+// Apply a coalesced SSE batch in one store update. Returns the previous store
+// reference when nothing visible changes (for example, background usage ticks).
+export function applyActivityBatch(
+  current: SessionStore,
+  batch: Activity[],
+  activeKey: string,
+  atBottom: boolean,
+): SessionStore {
+  if (!batch.length) return current;
+  const grouped = new Map<string, Activity[]>();
+  for (const activity of batch) {
+    const key = sessionKeyOf(activity);
+    const bucket = grouped.get(key);
+    if (bucket) bucket.push(activity);
+    else grouped.set(key, [activity]);
+  }
+
+  let next = current;
+  for (const [key, incoming] of grouped) {
+    const state = next[key] ?? emptyState();
+    const lastSeq = state.items.at(-1)?.seq ?? 0;
+    const existingSeqs =
+      lastSeq > 0 && incoming.some((item) => item.seq <= lastSeq) ? new Set(state.items.map((item) => item.seq)) : null;
+
+    const seenBatch = new Set<number>();
+    const fresh: Activity[] = [];
+    for (const item of incoming) {
+      if (seenBatch.has(item.seq) || existingSeqs?.has(item.seq)) continue;
+      seenBatch.add(item.seq);
+      fresh.push(item);
+    }
+    if (!fresh.length) continue;
+
+    if (key !== activeKey) {
+      const visible = fresh.filter((item) => item.kind !== "usage");
+      // Usage ticks do not render rows or change unread/status metadata on background sessions.
+      if (!visible.length) continue;
+
+      const lastTs = visible[visible.length - 1].ts;
+      if (!state.loaded && !state.loading) {
+        const accountingIncoming = fresh.filter((item) => item.kind === "usage" || item.kind === "result");
+        const accounting = accountingIncoming.length
+          ? mergeBySeq(state.items, accountingIncoming).slice(-4)
+          : state.items;
+        if (next === current) next = { ...current };
+        next[key] = { ...state, items: accounting, lastTs, unread: state.unread + visible.length };
+        continue;
+      }
+
+      let items = mergeBySeq(state.items, fresh);
+      let hasMore = state.hasMore;
+      let earliestSeq = state.earliestSeq;
+      if (items.length > MAX_KEEP) {
+        items = items.slice(items.length - MAX_KEEP);
+        hasMore = true;
+        earliestSeq = items[0].seq;
+      }
+      if (next === current) next = { ...current };
+      next[key] = { ...state, items, lastTs, unread: state.unread + visible.length, hasMore, earliestSeq };
+      continue;
+    }
+
+    let items = mergeBySeq(state.items, fresh);
+    let hasMore = state.hasMore;
+    let earliestSeq = state.earliestSeq;
+    if (atBottom && items.length > MAX_KEEP) {
+      items = items.slice(items.length - MAX_KEEP);
+      hasMore = true;
+      earliestSeq = items[0].seq;
+    }
+    if (next === current) next = { ...current };
+    next[key] = { ...state, items, lastTs: fresh[fresh.length - 1].ts, unread: 0, hasMore, earliestSeq };
+  }
+
+  return next;
+}
+
 export function statusIcon(status: SessionStatus) {
   switch (status) {
     case "running":

@@ -139,14 +139,20 @@ func (p *pendingManager) remove(id int64) {
 // server so this package has no llm dependency. Profile 0 means active profile.
 type Reviewer func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
 
-// Interceptor holds the rule cache, the enabled-tool cache and the in-flight
-// approvals. It is safe for concurrent use.
+// Interceptor holds the rule cache, the enabled-tool cache, the judge-config
+// cache, and the in-flight approvals. It is safe for concurrent use.
 type Interceptor struct {
 	db               *db.DB
 	mu               sync.RWMutex
 	cached           []compiledRule  // priority DESC; nil = not loaded
 	enabledTools     map[string]bool // nil = not loaded
 	enabledToolsNorm map[string]bool // normalized fallback keys; nil = not loaded
+	judgeCfg         *JudgeConfig    // nil = not loaded
+	judgeCfgLoaded   time.Time
+	judgeCfgGen      uint64
+	judgeCfgTTL      time.Duration
+	loadJudgeConfig  func() JudgeConfig
+	now              func() time.Time
 	pending          *pendingManager
 	reviewer         Reviewer // nil = judge not wired
 }
@@ -236,16 +242,26 @@ func canonicalizeToolList(tools []string) []string {
 
 // New creates an interceptor over d. The caches load lazily.
 func New(d *db.DB) *Interceptor {
-	return &Interceptor{db: d, pending: newPendingManager()}
+	ic := &Interceptor{
+		db:          d,
+		pending:     newPendingManager(),
+		judgeCfgTTL: defaultJudgeConfigCacheTTL,
+		now:         time.Now,
+	}
+	ic.loadJudgeConfig = ic.loadJudgeConfigFromDB
+	return ic
 }
 
-// Invalidate drops both caches; the next use reloads from the database. Call it
-// after any rule or tool-configuration change.
+// Invalidate drops all caches; the next use reloads from the database. Call it
+// after any rule, tool-configuration, or judge-configuration change.
 func (i *Interceptor) Invalidate() {
 	i.mu.Lock()
 	i.cached = nil
 	i.enabledTools = nil
 	i.enabledToolsNorm = nil
+	i.judgeCfg = nil
+	i.judgeCfgLoaded = time.Time{}
+	i.judgeCfgGen++
 	i.mu.Unlock()
 }
 
@@ -415,6 +431,7 @@ const (
 	defaultJudgeFailAction       = "allow"
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
+	defaultJudgeConfigCacheTTL   = 5 * time.Second
 )
 
 // JudgeConfig is the resolved judge configuration. Prompt is never empty.
@@ -428,9 +445,45 @@ type JudgeConfig struct {
 	AskTimeoutAction  string `json:"ask_timeout_action"` // allow|deny
 }
 
-// judgeConfig reads the configuration fresh. The judge call that follows dwarfs
-// a few KV reads, and freshness avoids a cache-invalidation path.
+func (i *Interceptor) nowTime() time.Time {
+	if i.now != nil {
+		return i.now()
+	}
+	return time.Now()
+}
+
+// judgeConfig returns the cached judge configuration, reloading after
+// SetJudgeConfig/Invalidate or when the short safety TTL expires.
 func (i *Interceptor) judgeConfig() JudgeConfig {
+	now := i.nowTime()
+	i.mu.RLock()
+	ttl := i.judgeCfgTTL
+	if i.judgeCfg != nil && (ttl <= 0 || now.Sub(i.judgeCfgLoaded) < ttl) {
+		cfg := *i.judgeCfg
+		i.mu.RUnlock()
+		return cfg
+	}
+	gen := i.judgeCfgGen
+	loader := i.loadJudgeConfig
+	i.mu.RUnlock()
+
+	if loader == nil {
+		loader = i.loadJudgeConfigFromDB
+	}
+	cfg := loader()
+	loadedAt := i.nowTime()
+
+	i.mu.Lock()
+	if i.judgeCfgGen == gen {
+		copied := cfg
+		i.judgeCfg = &copied
+		i.judgeCfgLoaded = loadedAt
+	}
+	i.mu.Unlock()
+	return cfg
+}
+
+func (i *Interceptor) loadJudgeConfigFromDB() JudgeConfig {
 	c := JudgeConfig{
 		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
@@ -451,6 +504,14 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
 	}
 	return c
+}
+
+func (i *Interceptor) invalidateJudgeConfig() {
+	i.mu.Lock()
+	i.judgeCfg = nil
+	i.judgeCfgLoaded = time.Time{}
+	i.judgeCfgGen++
+	i.mu.Unlock()
 }
 
 func (i *Interceptor) getSettingInt(key string, def int) int {
@@ -488,6 +549,7 @@ func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
 // template is also stored as empty, so template updates reach installs that
 // never customized it.
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
+	defer i.invalidateJudgeConfig()
 	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
 	}
@@ -521,11 +583,14 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // verdict carries the human-approval timeout so the normal ask path consumes
 // it.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
-	cfg := i.judgeConfig()
 	i.mu.RLock()
 	rv := i.reviewer
 	i.mu.RUnlock()
-	if !cfg.Enabled || rv == nil {
+	if rv == nil {
+		return Decision{}, false
+	}
+	cfg := i.judgeConfig()
+	if !cfg.Enabled {
 		return Decision{}, false
 	}
 

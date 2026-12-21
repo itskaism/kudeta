@@ -303,6 +303,9 @@ func checkpointCanonicalContextAfterCompaction(t *testing.T, nonStreaming bool) 
 				t.Fatal("compaction control retained the old working context")
 			}
 		}
+		if len(request.System) != 0 {
+			t.Fatalf("runStateProvider must not mutate request.System across turns, got %v", request.System)
+		}
 		var snapshot struct {
 			Checkpoint db.RunCheckpoint `json:"checkpoint"`
 			Scope      struct {
@@ -317,11 +320,18 @@ func checkpointCanonicalContextAfterCompaction(t *testing.T, nonStreaming bool) 
 				Approval     bool     `json:"tool_approval_granted"`
 			} `json:"operator_decisions"`
 		}
-		if len(request.System) == 0 {
+		var noticeText string
+		for _, msg := range request.Messages {
+			for _, block := range msg.Content {
+				if idx := strings.Index(block.Text, runtimeStatusNoticePrefix); idx >= 0 {
+					noticeText = block.Text[idx+len(runtimeStatusNoticePrefix):]
+				}
+			}
+		}
+		if noticeText == "" {
 			t.Fatal("model dependency bypassed the current canonical run context")
 		}
-		segment := request.System[len(request.System)-1]
-		if err := json.Unmarshal([]byte(segment[strings.LastIndex(segment, "\n")+1:]), &snapshot); err != nil {
+		if err := json.Unmarshal([]byte(noticeText), &snapshot); err != nil {
 			t.Fatal(err)
 		}
 		expected := oldScope

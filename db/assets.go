@@ -993,7 +993,7 @@ func pageClause(args *[]any, limit, offset int) string {
 
 // QueryByTask lists a task's assets and hydrates their task-source metadata.
 func (s *AssetStore) QueryByTask(taskID int64, typ string, limit, offset int) ([]*Asset, error) {
-	query := assetSelectCols + ` WHERE $1 = ANY(task_ids)`
+	query := assetSelectCols + ` WHERE task_ids @> ARRAY[$1]::bigint[]`
 	args := []any{taskID}
 	if typ != "" {
 		args = append(args, typ)
@@ -1017,7 +1017,7 @@ func (s *AssetStore) QueryByTask(taskID int64, typ string, limit, offset int) ([
 
 // CountByTask counts a task's assets, optionally of one type.
 func (s *AssetStore) CountByTask(taskID int64, typ string) (int, error) {
-	query := `SELECT count(*) FROM assets WHERE $1 = ANY(task_ids)`
+	query := `SELECT count(*) FROM assets WHERE task_ids @> ARRAY[$1]::bigint[]`
 	args := []any{taskID}
 	if typ != "" {
 		args = append(args, typ)
@@ -1030,7 +1030,7 @@ func (s *AssetStore) CountByTask(taskID int64, typ string) (int, error) {
 
 // CountsByTypeForTask groups a task's asset counts by type.
 func (s *AssetStore) CountsByTypeForTask(taskID int64) (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT type, COUNT(*) FROM assets WHERE $1 = ANY(task_ids) GROUP BY type`, taskID)
+	rows, err := s.db.Query(`SELECT type, COUNT(*) FROM assets WHERE task_ids @> ARRAY[$1]::bigint[] GROUP BY type`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -1041,12 +1041,12 @@ func (s *AssetStore) CountsByTypeForTask(taskID int64) (map[string]int, error) {
 // DeleteByTaskID deletes assets owned only by taskID and detaches taskID
 // elsewhere. Full task deletion uses its own coordinated transaction.
 func (s *AssetStore) DeleteByTaskID(taskID int64) (int64, error) {
-	result, err := s.db.Exec(`DELETE FROM assets WHERE task_ids = ARRAY[$1]::bigint[]`, taskID)
+	result, err := s.db.Exec(`DELETE FROM assets WHERE task_ids @> ARRAY[$1]::bigint[] AND task_ids = ARRAY[$1]::bigint[]`, taskID)
 	if err != nil {
 		return 0, err
 	}
 	deleted, _ := result.RowsAffected()
-	if _, err := s.db.Exec(`UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE $1 = ANY(task_ids)`, taskID); err != nil {
+	if _, err := s.db.Exec(`UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE task_ids @> ARRAY[$1]::bigint[]`, taskID); err != nil {
 		return deleted, err
 	}
 	return deleted, nil
@@ -1056,7 +1056,7 @@ func (s *AssetStore) DeleteByTaskID(taskID int64) (int64, error) {
 func (s *AssetStore) HostsByTask(taskID int64) ([]string, error) {
 	rows, err := s.db.Query(`
 SELECT COALESCE(domain,''), COALESCE(ip,''), COALESCE(url,'')
-FROM assets WHERE $1 = ANY(task_ids)`, taskID)
+FROM assets WHERE task_ids @> ARRAY[$1]::bigint[]`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -1103,7 +1103,7 @@ type rowsQuerier interface {
 func hostsForTaskDeletion(q rowsQuerier, taskID, explorationID int64) ([]string, error) {
 	rows, err := q.Query(`
 WITH current_assets AS (
-  SELECT id FROM assets WHERE $1 = ANY(task_ids)
+  SELECT id FROM assets WHERE task_ids @> ARRAY[$1]::bigint[]
   UNION
   SELECT ea.asset_id
   FROM exploration_anchors ea

@@ -135,7 +135,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						"items":       map[string]any{"type": "string"},
 						"description": "list of DNS record values (optional for subdomain, e.g. [\"1.2.3.4\",\"2.3.4.5\"])",
 					},
-					"ip": str("IP address — must be an IPv4/IPv6 address, not a hostname (for a hostname use the domain field of type=subdomain); required for ip type; may be filled for service/endpoint types to link the IP"),
+					"ip": str("IP address: must be an IPv4/IPv6 address, not a hostname (for a hostname use domain with type=subdomain); required for ip type; optional for service/endpoint"),
 					"bound_domains": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
@@ -300,7 +300,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 func (t *ToolSet) addCompanyScope() actool.CoreTool {
 	return writeTool(
 		"add_company_scope",
-		"Add domains/IPs/CIDRs/ICP registrations/company keywords to a company's [asset scope] — domains, networks, and ICPs automatically claim matching assets; keywords are only provided to the agent as scope hints.\n"+
+		"Add domains/IPs/CIDRs/ICP registrations/company keywords to a company's [asset scope]. Domains, networks, and ICPs automatically claim matching assets; keywords are scope hints.\n"+
 			"Company names are unique: if the company doesn't exist it is created; if it exists it is reused (the scope is just merged in).\n"+
 			"scope is one entry per line; the system auto-recognizes: root domain / URL / single IP / CIDR range / ICP registration / company keyword.\n"+
 			"Always give reason explaining the attribution basis (whois/certificates/ASN etc.).\n"+
@@ -347,7 +347,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 		"Record entries in [this task's] asset-coverage tracking scope ONLY (the denominator for asset test coverage and list_assets/list_untested_assets). "+
 			"This tool NEVER modifies or expands the operator-pinned authorized execution scope (task_scopes); newly discovered hosts remain blocked by the execution gateway until the operator adds an allow rule.\n"+
 			"Supported kinds: company (all assets under the company) / root_domain (a whole root domain, including all subdomains) / subdomain (a single precise subdomain) / ip / cidr / icp / keyword.\n"+
-			"Note: hosts a worker touches one by one are [automatically] added to asset-coverage tracking by the system (precise subdomains); this tool is for [deliberate asset-tracking widening] — pulling in a whole root domain / whole company, or tracking a specific subdomain/IP.\n"+
+			"Note: hosts a worker touches one by one are [automatically] added to asset-coverage tracking by the system (precise subdomains); this tool is for [deliberate asset-tracking widening] such as pulling in a whole root domain / whole company, or tracking a specific subdomain/IP.\n"+
 			"value: for company pass the company name or id (the company must already exist); for root_domain/subdomain pass a domain; for ip/cidr pass an IP or range; for icp/keyword pass an ICP number or company keyword.\n"+
 			"Always give reason explaining the basis (auditable). Use the entries array for multiple entries.",
 		obj(map[string]any{
@@ -403,7 +403,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 	return readTool(
 		"list_untested_assets",
-		"Query the assets inside the scope of [this task and directly related tasks] that haven't been covered by fact anchors yet (related scopes are read-only; it informs your own judgment about supplementary testing — it doesn't decide for you).\n"+
+		"Query the assets inside the scope of [this task and directly related tasks] that haven't been covered by fact anchors yet (related scopes are read-only; this informs supplementary testing).\n"+
 			"Optional filter by asset type: root_domain/subdomain/service/app/endpoint/ip.\n"+
 			"Pagination: page starts at 1, page_size defaults to 10. Returns {assets:[{id,type,label}], total, page, page_size}. Only available in a task context.",
 		obj(map[string]any{
@@ -450,7 +450,7 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			"Examples: status_code>=400 AND technology=shiro ; (port==80 OR port==443) AND technology=nginx",
 		obj(map[string]any{
 			"dsl":    str(`DSL query expression (syntax/fields in the tool description). Must be non-empty when id/ids are not passed.`),
-			"type":   str("asset type filter: root_domain|ip|subdomain|app|service|endpoint (a separate field, stackable with dsl; type alone is not enough for a query — dsl is still required)"),
+			"type":   str("asset type filter: root_domain|ip|subdomain|app|service|endpoint (stackable with dsl; dsl is still required)"),
 			"id":     intp("fetch directly by a single asset id (optional, mutually exclusive with dsl/type)"),
 			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "fetch directly by multiple asset ids (optional, mutually exclusive with dsl/type)"},
 			"limit":  intp("return cap, default 10 (optional)"),
@@ -482,7 +482,7 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			case input.DSL != "":
 				assets, err = t.as.QueryDSLInScope(input.DSL, input.Type, t.taskID, input.Limit, input.Offset)
 			default:
-				return actool.Errorf("dsl must not be empty when id/ids are not passed: unconditional queries over all assets are not allowed; please provide query conditions"), nil
+				return actool.Errorf("dsl must not be empty when id/ids are not passed (pass dsl e.g. domain=example.com or status_code==200, not q)"), nil
 			}
 			if err != nil {
 				return actool.Errorf("DSL error: " + err.Error()), nil

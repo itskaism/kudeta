@@ -75,6 +75,7 @@ import { EffortBadge, SessionItem, WorkerAssetBadge } from "./session-parts";
 import {
   agentStateLabel,
   agentStatus,
+  applyActivityBatch,
   DEFAULT_RUNTIME_LIMITS,
   emptyState,
   fmtBytes,
@@ -107,6 +108,30 @@ const workerLabel = (session: Session) =>
   session.runtime?.name ? `${session.runtime.name} (#${session.intent_id})` : `Worker #${session.intent_id}`;
 
 const sessionMetaKey = (session: Session) => session.intent_id ?? session.id;
+
+const SSE_FALLBACK_FLUSH_MS = 100;
+const INTENTS_REFRESH_DEBOUNCE_MS = 500;
+const INTENTS_SSE_FALLBACK_POLL_MS = 30_000;
+
+function sameTaskNodeList(previous: TaskNode[], incoming: TaskNode[]): boolean {
+  if (previous.length !== incoming.length) return false;
+  for (let index = 0; index < previous.length; index++) {
+    const left = previous[index];
+    const right = incoming[index];
+    if (
+      left.id !== right.id ||
+      left.state !== right.state ||
+      left.payload !== right.payload ||
+      left.priority !== right.priority ||
+      left.ts !== right.ts ||
+      left.delete_reason !== right.delete_reason ||
+      left.inherited !== right.inherited
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // Controlled dialogs have no Radix trigger. A removed or hidden opener falls
 // back to the visible session navigation control.
@@ -360,10 +385,13 @@ export function SessionsTab({
   );
 
   const esRef = React.useRef<EventSource | null>(null);
+  const flushSseRef = React.useRef<(() => void) | null>(null);
+  const pendingBgUsageRef = React.useRef<Map<string, Activity>>(new Map());
   const activeKeyRef = React.useRef(mainSessionKey(0));
   const atBottomRef = React.useRef(true);
   const chatStatusRequestRef = React.useRef(0);
   const firstIntentsRef = React.useRef<TaskNode[]>([]);
+  const knownIntentIdsRef = React.useRef<Set<string>>(new Set());
   const reqTokenRef = React.useRef<Record<string, number>>({});
   const loadingKeysRef = React.useRef<Set<string>>(new Set());
 
@@ -631,6 +659,67 @@ export function SessionsTab({
     [currentSeg, loadSession, patchStore],
   );
 
+  const intentsLoadedRef = React.useRef(false);
+  const intentsPollInterval = sseConnected ? INTENTS_SSE_FALLBACK_POLL_MS : pollInterval;
+  const refreshIntents = usePoll(
+    taskId,
+    async (signal) => {
+      try {
+        const result = await api.intentsPage(taskId, 0, 300);
+        if (signal.aborted) return false;
+        intentsLoadedRef.current = true;
+        const freshIds = new Set(result.items.map((item) => item.id));
+        const oldestFreshId = result.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
+        const displaced = result.hasMore
+          ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
+          : [];
+        if (displaced.length > 0) {
+          setOlderIntents((previous) => {
+            const byId = new Map(previous.map((item) => [item.id, item]));
+            for (const item of displaced) byId.set(item.id, item);
+            return [...byId.values()];
+          });
+        }
+        for (const id of freshIds) knownIntentIdsRef.current.add(id);
+        if (!sameTaskNodeList(firstIntentsRef.current, result.items)) {
+          firstIntentsRef.current = result.items;
+          setIntents(result.items);
+        }
+        setFirstIntentsHasMore((previous) => (previous === result.hasMore ? previous : result.hasMore));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    intentsPollInterval,
+    intentsLoadedRef.current ? intentsPollInterval : 0,
+  );
+
+  const intentsRefreshTimerRef = React.useRef<number | undefined>(undefined);
+  const scheduleIntentsRefresh = React.useCallback(() => {
+    if (intentsRefreshTimerRef.current !== undefined) return;
+    intentsRefreshTimerRef.current = window.setTimeout(() => {
+      intentsRefreshTimerRef.current = undefined;
+      refreshIntents();
+    }, INTENTS_REFRESH_DEBOUNCE_MS);
+  }, [refreshIntents]);
+
+  const rosterSignature = React.useMemo(() => {
+    if (!roster) return "";
+    return roster.agents
+      .map((agent) => `${agent.id}:${agent.intent_id ?? ""}:${agent.state}:${agent.updated_at}`)
+      .join("|");
+  }, [roster]);
+  const prevRosterSignatureRef = React.useRef("");
+  React.useEffect(() => {
+    if (!rosterSignature) return;
+    const previous = prevRosterSignatureRef.current;
+    prevRosterSignatureRef.current = rosterSignature;
+    if (previous && previous !== rosterSignature) {
+      scheduleIntentsRefresh();
+    }
+  }, [rosterSignature, scheduleIntentsRefresh]);
+
   // Boot: reset per-task state on taskId change, resolve main segments, load the current page,
   // then tail ONE task SSE from the snapshot cursor. Incrementing bootNonce revives the full boot.
   // biome-ignore lint/correctness/useExhaustiveDependencies: bootNonce explicitly retriggers boot recovery.
@@ -644,6 +733,9 @@ export function SessionsTab({
     if (isTaskChange) {
       chatStatusLoadedRef.current = false;
       intentsLoadedRef.current = false;
+      prevRosterSignatureRef.current = "";
+      pendingBgUsageRef.current.clear();
+      knownIntentIdsRef.current.clear();
       setStore({});
       setIntents([]);
       setOlderIntents([]);
@@ -664,6 +756,113 @@ export function SessionsTab({
       loadingKeysRef.current.add(mainSessionKey(0));
     }
     let alive = true;
+    let pendingBatch: Activity[] = [];
+    let frameId: number | undefined;
+    let fallbackTimer: number | undefined;
+
+    const cancelScheduledFlush = () => {
+      if (frameId !== undefined) {
+        window.cancelAnimationFrame(frameId);
+        frameId = undefined;
+      }
+      if (fallbackTimer !== undefined) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+      }
+    };
+
+    const flush = (storeOnly = false) => {
+      cancelScheduledFlush();
+      if (!alive || !pendingBatch.length) {
+        pendingBatch = [];
+        return;
+      }
+      const batch = pendingBatch;
+      pendingBatch = [];
+
+      let needResolution = false;
+      let needQuestions = false;
+      let needLiveTask = false;
+      let needIntents = false;
+
+      for (const activity of batch) {
+        if (!storeOnly) {
+          if (activity.kind === "llm_switch" || activity.kind === "llm_failover") {
+            const transition = activity.metadata?.llm_transition;
+            if (transition?.mode === "exhausted" || activity.is_error) {
+              toast.error(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
+            } else if (transition?.mode === "automatic") {
+              toast.success(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
+            } else {
+              toast.info(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
+            }
+            needResolution = true;
+          }
+          if (activity.tool === "ask_operator") {
+            needQuestions = true;
+          } else if (activity.kind === "intercept_request" || activity.kind === "result") {
+            needLiveTask = true;
+          }
+          if (
+            activity.kind === "round" ||
+            activity.kind === "result" ||
+            activity.kind === "intent" ||
+            (activity.intent_id && !knownIntentIdsRef.current.has(activity.intent_id))
+          ) {
+            needIntents = true;
+          }
+        }
+
+        const key = sessionKeyOf(activity);
+        if (key !== activeKeyRef.current) {
+          if (activity.kind === "usage") {
+            pendingBgUsageRef.current.set(key, activity);
+          } else if (activity.kind === "result") {
+            pendingBgUsageRef.current.delete(key);
+          }
+        }
+      }
+
+      if (!storeOnly) {
+        if (needResolution) refreshResolution();
+        if (needQuestions) refreshQuestions();
+        if (needLiveTask) refreshLiveTask();
+        if (needIntents) scheduleIntentsRefresh();
+      }
+
+      setStore((current) => applyActivityBatch(current, batch, activeKeyRef.current, atBottomRef.current));
+    };
+
+    const scheduleFlush = () => {
+      if (pendingBatch.length >= PAGE) {
+        flush();
+        return;
+      }
+      if (frameId !== undefined || fallbackTimer !== undefined) return;
+      if (document.hidden || typeof window.requestAnimationFrame !== "function") {
+        fallbackTimer = window.setTimeout(() => flush(), document.hidden ? SSE_FALLBACK_FLUSH_MS : 16);
+        return;
+      }
+      frameId = window.requestAnimationFrame(() => flush());
+      // Fallback timer guarantees delivery if the tab turns hidden before the animation frame fires.
+      fallbackTimer = window.setTimeout(() => flush(), SSE_FALLBACK_FLUSH_MS);
+    };
+
+    const handleVisibilityChange = () => {
+      if (!pendingBatch.length) return;
+      if (!document.hidden) {
+        flush();
+      } else if (frameId !== undefined) {
+        window.cancelAnimationFrame(frameId);
+        frameId = undefined;
+        if (fallbackTimer === undefined) {
+          fallbackTimer = window.setTimeout(() => flush(), SSE_FALLBACK_FLUSH_MS);
+        }
+      }
+    };
+
+    flushSseRef.current = () => flush();
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     if (MOCK) {
       api
@@ -695,6 +894,10 @@ export function SessionsTab({
         );
       return () => {
         alive = false;
+        cancelScheduledFlush();
+        pendingBatch = [];
+        flushSseRef.current = null;
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
       };
     }
 
@@ -741,7 +944,10 @@ export function SessionsTab({
         );
         esRef.current = source;
         source.onopen = () => setSseLive(true);
-        source.onerror = () => setSseLive(false);
+        source.onerror = () => {
+          flush();
+          setSseLive(false);
+        };
         source.onmessage = (event) => {
           if (!alive) return;
           let activity: Activity;
@@ -754,55 +960,8 @@ export function SessionsTab({
           if (!Number.isSafeInteger(activity?.seq) || activity.seq <= streamCursor) return;
           if (event.lastEventId && event.lastEventId !== String(activity.seq)) return;
           streamCursor = activity.seq;
-          if (activity.kind === "llm_switch" || activity.kind === "llm_failover") {
-            const transition = activity.metadata?.llm_transition;
-            if (transition?.mode === "exhausted" || activity.is_error) {
-              toast.error(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
-            } else if (transition?.mode === "automatic") {
-              toast.success(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
-            } else {
-              toast.info(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
-            }
-            refreshResolution();
-          }
-          if (activity.tool === "ask_operator") {
-            refreshQuestions();
-          } else if (activity.kind === "intercept_request" || activity.kind === "result") {
-            refreshLiveTask();
-          }
-
-          const key = sessionKeyOf(activity);
-          setStore((current) => {
-            const state = current[key] ?? emptyState();
-            // A session history request can finish ahead of the live tail.
-            if (
-              activity.seq <= (state.items.at(-1)?.seq ?? 0) &&
-              state.items.some((item) => item.seq === activity.seq)
-            ) {
-              return current;
-            }
-            const activeKey = activeKeyRef.current;
-            if (!state.loaded && !state.loading && key !== activeKey) {
-              const accounting =
-                activity.kind === "usage" || activity.kind === "result"
-                  ? mergeBySeq(state.items, [activity]).slice(-4)
-                  : state.items;
-              return {
-                ...current,
-                [key]: { ...state, items: accounting, lastTs: activity.ts, unread: state.unread + 1 },
-              };
-            }
-            let items = mergeBySeq(state.items, [activity]);
-            let hasMore = state.hasMore;
-            let earliestSeq = state.earliestSeq;
-            if ((key !== activeKey || atBottomRef.current) && items.length > MAX_KEEP) {
-              items = items.slice(items.length - MAX_KEEP);
-              hasMore = true;
-              earliestSeq = items[0].seq;
-            }
-            const unread = key === activeKey ? 0 : state.unread + 1;
-            return { ...current, [key]: { ...state, items, lastTs: activity.ts, unread, hasMore, earliestSeq } };
-          });
+          pendingBatch.push(activity);
+          scheduleFlush();
         };
       })
       .catch((error) => {
@@ -817,45 +976,23 @@ export function SessionsTab({
       .finally(() => loadingKeysRef.current.delete(bootKey));
 
     return () => {
+      // Drain buffered items into state cleanly without triggering new fetches during teardown.
+      flush(true);
       alive = false;
+      cancelScheduledFlush();
+      if (intentsRefreshTimerRef.current !== undefined) {
+        window.clearTimeout(intentsRefreshTimerRef.current);
+        intentsRefreshTimerRef.current = undefined;
+      }
+      pendingBatch = [];
+      flushSseRef.current = null;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       systemScanAbortRef.current?.abort();
       systemScanAbortRef.current = null;
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, bootNonce, patchStore, refreshResolution, refreshQuestions, refreshLiveTask]);
-
-  const intentsLoadedRef = React.useRef(false);
-  usePoll(
-    taskId,
-    async (signal) => {
-      try {
-        const result = await api.intentsPage(taskId, 0, 300);
-        if (signal.aborted) return false;
-        intentsLoadedRef.current = true;
-        const freshIds = new Set(result.items.map((item) => item.id));
-        const oldestFreshId = result.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
-        const displaced = result.hasMore
-          ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
-          : [];
-        if (displaced.length > 0) {
-          setOlderIntents((previous) => {
-            const byId = new Map(previous.map((item) => [item.id, item]));
-            for (const item of displaced) byId.set(item.id, item);
-            return [...byId.values()];
-          });
-        }
-        firstIntentsRef.current = result.items;
-        setIntents(result.items);
-        setFirstIntentsHasMore(result.hasMore);
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    pollInterval,
-    intentsLoadedRef.current ? pollInterval : 0,
-  );
+  }, [taskId, bootNonce, patchStore, refreshResolution, refreshQuestions, refreshLiveTask, scheduleIntentsRefresh]);
 
   React.useEffect(() => {
     if (createdAgent && roster?.agents.some((agent) => agent.id === createdAgent.id)) setCreatedAgent(null);
@@ -1121,12 +1258,19 @@ export function SessionsTab({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: cache updates must not reactivate the session.
   React.useEffect(() => {
+    flushSseRef.current?.();
     activeKeyRef.current = activeKey;
     const state = store[activeKey];
+    const stashedUsage = pendingBgUsageRef.current.get(activeKey);
+    if (stashedUsage) pendingBgUsageRef.current.delete(activeKey);
     if (!state || (!state.loaded && !state.loading)) {
       loadSession(activeKey);
-    } else if (state.unread) {
-      patchStore(activeKey, (current) => ({ ...current, unread: 0 }));
+    } else if (state.unread || stashedUsage) {
+      patchStore(activeKey, (current) => ({
+        ...current,
+        items: stashedUsage ? mergeBySeq(current.items, [stashedUsage]) : current.items,
+        unread: 0,
+      }));
     }
   }, [activeKey]);
 

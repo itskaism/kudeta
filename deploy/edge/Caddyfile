@@ -22,6 +22,33 @@
 
 https://{$KUDETA_DOMAIN:kudeta.localhost} {
 	import kudeta_headers
+
+	# Compress static assets and API responses while skipping SSE endpoints
+	# and text/event-stream responses so live streams flush immediately.
+	@compressible {
+		not header Accept *text/event-stream*
+		not path /api/tasks/*/events /api/logs/stream /api/exploration/activity/stream /api/side-questions/*/events /api/update/stream
+	}
+	encode @compressible zstd gzip {
+		match {
+			header Content-Type text/html*
+			header Content-Type text/css*
+			header Content-Type text/javascript*
+			header Content-Type text/plain*
+			header Content-Type text/xml*
+			header Content-Type text/markdown*
+			header Content-Type text/csv*
+			header Content-Type application/json*
+			header Content-Type *+json*
+			header Content-Type application/javascript*
+			header Content-Type application/ecmascript*
+			header Content-Type application/xml*
+			header Content-Type *+xml*
+			header Content-Type application/wasm*
+			header Content-Type image/svg+xml*
+		}
+	}
+
 	reverse_proxy kudeta:8787 {
 		flush_interval -1   # SSE: never buffer the activity stream
 	}

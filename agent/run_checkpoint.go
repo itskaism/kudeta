@@ -104,6 +104,11 @@ func checkpointTool() actool.CoreTool {
 				if args.Notes != nil || args.Revision != nil {
 					return actool.Errorf("read does not accept notes or expected_revision"), nil
 				}
+				run.invalidateCheckpointCache()
+				checkpoint, err = run.claimCheckpoint(ctx, store)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
 				state, err := run.contextSnapshot(ctx, store, checkpoint, args.Offset, 4096, true)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
@@ -136,8 +141,10 @@ func checkpointTool() actool.CoreTool {
 				run.mu.Unlock()
 				checkpoint, err = store.SaveRunCheckpoint(ctx, run.info.WorkspaceKey(), run.info.RunID, *args.Revision, data, run.info.AgentID, run.info.AgentGeneration)
 				if err != nil {
+					run.invalidateCheckpointCache()
 					return actool.Errorf(err.Error()), nil
 				}
+				run.setCachedCheckpoint(checkpoint)
 				run.mu.Lock()
 				if presented > run.savedSequence {
 					run.savedSequence = presented
@@ -155,22 +162,39 @@ func checkpointTool() actool.CoreTool {
 	})
 }
 
-func checkpointSaveMissingFieldError(revision *int64, notes *checkpointNotes, offset int, currentRevision int64) string {
-	if revision == nil && notes != nil && offset == 0 {
+func checkpointSaveMissingFieldError(revision *int64, notes *checkpointNotes, _ int, currentRevision int64) string {
+	// Ignore scope_offset_bytes gracefully on save: models frequently echo the
+	// pagination field returned by read alongside valid save payloads.
+	if revision == nil && notes != nil {
 		return fmt.Sprintf("save requires expected_revision (current checkpoint revision is %d; call action=read first or pass expected_revision: %d)", currentRevision, currentRevision)
 	}
-	if revision == nil || notes == nil || offset != 0 {
-		return "save requires expected_revision and complete notes, without a scope offset"
+	if revision == nil || notes == nil {
+		return fmt.Sprintf("save requires expected_revision (current revision is %d) and complete notes", currentRevision)
 	}
 	return ""
 }
 
 func (r *runLifecycle) claimCheckpoint(ctx context.Context, store *db.DB) (*db.RunCheckpoint, error) {
+	r.mu.Lock()
+	if r.cachedCheckpoint != nil {
+		cp := *r.cachedCheckpoint
+		if len(cp.Notes) > 0 {
+			cp.Notes = append(json.RawMessage(nil), cp.Notes...)
+		}
+		r.mu.Unlock()
+		return &cp, nil
+	}
+	r.mu.Unlock()
 	task, conversation, err := jobOwner(r.info)
 	if err != nil {
 		return nil, err
 	}
-	return store.ClaimRunCheckpoint(ctx, r.info.WorkspaceKey(), r.info.RunID, r.startedAt, task, conversation, r.info.AgentID, r.info.AgentGeneration)
+	cp, err := store.ClaimRunCheckpoint(ctx, r.info.WorkspaceKey(), r.info.RunID, r.startedAt, task, conversation, r.info.AgentID, r.info.AgentGeneration)
+	if err != nil {
+		return nil, err
+	}
+	r.setCachedCheckpoint(cp)
+	return cp, nil
 }
 
 func runTextPage(text string, offset, limit int) (string, int, error) {
@@ -337,20 +361,37 @@ func (r *runLifecycle) contextSnapshot(ctx context.Context, store *db.DB, checkp
 		scopeState.Digest = digest
 		scopeState.Status = "unpinned"
 		if source != "" {
-			policy, compileErr := scope.Compile(source)
-			switch {
-			case compileErr != nil:
-				scopeState.Status = "invalid"
-				scopeState.Error = runTextPreview(compileErr.Error(), 512)
-			case policy.Open():
-				scopeState.Status = "unpinned"
-			case policy.Digest() != digest:
-				scopeState.Status = "invalid"
-				scopeState.Error = "stored scope digest mismatch"
-			default:
-				scopeState.Status = "pinned"
-				scopeState.Pinned = true
-				source = policy.Source()
+			r.mu.Lock()
+			cacheHit := r.cachedScopeState.Status != "" && r.cachedScopeRaw == source && r.cachedScopeDigest == digest
+			cachedState := r.cachedScopeState
+			cachedSource := r.cachedScopeSource
+			r.mu.Unlock()
+			if cacheHit {
+				*scopeState = cachedState
+				source = cachedSource
+			} else {
+				rawSource := source
+				policy, compileErr := scope.Compile(source)
+				switch {
+				case compileErr != nil:
+					scopeState.Status = "invalid"
+					scopeState.Error = runTextPreview(compileErr.Error(), 512)
+				case policy.Open():
+					scopeState.Status = "unpinned"
+				case policy.Digest() != digest:
+					scopeState.Status = "invalid"
+					scopeState.Error = "stored scope digest mismatch"
+				default:
+					scopeState.Status = "pinned"
+					scopeState.Pinned = true
+					source = policy.Source()
+				}
+				r.mu.Lock()
+				r.cachedScopeRaw = rawSource
+				r.cachedScopeDigest = digest
+				r.cachedScopeState = *scopeState
+				r.cachedScopeSource = source
+				r.mu.Unlock()
 			}
 		}
 		page, next, pageErr := runTextPage(source, offset, scopePageSize)

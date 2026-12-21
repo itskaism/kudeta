@@ -43,8 +43,58 @@ export function useLiveTask() {
   return value;
 }
 
-function settle<T>(old: Snapshot<T>, result: PromiseSettledResult<T>, updatedAt: number): Snapshot<T> {
-  return result.status === "fulfilled" ? { data: result.value, updatedAt } : failed(old, result.reason);
+const EMPTY_PENDING: InterceptApprovalRow[] = [];
+const EMPTY_QUESTIONS: OperatorQuestion[] = [];
+
+function sameSnapshotValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== typeof right || left === null || right === null || typeof left !== "object") return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index++) {
+      if (!sameSnapshotValue(left[index], right[index])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(right)) return false;
+  const leftObj = left as Record<string, unknown>;
+  const rightObj = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftObj);
+  const rightKeys = Object.keys(rightObj);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.hasOwn(rightObj, key)) return false;
+    if (!sameSnapshotValue(leftObj[key], rightObj[key])) return false;
+  }
+  return true;
+}
+
+function settle<T>(
+  old: Snapshot<T>,
+  result: PromiseSettledResult<T>,
+  updatedAt: number,
+  lastSuccessAt?: number,
+): Snapshot<T> {
+  if (result.status === "fulfilled") {
+    if (!old.error && old.data !== undefined && sameSnapshotValue(old.data, result.value)) {
+      return old;
+    }
+    return { data: result.value, updatedAt };
+  }
+  const base =
+    lastSuccessAt !== undefined && old.updatedAt !== lastSuccessAt ? { ...old, updatedAt: lastSuccessAt } : old;
+  const next = failed(base, result.reason);
+  if (
+    old.error &&
+    next.error &&
+    old.error.missing === next.error.missing &&
+    old.error.message === next.error.message &&
+    old.data === next.data &&
+    old.updatedAt === next.updatedAt
+  ) {
+    return old;
+  }
+  return next;
 }
 
 function isTaskActive(task: Task | undefined): boolean {
@@ -60,6 +110,12 @@ export function TaskLiveProvider({ id, children }: { id: string; children: React
     inspector: false,
   });
   const hasLoadedRef = React.useRef(false);
+  const lastSuccessRef = React.useRef<{
+    task?: number;
+    stats?: number;
+    intercept?: number;
+    questions?: number;
+  }>({});
 
   const reportSseConnection = React.useCallback((source: SseSource, connected: boolean) => {
     setSseSources((current) => (current[source] === connected ? current : { ...current, [source]: connected }));
@@ -86,12 +142,32 @@ export function TaskLiveProvider({ id, children }: { id: string; children: React
       const now = Date.now();
       if (!signal.aborted) {
         hasLoadedRef.current = true;
-        setData((old) => ({
-          task: settle(old.task, task, now),
-          stats: settle(old.stats, stats, now),
-          intercept: settle(old.intercept, intercept, now),
-          questions: hasQuestionsApi ? settle(old.questions, questions, now) : old.questions,
-        }));
+        if (task.status === "fulfilled") lastSuccessRef.current.task = now;
+        if (stats.status === "fulfilled") lastSuccessRef.current.stats = now;
+        if (intercept.status === "fulfilled") lastSuccessRef.current.intercept = now;
+        if (hasQuestionsApi && questions.status === "fulfilled") lastSuccessRef.current.questions = now;
+        setData((old) => {
+          const nextTask = settle(old.task, task, now, lastSuccessRef.current.task);
+          const nextStats = settle(old.stats, stats, now, lastSuccessRef.current.stats);
+          const nextIntercept = settle(old.intercept, intercept, now, lastSuccessRef.current.intercept);
+          const nextQuestions = hasQuestionsApi
+            ? settle(old.questions, questions, now, lastSuccessRef.current.questions)
+            : old.questions;
+          if (
+            nextTask === old.task &&
+            nextStats === old.stats &&
+            nextIntercept === old.intercept &&
+            nextQuestions === old.questions
+          ) {
+            return old;
+          }
+          return {
+            task: nextTask,
+            stats: nextStats,
+            intercept: nextIntercept,
+            questions: nextQuestions,
+          };
+        });
       }
       return task.status === "fulfilled" && stats.status === "fulfilled" && intercept.status === "fulfilled";
     },
@@ -104,10 +180,22 @@ export function TaskLiveProvider({ id, children }: { id: string; children: React
     void api
       .operatorQuestions("tasks", id)
       .then((result) => {
-        setData((old) => ({
-          ...old,
-          questions: { data: result.questions ?? [], updatedAt: Date.now() },
-        }));
+        const nextList = result.questions ?? EMPTY_QUESTIONS;
+        const now = Date.now();
+        lastSuccessRef.current.questions = now;
+        setData((old) => {
+          if (
+            !old.questions.error &&
+            old.questions.data !== undefined &&
+            sameSnapshotValue(old.questions.data, nextList)
+          ) {
+            return old;
+          }
+          return {
+            ...old,
+            questions: { data: nextList, updatedAt: now },
+          };
+        });
       })
       .catch(() => {
         // Keep the last known snapshot; the periodic poll retries automatically.
@@ -117,13 +205,60 @@ export function TaskLiveProvider({ id, children }: { id: string; children: React
   const base = data.task.data;
   const stats = data.stats.data;
   const active = data.stats.error ? undefined : stats?.active_task;
-  const pending = React.useMemo(
-    () => data.intercept.data?.filter((row) => row.status === "pending") ?? [],
-    [data.intercept.data],
-  );
-  const questions = React.useMemo(() => data.questions.data ?? [], [data.questions.data]);
+  const hasActive = Boolean(active);
+  const inFlight = active?.in_flight;
+  const goalsTotal = active?.goals_total;
+  const goalsMet = active?.goals_met;
+  const engineMode = active ? (stats?.engine_mode ?? active.engine_mode) : undefined;
+  const paused = active?.paused;
 
-  if (!base)
+  const task = React.useMemo<Task | undefined>(() => {
+    if (!base) return undefined;
+    if (!hasActive) return base;
+    if (
+      base.in_flight === inFlight &&
+      base.goals_total === goalsTotal &&
+      base.goals_met === goalsMet &&
+      base.engine_mode === engineMode &&
+      base.paused === paused
+    ) {
+      return base;
+    }
+    return {
+      ...base,
+      in_flight: inFlight,
+      goals_total: goalsTotal,
+      goals_met: goalsMet,
+      engine_mode: engineMode,
+      paused,
+    };
+  }, [base, hasActive, inFlight, goalsTotal, goalsMet, engineMode, paused]);
+
+  const pending = React.useMemo(() => {
+    const rows = data.intercept.data;
+    if (!rows?.length) return EMPTY_PENDING;
+    const filtered = rows.filter((row) => row.status === "pending");
+    return filtered.length ? filtered : EMPTY_PENDING;
+  }, [data.intercept.data]);
+
+  const questions = React.useMemo(() => data.questions.data ?? EMPTY_QUESTIONS, [data.questions.data]);
+
+  const contextValue = React.useMemo<LiveTask | null>(() => {
+    if (!task) return null;
+    return {
+      task,
+      stats,
+      pending,
+      questions,
+      pollInterval,
+      sseConnected,
+      reportSseConnection,
+      refreshQuestions,
+      retry: retryCore,
+    };
+  }, [task, stats, pending, questions, pollInterval, sseConnected, reportSseConnection, refreshQuestions, retryCore]);
+
+  if (!contextValue)
     return (
       <div className="p-4">
         <Link className="text-sm underline" href="/function/tasks">
@@ -132,30 +267,8 @@ export function TaskLiveProvider({ id, children }: { id: string; children: React
         <ReadStatus label={`Task ${id}`} resource={{ ...data.task, retry: retryCore, loading: !data.task.error }} />
       </div>
     );
-  const task = active
-    ? {
-        ...base,
-        in_flight: active.in_flight,
-        goals_total: active.goals_total,
-        goals_met: active.goals_met,
-        engine_mode: stats?.engine_mode ?? active.engine_mode,
-        paused: active.paused,
-      }
-    : base;
   return (
-    <LiveContext.Provider
-      value={{
-        task,
-        stats,
-        pending,
-        questions,
-        pollInterval,
-        sseConnected,
-        reportSseConnection,
-        refreshQuestions,
-        retry: retryCore,
-      }}
-    >
+    <LiveContext.Provider value={contextValue}>
       <div className="flex h-[100dvh] min-h-0 w-full flex-col overflow-hidden bg-background">
         {(data.task.error || data.stats.error || data.intercept.error) && (
           <div className="shrink-0 border-b bg-amber-500/10 px-4 py-1 text-amber-950 dark:text-amber-200">

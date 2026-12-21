@@ -49,23 +49,51 @@ if [ "${1:-}" = "--init" ]; then
   offline="${KUDETA_EXECUTOR_OFFLINE:-0}"
   if [ "$offline" != 1 ]; then
     log="${TMPDIR:-/tmp}/.kudeta-relay.log"
-    "$KUDETA_EGRESS_RELAY" --socket "$KUDETA_EGRESS_SOCKET" --listen 127.0.0.1:18181 >>"$log" 2>&1 &
-    relay_pid=$!
+    fifo="${TMPDIR:-/tmp}/.kudeta-relay-ready.$$"
     ready=0
-    for _ in $(seq 1 50); do
-      # Probe in a subshell: both the fd and the stderr redirect unwind with
-      # it, so the init shell keeps a usable stderr for the tool call.
-      if (exec 3<>/dev/tcp/127.0.0.1/18181) 2>/dev/null; then
+    relay_pid=""
+    used_fifo=0
+    rm -f -- "$fifo"
+    if mkfifo -m 0600 -- "$fifo" 2>/dev/null; then
+      used_fifo=1
+      # Hold an O_RDWR descriptor briefly so separate read/write opens never
+      # block, then hand only the write end (fd 5) to the relay and unlink.
+      exec 4<>"$fifo"
+      exec 3<"$fifo"
+      exec 5>"$fifo"
+      exec 4>&-
+      rm -f -- "$fifo"
+      "$KUDETA_EGRESS_RELAY" --socket "$KUDETA_EGRESS_SOCKET" --listen 127.0.0.1:18181 --ready-fd 5 >>"$log" 2>&1 3>&- &
+      relay_pid=$!
+      exec 5>&-
+      ready_line=""
+      if IFS= read -r -t 5 -u 3 ready_line && [ "$ready_line" = "ok" ]; then
         ready=1
-        break
       fi
-      kill -0 "$relay_pid" 2>/dev/null || break
-      sleep 0.1
-    done
+      exec 3<&-
+    fi
+    if [ "$ready" != 1 ]; then
+      # Fall back to the TCP probe loop if FIFO setup failed or an older relay
+      # binary rejected --ready-fd.
+      if [ "$used_fifo" != 1 ] || { ! kill -0 "$relay_pid" 2>/dev/null && grep -q "ready-fd" "$log" 2>/dev/null; }; then
+        "$KUDETA_EGRESS_RELAY" --socket "$KUDETA_EGRESS_SOCKET" --listen 127.0.0.1:18181 >>"$log" 2>&1 &
+        relay_pid=$!
+        for ((i = 0; i < 50; i++)); do
+          # Probe in a subshell: both the fd and the stderr redirect unwind with
+          # it, so the init shell keeps a usable stderr for the tool call.
+          if (exec 3<>/dev/tcp/127.0.0.1/18181) 2>/dev/null; then
+            ready=1
+            break
+          fi
+          kill -0 "$relay_pid" 2>/dev/null || break
+          sleep 0.05
+        done
+      fi
+    fi
     if [ "$ready" != 1 ]; then
       echo "opsec-bash: egress relay did not become ready on 127.0.0.1:18181" >&2
       [ -s "$log" ] && tail -n 20 "$log" >&2
-      kill "$relay_pid" 2>/dev/null || true
+      [ -n "$relay_pid" ] && kill "$relay_pid" 2>/dev/null || true
       exit 70
     fi
   fi

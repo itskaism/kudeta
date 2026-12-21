@@ -186,6 +186,9 @@ func applyExecutionBoundary(ctx context.Context, tools []actool.CoreTool) ([]act
 	for i, t := range tools {
 		if adapter := containedNetwork(t); adapter != nil {
 			contained[adapter] = struct{}{}
+			if browserTool, ok := adapter.(*isolatedBrowserTool); ok && browserTool.browser != nil {
+				browserTool.browser.attachSharedState(state)
+			}
 			if state.info.TaskID <= 0 && executionName(t.Name()) == "websearch" {
 				state.publicFetchAllowed = true
 			}
@@ -247,7 +250,7 @@ func (t *executionTool) Prompt() string {
 		return webFetchDescription
 	}
 	prompt := t.CoreTool.Prompt()
-	if executionName(t.Name()) == "bash" && !strings.Contains(prompt, "no raw UDP/53") {
+	if prompt != "" && executionName(t.Name()) == "bash" && !strings.Contains(prompt, "no raw UDP/53") {
 		return prompt + bashSandboxNetworkNote
 	}
 	return prompt

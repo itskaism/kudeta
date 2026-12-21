@@ -195,11 +195,16 @@ WHERE a.key = 'planner'`).Scan(&plannerVars); err != nil {
 	// Every seed gate is recorded so later runs leave user edits alone.
 	for _, key := range []string{
 		"interactive_shell_default_v1",
+		"interactive_shell_default_v2",
+		"max_turns_default_v1",
+		"skill_visibility_cleanup_v1",
 		"intercept_default_rules_v1",
 		"intercept_default_rules_v2",
 		"intercept_default_rules_v3",
 		"intercept_default_rules_v4_ask_paths",
+		"intercept_default_rules_v5_narrow_clear",
 		"asset_intercept_default_rules_v1",
+		"hot_indexes_v1",
 	} {
 		if v, ok, err := d.GetSetting(key); err != nil || !ok || v == "" {
 			t.Fatalf("seed gate %s: value=%q ok=%v err=%v", key, v, ok, err)
@@ -462,5 +467,57 @@ func TestDBInterceptDefaultRulesV4AskPaths(t *testing.T) {
 	}
 	if got := getAction(bulkName); got != "allow" {
 		t.Fatalf("custom action overwritten: %q, want allow", got)
+	}
+}
+
+func TestDBInterceptDefaultRulesV5NarrowClear(t *testing.T) {
+	d := openTest(t)
+	const bulkName = "[built-in] Bulk clear / wipe endpoint paths"
+
+	getPattern := func() string {
+		t.Helper()
+		var pat string
+		if err := d.QueryRow(`SELECT pattern FROM intercept_rules WHERE name=$1`, bulkName).Scan(&pat); err != nil {
+			t.Fatalf("query pattern: %v", err)
+		}
+		return pat
+	}
+
+	if got := getPattern(); got != bulkClearEndpointPathPattern {
+		t.Fatalf("seeded pattern=%q, want narrowed pattern", got)
+	}
+
+	// Simulate an upgraded DB still carrying the legacy v1 pattern.
+	if _, err := d.Exec(`UPDATE intercept_rules SET pattern=$1 WHERE name=$2`, bulkClearEndpointPathPatternV1, bulkName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM settings WHERE key='intercept_default_rules_v5_narrow_clear'`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`UPDATE intercept_rules SET pattern=$1 WHERE name=$2`, bulkClearEndpointPathPattern, bulkName)
+		_ = d.SetSetting("intercept_default_rules_v5_narrow_clear", "done")
+	})
+
+	if err := d.seedDefaultInterceptRulesV5(); err != nil {
+		t.Fatalf("seedDefaultInterceptRulesV5: %v", err)
+	}
+	if got := getPattern(); got != bulkClearEndpointPathPattern {
+		t.Fatalf("after v5 pattern=%q, want narrowed pattern", got)
+	}
+
+	// Custom user-edited patterns must be preserved untouched.
+	const customPat = `(?i)/custom-wipe$`
+	if _, err := d.Exec(`UPDATE intercept_rules SET pattern=$1 WHERE name=$2`, customPat, bulkName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM settings WHERE key='intercept_default_rules_v5_narrow_clear'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.seedDefaultInterceptRulesV5(); err != nil {
+		t.Fatalf("seedDefaultInterceptRulesV5 custom: %v", err)
+	}
+	if got := getPattern(); got != customPat {
+		t.Fatalf("custom pattern overwritten: %q, want %q", got, customPat)
 	}
 }

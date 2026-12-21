@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package db
 
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
 // ToolUsage records one catalog invocation by attribution dimension only.
 type ToolUsage struct {
 	ToolKey       string `json:"tool_key"`
@@ -17,6 +23,26 @@ func (d *DB) InsertToolUsage(u *ToolUsage) error {
 VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''))`,
 		u.ToolKey, u.AgentKey, nullIfZero(u.TaskID), nullIfZero(u.ExplorationID),
 		nullIfZero(u.IntentID), u.SessionID)
+	return err
+}
+
+// InsertToolUsageBatch appends multiple ledger rows in one multi-row INSERT.
+func (d *DB) InsertToolUsageBatch(ctx context.Context, rows []*ToolUsage) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO tool_usage(tool_key, agent_key, task_id, exploration_id, intent_id, session_id) VALUES `)
+	args := make([]any, 0, len(rows)*6)
+	for i, u := range rows {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		base := i*6 + 1
+		fmt.Fprintf(&sb, "($%d,NULLIF($%d,''),$%d,$%d,$%d,NULLIF($%d,''))", base, base+1, base+2, base+3, base+4, base+5)
+		args = append(args, u.ToolKey, u.AgentKey, nullIfZero(u.TaskID), nullIfZero(u.ExplorationID), nullIfZero(u.IntentID), u.SessionID)
+	}
+	_, err := d.ExecContext(ctx, sb.String(), args...)
 	return err
 }
 

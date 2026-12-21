@@ -514,9 +514,9 @@ func (s *Server) seedFindingRetester() error {
 		return nil
 	}
 	var agentID int64
-	err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled)
-	VALUES ($1,'Vulnerability Retest','Started manually from finding details; reads the original evidence and saves an independent retest conclusion.','assistant',false,true)
-	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey).Scan(&agentID)
+	err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled,max_turns)
+	VALUES ($1,'Vulnerability Retest','Started manually from finding details; reads the original evidence and saves an independent retest conclusion.','assistant',false,true,$2)
+	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey, db.DefaultBuiltinMaxTurns[db.FindingRetestAgentKey]).Scan(&agentID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}

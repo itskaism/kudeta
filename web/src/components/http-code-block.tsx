@@ -117,14 +117,41 @@ function BodyLine({ body, format }: { body: string; format: BodyFormat }) {
   return <>{body}</>;
 }
 
+export const HIGHLIGHT_MAX_BYTES = 32 * 1024;
+export const HIGHLIGHT_MAX_LINES = 400;
+
+function countLines(text: string): number {
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+function utf8ByteLength(text: string): number {
+  if (!text) return 0;
+  return new TextEncoder().encode(text).length;
+}
+
 export function HttpCodeBlock({ raw }: { raw: string }) {
   const [wrapLines, setWrapLines] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
+  // Track which payload the operator explicitly opted to highlight so switching messages resets safely.
+  const [highlightedRaw, setHighlightedRaw] = React.useState<string | null>(null);
   const value = raw || "(empty)";
-  const lines = value.replaceAll("\r\n", "\n").split("\n");
-  const separator = lines.indexOf("");
-  const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
-  const bodyFormat = detectBodyFormat(body);
+  const normalized = React.useMemo(() => value.replaceAll("\r\n", "\n"), [value]);
+  const byteLength = React.useMemo(() => utf8ByteLength(raw), [raw]);
+  const lineCount = React.useMemo(() => countLines(normalized), [normalized]);
+  const isLarge = byteLength > HIGHLIGHT_MAX_BYTES || lineCount > HIGHLIGHT_MAX_LINES;
+  const plainMode = isLarge && highlightedRaw !== raw;
+
+  const parsed = React.useMemo(() => {
+    if (plainMode) return null;
+    const lines = normalized.split("\n");
+    const separator = lines.indexOf("");
+    const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
+    return { lines, separator, bodyFormat: detectBodyFormat(body) };
+  }, [normalized, plainMode]);
 
   React.useEffect(() => {
     if (!copied) return;
@@ -140,7 +167,7 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
     toast.error("Copy failed; use Ctrl/Cmd+A then copy");
   }
 
-  function renderLine(line: string, index: number) {
+  function renderLine(line: string, index: number, separator: number, bodyFormat: BodyFormat) {
     if (index === 0) return <StartLine line={line} />;
     if (separator < 0 || index < separator) return <HeaderLine line={line} />;
     if (index === separator) return null;
@@ -148,74 +175,106 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
   }
 
   return (
-    <div className="relative mx-3 my-4 overflow-hidden rounded-md border bg-background shadow-xs">
-      <div className="absolute top-2 right-2 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={wrapLines ? "Disable word wrap" : "Enable word wrap"}
-              aria-pressed={wrapLines}
-              onClick={() => setWrapLines((current) => !current)}
-            >
-              <WrapTextIcon />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">{wrapLines ? "Disable word wrap" : "Enable word wrap"}</TooltipContent>
-        </Tooltip>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={copied ? "Message copied" : "Copy message"}
-              onClick={() => void copyPacket()}
-            >
-              {copied ? <CheckIcon /> : <CopyIcon />}
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">{copied ? "Copied" : "Copy message"}</TooltipContent>
-        </Tooltip>
-      </div>
-      {/* A textarea cannot carry line numbers or highlighted markup. */}
-      {/* biome-ignore lint/a11y/useSemanticElements: highlighted, line-numbered text cannot be a textarea. */}
-      <div
-        role="textbox"
-        aria-label="HTTP message code"
-        aria-multiline="true"
-        aria-readonly="true"
-        tabIndex={0}
-        className="max-h-[calc(100vh-15rem)] min-w-0 overflow-auto bg-background py-3 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        onKeyDown={(event) => {
-          if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "a") return;
-          event.preventDefault();
-          const selection = window.getSelection();
-          if (!selection) return;
-          const range = document.createRange();
-          range.selectNodeContents(event.currentTarget);
-          selection.removeAllRanges();
-          selection.addRange(range);
-        }}
-      >
-        {lines.map((line, index) => (
-          <div
-            key={`${index}-${line}`}
-            data-line={index + 1}
-            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
+    <div className="mx-3 my-4 overflow-hidden rounded-md border bg-background shadow-xs">
+      {isLarge && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-3 py-1.5 text-xs">
+          <span className="text-muted-foreground tabular-nums">
+            {plainMode ? "Plain view for large message" : "Syntax highlighting enabled"} (
+            {byteLength.toLocaleString("en-US")} bytes, {lineCount.toLocaleString("en-US")}{" "}
+            {lineCount === 1 ? "line" : "lines"})
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            aria-pressed={!plainMode}
+            onClick={() => setHighlightedRaw(plainMode ? raw : null)}
           >
-            <code
+            {plainMode ? "Highlight syntax" : "Use plain view"}
+          </Button>
+        </div>
+      )}
+      <div className="relative">
+        <div className="absolute top-2 right-2 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={wrapLines ? "Disable word wrap" : "Enable word wrap"}
+                aria-pressed={wrapLines}
+                onClick={() => setWrapLines((current) => !current)}
+              >
+                <WrapTextIcon aria-hidden="true" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{wrapLines ? "Disable word wrap" : "Enable word wrap"}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={copied ? "Message copied" : "Copy message"}
+                onClick={() => void copyPacket()}
+              >
+                {copied ? <CheckIcon aria-hidden="true" /> : <CopyIcon aria-hidden="true" />}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{copied ? "Copied" : "Copy message"}</TooltipContent>
+          </Tooltip>
+        </div>
+        {/* A textarea cannot carry line numbers or highlighted markup. */}
+        {/* biome-ignore lint/a11y/useSemanticElements: highlighted, line-numbered text cannot be a textarea. */}
+        <div
+          role="textbox"
+          aria-label="HTTP message code"
+          aria-multiline="true"
+          aria-readonly="true"
+          tabIndex={0}
+          className="max-h-[calc(100vh-15rem)] min-w-0 overflow-auto bg-background py-3 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onKeyDown={(event) => {
+            if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "a") return;
+            event.preventDefault();
+            const selection = window.getSelection();
+            if (!selection) return;
+            const range = document.createRange();
+            range.selectNodeContents(event.currentTarget);
+            selection.removeAllRanges();
+            selection.addRange(range);
+          }}
+        >
+          {plainMode || !parsed ? (
+            <pre
               className={cn(
-                "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
+                "m-0 min-w-0 px-3 pr-16 leading-relaxed [tab-size:4]",
                 wrapLines ? "break-words whitespace-pre-wrap" : "whitespace-pre",
               )}
             >
-              {renderLine(line, index)}
-            </code>
-          </div>
-        ))}
+              {normalized}
+            </pre>
+          ) : (
+            parsed.lines.map((line, index) => (
+              <div
+                // biome-ignore lint/suspicious/noArrayIndexKey: HTTP lines are positional within a static snapshot.
+                key={index}
+                data-line={index + 1}
+                className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
+              >
+                <code
+                  className={cn(
+                    "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
+                    wrapLines ? "break-words whitespace-pre-wrap" : "whitespace-pre",
+                  )}
+                >
+                  {renderLine(line, index, parsed.separator, parsed.bodyFormat)}
+                </code>
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   );

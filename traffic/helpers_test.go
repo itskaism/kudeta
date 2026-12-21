@@ -57,6 +57,9 @@ func openTraffic(t *testing.T) (*Traffic, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Disable the 60s GC grace period in unit tests so deletion tests observe
+	// blob reclamation immediately; blob_test.go covers the grace window directly.
+	tr.blobGCGrace = 0
 	t.Cleanup(func() { tr.Close() })
 	return tr, dir
 }

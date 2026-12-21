@@ -47,29 +47,49 @@ func TestAntiSlopInjectedAcrossAllAgentPromptsBeforeLanguageTail(t *testing.T) {
 	stubPrompt(t, nil)
 	stubAntiSlop(t, func() bool { return true })
 
-	cases := []struct {
+	userFacing := []struct {
 		name string
 		sys  string
 	}{
 		{"chat", chatSystem("custom_chat", "/data", "/work")},
 		{"mainagent", mainAgentSystem("audit target", "/data", "/work")},
-		{"planner", plannerSystem("audit target", "/data", "/work")},
-		{"worker", workerSystem("", "", "/data", "/work")},
 	}
-	for _, tc := range cases {
+	for _, tc := range userFacing {
 		antiIdx := strings.Index(tc.sys, "Response quality contract (Anti Slop v4.1.2)")
 		langIdx := strings.LastIndex(tc.sys, "Output language contract")
 		if antiIdx < 0 {
-			t.Errorf("%s prompt missing Anti Slop directive", tc.name)
+			t.Errorf("%s prompt missing full Anti Slop directive", tc.name)
 			continue
 		}
 		if langIdx <= antiIdx {
 			t.Errorf("%s prompt must keep Output language contract after Anti Slop (anti=%d lang=%d)", tc.name, antiIdx, langIdx)
 		}
-		// Must stay inside the static cached prefix produced by deferredSystem.
 		system, boundary := deferredSystem(tc.sys, DeferredInfo{})
 		if boundary != len(system) || !strings.Contains(system[0], "Response quality contract (Anti Slop v4.1.2)") {
 			t.Errorf("%s Anti Slop directive did not remain in cached prefix", tc.name)
+		}
+	}
+
+	internalRoles := []struct {
+		name string
+		sys  string
+	}{
+		{"planner", plannerSystem("audit target", "/data", "/work")},
+		{"worker", workerSystem("", "", "/data", "/work")},
+		{"retester", chatSystem("retester", "/data", "/work")},
+	}
+	for _, tc := range internalRoles {
+		if strings.Contains(tc.sys, "Response quality contract (Anti Slop v4.1.2)") {
+			t.Errorf("%s internal role should use compact note, not full Anti Slop directive", tc.name)
+		}
+		compactIdx := strings.Index(tc.sys, "no em dashes")
+		langIdx := strings.LastIndex(tc.sys, "Output language contract")
+		if compactIdx < 0 {
+			t.Errorf("%s prompt missing compact Anti Slop note", tc.name)
+			continue
+		}
+		if langIdx <= compactIdx {
+			t.Errorf("%s prompt must keep Output language contract after compact Anti Slop note (compact=%d lang=%d)", tc.name, compactIdx, langIdx)
 		}
 	}
 
@@ -82,9 +102,10 @@ func TestAntiSlopInjectedAcrossAllAgentPromptsBeforeLanguageTail(t *testing.T) {
 		{"mainagent", mainAgentSystem("audit target", "/data", "/work")},
 		{"planner", plannerSystem("audit target", "/data", "/work")},
 		{"worker", workerSystem("", "", "/data", "/work")},
+		{"retester", chatSystem("retester", "/data", "/work")},
 	} {
-		if strings.Contains(tc.sys, "Response quality contract (Anti Slop v4.1.2)") {
-			t.Errorf("%s prompt retained Anti Slop directive while disabled", tc.name)
+		if strings.Contains(tc.sys, "Response quality contract (Anti Slop v4.1.2)") || strings.Contains(tc.sys, "no em dashes") {
+			t.Errorf("%s prompt retained Anti Slop directive/note while disabled", tc.name)
 		}
 	}
 }

@@ -153,12 +153,19 @@ type Server struct {
 	// taskEventsMu guards lazy initialization of the shared per-task SSE hub.
 	taskEventsMu sync.Mutex
 	taskEvents   *taskEventHub
+
+	// scopeCache is a bounded LRU cache (max 256, 3s TTL) of compiled task scopes.
+	scopeCache scopePolicyCache
+	// toolUsage batches tool_usage writes asynchronously off the hot tool path.
+	toolUsage *toolUsageSink
 }
 
-// provEntry pairs a cached provider with the config it was built from.
+// provEntry pairs a cached provider with its config and underlying transport so
+// cache invalidation can close idle connections cleanly.
 type provEntry struct {
-	prov llm.Provider
-	cfg  agent.Config
+	prov      llm.Provider
+	cfg       agent.Config
+	transport *http.Transport
 }
 
 // triggeredRun is one queued P3 fire waiting for its turn. taskID plus
@@ -287,9 +294,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			return m.pg, nil
 		}
 		s.applyTargetRateLimit()
+		s.toolUsage = newToolUsageSink(ctx, m.pg)
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // expose skills/MCP plus traffic and orchestration tools
 		domainReg := buildDomainReg(m.Assets())
-		wireTools(m.pg, domainReg)   // built-in tool table: per-agent filtering, overrides, defaults
+		wireToolsWithRecorder(m.pg, domainReg, s.toolUsage) // built-in tool table: per-agent filtering, overrides, defaults
 		seedPrompts(m.pg)            // seed default prompt bodies when missing
 		warnBrokenSkills(s.skillDir) // report skills whose frontmatter did not parse
 		s.seedOrchestrationTools()   // seed cross-task orchestration tools
@@ -364,17 +372,15 @@ func (s *Server) restoreTaskRuntimes() {
 	}
 }
 
-// agentMaxTurns reports max_turns for an agent key; 0 means unlimited and is
-// also the fallback without a DB row.
+// agentMaxTurns reports max_turns for an agent key, falling back to the
+// built-in role default when the stored value is 0 (unconfigured).
 func (s *Server) agentMaxTurns(key string) int {
-	if s.m.pg == nil {
-		return 0
+	if s.m != nil && s.m.pg != nil {
+		if a, err := s.m.pg.GetAgentByKey(key); err == nil && a != nil && a.MaxTurns > 0 {
+			return a.MaxTurns
+		}
 	}
-	a, err := s.m.pg.GetAgentByKey(key)
-	if err != nil || a == nil {
-		return 0
-	}
-	return a.MaxTurns
+	return db.DefaultBuiltinMaxTurns[key]
 }
 
 // agentRunSeconds reports the wall-clock run budget for an agent key. Zero means
@@ -523,6 +529,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// task chains and bindings share one rate limiter with the global path.
 	if active, _ := s.m.pg.ActiveProfile(); active != nil {
 		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg.SameEndpoint(cfg) {
+			cfg.ProfileID = active.ID
 			prov, _, _ = s.providerForProfile(active.ID)
 		}
 	}
@@ -671,11 +678,16 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	if !ok {
 		return nil, agent.Config{}, false
 	}
-	prov, err := cfg.NewProvider()
+	rawProv, err := cfg.NewProvider()
 	if err != nil {
 		log.Printf("[engine] build provider for LLM profile %d failed: %v", id, err)
 		return nil, agent.Config{}, false
 	}
+	var tr *http.Transport
+	if sr, ok := rawProv.(sharedProviderResources); ok && sr != nil {
+		tr = sr.SharedTransport()
+	}
+	prov := rawProv
 	// Record with the profile name attached.
 	if p != nil {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
@@ -684,15 +696,23 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen { // cache was dropped while building; start over
 		s.provCacheMu.Unlock()
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
 		return s.providerForProfile(id)
 	}
+	var discardedTR *http.Transport
 	if e := s.provByProfile[id]; e != nil { // another caller won the race
+		discardedTR = tr
 		prov, cfg = e.prov, e.cfg
 	} else {
-		s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg}
+		s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg, transport: tr}
 		log.Printf("[engine] built provider for LLM profile %d (%s / %s)", id, cfg.Provider(), cfg.Model)
 	}
 	s.provCacheMu.Unlock()
+	if discardedTR != nil {
+		discardedTR.CloseIdleConnections()
+	}
 	return prov, cfg, true
 }
 
@@ -728,17 +748,31 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	return ca
 }
 
-// invalidateProfileAgents drops the per-profile chat and provider caches so edits,
-// activations, deletes and binding changes rebuild pinned task agents and
-// re-resolve bound models on their next round.
+// invalidateProfileAgents drops the per-profile chat, provider, and derived
+// effort caches, closing idle connections on evicted transports so edits,
+// activations, deletes and binding changes rebuild cleanly on the next round.
 func (s *Server) invalidateProfileAgents() {
 	s.profMu.Lock()
 	s.profChatAgents = map[int64]*agent.ChatAgent{}
 	s.profMu.Unlock()
 	s.provCacheMu.Lock()
+	evicted := s.provByProfile
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
 	s.provCacheMu.Unlock()
+	ClearEffortProviderCache()
+	for _, entry := range evicted {
+		if entry == nil {
+			continue
+		}
+		if entry.transport != nil {
+			entry.transport.CloseIdleConnections()
+		} else if sr, ok := entry.prov.(sharedProviderResources); ok && sr != nil {
+			if tr := sr.SharedTransport(); tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
+	}
 	s.invalidateTaskAgents()
 }
 
@@ -965,17 +999,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/conversations/{id}/operator-questions/{questionID}/image", s.operatorQuestionImage)
 
 	mux.HandleFunc("GET /api/agents", s.pgListAgents)
-	mux.HandleFunc("POST /api/agents", s.pgCreateAgent)
+	mux.HandleFunc("POST /api/agents", s.withToolCatalogueInvalidation(s.pgCreateAgent))
 	mux.HandleFunc("GET /api/agents/{key}", s.pgGetAgent)
-	mux.HandleFunc("PATCH /api/agents/{key}", s.pgUpdateAgent)
-	mux.HandleFunc("DELETE /api/agents/{key}", s.pgDeleteAgent)
-	mux.HandleFunc("PUT /api/agents/{key}/config", s.pgSaveAgentConfig)
-	mux.HandleFunc("PUT /api/agents/{key}/prompt", s.pgSavePrompt)
-	mux.HandleFunc("POST /api/agents/{key}/prompt/reset", s.pgResetPrompt)
-	mux.HandleFunc("PUT /api/agents/{key}/wrapup", s.pgSaveWrapup)
-	mux.HandleFunc("POST /api/agents/{key}/wrapup/reset", s.pgResetWrapup)
-	mux.HandleFunc("PUT /api/agents/{key}/wrapup/task-timeout", s.pgSaveTaskTimeoutWrapup)
-	mux.HandleFunc("POST /api/agents/{key}/wrapup/task-timeout/reset", s.pgResetTaskTimeoutWrapup)
+	mux.HandleFunc("PATCH /api/agents/{key}", s.withToolCatalogueInvalidation(s.pgUpdateAgent))
+	mux.HandleFunc("DELETE /api/agents/{key}", s.withToolCatalogueInvalidation(s.pgDeleteAgent))
+	mux.HandleFunc("PUT /api/agents/{key}/config", s.withToolCatalogueInvalidation(s.pgSaveAgentConfig))
+	mux.HandleFunc("PUT /api/agents/{key}/prompt", s.withToolCatalogueInvalidation(s.pgSavePrompt))
+	mux.HandleFunc("POST /api/agents/{key}/prompt/reset", s.withToolCatalogueInvalidation(s.pgResetPrompt))
+	mux.HandleFunc("PUT /api/agents/{key}/wrapup", s.withToolCatalogueInvalidation(s.pgSaveWrapup))
+	mux.HandleFunc("POST /api/agents/{key}/wrapup/reset", s.withToolCatalogueInvalidation(s.pgResetWrapup))
+	mux.HandleFunc("PUT /api/agents/{key}/wrapup/task-timeout", s.withToolCatalogueInvalidation(s.pgSaveTaskTimeoutWrapup))
+	mux.HandleFunc("POST /api/agents/{key}/wrapup/task-timeout/reset", s.withToolCatalogueInvalidation(s.pgResetTaskTimeoutWrapup))
 	mux.HandleFunc("GET /api/agents/{key}/triggers", s.pgListTriggers)
 	mux.HandleFunc("POST /api/agents/{key}/triggers", s.pgCreateTrigger)
 	mux.HandleFunc("PATCH /api/triggers/{id}", s.pgUpdateTrigger)
@@ -1133,20 +1167,10 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out["exploration"] = st
 
 	// Running state and heartbeat, separate from "LLM configured".
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
-	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
-	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
-		}
-	}
+	counts, _ := t.Store.CountIntentsAndGoals()
+	inFlight := counts.RunningIntents
+	goalsTotal := counts.GoalsTotal
+	goalsMet := counts.GoalsMet
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
 	activeCalls := s.engine.ActiveLLMCalls(t.ID)
@@ -1176,7 +1200,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		"llm_in_flight": activeCalls,
 		"last_activity": last,
 		"stalled":       stalled,
-		"goals_total":   len(goals),
+		"goals_total":   goalsTotal,
 		"goals_met":     goalsMet,
 	}
 	writeJSON(w, 200, out)
@@ -1412,17 +1436,10 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.engine.decInflight(t.ID)
-	intents, err := t.Store.ListByKind(db.KindIntent, 1000000)
+	before, err := t.Store.ListBlockedIntents()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
-	}
-	before := make([]*db.Node, 0)
-	for _, intent := range intents {
-		if intent.State == "blocked" {
-			copy := *intent
-			before = append(before, &copy)
-		}
 	}
 	n, err := t.Store.ReopenBlockedIntents()
 	if err != nil {
@@ -1776,6 +1793,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, "task was not launched: authorized scope could not be saved")
 			return
 		}
+		s.invalidateScopeCache(t.ExpID)
 	}
 	// Shared launch path (seed, optional seed intent, background goal
 	// decomposition, engine.Run) — the same one spawn_task uses. It is async, so

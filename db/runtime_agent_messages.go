@@ -10,8 +10,45 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// runtimeMailboxGens tracks a monotonic per-agent generation bumped whenever a
+// message is committed to that agent's inbox so workers can skip empty
+// DeliverRuntimeMessages FOR UPDATE transactions while clean.
+var runtimeMailboxGens sync.Map // agentID int64 -> *atomic.Uint64
+
+func runtimeMailboxGenSlot(agentID int64) *atomic.Uint64 {
+	if existing, ok := runtimeMailboxGens.Load(agentID); ok {
+		return existing.(*atomic.Uint64)
+	}
+	created := &atomic.Uint64{}
+	actual, _ := runtimeMailboxGens.LoadOrStore(agentID, created)
+	return actual.(*atomic.Uint64)
+}
+
+// MarkRuntimeMailboxDirty bumps the mailbox generation for agentID so any
+// running worker checks its inbox on the next turn.
+func MarkRuntimeMailboxDirty(agentID int64) {
+	if agentID <= 0 {
+		return
+	}
+	runtimeMailboxGenSlot(agentID).Add(1)
+}
+
+// RuntimeMailboxGeneration returns the current inbox mutation generation for
+// agentID.
+func RuntimeMailboxGeneration(agentID int64) uint64 {
+	if agentID <= 0 {
+		return 0
+	}
+	if existing, ok := runtimeMailboxGens.Load(agentID); ok {
+		return existing.(*atomic.Uint64).Load()
+	}
+	return 0
+}
 
 // RuntimeMessage is one canonical mailbox row. The inbox and the outbox are
 // views over the same rows. Sender 0 is the authenticated operator.
@@ -282,7 +319,11 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
 	if err != nil {
 		return RuntimeMessage{}, false, err
 	}
-	return msg, true, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return RuntimeMessage{}, false, err
+	}
+	MarkRuntimeMailboxDirty(recipientID)
+	return msg, true, nil
 }
 
 // loadRuntimeMessageByClient resolves a sender's own client key. Operator

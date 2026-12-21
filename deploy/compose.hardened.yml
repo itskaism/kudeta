@@ -33,6 +33,8 @@ services:
       KUDETA_CORS_ORIGINS: ${KUDETA_CORS_ORIGINS:-}
       KUDETA_SECRET_KEY: ${KUDETA_SECRET_KEY:-}
       KUDETA_JWT_KEY: ${KUDETA_JWT_KEY:-}
+      # Soft Go heap limit inside the 6g cgroup to leave headroom for Chromium and sandboxed tools.
+      GOMEMLIMIT: "3800MiB"
     deploy:
       resources:
         limits:

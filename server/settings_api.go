@@ -472,6 +472,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	invalidateAssemblyCache()
 	writeJSON(w, 200, s.settingsPayload())
 }
 

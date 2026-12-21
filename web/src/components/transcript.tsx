@@ -54,6 +54,67 @@ function laneChip(worker: string): string {
 
 const SCROLL_VIEWPORT = '[data-slot="scroll-area-viewport"]';
 
+type SharedObserverEntry = {
+  ctor: typeof IntersectionObserver;
+  observer: IntersectionObserver;
+  callbacks: Map<Element, () => void>;
+};
+
+// Share one IntersectionObserver per (scroll root, rootMargin) so long transcripts
+// do not allocate hundreds of independent browser observers.
+const rootObserverRegistry = new WeakMap<Element, Map<string, SharedObserverEntry>>();
+const viewportObserverRegistry = new Map<string, SharedObserverEntry>();
+
+function observerBucketFor(root: Element | null): Map<string, SharedObserverEntry> {
+  if (!root) return viewportObserverRegistry;
+  let bucket = rootObserverRegistry.get(root);
+  if (!bucket) {
+    bucket = new Map();
+    rootObserverRegistry.set(root, bucket);
+  }
+  return bucket;
+}
+
+function observeOnceInView(element: Element, root: Element | null, rootMargin: string, onIntersect: () => void) {
+  const bucket = observerBucketFor(root);
+  let entry = bucket.get(rootMargin);
+  if (!entry || entry.ctor !== IntersectionObserver) {
+    const callbacks = new Map<Element, () => void>();
+    const observer = new IntersectionObserver(
+      (records) => {
+        for (const record of records) {
+          if (!record.isIntersecting) continue;
+          const notify = callbacks.get(record.target);
+          if (!notify) continue;
+          callbacks.delete(record.target);
+          observer.unobserve(record.target);
+          notify();
+        }
+        if (callbacks.size === 0) {
+          observer.disconnect();
+          if (bucket.get(rootMargin)?.observer === observer) bucket.delete(rootMargin);
+        }
+      },
+      { root, rootMargin },
+    );
+    entry = { ctor: IntersectionObserver, observer, callbacks };
+    bucket.set(rootMargin, entry);
+  }
+
+  const { observer, callbacks } = entry;
+  callbacks.set(element, onIntersect);
+  observer.observe(element);
+
+  return () => {
+    if (!callbacks.delete(element)) return;
+    observer.unobserve(element);
+    if (callbacks.size === 0) {
+      observer.disconnect();
+      if (bucket.get(rootMargin)?.observer === observer) bucket.delete(rootMargin);
+    }
+  };
+}
+
 // Latches once the element first approaches the enclosing scroll viewport, so
 // expensive details for off-screen rows wait until the reader gets near them.
 function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null>, boolean] {
@@ -68,14 +129,8 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
       setInView(true);
       return;
     }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) setInView(true);
-      },
-      { root: element.closest(SCROLL_VIEWPORT) as HTMLElement | null, rootMargin },
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
+    const root = element.closest(SCROLL_VIEWPORT) as HTMLElement | null;
+    return observeOnceInView(element, root, rootMargin, () => setInView(true));
   }, [inView, rootMargin]);
 
   return [ref, inView];

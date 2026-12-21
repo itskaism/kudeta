@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -40,10 +41,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	info := RunInfoFrom(ctx)
 	info.RunID, info.AgentKey = rand.Text(), agentKey
 	ctx = WithRunInfo(ctx, info)
-	run := &runLifecycle{info: info, startedAt: time.Now().UTC()}
+	run := &runLifecycle{info: info, startedAt: time.Now().UTC(), loopGuard: newToolCallLoopGuard()}
 	ctx = context.WithValue(ctx, runLifecycleKey{}, run)
-	base = executionBaseTools(base)
-	if OpenRunStore != nil && agentKey != "goals" {
+	base = executionBaseToolsForRole(agentKey, base)
+	if OpenRunStore != nil && roleUsesCheckpoint(agentKey) {
 		base = append(append([]actool.CoreTool(nil), base...), checkpointTool())
 	}
 	var (
@@ -67,11 +68,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		out = ToolResolve(ctx, agentKey, out)
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
-	// Aliases are deferred, so the model sees the canonical spelling while a
-	// drifted call still dispatches.
-	out, def.Deferred = addToolAliases(out, def.Deferred)
-	// A spawned child may request a subset; intersect here, after the catalog,
-	// augmentation and aliases, so only executable names can survive.
+	// A spawned child may request a subset; intersect here, after the catalog
+	// and augmentation, so only executable names can survive. Casing aliases are
+	// resolved at model-call dispatch in sealedSessionOptions so 0 real deferred
+	// tools never force SearchExtraTools/ExecuteExtraTool onto the wire.
 	out = restrictRuntimeTools(ctx, agentKey, out)
 	def.Deferred, def.GlobalNames = restrictDeferredInfo(out, def.Deferred, def.GlobalNames)
 	for _, tool := range out {
@@ -108,7 +108,20 @@ type runBoundTool struct {
 func (t *runBoundTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	ctx = context.WithValue(ctx, runInfoKey{}, t.info)
 	ctx = context.WithValue(ctx, runLifecycleKey{}, t.run)
-	return t.CoreTool.Call(ctx, in, tc)
+	res, err := t.CoreTool.Call(ctx, in, tc)
+	if t.run != nil && t.run.activeSession {
+		isErr := err != nil || res.IsError
+		body := resultText(res)
+		if err != nil && body == "" {
+			body = err.Error()
+		}
+		if notices := t.run.recordToolResultNotices(t.Name(), in, body, isErr); len(notices) > 0 {
+			for _, note := range notices {
+				res.Content = append(res.Content, llm.TextBlock("\n"+note))
+			}
+		}
+	}
+	return res, err
 }
 
 // restrictDeferredInfo drops deferred/global names whose tool was removed by

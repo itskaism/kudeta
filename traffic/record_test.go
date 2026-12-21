@@ -113,15 +113,19 @@ func TestFullTextSearchMatchesBodies(t *testing.T) {
 }
 
 // TestLargeBodySpillsButStaysSearchable checks both halves of the spill: only a
-// preview stays inline, and the far part of the body is still indexed.
+// preview stays inline, content within maxIndexBody is searchable in FTS, and
+// content past maxIndexBody lives in the full blob without bloating the index.
 func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 	tr, dir := openTraffic(t)
 	if !tr.fts {
 		t.Skip("driver has no FTS5")
 	}
 	const host = "dump.example.com"
-	const marker = "DB_PASSWORD=hunter2"
-	big := []byte(strings.Repeat("-- MySQL dump\n", maxInlineBody/14+2000) + marker)
+	const midMarker = "DB_PASSWORD=hunter2"
+	const tailMarker = "TAIL_BEYOND_INDEX_CAP_991"
+	headPad := strings.Repeat("-- MySQL dump\n", (blobPreview*2)/14+1)
+	midPad := strings.Repeat("-- MySQL dump\n", maxIndexBody/14+1000)
+	big := []byte(headPad + midMarker + "\n" + midPad + tailMarker)
 	if len(big) <= maxInlineBody+blobPreview {
 		t.Fatalf("test body too small: %d", len(big))
 	}
@@ -156,18 +160,94 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 	if !strings.Contains(response, "@blob sha256:"+hash) {
 		t.Fatalf("blob pointer missing:\n%s", clip(response, 200))
 	}
-	if strings.Contains(response, marker) {
+	if strings.Contains(response, midMarker) || strings.Contains(response, tailMarker) {
 		t.Fatal("preview leaked content past blobPreview")
 	}
 	if len(response) > blobPreview*2 {
 		t.Fatalf("inline content %d bytes exceeds the preview cap", len(response))
 	}
-	if rows, err := tr.query(host, "", marker, 0, 10); err != nil || len(rows) != 1 {
-		t.Fatalf("oversized-body keyword rows=%d err=%v", len(rows), err)
+	if rows, err := tr.query(host, "", midMarker, 0, 10); err != nil || len(rows) != 1 {
+		t.Fatalf("indexed spilled keyword rows=%d err=%v", len(rows), err)
 	}
-	data, total, err := tr.BlobRange(hash, int64(len(big)-len(marker)), 100)
-	if err != nil || total != int64(len(big)) || string(data) != marker {
+	if rows, err := tr.query(host, "", tailMarker, 0, 10); err != nil || len(rows) != 0 {
+		t.Fatalf("tail beyond maxIndexBody unexpectedly indexed: rows=%d err=%v", len(rows), err)
+	}
+	data, total, err := tr.BlobRange(hash, int64(len(big)-len(tailMarker)), 100)
+	if err != nil || total != int64(len(big)) || string(data) != tailMarker {
 		t.Fatalf("BlobRange data=%q total=%d err=%v", data, total, err)
+	}
+}
+
+func TestStaticAssetFTSCap(t *testing.T) {
+	tr, _ := openTraffic(t)
+	if !tr.fts {
+		t.Skip("driver has no FTS5")
+	}
+	cases := []struct {
+		path        string
+		contentType string
+	}{
+		{"/static/app.bundle.js", "application/javascript"},
+		{"/static/main.css", "text/css"},
+		{"/static/app.js.map", "application/json"},
+		{"/static/icon.svg", "text/xml"},
+	}
+	for i, tc := range cases {
+		headMarker := fmt.Sprintf("HEAD_ASSET_MARKER_%d", i)
+		farMarker := fmt.Sprintf("FAR_ASSET_MARKER_%d", i)
+		body := []byte(headMarker + strings.Repeat("x", staticAssetIndexBody+2048) + farMarker)
+		tr.record(newFlow("assets.example.com", "GET", tc.path, nil, body, withResponseType(tc.contentType)))
+
+		if rows, err := tr.query("assets.example.com", "", headMarker, 0, 10); err != nil || len(rows) != 1 {
+			t.Fatalf("%s head marker rows=%d err=%v, want 1", tc.path, len(rows), err)
+		}
+		if rows, err := tr.query("assets.example.com", "", farMarker, 0, 10); err != nil || len(rows) != 0 {
+			t.Fatalf("%s far marker past 32KiB entered FTS: rows=%d err=%v", tc.path, len(rows), err)
+		}
+	}
+
+	// Non-asset responses still index past 32KiB (up to maxIndexBody).
+	jsonFarMarker := "JSON_MARKER_777"
+	jsonBody := []byte(strings.Repeat("a", staticAssetIndexBody+4096) + jsonFarMarker)
+	tr.record(newFlow("assets.example.com", "GET", "/api/data.json", nil, jsonBody, withResponseType("application/json")))
+	if rows, err := tr.query("assets.example.com", "", jsonFarMarker, 0, 10); err != nil || len(rows) != 1 {
+		t.Fatalf("API marker past 32KiB rows=%d err=%v, want 1", len(rows), err)
+	}
+}
+
+func TestToolsAreConcurrencySafe(t *testing.T) {
+	tr, _ := openTraffic(t)
+	for _, tool := range tr.Tools() {
+		if !tool.IsConcurrencySafe(json.RawMessage(`{}`)) {
+			t.Errorf("tool %s is not marked concurrency-safe", tool.Name())
+		}
+	}
+}
+
+func TestSpillConcurrentLargeBodiesAtomic(t *testing.T) {
+	tr, dir := openTraffic(t)
+	body := []byte(strings.Repeat("ATOMIC_SPILL_PAYLOAD_", maxInlineBody/20+100))
+	const workers = 16
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			tr.record(newFlow("spill.example.com", "GET", fmt.Sprintf("/item/%d", i), nil, body, withResponseType("text/plain")))
+		})
+	}
+	wg.Wait()
+	if exchanges := countRows(t, tr, `SELECT COUNT(*) FROM exchanges`); exchanges != workers {
+		t.Fatalf("exchanges=%d, want %d", exchanges, workers)
+	}
+	if files := countFiles(t, filepath.Join(dir, "_blobs", "sha256")); files != 1 {
+		t.Fatalf("blob files=%d, want 1 (no stray temp files)", files)
+	}
+	var hash string
+	if err := tr.DB().QueryRow(`SELECT DISTINCT resp_blob FROM exchange_bodies`).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	got, total, err := tr.BlobRange(hash, 0, int64(len(body)))
+	if err != nil || total != int64(len(body)) || string(got) != string(body) {
+		t.Fatalf("spilled blob corrupted: len=%d total=%d err=%v", len(got), total, err)
 	}
 }
 

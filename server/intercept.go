@@ -4,6 +4,7 @@
 package server
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/itskaism/kudeta/db"
@@ -36,9 +38,132 @@ func (s *Server) chatGuard() *guard.Guard {
 	return g
 }
 
-// scopeCache keeps compiled policies keyed by source digest: a scope is checked
-// on every tool call and recompiling it each time is wasted work.
-var scopeCache sync.Map // digest -> *scope.Policy
+const (
+	scopeCacheMaxEntries = 256
+	scopeCacheTTL        = 3 * time.Second
+)
+
+type scopeCacheEntry struct {
+	expID    int64
+	source   string
+	digest   string
+	policy   *scope.Policy
+	loadedAt time.Time
+}
+
+// scopePolicyCache is a bounded LRU cache of compiled task scopes with a short
+// safety TTL and explicit invalidation on scope writes and task deletes. Zero
+// value is ready to use.
+type scopePolicyCache struct {
+	mu      sync.Mutex
+	max     int
+	ttl     time.Duration
+	entries map[int64]*list.Element
+	lru     *list.List
+}
+
+func (c *scopePolicyCache) initLocked() {
+	if c.max <= 0 {
+		c.max = scopeCacheMaxEntries
+	}
+	if c.ttl <= 0 {
+		c.ttl = scopeCacheTTL
+	}
+	if c.entries == nil {
+		c.entries = make(map[int64]*list.Element, c.max)
+	}
+	if c.lru == nil {
+		c.lru = list.New()
+	}
+}
+
+func (c *scopePolicyCache) get(expID int64, now time.Time) (scopeCacheEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return scopeCacheEntry{}, false
+	}
+	elem, ok := c.entries[expID]
+	if !ok {
+		return scopeCacheEntry{}, false
+	}
+	entry := elem.Value.(scopeCacheEntry)
+	if now.Sub(entry.loadedAt) >= c.ttl {
+		c.lru.Remove(elem)
+		delete(c.entries, expID)
+		return scopeCacheEntry{}, false
+	}
+	c.lru.MoveToFront(elem)
+	return entry, true
+}
+
+func (c *scopePolicyCache) put(entry scopeCacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.initLocked()
+	if elem, ok := c.entries[entry.expID]; ok {
+		elem.Value = entry
+		c.lru.MoveToFront(elem)
+		return
+	}
+	for len(c.entries) >= c.max {
+		oldest := c.lru.Back()
+		if oldest == nil {
+			break
+		}
+		oldEntry := oldest.Value.(scopeCacheEntry)
+		c.lru.Remove(oldest)
+		delete(c.entries, oldEntry.expID)
+	}
+	c.entries[entry.expID] = c.lru.PushFront(entry)
+}
+
+func (c *scopePolicyCache) invalidate(expID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return
+	}
+	if elem, ok := c.entries[expID]; ok {
+		c.lru.Remove(elem)
+		delete(c.entries, expID)
+	}
+}
+
+func (s *Server) invalidateScopeCache(expID int64) {
+	if s == nil || expID <= 0 {
+		return
+	}
+	s.scopeCache.invalidate(expID)
+}
+
+// loadTaskScopeCached reads and compiles the task's pinned scope using the
+// bounded LRU cache. Empty scopes are not negatively cached so an immediate
+// first pin is visible without waiting for TTL expiry.
+func (s *Server) loadTaskScopeCached(expID int64) (string, string, *scope.Policy, error) {
+	now := time.Now()
+	if entry, ok := s.scopeCache.get(expID, now); ok {
+		return entry.source, entry.digest, entry.policy, nil
+	}
+	source, digest, err := s.m.pg.GetTaskScope(expID)
+	if err != nil {
+		return "", "", nil, err
+	}
+	policy, err := scope.Compile(source)
+	if err != nil {
+		return source, digest, nil, err
+	}
+	if strings.TrimSpace(source) != "" {
+		s.scopeCache.put(scopeCacheEntry{
+			expID:    expID,
+			source:   source,
+			digest:   digest,
+			policy:   policy,
+			loadedAt: now,
+		})
+	}
+	return source, digest, policy, nil
+}
 
 // scopeForContext resolves the pinned scope of the calling task. Calls outside
 // a task (chat, side questions) have none and stay unchecked.
@@ -51,18 +176,10 @@ func (s *Server) scopeForContext(ctx context.Context) (*scope.Policy, bool) {
 	if !ok {
 		return nil, false
 	}
-	source, digest, err := s.m.pg.GetTaskScope(task.ExpID)
-	if err != nil || source == "" {
+	source, _, policy, err := s.loadTaskScopeCached(task.ExpID)
+	if err != nil || source == "" || policy == nil {
 		return nil, false
 	}
-	if cached, ok := scopeCache.Load(digest); ok {
-		return cached.(*scope.Policy), true
-	}
-	policy, err := scope.Compile(source)
-	if err != nil {
-		return nil, false
-	}
-	scopeCache.Store(digest, policy)
 	return policy, true
 }
 

@@ -100,6 +100,9 @@ func (s *Server) repinTaskScope(t *Task, rule string, remove bool) error {
 		if errors.Is(err, db.ErrScopeDigestStale) {
 			continue
 		}
+		if err == nil {
+			s.invalidateScopeCache(t.ExpID)
+		}
 		return err
 	}
 	return db.ErrScopeDigestStale
@@ -166,6 +169,7 @@ func (s *Server) putTaskScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateScopeCache(t.ExpID)
 
 	resumed := false
 	if !policy.Open() && (req.AutoResume || (hadEmptyScope && wasPaused)) {

@@ -73,8 +73,8 @@ func (h *stubHooks) Stop(context.Context, []llm.Message) (bool, []string, string
 	return h.prevent, h.blocking, h.message
 }
 
-func TestSteerHooksPreToolUseDrainsFIFO(t *testing.T) {
-	queued := []string{"scan the login form", "prefer curl over the browser"}
+func TestSteerHooksNonBlockingStandardAndUrgentInterrupts(t *testing.T) {
+	queued := []string{"stop asking operator, retry probes", "scan the login form", "prefer curl over the browser"}
 	drain := func() (string, bool) {
 		if len(queued) == 0 {
 			return "", false
@@ -83,26 +83,67 @@ func TestSteerHooksPreToolUseDrainsFIFO(t *testing.T) {
 		queued = queued[1:]
 		return next, true
 	}
+	drainUrgent := func() (string, bool) {
+		for i, msg := range queued {
+			if isUrgentStopSteer(msg) {
+				queued = append(queued[:i], queued[i+1:]...)
+				return msg, true
+			}
+		}
+		return "", false
+	}
+
 	inner := &stubHooks{}
-	hooks := steerHooks{inner: inner, drain: drain}
-
-	blocked, message, _ := hooks.PreToolUse(context.Background(), "run_nuclei", nil)
-	if !blocked || message != "[Planner real-time steering] scan the login form\n"+
-		"(This is the planner's immediate instruction for this intent; the tool call was not executed — adjust your next step accordingly. If it conflicts with your current plan, this takes precedence.)" {
-		t.Fatalf("first steering = (%v,%q)", blocked, message)
-	}
-	if inner.preCalls != 0 {
-		t.Fatal("inner hook ran although steering blocked the call")
-	}
-
-	blocked, message, _ = hooks.PreToolUse(context.Background(), "run_nuclei", nil)
-	if !blocked || message == "" {
-		t.Fatalf("second steering not delivered: (%v,%q)", blocked, message)
+	postBuf := &postSteerBuffer{}
+	var seen []string
+	hooks := steerHooks{
+		inner:       inner,
+		drainUrgent: drainUrgent,
+		drain:       drain,
+		postBuf:     postBuf,
+		onPostSteer: func(m string) { seen = append(seen, m) },
 	}
 
-	blocked, message, _ = hooks.PreToolUse(context.Background(), "run_nuclei", nil)
+	// Standard steering (including prose starting with "stop asking...") must
+	// not abort a valid in-flight tool call in PreToolUse.
+	blocked, message, _ := hooks.PreToolUse(context.Background(), "WebFetch", nil)
 	if blocked || message != "" || inner.preCalls != 1 {
-		t.Fatalf("empty queue did not delegate: blocked=%v message=%q inner=%d", blocked, message, inner.preCalls)
+		t.Fatalf("standard steer blocked PreToolUse: blocked=%v msg=%q inner=%d", blocked, message, inner.preCalls)
+	}
+
+	// PostToolUse delivers all queued standard messages FIFO into the post buffer.
+	hooks.PostToolUse(context.Background(), "WebFetch", nil, nil, false)
+	if inner.postCalls != 1 {
+		t.Fatalf("inner PostToolUse calls=%d, want 1", inner.postCalls)
+	}
+	if len(seen) != 3 || seen[0] != "stop asking operator, retry probes" || seen[1] != "scan the login form" || seen[2] != "prefer curl over the browser" {
+		t.Fatalf("post-tool steering FIFO mismatch: %v", seen)
+	}
+	buffered := postBuf.drain()
+	if len(buffered) != 3 {
+		t.Fatalf("buffered post steer=%v, want 3 entries", buffered)
+	}
+
+	// Urgent stop/abort/cancel interrupts still block immediately in PreToolUse.
+	queued = []string{"ABORT: target maintenance window"}
+	blocked, message, _ = hooks.PreToolUse(context.Background(), "Bash", nil)
+	if !blocked || message == "" || inner.preCalls != 1 {
+		t.Fatalf("urgent interrupt did not block PreToolUse: blocked=%v msg=%q inner=%d", blocked, message, inner.preCalls)
+	}
+
+	// Cancelled context always blocks PreToolUse.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	blocked, _, _ = hooks.PreToolUse(cancelled, "Bash", nil)
+	if !blocked {
+		t.Fatal("cancelled context must block PreToolUse")
+	}
+
+	// Undrained standard steering on a text-only turn is still delivered at Stop.
+	queued = []string{"focus on /api/v2"}
+	prevent, blocking, _ := hooks.Stop(context.Background(), nil)
+	if prevent || len(blocking) != 1 || blocking[0] == "" {
+		t.Fatalf("Stop did not deliver remaining steer: prevent=%v blocking=%v", prevent, blocking)
 	}
 }
 

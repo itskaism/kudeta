@@ -80,13 +80,23 @@ func (c *ChatAgent) SetDB(d *db.DB) { c.todoDB = d }
 // chatWorkDirSpec appends the working-directory notice to every chat prompt.
 // Same intent as artifactSpec, minus pentest-specific wording.
 func chatWorkDirSpec(workDir string) string {
-	return "\n\n**File output rules**: whenever you need to write a file, write it to the working directory " + workDir + " (this is the default CWD — relative paths land here, and you may also use this absolute path) — do not write to /tmp or other absolute paths."
+	return "\n\n**File output rules**: whenever you need to write a file, write it to the working directory " + workDir + " (this is the default CWD; relative paths land here, and you may also use this absolute path). Do not write to /tmp or other absolute paths."
 }
 
 // chatSystem renders the prompt body stored for agentKey. Custom keys have no
 // in-code default, so DefaultAssistantPrompt is both seed and fallback.
 func chatSystem(agentKey, dataDir, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir) + antiSlopDirective() + langDirective()
+	body := renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()})
+	if agentKey == "pentest" {
+		body = appendSandboxNetworkGuidance(body)
+	}
+	if agentKey != "reporter" {
+		body += chatWorkDirSpec(workDir)
+	}
+	if agentKey == db.FindingRetestAgentKey {
+		return body + antiSlopCompactTail() + langDirective()
+	}
+	return body + antiSlopDirective() + langDirective()
 }
 
 // chatVars holds the runtime variables a custom prompt may reference. Any other
@@ -109,7 +119,23 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	_ = os.MkdirAll(sessionWorkDir, 0o755)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 
-	base := actool.DefaultTools()
+	var base []actool.CoreTool
+	useTodos := true
+	switch agentKey {
+	case "reporter":
+		// Reporter writes reports strictly from stored graph/trace/traffic tools.
+		ws.Enabled = false
+		useTodos = false
+	case db.FindingRetestAgentKey:
+		// Retester verifies one finding with minimal execution/read tools.
+		base = defaultToolsExcept("Write", "Edit", "MultiEdit", "Glob", "Grep", "LS", "sleep")
+		ws.Enabled = false
+		useTodos = false
+	case "auto":
+		base = defaultToolsExcept("MultiEdit")
+	default:
+		base = actool.DefaultTools()
+	}
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, AgentKey: agentKey})
 	base = appendWebSearch(base, ws)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
@@ -124,15 +150,18 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 			maxDuration = 20 * time.Minute
 		}
 	}
-	todos := actool.NewTodoStore()
-	if c.todoDB != nil && strings.TrimSpace(sessionID) != "" {
-		todoKey := "chat:" + strings.TrimSpace(sessionID)
-		hadInitialTodos := false
-		if saved, tErr := c.todoDB.LoadAgentTodos(todoKey); tErr == nil && len(saved) > 0 {
-			hydrateTodoStore(todos, saved)
-			hadInitialTodos = true
+	var todos *actool.TodoStore
+	if useTodos {
+		todos = actool.NewTodoStore()
+		if c.todoDB != nil && strings.TrimSpace(sessionID) != "" {
+			todoKey := "chat:" + strings.TrimSpace(sessionID)
+			hadInitialTodos := false
+			if saved, tErr := c.todoDB.LoadAgentTodos(todoKey); tErr == nil && len(saved) > 0 {
+				hydrateTodoStore(todos, saved)
+				hadInitialTodos = true
+			}
+			defer persistDBAgentTodos(c.todoDB, todoKey, todos, hadInitialTodos)
 		}
-		defer persistDBAgentTodos(c.todoDB, todoKey, todos, hadInitialTodos)
 	}
 	opts := agentcore.Options{
 		Provider:        c.prov,

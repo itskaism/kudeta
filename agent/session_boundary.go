@@ -20,30 +20,65 @@ func sealedSessionOptions(opts agentcore.Options) agentcore.Options {
 	if opts.Tools == nil {
 		opts.Tools = []actool.CoreTool{}
 	}
+	aliasMap := buildToolAliasMap(opts.Tools)
+	var run *runLifecycle
 	for _, tool := range opts.Tools {
 		if bound, ok := tool.(*runBoundTool); ok && bound.run != nil {
-			if opts.MaxDuration > 0 {
-				bound.run.setDeadline(time.Now().Add(opts.MaxDuration))
-			}
-			opts.Hooks = &runLifecycleHooks{inner: opts.Hooks, run: bound.run}
-			if opts.Provider != nil {
-				runtime := &runStateProvider{Provider: opts.Provider, run: bound.run, callModel: opts.Deps.CallModel, callModelSync: opts.Deps.CallModelSync}
-				opts.Deps.CallModel = runtime.Stream
-				opts.Deps.CallModelSync = runtime.Complete
-			}
+			run = bound.run
 			break
 		}
+	}
+	if run != nil {
+		run.mu.Lock()
+		if opts.MaxDuration > 0 {
+			run.setDeadline(time.Now().Add(opts.MaxDuration))
+			run.maxDuration = opts.MaxDuration
+		}
+		if opts.MaxTurns > 0 {
+			run.maxTurns = opts.MaxTurns
+		}
+		run.activeSession = true
+		if run.loopGuard == nil {
+			run.loopGuard = newToolCallLoopGuard()
+		}
+		run.mu.Unlock()
+		opts.Hooks = &runLifecycleHooks{inner: opts.Hooks, run: run}
+	}
+	if opts.Provider != nil && (run != nil || len(aliasMap) > 0) {
+		runtime := &runStateProvider{
+			Provider:      opts.Provider,
+			run:           run,
+			callModel:     opts.Deps.CallModel,
+			callModelSync: opts.Deps.CallModelSync,
+			aliasMap:      aliasMap,
+		}
+		opts.Deps.CallModel = runtime.Stream
+		opts.Deps.CallModelSync = runtime.Complete
 	}
 	return opts
 }
 
 func executionBaseTools(base []actool.CoreTool) []actool.CoreTool {
+	return executionBaseToolsForRole("", base)
+}
+
+func executionBaseToolsForRole(agentKey string, base []actool.CoreTool) []actool.CoreTool {
+	// Reporter writes Markdown reports from stored graph/trace/traffic records
+	// and needs neither WebFetch nor background process management tools.
+	if agentKey == "reporter" {
+		return wrapExecutionJobTools(base)
+	}
 	existing := make(map[string]bool, len(base))
 	for _, t := range base {
 		existing[executionName(t.Name())] = true
 	}
 	extras := []actool.CoreTool{newWebFetchBaseTool()}
-	if !actool.BackgroundTasksDisabled() {
+	includeBackground := !actool.BackgroundTasksDisabled() &&
+		agentKey != "planner" &&
+		agentKey != "retester" &&
+		agentKey != "mainagent" &&
+		agentKey != "goals"
+	if includeBackground {
 		extras = append(extras, actool.NewMonitor(), actool.NewTaskOutput(), actool.NewTaskList(), actool.NewTaskStop())
 	}
 	out := make([]actool.CoreTool, 0, len(base)+len(extras))
@@ -53,6 +88,12 @@ func executionBaseTools(base []actool.CoreTool) []actool.CoreTool {
 			out = append(out, t)
 		}
 	}
+	return wrapExecutionJobTools(out)
+}
+
+func wrapExecutionJobTools(tools []actool.CoreTool) []actool.CoreTool {
+	out := make([]actool.CoreTool, len(tools))
+	copy(out, tools)
 	for index, tool := range out {
 		if definition, ok := executionJobDefinitions[executionName(tool.Name())]; ok {
 			out[index] = &executionJobTool{CoreTool: tool, definition: definition}

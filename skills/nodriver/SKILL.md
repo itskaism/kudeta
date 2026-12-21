@@ -35,17 +35,20 @@ control plane itself is detected.
 | `browser_close()` | Stop Chrome when the task is done |
 
 Results are compact JSON. On `{"ok":false,...}`, read `error`; a missing
-selector is not fatal — check the text first.
+selector is not fatal: check the text first.
 
 ## Challenge protocol
 
 1. `browser_start` the URL once. Do not open a new tab per step.
-2. Poll `browser_text()` with the default (body) form until the interstitial
-   text is replaced by the real page. Wait a few seconds between reads; a
-   challenge that is still resolving will otherwise look empty.
-3. If a checkbox iframe or button is visible in the text/screenshot, click it
-   and keep reading. Solve what the challenge asks; there is no bypass token.
-4. Only then extract fields, credentials, endpoints or the final DOM.
+2. Poll `browser_text()` with the default (body) form until a passive JS
+   interstitial resolves to the real page. Wait a few seconds between reads; a
+   page that is still loading will otherwise look empty.
+3. If an interactive verification challenge, CAPTCHA, or checkbox gate appears
+   in the text or screenshot, stop immediately and call `ask_operator` so the
+   operator can complete it or provide clearance. Never automate solving
+   CAPTCHAs or interactive anti-bot challenges.
+4. Only after the real application page loads, extract fields, endpoints, or
+   the final DOM.
 5. `browser_screenshot` at the decisive step and ship the path as finding
    evidence.
 

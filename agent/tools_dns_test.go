@@ -450,19 +450,24 @@ func TestCheckpointSaveMissingFieldError(t *testing.T) {
 	notes := &checkpointNotes{Summary: "ok", Evidence: []string{}, Decisions: []string{}, Remaining: []string{}}
 	rev := int64(3)
 
-	// Missing expected_revision with complete notes and zero offset reports exact current revision.
+	// Missing expected_revision with complete notes reports exact current revision,
+	// even if scope_offset_bytes was echoed alongside the call.
 	if got := checkpointSaveMissingFieldError(nil, notes, 0, 4); got != "save requires expected_revision (current checkpoint revision is 4; call action=read first or pass expected_revision: 4)" {
 		t.Fatalf("unexpected missing-revision hint: %q", got)
 	}
-	// Missing notes or nonzero scope offset retains the general contract error.
-	if got := checkpointSaveMissingFieldError(&rev, nil, 0, 4); got != "save requires expected_revision and complete notes, without a scope offset" {
+	if got := checkpointSaveMissingFieldError(nil, notes, 128, 4); got != "save requires expected_revision (current checkpoint revision is 4; call action=read first or pass expected_revision: 4)" {
+		t.Fatalf("unexpected missing-revision hint with offset: %q", got)
+	}
+	// Missing notes returns an actionable contract error.
+	if got := checkpointSaveMissingFieldError(&rev, nil, 0, 4); !strings.Contains(got, "complete notes") {
 		t.Fatalf("unexpected missing-notes error: %q", got)
 	}
-	if got := checkpointSaveMissingFieldError(nil, notes, 128, 4); got != "save requires expected_revision and complete notes, without a scope offset" {
-		t.Fatalf("unexpected offset error: %q", got)
-	}
+	// Valid save args succeed both with and without echoed scope_offset_bytes.
 	if got := checkpointSaveMissingFieldError(&rev, notes, 0, 4); got != "" {
 		t.Fatalf("valid save args produced error: %q", got)
+	}
+	if got := checkpointSaveMissingFieldError(&rev, notes, 128, 4); got != "" {
+		t.Fatalf("valid save args with echoed scope_offset_bytes should succeed, got error: %q", got)
 	}
 }
 

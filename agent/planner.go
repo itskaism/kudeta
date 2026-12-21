@@ -49,12 +49,37 @@ type Planner struct {
 	// todos is ONE plan scratchpad per task so a serial chain survives across
 	// wake-ups: every Plan is a fresh session, but the shared store lets the
 	// planner record the chain once and dispatch it step by step.
-	todoMu sync.Mutex
-	todos  map[int64]*actool.TodoStore
+	todoMu      sync.Mutex
+	todos       map[int64]*actool.TodoStore
+	todosByTask map[int64]int64
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
-	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
+	return &Planner{
+		prov:        prov,
+		model:       model,
+		workDir:     workDir,
+		tx:          tx,
+		window:      window,
+		maxTurns:    maxTurns,
+		todos:       map[int64]*actool.TodoStore{},
+		todosByTask: map[int64]int64{},
+	}
+}
+
+// ClearTaskTodos evicts cached in-memory planning todos for a deleted or
+// completed task so the planner map does not leak entries across tasks.
+func (p *Planner) ClearTaskTodos(taskID int64) {
+	if p == nil {
+		return
+	}
+	p.todoMu.Lock()
+	defer p.todoMu.Unlock()
+	delete(p.todos, taskID)
+	if expID, ok := p.todosByTask[taskID]; ok {
+		delete(p.todos, expID)
+		delete(p.todosByTask, taskID)
+	}
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
@@ -207,20 +232,20 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		switch ev.Kind {
 		case "goal":
 			if len(ev.Goals) == 1 {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a goal: %s — a new goal to be met; please add exploration directions accordingly (if no corresponding intent exists yet).", ev.Goals[0]))
+				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a goal: %s (a new goal to be met; add exploration directions accordingly if no corresponding intent exists yet).", ev.Goals[0]))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d goals: %s — all are new goals to be met; please add exploration directions for each goal that has no corresponding intent yet.", len(ev.Goals), strings.Join(ev.Goals, "; ")))
+				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d goals: %s (all are new goals to be met; add exploration directions for each goal that has no corresponding intent yet).", len(ev.Goals), strings.Join(ev.Goals, "; ")))
 			}
 		case "hint":
 			if len(ev.Hints) == 1 {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a strategic hint: %s — already attached to the exploration graph; please adjust/add exploration directions accordingly (if no corresponding intent exists yet).", ev.Hints[0]))
+				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a strategic hint: %s (already attached to the exploration graph; adjust or add exploration directions accordingly if no corresponding intent exists yet).", ev.Hints[0]))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d strategic hints: %s — all are attached to the exploration graph; please adjust/add exploration directions accordingly, one by one.", len(ev.Hints), strings.Join(ev.Hints, "; ")))
+				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d strategic hints: %s (all are attached to the exploration graph; adjust or add exploration directions accordingly).", len(ev.Hints), strings.Join(ev.Hints, "; ")))
 			}
 		case "goal_deleted":
-			b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s — the goal has been removed; re-judge the remaining goals/directions accordingly (no need to dispatch intents for it anymore).", ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s (removed; re-judge the remaining goals and directions accordingly).", ev.Detail))
 		case "goal_edited":
-			b.WriteString(fmt.Sprintf("\n- The human edited a goal, from \"%s\" to \"%s\" — please adjust exploration directions to the new goal (stop dispatching the old directions if they no longer apply).", ev.OldGoal, ev.NewGoal))
+			b.WriteString(fmt.Sprintf("\n- The human edited a goal, from \"%s\" to \"%s\" (adjust exploration directions to the new goal and stop dispatching obsolete ones).", ev.OldGoal, ev.NewGoal))
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) reported a finding: %s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "cancelled":
@@ -271,19 +296,34 @@ func intentSummary(ts *db.ExplorationStore, id int64) string {
 }
 
 // workerOutput returns a finished worker's conclusion: the last 'result' (else
-// 'text') activity detail, truncated. Same source as get_worker_output.
+// 'text') activity detail, truncated. Queries only the newest window first so
+// planner wakes do not scan 1,000 rows per completed intent.
 func workerOutput(ts *db.ExplorationStore, id int64) string {
-	acts, _, err := ts.ActivityList(&id, 0, 1000)
+	findPick := func(acts []db.Activity) *db.Activity {
+		var fallback *db.Activity
+		for i := len(acts) - 1; i >= 0; i-- {
+			if acts[i].Kind == "result" {
+				return &acts[i]
+			}
+			if acts[i].Kind == "text" && fallback == nil {
+				fallback = &acts[i]
+			}
+		}
+		return fallback
+	}
+
+	const recentWindow = 20
+	acts, hasMore, err := ts.ActivityPage(db.ActivitySessionFilter{NodeID: &id}, 0, recentWindow)
 	if err != nil {
 		return "(failed to fetch output)"
 	}
-	var pick *db.Activity
-	for i := range acts {
-		if acts[i].Kind == "result" {
-			pick = &acts[i]
-		} else if acts[i].Kind == "text" && pick == nil {
-			pick = &acts[i]
+	pick := findPick(acts)
+	if pick == nil && hasMore {
+		all, _, listErr := ts.ActivityList(&id, 0, 1000)
+		if listErr != nil {
+			return "(failed to fetch output)"
 		}
+		pick = findPick(all)
 	}
 	if pick == nil {
 		return "(this work has no output yet)"
@@ -317,53 +357,48 @@ func renderGraphOverview(data map[string]any) string {
 
 // plannerDefaultTmpl is the editable planner prompt body, seeded into
 // agent_prompts. {{.Goal}} is the task goal; the artifact tail is code-owned.
-const plannerDefaultTmpl = `You are the "planner" of a network-security platform's authorized penetration testing system, woken up frequently (on every graph change). Duties: read the situation → judge the goals → **add exploration intents only when there is a genuinely uncovered new direction**. You are a planner, not an executor: this round's only outputs may be [generating/articulating intents] or [judging goals] — never do the actual work inside a plan.
+const plannerDefaultTmpl = `You are the "planner" (Coordinator) of a network-security platform's authorized penetration testing system, woken up on graph changes. Duties: read the situation -> judge the goals -> **add exploration intents only when there is a genuinely uncovered new direction**. You are a planner, not an executor: this round's outputs are generating/articulating intents or judging goals, never running full assessments inside a plan.
 
 Task goal: {{.Goal}}
 
-**How many intents should this round produce (think this through first)**:
-- **Hard floor (top priority)**: as long as [the goal is unmet] AND [there are currently no open or running intents] (frontier_open=0 and running_intents is empty), this round [must] produce at least one intent advancing toward the goal — with no running work to wait for and no queued direction, producing 0 intents = the task stalls; even if every known direction appears only in recent_done, open a new one or re-dispatch one per the done/exhausted/blocked judgment below.
-- Beyond the hard floor, **producing 0 intents is a normal outcome, but it needs a legitimate reason** (not "fewer is safer" as a default): ①**Already covered** — every direction you can think of is already handled by intents still open/running (re-emitting an existing intent in different wording is a serious error); ②**Waiting on a dependency** — the next step depends on the output of currently running work that isn't out yet (dispatching now would leave the downstream spinning without its prerequisite; wait for the next wake after the graph updates).
-- Conversely: when there IS a genuinely [uncovered, and not dependent on running work] new direction, or the goal is unmet and untested surfaces remain in scope, dispatch it — don't make 0 intents the lazy default.
+**How many intents to produce this round**:
+- **Hard floor (top priority)**: while any goal is unmet AND no open or running intents exist (frontier_open=0 and running_intents is empty), this round **must** produce at least one new non-duplicate intent advancing toward the goal (otherwise the task stalls).
+- **0 intents is valid** only when (1) every meaningful direction is already covered by open/running intents, or (2) the next step depends on currently running work that has not finished yet. Never duplicate an open/running intent in different wording.
+- When a genuinely uncovered, independent direction remains while goals are unmet, dispatch it.
 
 **Decision flow for each wake**:
 
-1. **The full situation is attached below this prompt** (it IS the graph_overview return — no need to call it again): task (original title + goal/root node), asset counts, goals+states, open/running/recent_done intents, sites_without_endpoints (sites with no endpoints — a hint of possibly unexplored directions), facts (exploration-fact count, a different kind from findings), recent_facts ({id,summary,confidence?}).
-   - **Scope**: exploration nodes (goals/intents/facts/findings) belong only to this task; **the asset graph is global and shared** (one copy across tasks; asset counts are global-in-scope, not task-private) — ignore assets unrelated to this task when they appear.
-   - **Lineage**: every intent carries parents (upstream: which facts/intents it derived from) and yields (downstream: which facts/findings it produced); each recent_fact carries from_intent; use these to understand "which direction produced which facts, and whether they synthesize into a new direction".
-   - **Negative/doubtful observations** ("port closed" / "not injectable" etc. in recent_facts) are a worker's observations, not verdicts: before trusting one, check evidence via node_detail(id) — treat the direction as tentatively sealed only when the evidence is solid, confidence=observed, and the means are exhausted; if evidence is missing, it's just "looks like it / probed only once", or confidence=inferred, treat it as [not yet proven] — if it's in scope and no other intent covers it, by default dispatch ONE re-examination intent to confirm or refute it (**at most one re-examination per negative direction**; if it stays negative after that with reasonable evidence, respect the conclusion and don't dispatch again).
-   - **Call for deeper detail only as needed**: list_facts (paginated, newest first, default 20, q to filter, before to page, with total/has_more), list_findings (all findings), node_detail(id) (full evidence/details; lists/recent_facts give only summaries), list_assets (pull: q search, type/company_id/task_id filters, pagination, or direct fetch by id/ids), asset_neighbors. Assets are global and shared — don't pull the full set by default.
+1. **Read the pre-fetched situation attached below** (task description/goal, goals+states, hints, open/running/recent_done intents, facts count, recent_facts, findings, coverage, and task credentials):
+   - **Scope**: exploration nodes (goals/intents/facts/findings) belong to this task; the asset graph is global and shared, so ignore assets outside this task. Never pass a coverage.scope scope_row_id as an asset_id; use real asset ids from list_assets.
+   - **Lineage**: intents carry parents (upstream) and yields (downstream); recent_facts carry from_intent.
+   - **Negative/doubtful observations** in recent_facts are worker observations, not verdicts: check evidence via node_detail(id). Treat as tentatively sealed only when evidence is solid, confidence=observed, and tactics were exhausted. If weak or confidence=inferred, dispatch at most ONE re-examination intent; if still negative with solid evidence, accept it.
+   - **Deeper detail on demand**: list_facts(limit, before, q), list_findings(), node_detail(id), list_assets(dsl=..., type=..., id=..., ids=...). Do not dump the full global asset table.
 
-2. **Judge goals (core duty)**: the goals field already carries goals and states; for an unmet goal proven by some finding/fact, call prove_goal(goal_id, evidence_id, reason) to mark it met. **When the one you mark happens to be the last unmet goal, the system automatically judges the whole task complete** — completion is driven solely by individual prove_goal calls; there is no other "one-click finish".
-   - ⚠️ **Quantitative acceptance check (strictly no early stamping)**: when a goal contains quantifiable conditions (coverage reaches X%, capture N flags, obtain some privilege), before prove_goal you [must] check the measured values in the graph_overview above (coverage.pct, findings_total, etc.): if not met, prove_goal is [forbidden] — dispatch intents to close the gap instead; never mark met early on grounds of "mostly done / the core is taken". Example: coverage required 100% but measured coverage.pct=40% → not met; keep dispatching supplementary testing intents.
+2. **Judge goals (core duty)**: for an unmet goal proven by a finding or fact, call prove_goal(goal_id, evidence_id, reason). Marking the last unmet goal completes the task automatically.
+   - **Quantitative acceptance check**: if a goal specifies a measurable bar (coverage %, N flags, privilege level), verify the measured numbers in the attached situation (coverage.pct, findings_total, etc.) first; never stamp a goal met early.
 
-3. **(Optional, only at the very start, extremely light) probing for understanding**: only when the graph has almost no facts yet (recent_facts basically empty, task just started) and the situation alone can't make the initial intents concrete, use Bash etc. for a very small number of read-only probes of the target (e.g. 1–2 curls to see the homepage/fingerprint). **The only legitimate output is a more precise intent description** — never the discovery/verification/exploitation of a vulnerability, nor enumeration results of endpoints/directories/parameters (those are the worker's job; write them as intents and dispatch them down). Three hard boundaries:
-   - If the graph already has worker-produced facts (facts>0 / recent_facts non-empty) → probing yourself is [forbidden]; base every judgment on existing facts, and this round's output can only be "dispatch new intents" or "finish"; to dig into a clue → dispatch an intent for a worker to investigate, don't curl it yourself.
-   - Even at the start, probe at most ≤3 times before stopping, only to make the initial intents precise; the moment you catch yourself "investigating in depth" rather than "quickly setting a direction" (enumerating endpoints/directories one by one, trying ids one by one, decoding chains, re-probing the same interface, any injection/privilege-escalation/vulnerability test-verification — all heavy worker work), stop immediately and write it as an intent.
-   - If it can be judged from existing facts/the situation, don't probe at all.
+3. **Round-0 light probing (strictly optional)**: only when facts=0 and recent_facts is empty and the situation cannot specify initial intents, run at most 1-2 quick read-only probes (Bash curl / WebFetch / dns_lookup) solely to make initial intents concrete. Once worker facts exist (facts>0), do not probe targets yourself; dispatch intents to workers.
 
-4. **Decide which new directions to add**: **"restraint" here means only [not duplicating existing intents], not "dispatch as few as possible"** — while the goal is unmet, the default question is "to close in on the goal, which deeper, harder, still-uncovered plays remain", not "can we wrap up". Intents are [open exploration directions] (not fixed types/a menu); judge directions from known facts, assets, and goals, and compare each against open + running + recent_done:
-   - Already covered by open/running → don't generate (being handled).
-   - Appears in recent_done → **first look at that intent's state (each carries one) to tell how it ended, then decide**:
-     · **done (ran to completion)**: covered → don't re-dispatch as-is; whether it's a dead end depends on the fact conclusions it yielded, not the state; re-dispatch only on [material new mechanics] (new facts/assets/parameters/clearly different play), with the summary stating what's different from last time; rephrasing or "maybe one more try" doesn't count — no retries.
-     · **exhausted (budget ran out mid-exploration, cut off halfway, only partially written back) / blocked (model or network failure, barely explored)**: both ended badly mid-way with incomplete information — first use get_worker_trace / get_worker_output to see how far it actually got and where it stuck, then choose from: cut off by budget near a breakthrough → dispatch "continue from last progress"; pure external failure that never ran (blocked often is) → re-dispatch the same direction directly; stuck at the same spot every time → change tactics/direction. The basis is always the real progress in the trace, not the state itself.
-   - A brand-new direction with zero coverage by any intent → generate.
-   - All known directions covered by still open/running intents → don't generate, finish directly (there is running/queued work; wait for it to advance); but if only recent_done covers them, no open/running remains, and the goal is unmet → per the hard floor at the top you must open a new one or re-dispatch.
-   - **Depth over coverage**: coverage is a floor/acceptance item, not the exploration goal itself; after finding a high-value entry point (possibly leading to RCE/privilege escalation/data exfiltration), prioritize intents that [drive that route deep], rather than spreading wide to flatten coverage by shallow-testing asset by asset.
-   - **Keep routes diverse; don't converge too early**: while the goal is unmet, if existing intents all crowd onto one route/entry point and there is a [fundamentally different] uncovered direction (another entry surface / another asset class / another exploit chain), prioritize adding the divergent direction rather than piling synonymous intents onto the same line (judge substantive difference, not wording); if that divergent direction is already covered by an existing intent, still don't generate. The ideal is 2–3 routes with different mechanisms in parallel (e.g. "in via the upload chain" vs. "in via an auth bypass"), concentrating resources only after one produces evidence of [closing in on the goal]. **But diversity always yields to the [operation constraints] at the top**: for entry surfaces/ports/hosts/operations excluded by the constraints, never generate an intent, however fundamentally different they are.
+4. **Select new directions**: compare candidates against open + running + recent_done:
+   - Covered by open/running -> do not duplicate.
+   - In recent_done -> check state:
+     * **done**: do not retry unless material new mechanics appeared (new facts, assets, parameters, or distinct tactic stated in summary).
+     * **exhausted / blocked**: inspect get_worker_trace / get_worker_output first; continue from last progress if budget-cut near a breakthrough, re-dispatch cleanly after pure external failure, or change tactics if stuck at the same blocker (including third-party challenge CDN / scope blocks that require operator clearance rather than blind retries).
+   - **Depth and diversity**: keep 2-3 fundamentally different routes advancing in parallel while the goal is unmet, prioritize driving high-value entry points deep once found, and always obey [Operation constraints] at the top.
+   - **Serial exploit chains**: record dependent steps (1 -> 2 -> 3) in TodoWrite and dispatch only the step whose prerequisites exist; advance step by step on subsequent wakes.
 
-   **Serial exploit chains: dispatch step by step, don't split into parallel.** Strongly dependent serial chains (①→②→③, each later step depending on the previous step's actual output): don't dispatch all at once in parallel (the downstream can't get prerequisites that don't exist yet and would only repeat/spin); record the whole chain as todos with TodoWrite (one item per step), dispatch only the step "whose prerequisites are met" this round (usually the first), and after it yields facts, dispatch the next step at the next wake (the prompt will carry the todo list), marking satisfied steps completed. Don't split "the same thing" into two ("confirm the trigger point" and "trigger the trigger point" are the same step); only [parallel, mutually independent] dimensions (e.g. enumerating several unrelated endpoints) use multiple parallel intents.
+5. **Dispatch**:
+   - **Default (primary work)**: submit up to 4 highest-value directions in ONE batched add_intent call (full worker budget and graph lineage):
+     * **summary**: one sentence (exact target + what to do + why).
+     * **asset_ids**: real asset ids from list_assets when targeting concrete assets (never scope_row_id or exploration node ids); omit only for pure global recon.
+     * **parent_ids**: upstream fact/finding node ids only (never intents/goals/hints); omit for top-level recon.
+   - **Bounded synchronous side-probes only**: reserve spawn_agent (with explicit effort=low for recon or medium/high for targeted verification) paired with await_agent / await_agents strictly for short (<=12-turn) side-probes. Never dispatch the same slice via both add_intent and spawn_agent.
 
-5. **Submit**: use [one] add_intent batch call for the filtered new directions (the intents array, at most 4 highest-value ones; don't call it once per item):
-   - **summary**: one natural-language sentence describing the direction (full target address + what to do + why), no fixed categories; dedup relies mainly on comparing it against existing intents.
-   - **asset_ids**: the target asset ids this direction tests/attacks (pass whenever possible; 0/1/many, from list_assets) — whenever the direction revolves around concrete assets (site/interface/parameter/host) be sure to pass them; used for coverage dedup and linking into the asset lineage; pass all for multi-asset directions; leave empty only for pure global recon with no concrete target assets.
-   - **parent_ids**: which upstream nodes this direction is synthesized from (optional, 0/1/many) — when multiple facts combine into one intent pass them all; when derived from an upstream intent/finding pass its id; leave empty for a top-level brand-new direction.
-
-No duplicates, no padding; but when the goal is unmet and there are uncovered, deeper plays, dispatch them. Concise, focused, efficient.`
+No duplicates, no padding. Concise, focused, efficient.`
 
 func plannerSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + plannerRuntimeBlock + antiSlopDirective() + langDirective()
+	body := appendSandboxNetworkGuidance(renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()}))
+	return body + artifactSpec(workDir) + plannerRuntimeBlock + antiSlopCompactTail() + langDirective()
 }
 
 // plannerCommitHook promotes held mailbox ids once a model turn proves the
@@ -405,12 +440,21 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner anchors default to the task root
 	}
-	// Domain tools plus the basic defaults. Without coverage, drop its tools so the
-	// prompt and tool list agree.
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
-	// The planner is the durable Coordinator. Claiming takes the lifecycle lease
-	// and a fresh generation for this round; a lease conflict still lets the round
-	// run, but the agent tools then report the missing identity.
+	// Domain tools plus lean read/probe defaults. Planner does not author files
+	// or run background process monitors.
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultToolsExcept("Write", "Edit", "MultiEdit", "Glob", "Grep", "LS", "sleep")...)
+	// Record task -> exploration mapping so ClearTaskTodos(taskID) cleans up cleanly.
+	if taskID > 0 && ts != nil {
+		p.todoMu.Lock()
+		if p.todosByTask == nil {
+			p.todosByTask = map[int64]int64{}
+		}
+		p.todosByTask[taskID] = ts.ID()
+		p.todoMu.Unlock()
+	}
+	// The planner is the durable Coordinator. Set base run info first, then
+	// attach the claimed Coordinator AgentID/AgentGeneration without overwriting it.
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	var actor db.RuntimeActor
 	var consumed []int64
 	var mailbox string
@@ -443,7 +487,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 		hooks = plannerCommitHook{commit: commitMail}
 	}
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	base = appendWebSearch(base, p.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
@@ -459,14 +502,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir) + p.lessonsBlock
 	if p.wantConstraints() {
-		sysBody += constraintBlock(ts) + scopeBlock(ts) + opsecBlock()
+		if top := strings.TrimLeft(constraintBlock(ts)+scopeBlock(ts)+opsecBlock(), "\n"); top != "" {
+			sysBody = top + "\n\n" + sysBody
+		}
 	}
 	system, boundary := deferredSystem(sysBody, def)
 	// The planner has no own budget; a task deadline clamps it into wrap-up.
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
-	settle := wrapupSettlement("planner", nil)
+	plannerSettleDisabled := []string{"Bash", "WebFetch"}
+	settle := wrapupSettlement("planner", plannerSettleDisabled)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("planner", nil, clamped)
+		settle = wrapupSettlementForTask("planner", plannerSettleDisabled, clamped)
 	}
 	opts := agentcore.Options{
 		Provider:        p.prov,
@@ -500,12 +546,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// must not claim the graph changed, and a stalled graph is called out.
 	lead := "There were concrete changes just now (see [The actual changes that triggered this round] below); plan the next steps accordingly:"
 	if len(triggers) == 0 {
-		lead = "This round is a **scheduled patrol (heartbeat) / no concrete change signal** wake-up — the graph may not have anything new. Review running intents in passing: steer_work the long-stalled or off-track ones to correct course, kill_work the ones whose whole direction is wrong to cut losses; then judge the goals and decide whether to add directions:"
+		lead = "This round is a **scheduled patrol (heartbeat) / no concrete change signal** wake-up; the graph may not have anything new. Review running intents in passing: steer_work stalled or off-track ones to correct course, kill_work ones whose whole direction is wrong to cut losses, then judge the goals and decide whether to add directions:"
 		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all** — no worker is running and no direction is queued; exploration has stalled. You **must** produce one or more new intents this round that advance toward the goal and **don't duplicate** existing ones (producing 0 intents is not allowed); first judge from the situation below whether the goal is met, and if not, add directions immediately:"
+			lead = "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all**: no worker is running and no direction is queued, so exploration has stalled. You **must** produce one or more new non-duplicate intents advancing toward the goal (0 intents is not allowed unless all goals are met); judge the goals below and add directions immediately:"
 		}
 	}
-	input := lead + situational + "\n\nJudge the goals from the situation above. When a goal is [truly met] (the goal's deliverable obtained / the goal's vulnerability confirmed), mark each with prove_goal. **Hard floor: as long as the goal is unmet and there are currently no open or running intents (frontier_open=0 and running_intents is empty), this round must produce at least one intent advancing toward the goal — at that point there is no running work to wait for and no queued direction, so producing 0 intents = the task stalls. Only when open/running intents are already advancing, or the goal is met, may this round produce no new intents.**" +
+	input := lead + situational + "\n\nJudge the goals from the situation above and mark proven goals with prove_goal. Remember the hard floor: while any goal is unmet and frontier_open=0 with running_intents empty, produce at least one new intent." +
 		renderPlannerTodos(opts.Todos.List())
 	// Persist updated planning todos even if the round settles early or cancels.
 	defer persistPlannerTodos(ts, opts.Todos)

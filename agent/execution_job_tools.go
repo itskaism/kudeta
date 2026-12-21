@@ -27,7 +27,7 @@ var executionJobDefinitions = func() map[string]executionJobDefinition {
 			"timeout_ms":  map[string]any{"type": "integer", "minimum": minimum, "maximum": 3600000, "default": defaultTimeout, "description": "Hard wall-clock deadline, including background time. Monitor alone permits 0 until stopped or the agent run ends."},
 		}
 		if !monitor {
-			properties["yield_ms"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 60000, "default": 10000, "description": "Wait this long for output, then return the job ID without extending its deadline."}
+			properties["yield_ms"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 60000, "default": 30000, "description": "Wait this long for output, then return the job ID without extending its deadline."}
 			properties["run_in_background"] = map[string]any{"type": "boolean", "description": "Return immediately after starting. TaskOutput must be available."}
 		}
 		return object(properties, "command")
@@ -35,7 +35,7 @@ var executionJobDefinitions = func() map[string]executionJobDefinition {
 	return map[string]executionJobDefinition{
 		"bash":    {"Run a command inside the engagement sandbox. timeout_ms is a hard deadline even in the background; yield_ms only controls how long this call waits. Results retain a durable job ID, process status, exit code and SHA-256 output artifact. Read TaskOutput when a job settles. A completed process or zero exit code is not a verified task/test verdict. All running processes are stopped when this agent run ends.", command(false)},
 		"monitor": {"Start a sandboxed run-bound monitor, returning its job ID immediately. Output is retained up to 50 MiB. timeout_ms sets a hard deadline; 0 runs until TaskStop or run cleanup. Use TaskOutput for evidence. Completion is a process fact, not a verification verdict.", command(true)},
-		"taskoutput": {"Read a durable process receipt and a bounded output page from this workspace, including earlier runs. block=true waits at most timeout_ms without cancelling or extending the job. Terminal output is checked against its recorded SHA-256; interrupted/unsealed or changed artifacts are never verified. Continue at next_offset_bytes when truncated. The result's verdict remains unverified: inspect the actual evidence before claiming success.", object(map[string]any{
+		"taskoutput": {"Read a durable process receipt and a bounded output page from this workspace, including earlier runs. block=true (or setting timeout_ms > 0) waits at most timeout_ms without cancelling or extending the job. Terminal output is checked against its recorded SHA-256; interrupted/unsealed or changed artifacts are never verified. Continue at next_offset_bytes when truncated. The result's verdict remains unverified: inspect the actual evidence before claiming success.", object(map[string]any{
 			"task_id":      map[string]any{"type": "string", "description": "Exact job ID returned by Bash or Monitor."},
 			"block":        map[string]any{"type": "boolean", "default": false},
 			"timeout_ms":   map[string]any{"type": "integer", "minimum": 0, "maximum": 60000, "default": 30000},
@@ -53,5 +53,5 @@ type executionJobTool struct {
 }
 
 func (t *executionJobTool) Description() string         { return t.definition.description }
-func (t *executionJobTool) Prompt() string              { return t.definition.description }
+func (t *executionJobTool) Prompt() string              { return "" }
 func (t *executionJobTool) InputSchema() map[string]any { return t.definition.schema }

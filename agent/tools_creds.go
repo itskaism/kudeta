@@ -23,7 +23,7 @@ func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 		obj(map[string]any{
 			"domain":   str("domain or host the account belongs to (e.g. target.example.com)"),
 			"username": str("login name / email used"),
-			"password": str("the exact password that was set — required"),
+			"password": str("the exact password that was set (required)"),
 			"note":     str("optional context, e.g. which registration flow created it"),
 		}, "domain", "username", "password"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {

@@ -93,7 +93,7 @@ func BuiltinToolSeeds() []ToolSeed {
 		out = append(out, ToolSeed{Key: key, Desc: e.tool.Description(), Schema: e.tool.InputSchema(), Agents: agents})
 	}
 	checkpoint := checkpointTool()
-	out = append(out, ToolSeed{Key: checkpoint.Name(), Desc: checkpoint.Description(), Schema: checkpoint.InputSchema(), Agents: []string{"planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"}})
+	out = append(out, ToolSeed{Key: checkpoint.Name(), Desc: checkpoint.Description(), Schema: checkpoint.InputSchema(), Agents: []string{"mainagent", "worker", "auto", "pentest"}})
 	return out
 }
 
@@ -240,6 +240,34 @@ func camelToSnake(s string) string {
 		b.WriteRune(r + ('a' - 'A'))
 	}
 	return b.String()
+}
+
+// buildToolAliasMap maps casing and snake_case aliases back to their canonical
+// registered tool name without duplicating tool schemas or forcing deferred
+// search tools onto sessions that have no real deferred tools.
+func buildToolAliasMap(tools []actool.CoreTool) map[string]string {
+	if len(tools) == 0 {
+		return nil
+	}
+	taken := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		taken[tool.Name()] = true
+	}
+	aliases := map[string]string{}
+	for _, tool := range tools {
+		canonical := tool.Name()
+		for _, alias := range toolAliasNames(canonical) {
+			if taken[alias] {
+				continue
+			}
+			taken[alias] = true
+			aliases[alias] = canonical
+		}
+	}
+	if len(aliases) == 0 {
+		return nil
+	}
+	return aliases
 }
 
 // addToolAliases appends callable aliases and marks them deferred so the model

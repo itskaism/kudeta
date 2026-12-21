@@ -1,4 +1,4 @@
-# api-recon — reference manual
+# api-recon: reference manual
 
 Grep recipes, `config.json` templates, and troubleshooting. All greps run against the `js/` directory. For single-line bundles, run `js-beautify` or `sed 's/}/}\n/g'` first; a raw grep with a context window is usually enough.
 
@@ -22,7 +22,7 @@ Put adjusted files in the task working directory (e.g. `recon/`) and note the co
 
 ## A. Reverse-engineering the three gates
 
-### A1. Render gate — "how does the app decide you are logged in?"
+### A1. Render gate: "how does the app decide you are logged in?"
 
 ```bash
 grep -rhoaE '.{0,40}(isLogin|isAuthenticated|loggedIn|hasLogin|requireAuth)\b.{0,80}' js | head
@@ -44,7 +44,7 @@ Find the chain `isLogin = f(getUser())` → `getUser = decode(storage.read(KEY))
 
 → write into `cookies` / `localStorage`.
 
-### A2. Interceptor gate — "what triggers a redirect to /login?"
+### A2. Interceptor gate: "what triggers a redirect to /login?"
 
 ```bash
 grep -rhoaE '.{0,60}(interceptors\.response|axios|request\.use).{0,120}' js | head
@@ -61,7 +61,7 @@ curl -sk -X POST -H 'Cookie: <fakekey>=junk' https://target/api/<protected> -d '
 
 → write into `neutralize.fields` + `neutralize.success`.
 
-### A3. Content gate — "where do menus/permissions come from?"
+### A3. Content gate: "where do menus/permissions come from?"
 
 ```bash
 grep -rhoaE '"/api[^"]*(permission|perm|role|menu|acl|resource|nav)[^"]*"' js | sort -u
@@ -289,7 +289,7 @@ grep -rhoaE '/api/[a-zA-Z0-9_./-]+' js | sort -u
 
 When the server validates sessions step by step (signed cookies that cannot be forged, server-rendered menus that cannot be stubbed), runtime gets stuck at the shell. Expected behavior:
 
-- **Static is enough for endpoint enumeration** — module paths are in the code
+- **Static is enough for endpoint enumeration**: module paths are in the code
 - If authorization allows, run the same harness with a **real session**: `forward: true`, no neutralize needed, capturing real methods/params/responses
 
 ---
@@ -389,7 +389,7 @@ node recon/runtime_harvest.js recon/config.json
 
 **A methodology, not a universal script.** Regexes for paths; anchor window expansion + UI binding chains + multi-sample diff + error-driven inference for parameters.
 
-### J1. Anchor window expansion — find the payload-assembly object from a path
+### J1. Anchor window expansion: find the payload-assembly object from a path
 
 ```bash
 # anchor on a path known from Phase 1
@@ -418,7 +418,7 @@ grep -rhoaE 'path:\s*"/[^"]*:[^"]+"' js | head
 grep -rhoaE 'useParams|route\.params|\$route\.params' js | head
 ```
 
-### J3. Validation gate — required / format / enum
+### J3. Validation gate: required / format / enum
 
 ```bash
 grep -rhoaE '(required|message|pattern|enum|validator)\s*:' js | head
@@ -427,7 +427,7 @@ grep -rhoaE 'rules\s*:\s*\[|name:\s*["\'][a-zA-Z_]+["\']' js | head
 grep -rhoaE 'label.*value|options\s*:\s*\[' js | head
 ```
 
-### J4. Binding layer — form → API
+### J4. Binding layer: form -> API
 
 ```bash
 grep -rhoaE 'onFinish|handleSubmit|getFieldsValue|validateFields' js | head
@@ -442,7 +442,7 @@ Filling the gaps at runtime: DevTools → Network → request → **Initiator** 
 grep -rhoaE 'encrypt|decrypt|sign|CryptoJS|sm2|sm3|sm4|RSA|AES' js | head
 ```
 
-**Do not guess fields from ciphertext** — hook the crypto function's **inputs** and record the plaintext payload before encryption; write conclusions to `config.json` / `param_candidates.json`.
+**Do not guess fields from ciphertext**: hook the crypto function's **inputs** and record the plaintext payload before encryption; write conclusions to `config.json` / `param_candidates.json`.
 
 ### J6. Parameter trigger matrix (mandatory in Phase 3)
 
@@ -492,9 +492,145 @@ Produces `param_samples.json`: `[{ "path", "method", "action": "search", "body",
 | Symptom | Fix |
 |---|---|
 | Field names found statically never appear at runtime | Mark "awaiting trigger"; complete the permission tree / click advanced filters / try each option of linked selects |
-| Same path with different body shapes | Normal — record one entry per `action`, do not force-merge schemas |
+| Same path with different body shapes | Normal: record one entry per `action`, do not force-merge schemas |
 | Stub responses are fake but you want the params | **Look at the outbound request** body/headers; do not infer from stub responses |
 | 400 reports a nested field | Mind the outer wrappers `data`/`bizData`/`variables` |
 | GraphQL shows only the operation name | Expand the `variables` JSON; find `$var: Type` statically |
 
 ---
+
+
+## K. Phase-by-phase execution appendices
+
+### K1. Hard process prohibitions
+
+| Prohibited | Do this instead |
+|---|---|
+| grep/curl/Read the main entry `index-*.js` to extract API paths before Phase 1 completes | Run `OUTDIR/harvest_static.py` |
+| Hand-writing harvest replacement scripts such as `extract_apis.py` | Edit `OUTDIR/harvest_static.py` and rerun |
+| Repeating the same grep/command after >=2 failures | Switch strategy: read tool logs, adjust harvest, consult reference |
+| Skipping gates A/B and running originals straight from `<skill-dir>/scripts/` | Copy into `OUTDIR` and adapt to the target |
+| Real usernames/passwords, OTP, or OAuth authentication | Stub/mock the client-side auth gates |
+| Skipping stubs to run exploitation/injection tests | Record outbound requests only (recon boundary) |
+| Irreversible operations (deletes, sensitive exports, bulk writes) | Skip destructive clicks during coverage |
+| Inferring required/optional from a single runtime sample | Run the Phase 3b multi-sample matrix + Phase 5 diff |
+
+### K2. Two-layer model and run modes
+
+| Layer | Output | Limits |
+|---|---|---|
+| Static (JS bundle) | Endpoint paths, draft routes, payload field candidates | No HTTP methods; misses runtime-assembled URLs |
+| Runtime (live session) | Methods, bodies, responses, dynamic URLs, WS/SSE | Pages must render before requests fire; needs multi-sample diff |
+
+| Run mode | Engine | Best for |
+|---|---|---|
+| `depth` | `runtime_harvest.js` (Puppeteer) | API inventory, METHOD/params/responses, WS/SSE, reproducible batch runs |
+| `coverage` | browser + `preload.js` | Clicking tabs/modals/tables for deeper feature coverage |
+| `both` | depth then coverage | Most complete, most time-consuming |
+
+### K3. Phase 0 and Phase 1 commands
+
+MPA spider:
+
+```bash
+python3 recon/spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "session=..."] [--max 300] [--depth 5] [--exclude "logout|delete|destroy"]
+```
+
+SPA static harvest:
+
+```bash
+python3 recon/harvest_static.py <BASE_URL> <OUTDIR>
+wc -l OUTDIR/api_static.txt OUTDIR/routes.txt
+ls OUTDIR/js | wc -l
+```
+
+### K4. Phase 1b transport shapes and anchor expansion
+
+| Shape | Where parameters live | Static starting point |
+|---|---|---|
+| REST JSON | body + query | `(params|data|body)\s*:\s*\{` near path anchor |
+| GraphQL | `variables` | gql templates, `$page: Int` |
+| Traditional form | urlencoded | `<form>`, `FormData` |
+| File upload | multipart | `FormData.append` |
+| Path parameters | `/user/:id` | route tables + `useParams` / `$route.params` |
+| Encrypted/signed | wrapped in `sign`/`data` | Hook crypto function inputs (section D) |
+
+```bash
+grep -n '"/api/user/list"' OUTDIR/js/*.js | head -20
+grep -rhoaE '.{0,120}("/api[^"]+").{0,200}' OUTDIR/js/*.js | head -20
+grep -rhoaE '(params|data|body|payload)\s*:\s*\{' OUTDIR/js/*.js | head -20
+```
+
+Output: `param_candidates.json` (`{ path, fields[], source: "static-callsite", confidence }`).
+
+### K5. Phase 2b API observation options (`preload.js`)
+
+| Config | Output |
+|---|---|
+| `recordDetail: true` | `__API_RECON_DETAIL__` |
+| `observe.xhrHeaders: true` | Header observation |
+| `extractUrlsFromResponse: true` | Sub-APIs inside responses |
+| `observe.storageReads/cookieReads: true` | Backfill config |
+| `neutralizeVueRouter: true` | `__API_RECON_ROUTES__` |
+
+### K6. Phase 3 hook layers and coverage checklist
+
+| Layer | Scope | Purpose |
+|---|---|---|
+| L1 precise | auth/permissions/bootstrap stubs | Pass first-screen auth |
+| L2 negative fix-up | All JSON responses | Not-logged-in code -> success |
+| L3 fallback | `/api` etc. not matched by L1 | Empty success body to open the UI |
+
+Coverage enumeration order:
+1. Main nav/sidebar (click each item, wait 1-3s for network).
+2. Tabs (`role=tab`, `.ant-tabs-tab`).
+3. Tables (first-row view/edit/detail).
+4. Toolbars (export, filter, create; avoid irreversible deletes).
+5. SPA controlled `pushState` for paths not covered by `routes.txt` (forbidden for MPA).
+
+### K7. Phase 4 permission-tree commands
+
+```bash
+grep -rhoaE '"/api[^"]*(permission|perm|role|menu|acl)[^"]*"' OUTDIR/js/*.js | sort -u | head -30
+grep -rhoaE 'userRouteAuth|getResultTree|routeMap|routeLink|menuList|authList' OUTDIR/js/*.js | head -20
+python3 recon/extract_route_map.py recon/js recon/
+python3 recon/build_perm_tree.py recon/js recon/ --config recon/config.json
+```
+
+### K8. Phase 5 deliverable table and `site_map.json` template
+
+| File | Phase | Content |
+|---|---|---|
+| `js/`, `api_static.txt`, `routes.txt`, `chunkmap.txt` | 1 | Static bundle and paths |
+| `param_candidates.json` | 1b | Static parameter field candidates |
+| `config.json` | 2 | Three gates + runtime configuration |
+| `runtime_api.json` | 3a | Detailed depth recording (incl. WS/SSE) |
+| `param_samples.json`, `scan_raw.json`, `api_detail.json` | 3b | Multi-samples, click logs, detail |
+| `route_map.json` etc. | 4 | Permission-tree intermediates (if executed) |
+| `params_merged.json` | 5 | Merged parameter fields + confidence |
+| `api_merged.txt` | 5 | `METHOD /path [params] [static|runtime|both]` |
+| `site_map.json` | 5 | Routes, APIs, params, feature points, limitations |
+| `insert_assets` | 5 | Persist all service and endpoint assets |
+
+```json
+{
+  "site": "https://example.com",
+  "runtimeMode": "both",
+  "appType": "vue-spa",
+  "routeGuardStrategy": ["nav-neutralize", "L1-auth", "L2-patch", "forward"],
+  "apisFromStatic": [],
+  "apisFromRuntime": [],
+  "apis": [],
+  "params": [{ "method": "POST", "path": "/api/user/list", "transport": "json", "fields": [] }],
+  "frontendRoutes": [],
+  "routesVerifiedByClick": [],
+  "featuresTriggered": [],
+  "limitations": ""
+}
+```
+
+### K9. Error-driven inference and blind spots
+
+- Within authorized scope, sending incomplete requests to read 400 validation errors (`field 'x' is required`, enum constraints) is valid parameter recon.
+- Framework-agnostic across webpack, Vite, and Angular; covers REST/JSON, GraphQL, WebSocket, and SSE (gRPC-web lives in the `protocols` skill).
+- Blind spots (JSVMP, WASM, strict HMAC/mTLS, RSC/Server Actions): rely on static extraction and note limitations in `site_map.json`.

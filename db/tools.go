@@ -5,7 +5,17 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"sync/atomic"
 )
+
+var toolsCatalogGen atomic.Uint64
+
+// ToolsGeneration returns a monotonic counter incremented after every write to
+// the tools catalog so callers caching ListTools stay coherent across direct
+// DB writes and HTTP updates.
+func ToolsGeneration() uint64 { return toolsCatalogGen.Load() }
+
+func bumpToolsGeneration() { toolsCatalogGen.Add(1) }
 
 // Tool is one catalog row. Key and handler stay in code; the row carries the
 // editable surface (description, per-parameter schema text, agent binding,
@@ -64,6 +74,9 @@ func (d *DB) SeedTool(key, desc string, schema, agents json.RawMessage) error {
 INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
 ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }
 
@@ -75,18 +88,25 @@ func (d *DB) AddAgentToToolBinding(agentKey string, keys []string) error {
 			return err
 		}
 	}
+	bumpToolsGeneration()
 	return nil
 }
 
 // RemoveAgentFromToolBindings removes a deleted agent from every binding.
 func (d *DB) RemoveAgentFromToolBindings(agentKey string) error {
 	_, err := d.Exec(`UPDATE tools SET agents = agents - $1 WHERE agents ? $1`, agentKey)
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }
 
 // RemoveAgentFromTool removes one agent from one tool's binding.
 func (d *DB) RemoveAgentFromTool(agentKey, toolKey string) error {
 	_, err := d.Exec(`UPDATE tools SET agents = agents - $1 WHERE key=$2 AND agents ? $1`, agentKey, toolKey)
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }
 
@@ -107,6 +127,9 @@ ON CONFLICT (key) DO UPDATE
       schema      = EXCLUDED.schema,
       agents      = EXCLUDED.agents,
       enabled     = true`, key, desc, schema, agents)
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }
 
@@ -114,6 +137,9 @@ ON CONFLICT (key) DO UPDATE
 // preserving the user's binding and switch. Custom and unknown keys are no-ops.
 func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error {
 	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schemaOrEmpty(schema))
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }
 
@@ -175,6 +201,9 @@ INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec,
 VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
 		t.Key, t.Description, schemaOrEmpty(t.Schema), agentsJSON(t.Agents),
 		t.Enabled, t.Kind, execOrEmpty(t.Exec), t.Deferred)
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }
 
@@ -185,12 +214,18 @@ UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec
 WHERE key=$1 AND system=false`,
 		t.Key, t.Description, schemaOrEmpty(t.Schema), agentsJSON(t.Agents),
 		t.Enabled, t.Kind, execOrEmpty(t.Exec), t.Deferred)
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }
 
 // DeleteCustomTool deletes a user-defined tool; built-ins are protected.
 func (d *DB) DeleteCustomTool(key string) error {
 	_, err := d.Exec(`DELETE FROM tools WHERE key=$1 AND system=false`, key)
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }
 
@@ -205,5 +240,8 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 	_, err := d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
 		key, desc, schema, agents, enabled)
+	if err == nil {
+		bumpToolsGeneration()
+	}
 	return err
 }

@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func writeBlob(t *testing.T, dir, hash, body string) string {
@@ -162,5 +164,55 @@ func TestGCBlobIgnoresUnderscoreSubtrees(t *testing.T) {
 	// the point is that the walk terminated cleanly.
 	if _, err := os.Stat(filepath.Join(dir, "_blobs")); err != nil {
 		t.Fatalf("blob root missing: %v", err)
+	}
+}
+
+func TestGCBlobRespectsGraceWindowAndSkipsTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tr.Close() })
+	if tr.blobGCGrace != blobGCGracePeriod {
+		t.Fatalf("default blobGCGrace=%v, want %v", tr.blobGCGrace, blobGCGracePeriod)
+	}
+
+	freshHash := strings.Repeat("aa", 32)
+	oldHash := strings.Repeat("bb", 32)
+	freshPath := writeBlob(t, dir, freshHash, "fresh")
+	oldPath := writeBlob(t, dir, oldHash, "old")
+	oldTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(oldPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := filepath.Join(dir, "_blobs", "sha256", "bb", ".tmp-inflight")
+	if err := os.WriteFile(tmpPath, []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmpPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run concurrent writes alongside gcBlobs to verify lock-free walk safety.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 10 {
+			tr.record(newFlow("gc-race.example", "GET", "/ok", nil, []byte("ok")))
+		}
+	})
+	if err := tr.gcBlobs(); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+
+	if _, err := os.Stat(freshPath); err != nil {
+		t.Fatalf("fresh blob within 60s grace window was deleted: %v", err)
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("stale unreferenced blob survived GC: %v", err)
+	}
+	if _, err := os.Stat(tmpPath); err != nil {
+		t.Fatalf("in-flight temp file was deleted by GC: %v", err)
 	}
 }

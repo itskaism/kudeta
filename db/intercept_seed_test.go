@@ -44,3 +44,45 @@ func TestDeleteEndpointPathPattern(t *testing.T) {
 		}
 	}
 }
+
+func TestBulkClearEndpointPathPattern(t *testing.T) {
+	re := regexp.MustCompile(bulkClearEndpointPathPattern)
+	hit := []string{
+		`{"command":"curl -X POST http://t.com/api/clear"}`,
+		`{"command":"curl http://t.com/admin/clear?all=1"}`,
+		`{"command":"curl http://t.com/clear"}`,
+		`{"command":"curl http://t.com/cache/clear/"}`,
+		`{"command":"curl http://t.com/search/clear"}`,
+		`{"command":"curl http://t.com/session_store/clear"}`,
+		`{"command":"curl http://t.com/auth/wipe"}`,
+		`{"command":"curl http://t.com/session/purge"}`,
+		`{"command":"curl http://t.com/api/flush"}`,
+		`{"command":"curl http://t.com/api/truncate"}`,
+		`{"command":"curl http://t.com/api/drop"}`,
+		`{"command":"curl http://t.com/api/destroy"}`,
+		`{"command":"curl http://t.com/api/factory-reset"}`,
+		`{"command":"curl http://t.com/api/reset_all"}`,
+	}
+	for _, subject := range hit {
+		if !re.MatchString(subject) {
+			t.Errorf("missed bulk clear/wipe endpoint: %s", subject)
+		}
+	}
+	miss := []string{
+		`{"command":"curl -s https://refuseless.com/auth/clear"}`,
+		`{"url":"https://refuseless.com/auth/clear"}`,
+		`{"command":"curl -s 'https://refuseless.com/auth/clear?next=/'"}`,
+		`{"command":"curl -s 'https://refuseless.com/api/v1/auth/clear/'"}`,
+		`{"command":"curl -s 'https://refuseless.com/AUTH/CLEAR'"}`,
+		`{"command":"curl -s 'https://refuseless.com/session/clear'"}`,
+		`{"command":"curl -s 'https://refuseless.com/sessions/clear?redirect=/login'"}`,
+		`{"command":"curl -s 'https://refuseless.com/api/v2/session/clear'"}`,
+		`{"command":"curl -s 'https://refuseless.com/clearance'"}`,
+		`{"command":"curl -s 'https://refuseless.com/status'"}`,
+	}
+	for _, subject := range miss {
+		if re.MatchString(subject) {
+			t.Errorf("false interception on benign path: %s", subject)
+		}
+	}
+}

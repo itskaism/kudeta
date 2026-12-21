@@ -46,12 +46,12 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	requestHead := fmt.Sprintf("%s %s %s\n%s", method, url.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(e.RequestHeaders)))
 	responseHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders)))
 
+	requestType := e.RequestHeaders["content-type"]
+	requestBody := t.spill([]byte(e.RequestBody), requestType, indexBodyCap("", requestType))
+	responseBody := t.spill([]byte(e.ResponseBody), responseType, indexBodyCap(url.Path, responseType))
+
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-
-	// Spilled before the transaction opens, matching record().
-	requestBody := t.spill([]byte(e.RequestBody), e.RequestHeaders["content-type"])
-	responseBody := t.spill([]byte(e.ResponseBody), responseType)
 
 	now := time.Now()
 	err = t.insertExchange(

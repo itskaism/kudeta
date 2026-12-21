@@ -537,8 +537,18 @@ func TestExecutionJobsRuntime(t *testing.T) {
 			Checkpoint db.RunCheckpoint     `json:"checkpoint"`
 			Processes  []processObservation `json:"processes"`
 		}
-		segment := snapshot.System[len(snapshot.System)-1]
-		if err := json.Unmarshal([]byte(segment[strings.LastIndex(segment, "\n")+1:]), &recovered); err != nil {
+		var noticeJSON string
+		for _, msg := range snapshot.Messages {
+			for _, block := range msg.Content {
+				if idx := strings.Index(block.Text, runtimeStatusNoticePrefix); idx >= 0 {
+					noticeJSON = block.Text[idx+len(runtimeStatusNoticePrefix):]
+				}
+			}
+		}
+		if len(snapshot.System) != 0 {
+			t.Fatalf("runStateProvider must not mutate request.System, got %v", snapshot.System)
+		}
+		if err := json.Unmarshal([]byte(noticeJSON), &recovered); err != nil {
 			t.Fatal(err)
 		}
 		var notes checkpointNotes
@@ -654,12 +664,16 @@ func (p *jobLifecycleProvider) Stream(_ context.Context, request llm.CompletionR
 			events = []llm.StreamEvent{{Type: llm.SETextDelta, Text: "Waiting for the process."}, {Type: llm.SEMessageDelta, StopReason: "end_turn"}}
 		case 3:
 			var processes []processObservation
-			for _, segment := range request.System {
-				var state struct {
-					Processes []processObservation `json:"processes"`
-				}
-				if index := strings.LastIndex(segment, "\n"); index >= 0 && json.Unmarshal([]byte(segment[index+1:]), &state) == nil && len(state.Processes) > 0 {
-					processes = state.Processes
+			for _, msg := range request.Messages {
+				for _, block := range msg.Content {
+					if idx := strings.Index(block.Text, runtimeStatusNoticePrefix); idx >= 0 {
+						var state struct {
+							Processes []processObservation `json:"processes"`
+						}
+						if json.Unmarshal([]byte(block.Text[idx+len(runtimeStatusNoticePrefix):]), &state) == nil && len(state.Processes) > 0 {
+							processes = state.Processes
+						}
+					}
 				}
 			}
 			if len(processes) != 1 || processes[0].Status != "completed" || !processes[0].ReceiptPersisted {
@@ -670,18 +684,22 @@ func (p *jobLifecycleProvider) Stream(_ context.Context, request llm.CompletionR
 			input, _ := json.Marshal(map[string]any{"task_id": processes[0].ID})
 			events = []llm.StreamEvent{{Type: llm.SEToolUseStart, ToolID: "owned-output", ToolName: "TaskOutput"}, {Type: llm.SEToolInputJSON, Text: string(input)}, {Type: llm.SEMessageDelta, StopReason: "tool_use"}}
 		case 4:
-			events = []llm.StreamEvent{{Type: llm.SETextDelta, Text: "The process output has been collected."}, {Type: llm.SEMessageDelta, StopReason: "end_turn"}}
-		case 5:
 			var checkpoint *db.RunCheckpoint
 			var jobs []processObservation
-			for _, segment := range request.System {
-				var state struct {
-					Checkpoint *db.RunCheckpoint    `json:"checkpoint"`
-					Processes  []processObservation `json:"processes"`
-				}
-				if index := strings.LastIndex(segment, "\n"); index >= 0 && json.Unmarshal([]byte(segment[index+1:]), &state) == nil && state.Checkpoint != nil {
-					checkpoint = state.Checkpoint
-					jobs = state.Processes
+			for _, msg := range request.Messages {
+				for _, block := range msg.Content {
+					if idx := strings.Index(block.Text, runtimeStatusNoticePrefix); idx >= 0 {
+						var state struct {
+							Checkpoint *db.RunCheckpoint    `json:"checkpoint"`
+							Processes  []processObservation `json:"processes"`
+						}
+						if json.Unmarshal([]byte(block.Text[idx+len(runtimeStatusNoticePrefix):]), &state) == nil && state.Checkpoint != nil {
+							checkpoint = state.Checkpoint
+							if len(state.Processes) > 0 {
+								jobs = state.Processes
+							}
+						}
+					}
 				}
 			}
 			if checkpoint == nil || len(jobs) != 1 {
@@ -690,7 +708,7 @@ func (p *jobLifecycleProvider) Stream(_ context.Context, request llm.CompletionR
 			}
 			input, _ := json.Marshal(map[string]any{"action": "save", "expected_revision": checkpoint.Revision, "notes": checkpointNotes{Summary: "Collected the owned process output; task verdict remains unverified.", Evidence: []string{jobs[0].ID}, Decisions: []string{}, Remaining: []string{}}})
 			events = []llm.StreamEvent{{Type: llm.SEToolUseStart, ToolID: "owned-checkpoint", ToolName: "checkpoint_context"}, {Type: llm.SEToolInputJSON, Text: string(input)}, {Type: llm.SEMessageDelta, StopReason: "tool_use"}}
-		case 6:
+		case 5:
 			events = []llm.StreamEvent{{Type: llm.SETextDelta, Text: "Process evidence and handoff are saved."}, {Type: llm.SEMessageDelta, StopReason: "end_turn"}}
 		default:
 			yield(llm.StreamEvent{}, fmt.Errorf("agent did not settle after collecting its process evidence"))

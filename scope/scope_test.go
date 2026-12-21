@@ -481,3 +481,135 @@ func TestHasPathRestrictions(t *testing.T) {
 		t.Fatal("unrelated host reported path restrictions for deny rule")
 	}
 }
+
+func TestExtractTargets_Task9FalseBlockCases(t *testing.T) {
+	t.Run("JS key:number pairs, version strings, and e.id are ignored", func(t *testing.T) {
+		inputs := []string{
+			`{"code":"await page.setViewportSize({width:1366, height:768}); await page.goto('https://refuseless.com/signup', {waitUntil:'domcontentloaded', timeout:45000});"}`,
+			`{"code":"newContext({userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'}); await p.goto('https://refuseless.com/signup')"}`,
+			`{"code":"const inputs = [...document.querySelectorAll('input')].map(e => ({tag: e.tagName, id: e.id, targetId: e.target.id})); await p.goto('https://refuseless.com/signup');"}`,
+			`{"text":"invalid octet 999.0.0.1 and HeadlessChrome/148.0.0.0 and app.js:42 and status:200"}`,
+		}
+		for _, raw := range inputs {
+			got := ExtractTargets([]byte(raw))
+			for _, tg := range got {
+				if tg.Host != "refuseless.com" {
+					t.Errorf("ExtractTargets(%s) false-positived target %+v (all %+v)", raw, tg, got)
+				}
+			}
+		}
+	})
+
+	t.Run("valid IPv4, explicit e.id URL/port, and multi-label hosts stay extracted", func(t *testing.T) {
+		in, _ := json.Marshal(map[string]string{
+			"command": "curl https://e.id/api && nc e.id:443 && nmap a.example.com 10.0.0.5 //192.0.2.10/x",
+		})
+		got := ExtractTargets(in)
+		hosts := map[string]bool{}
+		for _, tg := range got {
+			hosts[tg.Host] = true
+		}
+		for _, want := range []string{"e.id", "a.example.com", "10.0.0.5", "192.0.2.10"} {
+			if !hosts[want] {
+				t.Errorf("expected target %q missing from %+v", want, got)
+			}
+		}
+	})
+
+	t.Run("curl payload/form/user-agent flags and redirect query params do not false-block", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			cmd       string
+			wantHosts []string
+		}{
+			{
+				name:      "curl -F signup email (Task 9 i53)",
+				cmd:       `curl -s -i -X POST https://refuseless.com/signup -H 'Next-Action: abc' -F '$ACTION_1:0={"id":"abc"}' -F 'email=probeintent53@mailinator.com' -F 'password=secret'`,
+				wantHosts: []string{"refuseless.com"},
+			},
+			{
+				name:      "curl --form and --form-string",
+				cmd:       `curl --form='email=test@mailinator.com' --form-string 'cb=https://evil.example' https://refuseless.com/signup`,
+				wantHosts: []string{"refuseless.com"},
+			},
+			{
+				name:      "curl -d and --data* JSON/form payloads",
+				cmd:       `curl -X POST https://refuseless.com/api -d '{"email":"test@mailinator.com","next":"https://evil.example"}' --data-raw '{"u":"https://other.evil"}' --data-urlencode 'redirect_uri=https://third.evil'`,
+				wantHosts: []string{"refuseless.com"},
+			},
+			{
+				name:      "curl -A and --user-agent",
+				cmd:       `curl -A 'Mozilla/5.0 Chrome/131.0.0.0 (compatible; evil.example)' --user-agent='Scanner/1.0 (+https://evil.example)' https://refuseless.com/`,
+				wantHosts: []string{"refuseless.com"},
+			},
+			{
+				name:      "shell loop redirect_uri query params (Task 9 i62)",
+				cmd:       `for q in "?redirect_uri=https://evil.example" "?next=https://evil.example" "?returnTo=https://evil.example"; do echo "=== /auth/google$q"; curl -sS -D- -o /dev/null "https://refuseless.com/auth/google$q"; done`,
+				wantHosts: []string{"refuseless.com"},
+			},
+			{
+				name:      "direct URL with external redirect_uri query parameter",
+				cmd:       `curl -sS "https://refuseless.com/auth/google?redirect_uri=https://evil.example&next=https://attacker.test"`,
+				wantHosts: []string{"refuseless.com"},
+			},
+			{
+				name:      "relative path with query parameter",
+				cmd:       `p="/auth/google?redirect_uri=https://evil.example"; curl "https://refuseless.com/login" && curl "https://refuseless.com$p"`,
+				wantHosts: []string{"refuseless.com"},
+			},
+			{
+				name:      "real out-of-scope host before query parameter is still extracted",
+				cmd:       `curl -sS "https://evil.example/auth/google?redirect_uri=https://refuseless.com"`,
+				wantHosts: []string{"evil.example"},
+			},
+			{
+				name:      "out-of-scope destination with -F and -d is still extracted",
+				cmd:       `curl -F 'email=test@mailinator.com' -d '{"a":"b"}' https://evil.example/signup`,
+				wantHosts: []string{"evil.example"},
+			},
+			{
+				name:      "command substitution inside -d is still scanned",
+				cmd:       `curl -d "$(curl https://evil.example)" https://refuseless.com/api`,
+				wantHosts: []string{"evil.example", "refuseless.com"},
+			},
+			{
+				name:      "command substitution inside query fragment is still scanned",
+				cmd:       `curl "?redirect_uri=$(curl https://evil.example)" https://refuseless.com/api`,
+				wantHosts: []string{"evil.example", "refuseless.com"},
+			},
+			{
+				name:      "nmap -A target is NOT blanked as user-agent",
+				cmd:       `nmap -A "evil.example"`,
+				wantHosts: []string{"evil.example"},
+			},
+			{
+				name:      "subfinder -d target is NOT blanked as curl data",
+				cmd:       `subfinder -d "evil.example"`,
+				wantHosts: []string{"evil.example"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				in, err := json.Marshal(map[string]string{"command": tc.cmd})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := ExtractTargets(in)
+				hosts := targetHosts(got)
+				if len(hosts) != len(tc.wantHosts) {
+					t.Fatalf("ExtractTargets(%q) hosts=%v (%+v), want %v", tc.cmd, hosts, got, tc.wantHosts)
+				}
+				have := map[string]bool{}
+				for _, h := range hosts {
+					have[h] = true
+				}
+				for _, want := range tc.wantHosts {
+					if !have[want] {
+						t.Fatalf("ExtractTargets(%q) missing %q in %v", tc.cmd, want, hosts)
+					}
+				}
+			})
+		}
+	})
+}

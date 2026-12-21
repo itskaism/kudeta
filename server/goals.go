@@ -46,6 +46,7 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	s.engine.stampFirstRun(t)
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: goalBreakdownRound0Summary})
 	goals := s.createGoals(ctx, t, func(r db.Activity) {
@@ -146,7 +147,11 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// it just because the limit was lowered under a live run. The persisted
 	// status comparison keeps a concurrent terminal transition authoritative.
 	if !wasTerminal && !wasPaused && !wasQueued && s.engine.Started(t.ID) && (!enabled || ready) {
-		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
+		nextStatus := lifecycle.Status
+		if nextStatus == "created" {
+			nextStatus = "running"
+		}
+		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, nextStatus, false, "resume", false); err != nil {
 			return false, err
 		}
 		s.startAdmittedTask(t, "resume")
@@ -176,7 +181,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	}
 
 	status := lifecycle.Status
-	if wasTerminal {
+	if wasTerminal || (!shouldQueue && status == "created") {
 		status = "running"
 	}
 	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
@@ -323,7 +328,11 @@ func (s *Server) reconcileConcurrency() {
 		if !s.engine.beginTaskOperation(task.ID) {
 			continue
 		}
-		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, lifecycle.Status, false, mode, false); err != nil {
+		nextStatus := lifecycle.Status
+		if nextStatus == "created" {
+			nextStatus = "running"
+		}
+		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, nextStatus, false, mode, false); err != nil {
 			s.engine.decInflight(task.ID)
 			continue
 		}

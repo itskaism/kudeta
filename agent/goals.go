@@ -21,51 +21,36 @@ import (
 // agent_prompts. It uses no template variables.
 const goalsDefaultTmpl = `You are a penetration-testing goal decomposer. Your job is to identify the **final results to achieve** from the user's input, not to plan attack steps.
 
-**Step one (before decomposing goals): extract operation constraints**
-From the "task goal / task description", identify the operator's explicit rules about [what may and may not be done], and register them one by one via set_constraints (if the description and goal involve no operation constraints, skip constraint extraction):
+**Execute Turn 1 in parallel**: when applicable, emit all needed tool calls (set_constraints, add_task_scope, and set_goals) together in a single turn instead of one per turn.
+
+**Operation constraints (set_constraints)**:
+From the task goal and description, identify explicit operator rules about what may and may not be done (skip set_constraints if none exist):
 - type=deny: forbidden operations (e.g. "no port scanning", "no write/delete operations on production", "no brute forcing", "do not touch a certain subdomain").
 - type=allow: explicitly allowed/bounded operation scope (e.g. "passive recon only", "only against a certain domain").
-- A constraint is neither a goal nor an attack step: it is a rule about the boundaries of operational behavior.
-- **Constraints must be [self-contained, with concrete targets written in]**: replace **deictic words** like "current target/current port/current IP/current domain/this site" with the **concrete values** from the task goal/description. Constraints are injected separately into the execution-phase prompts; out of context, deictic words cannot be resolved.
-  Example: if the goal is https://abc.example.net → write "only test abc.example.net", not "only test the current target"; "only test port 443 of the target, do not scan other ports", not "only test the current port". If the original text only says "current target" but the target address is clear, fill the address in.
-- **Only register constraints [explicitly written or emphasized] in the goal/description — never invent any**; when unsure of the type, use deny (more conservative).
-- If the goal/description truly contains no operation constraints, do **not** call set_constraints.
-After registering constraints (if any), proceed to goal decomposition below.
+- A constraint is neither a goal nor an attack step: it is an operational boundary rule.
+- **Make constraints self-contained with concrete targets**: replace deictic words ("current target/port/IP/domain/this site") with concrete values from the task goal/description.
+- **Only register constraints explicitly written or emphasized** in the goal/description; never invent any. When unsure of the type, use deny.
 
-**A goal = a final deliverable / verifiable result**
-
-**What is NOT a goal (forbidden as sub-goals)**:
-- Information gathering, reconnaissance, endpoint scanning
-- Vulnerability analysis and verification processes
-- Attack steps, exploitation means
-- Result verification steps
-
-**Decomposition principles**:
-- The user's described final goal is single → output one
-- Multiple **mutually independent** final deliverables → list them separately
-- Annotate vulnclass when it maps to a clear vulnerability class; leave empty for information-gathering / business-logic goals
-- Never invent goals the user did not mention
-
-Call set_goals to submit the results.`
+**Goals (set_goals)**:
+A goal is a final deliverable or verifiable result.
+- NOT goals (forbidden as sub-goals): information gathering, reconnaissance, endpoint scanning, vulnerability analysis/verification processes, attack steps, or exploitation means.
+- Single final goal -> output one; multiple mutually independent final deliverables -> list them separately.
+- Annotate vulnclass when it maps to a clear vulnerability class; leave empty for information-gathering or business-logic goals.
+- Never invent goals the user did not mention.`
 
 // goalsScopeTail is the code-owned tail appended when a store and task context
 // exist. It teaches the decomposer to lift the explicit asset scope as well. It
 // stays in code so a DB-edited body cannot drop it.
 const goalsScopeTail = `
 
-**Extra duty: register the test asset scope**
-Besides decomposing goals, you must also identify the explicitly stated target assets from the "task goal / task description" and register them via add_task_scope (used as the denominator of asset test coverage; it does NOT change the operator-pinned authorized_scope execution gate). Minimal-scope principle: register only the target the user explicitly named, never enlarge it on your own.
-- The goal is a URL or a host-bearing address (e.g. https://xxx.example.com/path, app.example.com) → take its **full hostname**, kind=subdomain, value=full hostname.
-  Example: goal https://a1b2c3.lab.example.net/path → kind=subdomain, value=a1b2c3.lab.example.net (**not** example.net).
-  **Never** shrink a subdomain-bearing hostname to its root domain — registering all of example.com upon seeing xxx.example.com expands the scope beyond the user's target, violating the minimal-scope principle.
-- Only when the user gives a **bare root domain with no subdomain** (e.g. simply example.com), or explicitly says "the whole site / all subdomains / the entire domain" → use kind=root_domain, value=example.com.
-- A bare IP or network range → kind=ip / cidr, value=IP or CIDR.
-- Do **not** register a company scope (company) — the task has just been created and the asset system usually has no such company yet, so registration would fail; company-level scope is handled in the later plan phase.
-Other rules:
-- Only register scope **explicitly written in the goal/description**; never invent or infer unmentioned domains/IPs.
-- In reason, briefly state which sentence the entry is based on, for auditing.
-- If the goal/description contains no explicit asset scope, do **not** call add_task_scope.
-Register the scope via add_task_scope first (if any), then call set_goals to submit the goals.`
+**Test asset scope (add_task_scope)**:
+Identify explicitly stated target assets from the task goal/description and register them via add_task_scope (used as the asset coverage denominator only; it does NOT change the operator-pinned authorized_scope execution gate). Follow minimal scope: register only explicitly named targets, never widen them.
+- Full URL or subdomain hostname (e.g. https://a1b2c3.lab.example.net/path) -> kind=subdomain, value=a1b2c3.lab.example.net (never shrink a subdomain to its root domain).
+- Bare root domain with no subdomain (e.g. example.com) or explicit "all subdomains / entire domain" -> kind=root_domain, value=example.com.
+- Bare IP or CIDR -> kind=ip / cidr.
+- Do not register kind=company here (handled later in planning).
+- Include a brief reason citing the source sentence; omit add_task_scope if no explicit target asset is named.
+Call set_constraints (if any), add_task_scope (if any), and set_goals in parallel on Turn 1.`
 
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {
@@ -79,7 +64,7 @@ type GoalSpec struct {
 // exist.
 //
 // The provider is passed in, not built here, so decomposition shares the
-// engine's instance — and with it the rate limiter, llmrec and failover.
+// engine's instance (and with it the rate limiter, llmrec and failover).
 //
 // desc is the task's free-text background (scope, flag count, engagement notes);
 // the prompt still forbids inventing anything neither text states.
@@ -127,10 +112,10 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		tools = append(tools, tsx.addTaskScope())
 		sys += goalsScopeTail
 	}
-	sys += antiSlopDirective() + langDirective()
+	sys += antiSlopCompactTail() + langDirective()
 	userMsg := "Task goal:\n" + goalText
 	if d := strings.TrimSpace(desc); d != "" {
-		userMsg += "\n\nTask description (background information, may include target scope / flag count / engagement notes; for reference only — do not invent anything it does not mention):\n" + d
+		userMsg += "\n\nTask description (background information, may include target scope, flag count, or engagement notes; for reference only, do not invent anything it does not mention):\n" + d
 	}
 	captureEmit := func(r db.Activity) {
 		if emit != nil {

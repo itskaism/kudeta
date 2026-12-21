@@ -21,7 +21,12 @@ import (
 func (t *Traffic) DeleteHost(host string) (int64, error) {
 	like := "%" + host + "%"
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			t.wmu.Unlock()
+		}
+	}()
 
 	// Resolved before the rows go: the index is the only record of which
 	// directories a substring match hit.
@@ -50,6 +55,10 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	t.reapStage(stageDir)
 	if deleted > 0 {
 		t.reclaim()
+	}
+	locked = false
+	t.wmu.Unlock()
+	if deleted > 0 {
 		if err := t.gcBlobs(); err != nil {
 			return deleted, err
 		}
@@ -65,7 +74,12 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // of index returned.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			t.wmu.Unlock()
+		}
+	}()
 
 	before := t.indexBytes()
 	trees, err := t.allHostTrees()
@@ -88,15 +102,19 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 		return 0, 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
 	}
 	t.reapStage(stageDir)
-	if err := t.gcBlobs(); err != nil {
-		return deleted, 0, err
-	}
 	if err := t.compactIndex(); err != nil {
 		// The deletion is durable; compaction only buys disk space.
 		log.Printf("[traffic] failed to compact index: %v", err)
-		return deleted, 0, nil
+		reclaimed = 0
+	} else {
+		reclaimed = before - t.indexBytes()
 	}
-	return deleted, before - t.indexBytes(), nil
+	locked = false
+	t.wmu.Unlock()
+	if err := t.gcBlobs(); err != nil {
+		return deleted, 0, err
+	}
+	return deleted, reclaimed, nil
 }
 
 // allHostTrees lists every host directory of the legacy layout, including ones
@@ -431,7 +449,12 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		return nil
 	}
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			t.wmu.Unlock()
+		}
+	}()
 
 	parent := filepath.Join(t.dir, "_delete_staging")
 	entries, err := os.ReadDir(parent)
@@ -521,6 +544,10 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	}
 	if needsGC {
 		t.reclaim()
+	}
+	locked = false
+	t.wmu.Unlock()
+	if needsGC {
 		if err := t.gcBlobs(); err != nil {
 			errs = append(errs, err)
 		}
@@ -612,11 +639,10 @@ func (s *HostDeleteStage) Commit() error {
 	// of the live set, which the staging rename already guaranteed.
 	s.traffic.reapStage(s.stageDir)
 	s.traffic.reclaim()
-	var errs []error
-	if err := s.traffic.gcBlobs(); err != nil {
-		errs = append(errs, fmt.Errorf("reclaim traffic blob: %w", err))
-	}
 	s.done = true
 	s.traffic.wmu.Unlock()
-	return errors.Join(errs...)
+	if err := s.traffic.gcBlobs(); err != nil {
+		return fmt.Errorf("reclaim traffic blob: %w", err)
+	}
+	return nil
 }

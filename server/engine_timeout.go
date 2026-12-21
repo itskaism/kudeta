@@ -80,10 +80,10 @@ func (e *Engine) resetTimeoutRevival(taskID string) {
 	e.coordStarted.Delete(taskID)
 }
 
-// stampFirstRun records first_run_at/deadline_at once per process for a
-// timeout task. A failed write clears the stamp so the next run retries.
+// stampFirstRun records first_run_at (and deadline_at when TimeoutSeconds > 0)
+// once per process. A failed write clears the stamp so the next run retries.
 func (e *Engine) stampFirstRun(t *Task) {
-	if t.TimeoutSeconds <= 0 {
+	if t == nil || e.m == nil || e.m.pg == nil {
 		return
 	}
 	if _, stamped := e.stamped.LoadOrStore(t.ID, true); stamped {

@@ -79,7 +79,8 @@ func TestAntiSlopSettingAndSkillVisibility(t *testing.T) {
 		t.Fatal("expected hooks re-enabled after PUT true")
 	}
 
-	// 4. Built-in agents receive the shipped antislop skill by default.
+	// 4. Built-in agents do not bind the antislop skill by default (the runtime
+	// antislop_responses contract already applies without duplicating skill text).
 	if err := pg.SeedBuiltinSkillVisibility(); err != nil {
 		t.Fatalf("SeedBuiltinSkillVisibility: %v", err)
 	}
@@ -92,12 +93,13 @@ func TestAntiSlopSettingAndSkillVisibility(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AgentSkillNames(%s): %v", key, err)
 		}
-		if !slices.Contains(skills, "antislop") {
-			t.Errorf("built-in agent %s missing default antislop skill: %v", key, skills)
+		if slices.Contains(skills, "antislop") {
+			t.Errorf("built-in agent %s should not bind antislop skill by default: %v", key, skills)
 		}
 	}
 
-	// 5. Newly created custom agents also get the antislop skill visible.
+	// 5. Newly created custom agents do not auto-bind the antislop skill either,
+	// though operators can still toggle it on explicitly.
 	const customKey = "antislop_custom_test_agent"
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM agents WHERE key=$1`, customKey) })
 	_, _ = pg.Exec(`DELETE FROM agents WHERE key=$1`, customKey)
@@ -115,7 +117,7 @@ func TestAntiSlopSettingAndSkillVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AgentSkillNames(custom): %v", err)
 	}
-	if !slices.Contains(customSkills, "antislop") {
-		t.Errorf("new custom agent missing default antislop skill: %v", customSkills)
+	if slices.Contains(customSkills, "antislop") {
+		t.Errorf("new custom agent should not auto-bind antislop skill: %v", customSkills)
 	}
 }

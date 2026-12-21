@@ -694,6 +694,69 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 	return scanNodes(rows)
 }
 
+// IntentGoalCounts holds lightweight state counts for an exploration's intents
+// and goals without loading full node payloads.
+type IntentGoalCounts struct {
+	RunningIntents int
+	GoalsTotal     int
+	GoalsMet       int
+}
+
+// CountIntentsAndGoals aggregates intent and goal state counts for expID in
+// one grouped index query instead of fetching full node rows.
+func (d *DB) CountIntentsAndGoals(expID int64) (IntentGoalCounts, error) {
+	rows, err := d.Query(`
+SELECT kind, state, COUNT(*)
+FROM exploration_nodes
+WHERE exploration_id = $1 AND kind IN ('intent', 'goal')
+GROUP BY kind, state`, expID)
+	if err != nil {
+		return IntentGoalCounts{}, err
+	}
+	defer rows.Close()
+	var counts IntentGoalCounts
+	for rows.Next() {
+		var kind, state string
+		var n int
+		if err := rows.Scan(&kind, &state, &n); err != nil {
+			return IntentGoalCounts{}, err
+		}
+		switch kind {
+		case KindIntent:
+			if state == "running" {
+				counts.RunningIntents += n
+			}
+		case KindGoal:
+			counts.GoalsTotal += n
+			if state == "met" {
+				counts.GoalsMet += n
+			}
+		}
+	}
+	return counts, rows.Err()
+}
+
+// CountIntentsAndGoals aggregates intent and goal state counts for this store.
+func (s *ExplorationStore) CountIntentsAndGoals() (IntentGoalCounts, error) {
+	return s.db.CountIntentsAndGoals(s.expID)
+}
+
+// ListBlockedIntents returns only blocked intent rows for expID.
+func (d *DB) ListBlockedIntents(expID int64) ([]*Node, error) {
+	rows, err := d.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked' ORDER BY id DESC`, expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
+// ListBlockedIntents returns only blocked intent rows for this exploration.
+func (s *ExplorationStore) ListBlockedIntents() ([]*Node, error) {
+	return s.db.ListBlockedIntents(s.expID)
+}
+
 // ListByKindPage returns one reverse page of a kind and reports older history.
 func (s *ExplorationStore) ListByKindPage(kind string, before int64, limit int) ([]*Node, bool, error) {
 	if limit <= 0 {

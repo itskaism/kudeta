@@ -61,9 +61,10 @@ func TestTaskBudgetRoutesAndAutoPause(t *testing.T) {
 		t.Fatalf("unexpected initial PUT usage: %+v", usage)
 	}
 
-	// 2. Append result tokens that push cost above $1.50:
-	// input=100k ($0.40) + output=100k ($1.60) + cache_read=300k ($0.12) = $2.12, total=500k, cache_hit=0.75.
-	inTok, outTok, crTok := 100_000, 100_000, 300_000
+	// 2. Append result tokens that push cost above $1.50 (inclusive input semantics):
+	// input=400k (100k non-cached=$0.40 + 300k cache_read=$0.12) + output=100k ($1.60) = $2.12,
+	// total=input+output=500k, cache_hit=300k/400k=0.75.
+	inTok, outTok, crTok := 400_000, 100_000, 300_000
 	if _, err := task.Store.AppendActivity(db.Activity{
 		Worker: "work#1", Kind: "result", Summary: "heavy turn",
 		InputTokens: &inTok, OutputTokens: &outTok, CacheReadTokens: &crTok,

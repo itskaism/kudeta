@@ -112,9 +112,10 @@ func aerr(w http.ResponseWriter, err error) {
 	}
 }
 
-// invalidateToolCatalogueCache clears the cached runtime tool catalogue so the
-// next caller rebuilds it from PostgreSQL and skillDir immediately.
+// invalidateToolCatalogueCache clears the cached runtime tool catalogue and
+// assembly caches so the next caller rebuilds from PostgreSQL and skillDir.
 func (s *Server) invalidateToolCatalogueCache() {
+	invalidateAssemblyCache()
 	if s == nil {
 		return
 	}
@@ -176,7 +177,7 @@ func (s *Server) computeRuntimeToolCatalogue() (map[string]bool, bool) {
 	if s.m == nil || s.m.pg == nil {
 		return allowed, false
 	}
-	rows, err := s.m.pg.ListTools()
+	rows, err := cachedListTools(s.m.pg)
 	if err != nil {
 		return allowed, false
 	}
@@ -669,6 +670,7 @@ func (s *Server) controlRuntimeAgent(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if created {
+			db.MarkRuntimeMailboxDirty(ag.ID)
 			if ag.AgentKey == db.RuntimeKeyWorker && ag.State == db.RuntimeStateIdle {
 				s.reviveAfterMessage(t)
 			} else {

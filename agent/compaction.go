@@ -57,13 +57,25 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 	}
 }
 
+const maxFoldConcurrency = 3
+
+type maintainSnapshot struct {
+	round    int64
+	graph    *coldGraph
+	nodeByID map[int64]*db.Node
+	versions map[int64]int
+	stamps   map[int64]*int64
+	covered  map[int64]int64
+	active   []*db.Node
+}
+
 // OnPlannerRound performs the maintain bookkeeping and may start a detached
 // compaction when a threshold is reached.
 func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore) {
 	if c == nil || c.prov == nil || ts == nil {
 		return
 	}
-	_, uncompressed, activeDigests, err := c.maintain(ts)
+	snap, uncompressed, activeDigests, err := c.maintain(ts)
 	if err != nil {
 		log.Printf("[compaction] maintain exp=%d: %v", ts.ID(), err)
 		return
@@ -84,21 +96,21 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		// exploration for session-routing gateways and call attribution.
 		bg = transcript.WithSessionID(bg, fmt.Sprintf("exp%d-compactor", ts.ID()))
 		if needMajor {
-			c.major(bg, ts)
+			c.majorWithSnapshot(bg, ts, snap)
 			return
 		}
-		c.minor(bg, ts)
+		c.minorWithSnapshot(bg, ts, snap)
 	}()
 }
 
 // maintain advances the round, recomputes stamps, and reports how many eligible
 // cold nodes lack a digest and how many active digests exist.
-func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, err error) {
-	round, err = ts.BumpRound()
+func (c *Compactor) maintain(ts *db.ExplorationStore) (snap *maintainSnapshot, uncompressed, activeDigests int, err error) {
+	round, err := ts.BumpRound()
 	if err != nil {
 		return
 	}
-	g, _, err := loadColdGraph(ts)
+	g, nodeByID, versions, err := loadCompressionGraph(ts)
 	if err != nil {
 		return
 	}
@@ -127,26 +139,52 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 		return
 	}
 	activeDigests = len(active)
+	snap = &maintainSnapshot{
+		round:    round,
+		graph:    g,
+		nodeByID: nodeByID,
+		versions: versions,
+		stamps:   stamps,
+		covered:  covered,
+		active:   active,
+	}
 	return
 }
 
 // minor folds only eligible cold nodes that no digest covers yet.
 func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
-	round, err := ts.RoundNo()
-	if err != nil {
-		return
-	}
-	g, nodeByID, versions, err := loadCompressionGraph(ts)
-	if err != nil {
-		return
-	}
-	stamps, err := ts.ColdStamps()
-	if err != nil {
-		return
-	}
-	covered, err := ts.CoveredMembers()
-	if err != nil {
-		return
+	c.minorWithSnapshot(ctx, ts, nil)
+}
+
+func (c *Compactor) minorWithSnapshot(ctx context.Context, ts *db.ExplorationStore, snap *maintainSnapshot) {
+	var (
+		round    int64
+		g        *coldGraph
+		nodeByID map[int64]*db.Node
+		versions map[int64]int
+		stamps   map[int64]*int64
+		covered  map[int64]int64
+		err      error
+	)
+	if snap != nil {
+		round, g, nodeByID, versions, stamps, covered = snap.round, snap.graph, snap.nodeByID, snap.versions, snap.stamps, snap.covered
+	} else {
+		round, err = ts.RoundNo()
+		if err != nil {
+			return
+		}
+		g, nodeByID, versions, err = loadCompressionGraph(ts)
+		if err != nil {
+			return
+		}
+		stamps, err = ts.ColdStamps()
+		if err != nil {
+			return
+		}
+		covered, err = ts.CoveredMembers()
+		if err != nil {
+			return
+		}
 	}
 	eligible := g.eligibleCold(g.structuralCold(g.hotSet()), stamps, round, c.params)
 	uncovered := map[int64]bool{}
@@ -159,9 +197,9 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 	if len(blocks) == 0 {
 		return
 	}
-	for _, b := range blocks {
+	c.foldBlocksConcurrent(ctx, blocks, func(b block) {
 		c.foldBlock(ctx, ts, g, b, nodeByID, versions, c.generationFor(b, nil))
-	}
+	})
 	if active, err := ts.ActiveDigests(); err == nil && len(active) >= c.m {
 		c.major(ctx, ts)
 	}
@@ -170,21 +208,38 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 // major rebuilds the grouping from all eligible nodes, keeps digests whose
 // signature still matches, supersedes the rest, and folds new or changed blocks.
 func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
-	round, err := ts.RoundNo()
-	if err != nil {
-		return
-	}
-	g, nodeByID, versions, err := loadCompressionGraph(ts)
-	if err != nil {
-		return
-	}
-	stamps, err := ts.ColdStamps()
-	if err != nil {
-		return
-	}
-	active, err := ts.ActiveDigests()
-	if err != nil {
-		return
+	c.majorWithSnapshot(ctx, ts, nil)
+}
+
+func (c *Compactor) majorWithSnapshot(ctx context.Context, ts *db.ExplorationStore, snap *maintainSnapshot) {
+	var (
+		round    int64
+		g        *coldGraph
+		nodeByID map[int64]*db.Node
+		versions map[int64]int
+		stamps   map[int64]*int64
+		active   []*db.Node
+		err      error
+	)
+	if snap != nil {
+		round, g, nodeByID, versions, stamps, active = snap.round, snap.graph, snap.nodeByID, snap.versions, snap.stamps, snap.active
+	} else {
+		round, err = ts.RoundNo()
+		if err != nil {
+			return
+		}
+		g, nodeByID, versions, err = loadCompressionGraph(ts)
+		if err != nil {
+			return
+		}
+		stamps, err = ts.ColdStamps()
+		if err != nil {
+			return
+		}
+		active, err = ts.ActiveDigests()
+		if err != nil {
+			return
+		}
 	}
 	eligible := g.eligibleCold(g.structuralCold(g.hotSet()), stamps, round, c.params)
 
@@ -209,14 +264,17 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 			staleDigests = append(staleDigests, digest)
 		}
 	}
+	var failMu sync.Mutex
 	failedMembers := map[int64]bool{}
-	for _, b := range toCreate {
+	c.foldBlocksConcurrent(ctx, toCreate, func(b block) {
 		if !c.foldBlock(ctx, ts, g, b, nodeByID, versions, c.generationFor(b, active)) {
+			failMu.Lock()
 			for _, id := range b.Members {
 				failedMembers[id] = true
 			}
+			failMu.Unlock()
 		}
-	}
+	})
 	var stale []int64
 	for _, digest := range staleDigests {
 		if len(failedMembers) > 0 && digestOverlapsMembers(digest, failedMembers) {
@@ -229,6 +287,30 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 			log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
 		}
 	}
+}
+
+func (c *Compactor) foldBlocksConcurrent(ctx context.Context, blocks []block, fn func(block)) {
+	if len(blocks) == 0 {
+		return
+	}
+	sem := make(chan struct{}, maxFoldConcurrency)
+	var wg sync.WaitGroup
+	for _, b := range blocks {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(blk block) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			fn(blk)
+		}(b)
+	}
+	wg.Wait()
 }
 
 func digestOverlapsMembers(digest *db.Node, members map[int64]bool) bool {
@@ -503,14 +585,14 @@ const compressionSystemPrompt = `You are compressing a group of [interconnected]
 The input is a connected sub-graph:
 - Nodes: each line is the summary (one sentence) of an intent or a fact, with id, kind (intent/fact), state, and confidence (if any).
 - Relations: lineage edges between nodes (A derived from B / A yields B), explaining how they chain together.
-- If nodes share no direct lineage edge but belong to the same upstream intent (given separately as "common parent #p"), consolidate them as "what this intent (#p) explored" — common parents are only context anchors, not members to compress.
+- If nodes share no direct lineage edge but belong to the same upstream intent (given separately as "common parent #p"), consolidate them as "what this intent (#p) explored"; common parents are only context anchors, not members to compress.
 
 Write the body accordingly:
-1. Synthesize, don't enumerate: follow the relations to chain the causality (which fact spawned which intent, which intent produced which conclusion), telling "what this area of exploration concluded" — do not copy each summary verbatim.
+1. Synthesize, don't enumerate: follow the relations to chain the causality (which fact spawned which intent, which intent produced which conclusion), telling "what this area of exploration concluded". Do not copy each summary verbatim.
 2. Preserve distinctions: state differing conclusions separately; don't blend them into one vague sentence.
-3. Preserve evidence strength: mark conclusions carrying confidence as observed / inferred; for inferred negative/doubtful conclusions, point out they are only inferences and can be rechecked — don't write them as settled facts.
-4. Include ids: annotate each conclusion with its source node ids (e.g. "…(#12,#28)"), so the planner can restore the original nodes by id.
+3. Preserve evidence strength: mark conclusions carrying confidence as observed / inferred; for inferred negative/doubtful conclusions, point out they are only inferences and can be rechecked rather than settled facts.
+4. Include ids: annotate each conclusion with its source node ids (e.g. "...(#12,#28)"), so the planner can restore the original nodes by id.
 5. State positively, write only what the input contains: no speculation, no judgments absent from the input.
-6. Length adapts to content: short when there are few conclusions, long enough when there are many distinct ones — but overall significantly shorter than the sum of all input summaries.
+6. Length adapts to content: short when there are few conclusions, long enough when there are many distinct ones, and overall significantly shorter than the sum of all input summaries.
 
 Output only the body text itself.`

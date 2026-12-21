@@ -101,7 +101,13 @@ const (
 	// identify it without fetching the blob.
 	blobPreview = 8 * 1024
 	// maxIndexBody caps one body's contribution to the full-text index.
-	maxIndexBody = 4 * 1024 * 1024
+	maxIndexBody = 256 * 1024
+	// staticAssetIndexBody caps FTS indexing for static assets while full
+	// bodies still spill to blobs and headers/URL stay indexed.
+	staticAssetIndexBody = 32 * 1024
+	// blobGCGracePeriod prevents lock-free blob GC from unlinking a blob
+	// written by a concurrent spill before its index transaction commits.
+	blobGCGracePeriod = 60 * time.Second
 	// minTrigram is the shortest term the trigram tokenizer can match.
 	minTrigram = 3
 	// maxBlobRead caps one traffic_blob read.
@@ -157,6 +163,9 @@ type Traffic struct {
 	pass sync.Map // hostname(string) -> struct{}
 	// upstream is the optional global egress proxy for every captured request.
 	upstream atomic.Pointer[url.URL]
+	// blobGCGrace skips recently modified blobs during lock-free GC.
+	blobGCGrace time.Duration
+	now         func() time.Time
 }
 
 // Open prepares the data directory and index, then builds the proxy and its CA
@@ -174,13 +183,13 @@ func Open(dir, addr string) (*Traffic, error) {
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
 	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(134217728)"
 	}
 	indexDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: indexDB, closed: make(chan struct{})}
+	t := &Traffic{dir: dir, addr: addr, db: indexDB, closed: make(chan struct{}), blobGCGrace: blobGCGracePeriod, now: time.Now}
 	if err := t.initIndex(); err != nil {
 		indexDB.Close()
 		return nil, err
@@ -219,7 +228,14 @@ func (t *Traffic) initIndex() error {
 		return err
 	}
 	defer conn.Close()
-	for _, pragma := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
+	for _, pragma := range []string{
+		`PRAGMA journal_mode=WAL`,
+		`PRAGMA busy_timeout=5000`,
+		`PRAGMA synchronous=NORMAL`,
+		`PRAGMA temp_store=MEMORY`,
+		`PRAGMA cache_size=-32000`,
+		`PRAGMA mmap_size=134217728`,
+	} {
 		if _, err := conn.ExecContext(ctx, pragma); err != nil {
 			return err
 		}

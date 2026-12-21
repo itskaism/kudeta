@@ -41,7 +41,7 @@ func withDirectFallback(primary, direct func(context.Context, string, string) (n
 // independently resolve after the scope decision. When the operator allowed
 // direct access, an unreachable proxy falls back once to the direct route.
 func FixedDialer(raw string, allowDirect bool) (func(context.Context, string, string) (net.Conn, error), error) {
-	direct := &net.Dialer{Timeout: 15 * time.Second}
+	direct := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	if strings.TrimSpace(raw) == "" {
 		if !allowDirect {
 			return nil, errors.New("no approved fixed egress route; direct access requires explicit approval")
@@ -119,7 +119,11 @@ func FixedDialer(raw string, allowDirect bool) (func(context.Context, string, st
 		}
 		reader := bufio.NewReader(c)
 		resp, err := http.ReadResponse(reader, req)
-		if err != nil || resp.StatusCode != http.StatusOK {
+		if err != nil {
+			return nil, errors.New("fixed egress CONNECT refused")
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
 			return nil, errors.New("fixed egress CONNECT refused")
 		}
 		_ = c.SetDeadline(time.Time{})

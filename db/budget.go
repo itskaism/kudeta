@@ -88,11 +88,12 @@ RETURNING exploration_id, max_cost_usd, max_total_tokens, updated_at`,
 	return out, nil
 }
 
-// ComputeTaskBudgetUsage aggregates result and usage-row tokens for
-// explorationID (including side vision/utility calls), computes USD spend per
-// profile when llm_usage rows exist (falling back to the task's linked or
-// default LLM profile), calculates prompt-cache hit rate as
-// cache_read / (input + cache_read), and evaluates configured ceilings.
+// ComputeTaskBudgetUsage aggregates token spend for explorationID cleanly from
+// llm_usage (falling back to deduplicated activity frames when unmetered rows
+// exist), computes USD spend per profile using inclusive-input billing
+// semantics (cache_read and cache_write are subsets of input_tokens), reports
+// prompt-cache hit rate as cache_read / input_tokens clamped to [0, 1], and
+// evaluates configured ceilings.
 func (d *DB) ComputeTaskBudgetUsage(ctx context.Context, explorationID int64) (*TaskBudgetUsage, error) {
 	if explorationID <= 0 {
 		return nil, errors.New("exploration_id is required")
@@ -106,24 +107,9 @@ func (d *DB) ComputeTaskBudgetUsage(ctx context.Context, explorationID int64) (*
 		usage.MaxTotalTokens = budget.MaxTotalTokens
 	}
 
-	if err := d.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(input_tokens), 0),
-       COALESCE(SUM(output_tokens), 0),
-       COALESCE(SUM(cache_read_tokens), 0),
-       COALESCE(SUM(cache_write_tokens), 0)
-FROM activity
-WHERE exploration_id = $1 AND kind IN ('result', 'usage')`, explorationID).Scan(
-		&usage.InputTokens,
-		&usage.OutputTokens,
-		&usage.CacheReadTokens,
-		&usage.CacheWriteTokens,
-	); err != nil {
+	actTokens, err := d.deduplicatedActivityTokens(ctx, explorationID)
+	if err != nil {
 		return nil, err
-	}
-
-	usage.TotalTokens = usage.InputTokens + usage.OutputTokens + usage.CacheReadTokens + usage.CacheWriteTokens
-	if denom := usage.InputTokens + usage.CacheReadTokens; denom > 0 {
-		usage.CacheHitRate = float64(usage.CacheReadTokens) / float64(denom)
 	}
 
 	var (
@@ -134,7 +120,7 @@ WHERE exploration_id = $1 AND kind IN ('result', 'usage')`, explorationID).Scan(
 		priceCacheRead  float64
 		priceCacheWrite float64
 	)
-	err := d.QueryRowContext(ctx, `
+	err = d.QueryRowContext(ctx, `
 SELECT p.id, p.name,
        COALESCE(p.price_input_per_m, 0),
        COALESCE(p.price_output_per_m, 0),
@@ -163,9 +149,9 @@ LIMIT 1`).Scan(&profID, &profName, &priceIn, &priceOut, &priceCacheRead, &priceC
 		usage.ProfileName = profName.String
 	}
 
-	// Prefer per-profile pricing from llm_usage when metered rows exist for this
-	// exploration so multi-profile / rotated / failover tasks price each call at
-	// the profile that actually served it.
+	// Prefer per-profile pricing and token totals from llm_usage when metered
+	// rows exist for this exploration so multi-profile / rotated / failover tasks
+	// price each call accurately without double-billing cached input tokens.
 	var (
 		llmRows   int64
 		llmIn     int64
@@ -182,7 +168,7 @@ SELECT COUNT(*),
        COALESCE(SUM(u.cache_read), 0),
        COALESCE(SUM(u.cache_write), 0),
        COALESCE(SUM(
-         (u.input_tokens * COALESCE(p.price_input_per_m::double precision, $2) +
+         (GREATEST(u.input_tokens - u.cache_read - u.cache_write, 0) * COALESCE(p.price_input_per_m::double precision, $2) +
           u.output_tokens * COALESCE(p.price_output_per_m::double precision, $3) +
           u.cache_read * COALESCE(p.price_cache_read_per_m::double precision, $4) +
           u.cache_write * COALESCE(p.price_cache_write_per_m::double precision, $5)) / 1000000.0
@@ -200,27 +186,33 @@ WHERE u.exploration_id = $1`,
 	).Scan(&llmRows, &llmIn, &llmOut, &llmCR, &llmCW, &llmSpend)
 	if multiErr == nil && llmRows > 0 {
 		usedMulti = true
+		usage.InputTokens = llmIn
+		usage.OutputTokens = llmOut
+		usage.CacheReadTokens = llmCR
+		usage.CacheWriteTokens = llmCW
 		usage.SpendUSD = llmSpend
-		// Price any unmetered activity tokens (e.g. side usage rows without an
-		// llm_usage entry) at the task's active profile rate without double-counting.
-		if profID.Valid {
-			var extraIn, extraOut, extraCR, extraCW int64
-			if usage.InputTokens > llmIn {
-				extraIn = usage.InputTokens - llmIn
-			}
-			if usage.OutputTokens > llmOut {
-				extraOut = usage.OutputTokens - llmOut
-			}
-			if usage.CacheReadTokens > llmCR {
-				extraCR = usage.CacheReadTokens - llmCR
-			}
-			if usage.CacheWriteTokens > llmCW {
-				extraCW = usage.CacheWriteTokens - llmCW
-			}
-			usage.SpendUSD += (float64(extraIn)*priceIn +
-				float64(extraOut)*priceOut +
-				float64(extraCR)*priceCacheRead +
-				float64(extraCW)*priceCacheWrite) / 1e6
+
+		// Include only genuinely unmetered tokens from deduplicated final activity
+		// rows when activity totals exceed llm_usage.
+		var extraIn, extraOut, extraCR, extraCW int64
+		if actTokens.input > llmIn {
+			extraIn = actTokens.input - llmIn
+			usage.InputTokens = actTokens.input
+		}
+		if actTokens.output > llmOut {
+			extraOut = actTokens.output - llmOut
+			usage.OutputTokens = actTokens.output
+		}
+		if actTokens.cacheRead > llmCR {
+			extraCR = actTokens.cacheRead - llmCR
+			usage.CacheReadTokens = actTokens.cacheRead
+		}
+		if actTokens.cacheWrite > llmCW {
+			extraCW = actTokens.cacheWrite - llmCW
+			usage.CacheWriteTokens = actTokens.cacheWrite
+		}
+		if profID.Valid && (extraIn > 0 || extraOut > 0 || extraCR > 0 || extraCW > 0) {
+			usage.SpendUSD += computeInclusiveUSD(extraIn, extraOut, extraCR, extraCW, priceIn, priceOut, priceCacheRead, priceCacheWrite)
 		}
 	} else if multiErr != nil {
 		var pgErr *pgconn.PgError
@@ -229,15 +221,165 @@ WHERE u.exploration_id = $1`,
 		}
 	}
 
-	if !usedMulti && profID.Valid {
-		usage.SpendUSD = (float64(usage.InputTokens)*priceIn +
-			float64(usage.OutputTokens)*priceOut +
-			float64(usage.CacheReadTokens)*priceCacheRead +
-			float64(usage.CacheWriteTokens)*priceCacheWrite) / 1e6
+	if !usedMulti {
+		usage.InputTokens = actTokens.input
+		usage.OutputTokens = actTokens.output
+		usage.CacheReadTokens = actTokens.cacheRead
+		usage.CacheWriteTokens = actTokens.cacheWrite
+		if profID.Valid {
+			usage.SpendUSD = computeInclusiveUSD(
+				usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens,
+				priceIn, priceOut, priceCacheRead, priceCacheWrite,
+			)
+		}
 	}
+
+	// Under norma v0.4.4 inclusive-input semantics, cache_read and cache_write
+	// are subsets of input_tokens, so total tokens is input + output and cache
+	// hit rate is cache_read / input_tokens clamped to [0, 1].
+	usage.TotalTokens = usage.InputTokens + usage.OutputTokens
+	usage.CacheHitRate = computeCacheHitRate(usage.InputTokens, usage.CacheReadTokens)
 
 	usage.CostExceeded = usage.MaxCostUSD > 0 && usage.SpendUSD >= usage.MaxCostUSD
 	usage.TokensExceeded = usage.MaxTotalTokens > 0 && usage.TotalTokens >= usage.MaxTotalTokens
 	usage.Exceeded = usage.CostExceeded || usage.TokensExceeded
 	return usage, nil
+}
+
+type tokenTotals64 struct {
+	input      int64
+	output     int64
+	cacheRead  int64
+	cacheWrite int64
+}
+
+func (t *tokenTotals64) add(other tokenTotals64) {
+	t.input += other.input
+	t.output += other.output
+	t.cacheRead += other.cacheRead
+	t.cacheWrite += other.cacheWrite
+}
+
+func computeInclusiveUSD(input, output, cacheRead, cacheWrite int64, priceIn, priceOut, priceCacheRead, priceCacheWrite float64) float64 {
+	nonCached := input - cacheRead - cacheWrite
+	if nonCached < 0 {
+		nonCached = 0
+	}
+	return (float64(nonCached)*priceIn +
+		float64(output)*priceOut +
+		float64(cacheRead)*priceCacheRead +
+		float64(cacheWrite)*priceCacheWrite) / 1e6
+}
+
+func computeCacheHitRate(inputTokens, cacheReadTokens int64) float64 {
+	if inputTokens <= 0 || cacheReadTokens <= 0 {
+		return 0
+	}
+	rate := float64(cacheReadTokens) / float64(inputTokens)
+	if rate > 1 {
+		return 1
+	}
+	return rate
+}
+
+// deduplicatedActivityTokens folds activity rows for explorationID without
+// quadratically summing cumulative usage frames. Within each session key
+// (node_id, worker, main_seg), usage rows without a tool tag overwrite the
+// pending cumulative snapshot and a result row commits the session total once.
+// Standalone side-tool usage rows (tool != '') are added directly.
+func (d *DB) deduplicatedActivityTokens(ctx context.Context, explorationID int64) (tokenTotals64, error) {
+	rows, err := d.QueryContext(ctx, `
+SELECT COALESCE(node_id, 0),
+       COALESCE(worker, ''),
+       COALESCE(main_seg, 0),
+       COALESCE(tool, ''),
+       kind,
+       input_tokens,
+       output_tokens,
+       cache_read_tokens,
+       cache_write_tokens
+FROM activity
+WHERE exploration_id = $1 AND kind IN ('result', 'usage')
+ORDER BY id`, explorationID)
+	if err != nil {
+		return tokenTotals64{}, err
+	}
+	defer rows.Close()
+
+	type sessionKey struct {
+		nodeID  int64
+		worker  string
+		mainSeg int
+	}
+	pending := map[sessionKey]tokenTotals64{}
+	var total tokenTotals64
+
+	for rows.Next() {
+		var (
+			key     sessionKey
+			tool    string
+			kind    string
+			inTok   sql.NullInt64
+			outTok  sql.NullInt64
+			crTok   sql.NullInt64
+			cwTok   sql.NullInt64
+		)
+		if err := rows.Scan(&key.nodeID, &key.worker, &key.mainSeg, &tool, &kind, &inTok, &outTok, &crTok, &cwTok); err != nil {
+			return tokenTotals64{}, err
+		}
+		hasAny := inTok.Valid || outTok.Valid || crTok.Valid || cwTok.Valid
+		cur := tokenTotals64{
+			input:      inTok.Int64,
+			output:     outTok.Int64,
+			cacheRead:  crTok.Int64,
+			cacheWrite: cwTok.Int64,
+		}
+
+		if kind == "usage" {
+			if !hasAny {
+				continue
+			}
+			// Side utility calls such as inspect_image emit standalone delta usage
+			// rows carrying their tool name rather than cumulative session totals.
+			if tool != "" {
+				total.add(cur)
+				continue
+			}
+			// A drop in cumulative counters for the same session key indicates a new
+			// run started after an interrupted session that never wrote a result row.
+			if prev, exists := pending[key]; exists && (cur.input < prev.input || cur.output < prev.output) {
+				total.add(prev)
+			}
+			pending[key] = cur
+			continue
+		}
+
+		if hasAny {
+			if prev, exists := pending[key]; exists {
+				if !inTok.Valid {
+					cur.input = prev.input
+				}
+				if !outTok.Valid {
+					cur.output = prev.output
+				}
+				if !crTok.Valid {
+					cur.cacheRead = prev.cacheRead
+				}
+				if !cwTok.Valid {
+					cur.cacheWrite = prev.cacheWrite
+				}
+			}
+			total.add(cur)
+		} else if prev, exists := pending[key]; exists {
+			total.add(prev)
+		}
+		delete(pending, key)
+	}
+	if err := rows.Err(); err != nil {
+		return tokenTotals64{}, err
+	}
+	for _, rem := range pending {
+		total.add(rem)
+	}
+	return total, nil
 }

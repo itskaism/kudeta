@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +27,10 @@ import (
 	"github.com/itskaism/kudeta/traffic"
 )
 
-const boundaryPeerLookupTimeout = 500 * time.Millisecond
+const (
+	boundaryPeerLookupTimeout = 500 * time.Millisecond
+	controlPlanePeersCacheTTL = 60 * time.Second
+)
 
 var (
 	boundaryPeerHostnames = []string{"edge", "socks", "postgres", "impersonate"}
@@ -56,10 +60,45 @@ var (
 	}
 )
 
+var controlPlanePeersCache = struct {
+	mu        sync.Mutex
+	peers     map[netip.Addr]struct{}
+	fnPtr     uintptr
+	expiresAt time.Time
+}{}
+
+func invalidateControlPlanePeersCache() {
+	controlPlanePeersCache.mu.Lock()
+	controlPlanePeersCache.peers = nil
+	controlPlanePeersCache.fnPtr = 0
+	controlPlanePeersCache.expiresAt = time.Time{}
+	controlPlanePeersCache.mu.Unlock()
+}
+
+func cloneAddrSet(src map[netip.Addr]struct{}) map[netip.Addr]struct{} {
+	out := make(map[netip.Addr]struct{}, len(src))
+	for addr := range src {
+		out[addr] = struct{}{}
+	}
+	return out
+}
+
 // resolveControlPlanePeers resolves Docker compose control-plane service names
-// once when opening an execution boundary, retaining only private/link-local
-// peer addresses so an authorized private lab CIDR cannot reach container peers.
+// with a 60s process-wide cache, retaining only private/link-local peer
+// addresses so an authorized private lab CIDR cannot reach container peers.
 func resolveControlPlanePeers(ctx context.Context) map[netip.Addr]struct{} {
+	lookupFn := boundaryPeerLookup
+	fnPtr := reflect.ValueOf(lookupFn).Pointer()
+	now := time.Now()
+
+	controlPlanePeersCache.mu.Lock()
+	if controlPlanePeersCache.peers != nil && controlPlanePeersCache.fnPtr == fnPtr && now.Before(controlPlanePeersCache.expiresAt) {
+		cached := cloneAddrSet(controlPlanePeersCache.peers)
+		controlPlanePeersCache.mu.Unlock()
+		return cached
+	}
+	controlPlanePeersCache.mu.Unlock()
+
 	lookupCtx, cancel := context.WithTimeout(ctx, boundaryPeerLookupTimeout)
 	defer cancel()
 
@@ -72,7 +111,7 @@ func resolveControlPlanePeers(ctx context.Context) map[netip.Addr]struct{} {
 		wg.Add(1)
 		go func(h string) {
 			defer wg.Done()
-			ips, err := boundaryPeerLookup(lookupCtx, h)
+			ips, err := lookupFn(lookupCtx, h)
 			if err != nil {
 				return
 			}
@@ -91,6 +130,12 @@ func resolveControlPlanePeers(ctx context.Context) map[netip.Addr]struct{} {
 		}(host)
 	}
 	wg.Wait()
+
+	controlPlanePeersCache.mu.Lock()
+	controlPlanePeersCache.peers = cloneAddrSet(peers)
+	controlPlanePeersCache.fnPtr = fnPtr
+	controlPlanePeersCache.expiresAt = time.Now().Add(controlPlanePeersCacheTTL)
+	controlPlanePeersCache.mu.Unlock()
 	return peers
 }
 
@@ -191,11 +236,7 @@ func (s *Server) openExecutionBoundary(ctx context.Context, info agent.RunInfo, 
 		if !ok {
 			return nil, errors.New("engagement no longer exists")
 		}
-		source, digest, err := s.m.pg.GetTaskScope(task.ExpID)
-		if err != nil {
-			return nil, err
-		}
-		policy, err := scope.Compile(source)
+		_, digest, policy, err := s.loadTaskScopeCached(task.ExpID)
 		if err != nil {
 			return nil, err
 		}

@@ -81,7 +81,8 @@ RUN set -eux; \
       && rm -rf /tmp/t.tgz /tmp/td; }; \
     tar_fetch "$base/ffuf/ffuf/releases/download/$FFUF_VERSION/ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz" ffuf; \
     tar_fetch "$base/hahwul/dalfox/releases/download/$DALFOX_VERSION/dalfox-${DALFOX_VERSION}-linux-${DALFOX_ARCH}-musl.tar.gz" dalfox; \
-    git clone --depth 1 https://github.com/sqlmapproject/sqlmap /opt/sqlmap; \
+    git clone --quiet --depth 1 https://github.com/sqlmapproject/sqlmap /opt/sqlmap \
+      && rm -rf /opt/sqlmap/.git; \
     ln -s /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap; \
     nuclei -version >/dev/null; httpx -version; subfinder -version; katana -version; \
     ffuf -V >/dev/null; dalfox --version >/dev/null 2>&1 || true; sqlmap --version >/dev/null
@@ -114,7 +115,8 @@ RUN npm install -g @playwright/mcp@0.0.84 @playwright/cli@latest playwright@late
     && patchright install --with-deps chromium \
     && node -e "const fs=require('fs'),path=require('path'); const p=require('/usr/lib/node_modules/patchright'); fs.cpSync(path.dirname(p.chromium.executablePath()),'/opt/kudeta-browser',{recursive:true});" \
     && test -x /opt/kudeta-browser/chrome \
-    && rm -rf /root/.cache/ms-playwright /var/lib/apt/lists/*
+    && npm cache clean --force \
+    && rm -rf /root/.npm /root/.cache/ms-playwright /var/lib/apt/lists/*
 WORKDIR /app
 # Offensive tooling beyond recon: AD/SMB, web fuzzing helpers, tunnels, WAF
 # fingerprinting and a curl that impersonates a real browser.
@@ -134,13 +136,22 @@ ARG PROWLER_VERSION=5.47.0
 ARG AZURE_CLI_VERSION=2.91.0
 ARG THEHARVESTER_VERSION=4.11.1
 RUN set -eux; \
+    git_pin() { repo="$1"; dir="$2"; commit="$3"; \
+      mkdir -p "$dir" \
+      && git -C "$dir" init -q \
+      && git -C "$dir" remote add origin "$repo" \
+      && (git -C "$dir" fetch --quiet --depth 1 origin "$commit" \
+          || git -C "$dir" fetch --quiet --filter=blob:none origin \
+          || git -C "$dir" fetch --quiet origin) \
+      && git -C "$dir" checkout -q "$commit" \
+      && rm -rf "$dir/.git"; }; \
     pip install --no-cache-dir "impacket==${IMPACKET_VERSION}" wafw00f pyyaml certipy-ad bloodhound nodriver mcp; \
     # netexec is not on PyPI for this base image; build from source. \
     pip install --no-cache-dir "git+https://github.com/Pennyw0rth/NetExec"; \
     pip install --no-cache-dir "mitm6==${MITM6_VERSION}"; \
     # PyPI `Responder` is Kenneth Reitz's HTTP framework, not lgandx's poisoner. \
-    git clone --quiet https://github.com/lgandx/Responder /opt/responder; \
-    cd /opt/responder && git checkout -q "$RESPONDER_COMMIT" \
+    git_pin https://github.com/lgandx/Responder /opt/responder "$RESPONDER_COMMIT"; \
+    cd /opt/responder \
       && pip install --no-cache-dir -r requirements.txt \
       && printf '#!/bin/sh\ncd /opt/responder && exec python3 Responder.py "$@"\n' > /usr/local/bin/responder \
       && chmod +x /usr/local/bin/responder && cd /; \
@@ -207,7 +218,8 @@ RUN set -eux; \
       && tar -xzf /tmp/wp.tgz -C /usr/local/bin wireproxy && chmod +x /usr/local/bin/wireproxy; \
     curl -fsSL "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_${WP}" -o /usr/local/bin/wgcf \
       && chmod +x /usr/local/bin/wgcf; \
-    git clone --quiet --depth 1 https://github.com/monoxgas/sRDI /opt/srdi; \
+    git clone --quiet --depth 1 https://github.com/monoxgas/sRDI /opt/srdi \
+      && rm -rf /opt/srdi/.git; \
     # The repo ships C sources but no encoder bins. Build both bitnesses with mingw
     # and extract .text; then materialise the encoder instead of vendoring blobs.
     cd /opt/srdi && mkdir -p bin \
@@ -220,7 +232,7 @@ RUN set -eux; \
     git clone --quiet --depth 1 https://github.com/TheWover/donut /opt/donut \
       && make -C /opt/donut -f Makefile.mono donut >/dev/null 2>&1 || make -C /opt/donut >/dev/null 2>&1 || true; \
     find /opt/donut -maxdepth 2 -name donut -type f -exec install -m 0755 {} /usr/local/bin/donut \; ; \
-    rm -f /tmp/*.tgz /tmp/*.gz /tmp/oob.zip /tmp/oobs.zip
+    rm -rf /opt/donut/.git /tmp/*.tgz /tmp/*.gz /tmp/oob.zip /tmp/oobs.zip /tmp/s64.dll /tmp/s32.dll
 # Offensive gap-fill: binary analysis, secret scanning, mobile, AD, cloud and
 # protocol tooling the hunt skills already name. Release binaries are pinned and
 # architecture-guarded; apt already supplied checksec/binwalk/apktool/gdb/
@@ -260,6 +272,15 @@ RUN set -eux; \
       mkdir -p /tmp/td && tar -xzf /tmp/t.tgz -C /tmp/td; \
       find /tmp/td -type f -name "$name" -exec install -m 0755 {} /usr/local/bin/ \; ; \
       rm -rf /tmp/t.tgz /tmp/td; }; \
+    git_pin() { repo="$1"; dir="$2"; commit="$3"; \
+      mkdir -p "$dir" \
+      && git -C "$dir" init -q \
+      && git -C "$dir" remote add origin "$repo" \
+      && (git -C "$dir" fetch --quiet --depth 1 origin "$commit" \
+          || git -C "$dir" fetch --quiet --filter=blob:none origin \
+          || git -C "$dir" fetch --quiet origin) \
+      && git -C "$dir" checkout -q "$commit" \
+      && rm -rf "$dir/.git"; }; \
     # capa's Linux PyInstaller build needs glibc 2.38, bookworm has 2.36: use the
     # Python distribution in a venv. floss' binary still runs on bookworm.
     python3 -m venv /opt/capa; \
@@ -277,11 +298,10 @@ RUN set -eux; \
     curl -fsSL "https://github.com/skylot/jadx/releases/download/${JADX_VERSION}/jadx-${JADX_VERSION#v}.zip" -o /tmp/jadx.zip; \
     mkdir -p /opt/jadx && unzip -o -q /tmp/jadx.zip -d /opt/jadx && chmod +x /opt/jadx/bin/jadx; \
     ln -s /opt/jadx/bin/jadx /usr/local/bin/jadx; \
-    git clone --quiet https://github.com/CiscoCXSecurity/enum4linux-ng /opt/enum4linux-ng; \
-    cd /opt/enum4linux-ng && git checkout -q "$ENUM4LINUX_NG_COMMIT" \
-      && pip install --no-cache-dir -r requirements.txt \
+    git_pin https://github.com/CiscoCXSecurity/enum4linux-ng /opt/enum4linux-ng "$ENUM4LINUX_NG_COMMIT"; \
+    pip install --no-cache-dir -r /opt/enum4linux-ng/requirements.txt \
       && ln -s /opt/enum4linux-ng/enum4linux-ng.py /usr/local/bin/enum4linux-ng \
-      && chmod +x /usr/local/bin/enum4linux-ng && cd /; \
+      && chmod +x /usr/local/bin/enum4linux-ng; \
     fetch_tar "https://github.com/aquasecurity/kube-bench/releases/download/${KUBEBENCH_VERSION}/kube-bench_${KUBEBENCH_VERSION#v}_linux_${GO_ARCH}.tar.gz" kube-bench; \
     fetch_tar "https://github.com/aquasecurity/trivy/releases/download/${TRIVY_VERSION}/trivy_${TRIVY_VERSION#v}_${TRIVY_ARCH}.tar.gz" trivy; \
     fetch_zip "https://github.com/BishopFox/cloudfox/releases/download/${CLOUDFOX_VERSION}/cloudfox-linux-${GO_ARCH}.zip" cloudfox; \
@@ -303,9 +323,8 @@ RUN set -eux; \
     curl -fsSL "https://download.docker.com/linux/static/stable/${X64_ARCH}/docker-${DOCKER_VERSION}.tgz" -o /tmp/docker.tgz \
       && mkdir -p /tmp/docker && tar -xzf /tmp/docker.tgz -C /tmp/docker \
       && install -m 0755 /tmp/docker/docker/docker /usr/local/bin/docker; \
-    git clone --quiet https://gitlab.com/exploit-database/exploitdb.git /opt/exploitdb; \
-    cd /opt/exploitdb && git checkout -q "$EXPLOITDB_COMMIT" \
-      && ln -s /opt/exploitdb/searchsploit /usr/local/bin/searchsploit && cd /; \
+    git_pin https://gitlab.com/exploit-database/exploitdb.git /opt/exploitdb "$EXPLOITDB_COMMIT"; \
+    ln -s /opt/exploitdb/searchsploit /usr/local/bin/searchsploit; \
     mkdir -p /opt/windows-tools; \
     curl -fsSL "https://github.com/peass-ng/PEASS-ng/releases/download/${PEASS_TAG}/winPEASx64.exe" -o /opt/windows-tools/winPEASx64.exe; \
     for f in Rubeus.exe SharpHound.exe Seatbelt.exe; do \
