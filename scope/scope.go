@@ -343,6 +343,113 @@ func (p *Policy) Check(host string, port int, path string) (Verdict, string) {
 	return Deny, "not covered by the authorized scope"
 }
 
+// CheckHost decides whether host is authorized regardless of HTTP path. A
+// URL-prefix allow rule authorizes its host for host-only operations such as
+// DNS resolution, while host-level deny rules still block the host.
+func (p *Policy) CheckHost(host string) (Verdict, string) {
+	if p == nil {
+		return Allow, ""
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	if host == "" {
+		return Allow, ""
+	}
+	// Host-wide deny rules override any allow rule.
+	for _, r := range p.deny {
+		if r.kind == kindURLPrefix || r.port != 0 {
+			continue
+		}
+		if r.matches(host, 0, "") {
+			return Deny, "excluded by rule `deny " + normalizeRule(r) + "`"
+		}
+	}
+	var lastDeny *rule
+	for _, r := range p.allow {
+		if !ruleMatchesHost(r, host) {
+			continue
+		}
+		if d, denied := denyOverridesAllowHost(p.deny, r, host); denied {
+			dd := d
+			lastDeny = &dd
+			continue
+		}
+		return Allow, ""
+	}
+	if lastDeny != nil {
+		return Deny, "excluded by rule `deny " + normalizeRule(*lastDeny) + "`"
+	}
+	if p.Open() {
+		return Allow, ""
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() && !hostRuled(p.allow, host, 0) {
+		return Allow, ""
+	}
+	return Deny, "not covered by the authorized scope"
+}
+
+// HasPathRestrictions reports whether any allow or deny rule in the policy is
+// a URL-prefix rule targeting host.
+func (p *Policy) HasPathRestrictions(host string) bool {
+	if p == nil {
+		return false
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	if host == "" {
+		return false
+	}
+	for _, r := range p.allow {
+		if r.kind == kindURLPrefix && strings.TrimSuffix(r.host, ".") == host {
+			return true
+		}
+	}
+	for _, r := range p.deny {
+		if r.kind == kindURLPrefix && strings.TrimSuffix(r.host, ".") == host {
+			return true
+		}
+	}
+	return false
+}
+
+func ruleMatchesHost(r rule, host string) bool {
+	switch r.kind {
+	case kindHost, kindURLPrefix:
+		return strings.TrimSuffix(r.host, ".") == host
+	case kindWildcard:
+		return strings.HasSuffix(host, "."+r.host)
+	case kindCIDR:
+		ip := net.ParseIP(host)
+		return ip != nil && r.net.Contains(ip)
+	}
+	return false
+}
+
+// denyOverridesAllowHost reports whether a deny rule completely blocks the
+// host-level surface granted by allowRule.
+func denyOverridesAllowHost(denies []rule, allowRule rule, host string) (rule, bool) {
+	path := ""
+	if allowRule.kind == kindURLPrefix {
+		path = allowRule.pathPref
+	}
+	for _, d := range denies {
+		if d.port != 0 && (allowRule.port == 0 || d.port != allowRule.port) {
+			continue
+		}
+		if d.kind == kindURLPrefix {
+			if allowRule.kind != kindURLPrefix && d.pathPref != "/" {
+				continue
+			}
+			if strings.TrimSuffix(d.host, ".") == host && strings.HasPrefix(ensureSlash(path), d.pathPref) {
+				return d, true
+			}
+			continue
+		}
+		if ruleMatchesHost(d, host) {
+			return d, true
+		}
+	}
+	return rule{}, false
+}
+
 // hostRuled reports whether any rule names this host regardless of path.
 func hostRuled(rules []rule, host string, port int) bool {
 	for _, r := range rules {
@@ -846,13 +953,21 @@ func ExtractTargets(input json.RawMessage) []Target {
 	return out
 }
 
-// knownTLD keeps file names ending in a dot-suffix (notes.txt) out of the target
-// list; a bare host carrying an explicit port always counts.
+// knownTLD keeps file names ending in a dot-suffix (notes.txt, enum.sh) out of
+// the target list; a bare host carrying an explicit port always counts.
 var knownTLDs = map[string]bool{
-	"com": true, "net": true, "org": true, "io": true, "dev": true, "test": true,
-	"local": true, "app": true, "cloud": true, "id": true, "co": true, "me": true,
-	"xyz": true, "info": true, "biz": true, "sh": true, "ai": true, "tech": true,
-	"site": true, "online": true,
+	// Generic and tech TLDs.
+	"com": true, "net": true, "org": true, "gov": true, "edu": true, "mil": true,
+	"io": true, "dev": true, "app": true, "cloud": true, "co": true, "me": true,
+	"xyz": true, "info": true, "biz": true, "ai": true, "tech": true, "site": true,
+	"online": true, "tv": true, "gg": true,
+	// Country-code TLDs (excluding common script/source extensions such as sh, pl, cc, py, js, go, rs, md).
+	"uk": true, "de": true, "fr": true, "jp": true, "cn": true, "au": true,
+	"ca": true, "nl": true, "in": true, "sg": true, "eu": true, "br": true,
+	"ru": true, "kr": true, "id": true, "tw": true, "se": true, "ch": true,
+	"it": true, "es": true, "cz": true,
+	// Private and lab suffixes.
+	"test": true, "local": true, "internal": true, "corp": true, "lan": true,
 }
 
 func knownTLD(host string) bool {

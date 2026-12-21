@@ -340,3 +340,144 @@ func TestExtractTargets_SkipsHTTPHeaderFlagsAndEchoBanners(t *testing.T) {
 		t.Fatalf("proxy host:port 203.0.113.9:3128 not preserved: %+v", ExtractTargets(in))
 	}
 }
+
+func TestExtractTargets_ShellScriptsAndCodeFilesAreNotDomains(t *testing.T) {
+	for _, cmd := range []string{
+		"bash enum.sh",
+		"./probe.sh --fast",
+		"chmod +x scan.sh && ./scan.sh",
+		"sh recon.sh",
+		"perl nikto.pl -h localhost",
+		"g++ main.cc -o main",
+	} {
+		in, _ := json.Marshal(map[string]string{"command": cmd})
+		for _, tg := range ExtractTargets(in) {
+			if strings.HasSuffix(tg.Host, ".sh") || strings.HasSuffix(tg.Host, ".pl") || strings.HasSuffix(tg.Host, ".cc") {
+				t.Errorf("command %q false-positived filename as target: %+v", cmd, tg)
+			}
+		}
+	}
+
+	// Explicit URLs and host:port pairs on .sh domains still extract cleanly.
+	in, _ := json.Marshal(map[string]string{"command": "curl https://example.sh/api && nc api.example.sh:8443"})
+	got := ExtractTargets(in)
+	byHost := map[string]Target{}
+	for _, tg := range got {
+		byHost[tg.Host] = tg
+	}
+	if tg, ok := byHost["example.sh"]; !ok || tg.Port != 443 || tg.Path != "/api" {
+		t.Fatalf("https://example.sh/api missing or wrong: %+v (all %+v)", tg, got)
+	}
+	if tg, ok := byHost["api.example.sh"]; !ok || tg.Port != 8443 {
+		t.Fatalf("api.example.sh:8443 missing or wrong: %+v (all %+v)", tg, got)
+	}
+}
+
+func TestExtractTargets_ExpandedKnownTLDs(t *testing.T) {
+	hosts := []string{
+		"agency.gov", "uni.edu", "base.mil", "shop.co.uk", "app.de", "site.fr",
+		"portal.jp", "service.cn", "bank.au", "api.ca", "node.nl", "portal.in",
+		"edge.sg", "gw.eu", "app.br", "mail.ru", "portal.kr", "api.tw", "node.se",
+		"bank.ch", "shop.it", "site.es", "app.cz", "stream.tv", "play.gg",
+		"metadata.google.internal", "intranet.corp", "router.lan",
+	}
+	in, _ := json.Marshal(map[string]string{"command": "nmap " + strings.Join(hosts, " ")})
+	got := map[string]bool{}
+	for _, tg := range ExtractTargets(in) {
+		got[tg.Host] = true
+	}
+	for _, h := range hosts {
+		if !got[h] {
+			t.Errorf("expected knownTLD host %q to be extracted", h)
+		}
+	}
+}
+
+func TestCheckHost(t *testing.T) {
+	var nilPolicy *Policy
+	if v, _ := nilPolicy.CheckHost("example.com"); v != Allow {
+		t.Fatalf("nil policy CheckHost = %v, want allow", v)
+	}
+	openPolicy := mustCompile(t, "")
+	if v, _ := openPolicy.CheckHost("anything.example"); v != Allow {
+		t.Fatalf("open policy CheckHost = %v, want allow", v)
+	}
+
+	urlOnly := mustCompile(t, "allow https://example.com/api\n")
+	if v, why := urlOnly.CheckHost("example.com"); v != Allow {
+		t.Fatalf("URL-prefix host = %v (%q), want allow", v, why)
+	}
+	if v, why := urlOnly.CheckHost("EXAMPLE.COM."); v != Allow {
+		t.Fatalf("uppercase trailing-dot URL-prefix host = %v (%q), want allow", v, why)
+	}
+	if v, why := urlOnly.CheckHost("other.com"); v != Deny || !strings.Contains(why, "not covered") {
+		t.Fatalf("other host = %v (%q), want deny", v, why)
+	}
+	if v, _ := urlOnly.CheckHost("sub.example.com"); v != Deny {
+		t.Fatalf("subdomain on exact URL-prefix host = %v, want deny", v)
+	}
+
+	// Host-level deny overrides URL-prefix allow.
+	deniedHost := mustCompile(t, "allow https://example.com/api\ndeny example.com\n")
+	if v, why := deniedHost.CheckHost("example.com"); v != Deny || !strings.Contains(why, "excluded by rule") {
+		t.Fatalf("denied URL-prefix host = %v (%q), want deny", v, why)
+	}
+
+	// Path-only deny does not block host-level checks.
+	pathDeny := mustCompile(t, "allow https://example.com/api\ndeny https://example.com/api/admin\n")
+	if v, why := pathDeny.CheckHost("example.com"); v != Allow {
+		t.Fatalf("path-only deny blocked host = %v (%q), want allow", v, why)
+	}
+
+	// Wildcard + host deny.
+	wild := mustCompile(t, "allow *.example.com\ndeny admin.example.com\n")
+	if v, _ := wild.CheckHost("api.example.com"); v != Allow {
+		t.Fatalf("wildcard match = %v, want allow", v)
+	}
+	if v, why := wild.CheckHost("admin.example.com"); v != Deny || !strings.Contains(why, "excluded by rule") {
+		t.Fatalf("wildcard denied subdomain = %v (%q), want deny", v, why)
+	}
+	if v, _ := wild.CheckHost("example.com"); v != Deny {
+		t.Fatalf("wildcard apex = %v, want deny", v)
+	}
+
+	// Port-specific deny only blocks when it covers all allowed ports.
+	portPartial := mustCompile(t, "allow example.com\ndeny example.com:8443\n")
+	if v, why := portPartial.CheckHost("example.com"); v != Allow {
+		t.Fatalf("partial port deny = %v (%q), want allow", v, why)
+	}
+	portExact := mustCompile(t, "allow example.com:8443\ndeny example.com:8443\n")
+	if v, why := portExact.CheckHost("example.com"); v != Deny || !strings.Contains(why, "excluded by rule") {
+		t.Fatalf("exact port deny = %v (%q), want deny", v, why)
+	}
+}
+
+func TestHasPathRestrictions(t *testing.T) {
+	var nilPolicy *Policy
+	if nilPolicy.HasPathRestrictions("example.com") {
+		t.Fatal("nil policy reported path restrictions")
+	}
+
+	hostWide := mustCompile(t, "allow example.com\nallow *.sub.example\nallow 10.0.0.0/8\n")
+	for _, h := range []string{"example.com", "a.sub.example", "10.0.0.1"} {
+		if hostWide.HasPathRestrictions(h) {
+			t.Errorf("host-wide policy reported path restrictions for %q", h)
+		}
+	}
+
+	urlAllow := mustCompile(t, "allow https://example.com/api\nallow other.com\n")
+	if !urlAllow.HasPathRestrictions("example.com") || !urlAllow.HasPathRestrictions("EXAMPLE.COM.") {
+		t.Fatal("URL-prefix allow host did not report path restrictions")
+	}
+	if urlAllow.HasPathRestrictions("other.com") {
+		t.Fatal("unrelated host reported path restrictions")
+	}
+
+	urlDeny := mustCompile(t, "allow example.com\ndeny https://example.com/admin\n")
+	if !urlDeny.HasPathRestrictions("example.com") {
+		t.Fatal("URL-prefix deny host did not report path restrictions")
+	}
+	if urlDeny.HasPathRestrictions("other.com") {
+		t.Fatal("unrelated host reported path restrictions for deny rule")
+	}
+}

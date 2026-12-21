@@ -942,6 +942,8 @@ export const Transcript = React.memo(function Transcript({
   attachmentScope,
   operatorQuestions,
   onRefreshOperatorQuestions,
+  onOpenScopeRules,
+  onScopeUpdated,
 }: {
   activity: Activity[];
   live?: boolean;
@@ -953,6 +955,8 @@ export const Transcript = React.memo(function Transcript({
   attachmentScope?: AttachmentScope;
   operatorQuestions?: OperatorQuestion[];
   onRefreshOperatorQuestions?: () => void;
+  onOpenScopeRules?: () => void;
+  onScopeUpdated?: () => void;
 }) {
   const transcriptRef = React.useRef<HTMLDivElement>(null);
   const [focusPadding, setFocusPadding] = React.useState(0);
@@ -1010,6 +1014,8 @@ export const Transcript = React.memo(function Transcript({
           live={live}
           providedQuestions={operatorQuestions}
           onRefreshProvided={onRefreshOperatorQuestions}
+          onOpenScopeRules={onOpenScopeRules}
+          onScopeUpdated={onScopeUpdated}
         />
       )}
       {live && (

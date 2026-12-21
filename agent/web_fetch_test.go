@@ -875,3 +875,80 @@ func (zeroReader) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
 }
+
+func TestWebFetchPDFContainmentMinimalEnv(t *testing.T) {
+	t.Setenv("KUDETA_PG_DSN", "postgres://kudeta:super-secret-dsn@postgres:5432/kudeta")
+	t.Setenv("KUDETA_SECRET_KEY", "test-dummy-aaa")
+	t.Setenv("KUDETA_JWT_KEY", "test-dummy-bbb")
+
+	t.Run("bwrap args include network isolation, clearenv, and read-only binds", func(t *testing.T) {
+		args := buildPDFBwrapArgs("/usr/bin/pdftotext")
+		joined := strings.Join(args, " ")
+		for _, want := range []string{
+			"--unshare-net",
+			"--die-with-parent",
+			"--clearenv",
+			"--setenv PATH /usr/bin:/bin",
+			"--ro-bind /usr /usr",
+			"--ro-bind /lib /lib",
+			"--ro-bind-try /lib64 /lib64",
+			"--ro-bind-try /etc/ld.so.cache /etc/ld.so.cache",
+			"--ro-bind-try /etc/poppler /etc/poppler",
+			"--ro-bind-try /usr/share /usr/share",
+			"-- /usr/bin/pdftotext - -",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("buildPDFBwrapArgs missing %q in %q", want, joined)
+			}
+		}
+	})
+
+	t.Run("stripped env prevents leaking control-plane secrets to pdftotext", func(t *testing.T) {
+		dir := t.TempDir()
+		fake := filepath.Join(dir, "pdftotext")
+		script := "#!/bin/sh\nenv\n"
+		if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		prevLook := pdfToTextLookPath
+		pdfToTextLookPath = func(name string) (string, error) {
+			if name == "pdftotext" {
+				return fake, nil
+			}
+			return "", errors.New("not found")
+		}
+		t.Cleanup(func() { pdfToTextLookPath = prevLook })
+
+		out, notes := handlePDFResponse(context.Background(), strings.NewReader("%PDF-1.4\n"), "")
+		if !strings.Contains(strings.Join(notes, ","), "extracted via pdftotext") {
+			t.Fatalf("expected extraction note, got notes=%v out=%q", notes, out)
+		}
+		for _, leaked := range []string{"KUDETA_PG_DSN", "super-secret-dsn", "KUDETA_SECRET_KEY", "test-dummy-aaa", "KUDETA_JWT_KEY", "test-dummy-bbb"} {
+			if strings.Contains(out, leaked) {
+				t.Fatalf("pdftotext inherited secret %q:\n%s", leaked, out)
+			}
+		}
+		if !strings.Contains(out, "PATH=/usr/bin:/bin") {
+			t.Fatalf("expected minimal PATH in pdftotext env:\n%s", out)
+		}
+	})
+
+	t.Run("real pdftotext extraction succeeds on minimal PDF when installed", func(t *testing.T) {
+		if _, err := pdfToTextLookPath("pdftotext"); err != nil {
+			t.Skip("pdftotext not installed")
+		}
+		minimalPDF := "%PDF-1.1\n" +
+			"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n" +
+			"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n" +
+			"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 144]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n" +
+			"4 0 obj<</Length 52>>stream\nBT /F1 12 Tf 10 100 Td (KUDETA_PDF_OK_42) Tj ET\nendstream endobj\n" +
+			"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n" +
+			"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n0000000109 00000 n \n0000000226 00000 n \n0000000328 00000 n \n" +
+			"trailer<</Size 6/Root 1 0 R>>\nstartxref\n396\n%%EOF\n"
+
+		text, _, ok := extractPDFText(context.Background(), []byte(minimalPDF))
+		if !ok || !strings.Contains(text, "KUDETA_PDF_OK_42") {
+			t.Fatalf("real pdftotext extraction failed: ok=%v text=%q", ok, text)
+		}
+	})
+}

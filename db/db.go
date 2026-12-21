@@ -381,6 +381,9 @@ WHERE name = 'nodriver' AND env::text LIKE '%ms-playwright%'`); err != nil {
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -605,8 +608,8 @@ func (d *DB) seedDefaultInterceptRules() error {
 			target:   "tool_input",
 			typ:      "regex",
 			pattern:  `(?i)/(?:clear|wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)(?:[/?#"'\s]|$)`,
-			action:   "deny",
-			message:  "Calling bulk-clear or destroy-style endpoints is forbidden (/clear /wipe /flush /purge etc.)",
+			action:   "ask",
+			message:  "Calling bulk-clear or destroy-style endpoints requires operator approval (/clear /wipe /flush /purge etc.)",
 			priority: 80,
 		},
 	}
@@ -686,13 +689,29 @@ func (d *DB) seedDefaultInterceptRulesV3() error {
 	const name = "[built-in] Delete-style endpoint paths"
 	if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-SELECT $1, true, 80, 'tool_input', 'regex', $2, 'deny', $3, false, 60, 'deny'
+SELECT $1, true, 80, 'tool_input', 'regex', $2, 'ask', $3, false, 60, 'deny'
 WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		name,
 		deleteEndpointPathPattern,
-		"Calling delete-style endpoints is forbidden (/delete /remove /unlink /erase etc.), regardless of the HTTP method — most apps' delete endpoints can be triggered with GET/POST and will still really delete target data",
+		"Calling delete-style endpoints requires operator approval (/delete /remove /unlink /erase etc.), regardless of the HTTP method, because GET/POST delete endpoints can still delete target data",
 	); err != nil {
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// seedDefaultInterceptRulesV4 downgrades the two path-heuristic built-in rules
+// from deny to ask on upgraded databases while preserving custom user edits.
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4_ask_paths"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE intercept_rules
+SET action = 'ask'
+WHERE name IN ('[built-in] Bulk clear / wipe endpoint paths', '[built-in] Delete-style endpoint paths')
+  AND action = 'deny'`); err != nil {
+		return fmt.Errorf("downgrade path intercept rules to ask: %w", err)
+	}
+	return d.SetSetting("intercept_default_rules_v4_ask_paths", "done")
 }

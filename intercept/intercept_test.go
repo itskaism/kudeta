@@ -541,3 +541,108 @@ func TestConvIDFromContext(t *testing.T) {
 		t.Fatalf("conversation id = %d", got)
 	}
 }
+
+func TestCanonicalToolNameAndAliasEnabledTools(t *testing.T) {
+	cases := map[string]string{
+		"bash":                           "Bash",
+		"BASH":                           "Bash",
+		"Bash":                           "Bash",
+		"monitor":                        "Monitor",
+		"MONITOR":                        "Monitor",
+		"Monitor":                        "Monitor",
+		"webfetch":                       "WebFetch",
+		"web_fetch":                      "WebFetch",
+		"WEBFETCH":                       "WebFetch",
+		"WebFetch":                       "WebFetch",
+		"web_search":                     "web_search",
+		"WebSearch":                      "web_search",
+		"websearch":                      "web_search",
+		"write":                          "Write",
+		"edit":                           "Edit",
+		"multi_edit":                     "MultiEdit",
+		"multiedit":                      "MultiEdit",
+		"taskoutput":                     "TaskOutput",
+		"task_output":                    "TaskOutput",
+		"taskstop":                       "TaskStop",
+		"task_stop":                      "TaskStop",
+		"shellopen":                      "shell_open",
+		"shell_send":                     "shell_send",
+		"ApprovalAuditProbe":             "ApprovalAuditProbe",
+		"mcp__browser__browser_navigate": "mcp__browser__browser_navigate",
+	}
+	for in, want := range cases {
+		if got := CanonicalToolName(in); got != want {
+			t.Errorf("CanonicalToolName(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	d := openDB(t)
+	preserveSetting(t, d, "intercept_enabled_tools")
+	ic := New(d)
+	if _, err := d.Exec(`DELETE FROM settings WHERE key='intercept_enabled_tools'`); err != nil {
+		t.Fatal(err)
+	}
+	ic.Invalidate()
+
+	for _, name := range []string{"Bash", "bash", "BASH", "Monitor", "monitor", "MONITOR", "WebFetch", "webfetch", "web_fetch", "Write", "write", "Edit", "edit", "MultiEdit", "multi_edit", "multiedit", "web_search", "WebSearch"} {
+		if !ic.IsToolEnabled(name) {
+			t.Errorf("default enabled tools rejected %q", name)
+		}
+	}
+	if ic.IsToolEnabled("Read") || ic.IsToolEnabled("read") {
+		t.Fatal("Read should not be enabled by default")
+	}
+
+	if err := ic.SetEnabledTools([]string{"bash", "web_fetch", "monitor", "MyCustomTool", "Bash"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ic.GetEnabledTools()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantList := []string{"Bash", "WebFetch", "Monitor", "MyCustomTool"}
+	if len(got) != len(wantList) {
+		t.Fatalf("GetEnabledTools = %v, want %v", got, wantList)
+	}
+	for idx := range wantList {
+		if got[idx] != wantList[idx] {
+			t.Fatalf("GetEnabledTools[%d] = %q, want %q (all %v)", idx, got[idx], wantList[idx], got)
+		}
+	}
+	for _, name := range []string{"Bash", "bash", "WebFetch", "webfetch", "web_fetch", "Monitor", "monitor", "MyCustomTool", "mycustomtool", "my_custom_tool"} {
+		if !ic.IsToolEnabled(name) {
+			t.Errorf("IsToolEnabled(%q) = false, want true", name)
+		}
+	}
+	if ic.IsToolEnabled("Write") || ic.IsToolEnabled("write") {
+		t.Fatal("Write should be disabled after SetEnabledTools")
+	}
+}
+
+func TestMatchAliasesCannotBypassRules(t *testing.T) {
+	ic, d := newInterceptor(t)
+	addRule(t, d, "deny-bash-name", "tool_name", "regex", `^Bash$`, "deny", "bash blocked", 30, true)
+	addRule(t, d, "deny-monitor-name", "tool_name", "string", "Monitor", "deny", "monitor blocked", 20, true)
+	addRule(t, d, "deny-webfetch-name", "tool_name", "regex", `^WebFetch$`, "deny", "webfetch blocked", 10, true)
+
+	for _, tc := range []struct {
+		tool     string
+		wantRule string
+	}{
+		{"Bash", "deny-bash-name"},
+		{"bash", "deny-bash-name"},
+		{"BASH", "deny-bash-name"},
+		{"Monitor", "deny-monitor-name"},
+		{"monitor", "deny-monitor-name"},
+		{"MONITOR", "deny-monitor-name"},
+		{"WebFetch", "deny-webfetch-name"},
+		{"webfetch", "deny-webfetch-name"},
+		{"web_fetch", "deny-webfetch-name"},
+		{"WEBFETCH", "deny-webfetch-name"},
+	} {
+		dec, ok := ic.Match(tc.tool, []byte(`{"command":"id"}`))
+		if !ok || dec.Action != "deny" || dec.RuleName != tc.wantRule {
+			t.Errorf("Match(%q) = (%+v, %v), want deny by %s", tc.tool, dec, ok, tc.wantRule)
+		}
+	}
+}

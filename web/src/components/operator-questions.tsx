@@ -15,7 +15,8 @@ import { api } from "@/lib/api";
 import { mergeAuthorizedScopeRules, suggestScopeRulesFromText } from "@/lib/scope-suggest";
 import type { Activity, OperatorQuestion } from "@/lib/types";
 
-const SCOPE_QUESTION_RE = /\b(?:authorized\s+)?scope\b/i;
+const SCOPE_QUESTION_RE =
+  /\b(?:authorized|authorize|authoriz(?:ation|ing)|out-of-scope|scope|allow[- ]?list|white[- ]?list|allow\s+(?:https?:\/\/)?(?:\*\.)?(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+|\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?|localhost)|(?:di)?izin(?:kan)?|cakupan)\b/i;
 
 type Owner = "tasks" | "conversations";
 const terminalLabels: Record<OperatorQuestion["state"], string> = {
@@ -101,12 +102,14 @@ function QuestionCard({
   ownerId,
   refresh,
   onOpenScopeRules,
+  onScopeUpdated,
 }: {
   question: OperatorQuestion;
   owner: Owner;
   ownerId: string;
   refresh: () => void;
   onOpenScopeRules?: () => void;
+  onScopeUpdated?: () => void;
 }) {
   const [choices, setChoices] = React.useState<string[]>([]);
   const [note, setNote] = React.useState("");
@@ -152,6 +155,7 @@ function QuestionCard({
         return;
       }
       await api.putTaskAuthorizedScope(taskId, merged.source, current.digest ?? "", true);
+      onScopeUpdated?.();
       if (mountedRef.current) {
         setScopeNotice(`Added ${merged.added.join(", ")} to authorized scope. Answer below to continue.`);
       }
@@ -417,6 +421,7 @@ export function OperatorQuestions({
   providedQuestions,
   onRefreshProvided,
   onOpenScopeRules,
+  onScopeUpdated,
 }: {
   owner: Owner;
   ownerId: string;
@@ -425,6 +430,7 @@ export function OperatorQuestions({
   providedQuestions?: OperatorQuestion[];
   onRefreshProvided?: () => void;
   onOpenScopeRules?: () => void;
+  onScopeUpdated?: () => void;
 }) {
   const calls = new Set<string>();
   for (const entry of activity) {
@@ -443,6 +449,7 @@ export function OperatorQuestions({
         live={live}
         onRefresh={onRefreshProvided}
         onOpenScopeRules={onOpenScopeRules}
+        onScopeUpdated={onScopeUpdated}
       />
     );
   }
@@ -454,6 +461,7 @@ export function OperatorQuestions({
       toolIDs={toolIDs}
       live={live}
       onOpenScopeRules={onOpenScopeRules}
+      onScopeUpdated={onScopeUpdated}
     />
   );
 }
@@ -466,6 +474,7 @@ function ProvidedQuestions({
   live,
   onRefresh,
   onOpenScopeRules,
+  onScopeUpdated,
 }: {
   owner: Owner;
   ownerId: string;
@@ -474,6 +483,7 @@ function ProvidedQuestions({
   live?: boolean;
   onRefresh?: () => void;
   onOpenScopeRules?: () => void;
+  onScopeUpdated?: () => void;
 }) {
   const calls = React.useMemo(() => new Set<string>(JSON.parse(toolIDs)), [toolIDs]);
   const visibleQuestions = React.useMemo(
@@ -505,6 +515,7 @@ function ProvidedQuestions({
           ownerId={ownerId}
           refresh={() => onRefresh?.()}
           onOpenScopeRules={onOpenScopeRules}
+          onScopeUpdated={onScopeUpdated}
         />
       ))}
     </div>
@@ -517,12 +528,14 @@ function TrackedQuestions({
   toolIDs,
   live,
   onOpenScopeRules,
+  onScopeUpdated,
 }: {
   owner: Owner;
   ownerId: string;
   toolIDs: string;
   live?: boolean;
   onOpenScopeRules?: () => void;
+  onScopeUpdated?: () => void;
 }) {
   const calls = React.useMemo(() => new Set<string>(JSON.parse(toolIDs)), [toolIDs]);
   const [questions, setQuestions] = React.useState<OperatorQuestion[]>([]);
@@ -606,6 +619,7 @@ function TrackedQuestions({
           ownerId={ownerId}
           refresh={() => void refreshQuestions.current?.()}
           onOpenScopeRules={onOpenScopeRules}
+          onScopeUpdated={onScopeUpdated}
         />
       ))}
     </div>

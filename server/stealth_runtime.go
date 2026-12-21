@@ -167,20 +167,30 @@ func proxyChainsConfig(entries []proxyEntry, chainLen int) string {
 }
 
 // lookPathOutside resolves a tool while ignoring the wrapper dir, so a re-apply
-// finds the real binary instead of the wrapper it wrote last time.
+// finds the real binary instead of the wrapper it wrote last time without
+// mutating the control-plane process PATH.
 func lookPathOutside(name, bin string) (string, error) {
+	if strings.ContainsRune(name, filepath.Separator) {
+		return exec.LookPath(name)
+	}
 	abs, _ := filepath.Abs(bin)
-	var kept []string
-	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
-		if pabs, err := filepath.Abs(p); err == nil && pabs == abs {
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			dir = "."
+		}
+		if pabs, err := filepath.Abs(dir); err == nil && pabs == abs {
 			continue
 		}
-		kept = append(kept, p)
+		candidate := filepath.Join(dir, name)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
 	}
-	old := os.Getenv("PATH")
-	_ = os.Setenv("PATH", strings.Join(kept, string(os.PathListSeparator)))
-	defer os.Setenv("PATH", old)
-	return exec.LookPath(name)
+	return "", exec.ErrNotFound
 }
 
 // shquote quotes a path as one POSIX sh word.
@@ -242,15 +252,6 @@ func (s *Server) applyProxyChains(dir, pool string) {
 			"fi\n" +
 			"exec " + shquote(real) + " \"$@\"\n"
 		_ = os.WriteFile(filepath.Join(bin, name), []byte(w), 0o700)
-	}
-	// CA trust for the TLS tools and anything else reading these names.
-	for _, k := range []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"} {
-		_ = os.Setenv(k, "/etc/impersonate/ca.crt")
-	}
-	// The wrapper dir stays first, right after the curl shim dir.
-	path := os.Getenv("PATH")
-	if !strings.HasPrefix(path, bin+":") {
-		_ = os.Setenv("PATH", bin+":"+path)
 	}
 }
 

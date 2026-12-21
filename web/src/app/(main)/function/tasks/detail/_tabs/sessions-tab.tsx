@@ -170,6 +170,8 @@ export interface SessionsTabProps {
   sharedRosterLoading?: boolean;
   sharedRosterError?: string;
   onRefreshSharedRoster?: () => void;
+  onOpenScopeRules?: () => void;
+  onScopeUpdated?: () => void;
 }
 
 export function SessionsTab({
@@ -182,6 +184,8 @@ export function SessionsTab({
   sharedRosterLoading,
   sharedRosterError,
   onRefreshSharedRoster,
+  onOpenScopeRules,
+  onScopeUpdated,
 }: SessionsTabProps) {
   const {
     pending: pendingIntercepts,
@@ -1741,6 +1745,8 @@ export function SessionsTab({
                     focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
                     operatorQuestions={liveQuestions}
                     onRefreshOperatorQuestions={refreshQuestions}
+                    onOpenScopeRules={onOpenScopeRules}
+                    onScopeUpdated={onScopeUpdated}
                   />
                 ) : (
                   <div className="text-muted-foreground pl-9 text-xs">

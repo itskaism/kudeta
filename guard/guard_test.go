@@ -210,3 +210,105 @@ func openTestDB(t *testing.T) *db.DB {
 	t.Cleanup(func() { _ = d.Close() })
 	return d
 }
+
+func TestGuardAliasesAndMonitorCannotBypassInterceptAndAudit(t *testing.T) {
+	d := openTestDB(t)
+	ic := intercept.New(d)
+	beforeTools, err := ic.GetEnabledTools()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeJudge := ic.GetJudgeConfig()
+	t.Cleanup(func() {
+		_ = ic.SetEnabledTools(beforeTools)
+		_ = ic.SetJudgeConfig(beforeJudge)
+	})
+	if err := ic.SetEnabledTools([]string{"Bash", "Monitor", "WebFetch"}); err != nil {
+		t.Fatal(err)
+	}
+
+	r1, err := d.CreateInterceptRule("deny-sentinel", "tool_input", "string", "forbidden-sentinel-cmd", "deny", "", 9999, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteInterceptRule(r1.ID) })
+	r2, err := d.CreateInterceptRule("deny-webfetch", "tool_name", "regex", `^WebFetch$`, "deny", "", 9998, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteInterceptRule(r2.ID) })
+
+	var judgedTools []string
+	ic.SetReviewer(func(_ context.Context, _ int64, _ string, in intercept.ReviewInput) (intercept.Decision, error) {
+		judgedTools = append(judgedTools, in.Tool)
+		return intercept.Decision{Action: "deny", Message: "judge denied"}, nil
+	})
+	if err := ic.SetJudgeConfig(intercept.JudgeConfig{
+		Enabled:           true,
+		TimeoutSeconds:    5,
+		FailAction:        "deny",
+		AskTimeoutSeconds: 30,
+		AskTimeoutAction:  "deny",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	g := NewWithInterceptor(ic)
+
+	// 1. Shell command aliases and Monitor must hit input rules and record Command in audit.
+	for _, tool := range []string{"Bash", "bash", "BASH", "Monitor", "monitor", "MONITOR"} {
+		res := g.preToolUse(context.Background(), hook.Event{ToolName: tool, Input: bashInput(t, "forbidden-sentinel-cmd /tmp/x")})
+		if res.Decision != "block" || !strings.Contains(res.Message, "deny-sentinel") {
+			t.Fatalf("%s bypassed deny-sentinel rule: %+v", tool, res)
+		}
+	}
+	audit := g.Audit()
+	var sawCommands int
+	for _, entry := range audit {
+		if entry.Action == "allow" && entry.Command == "forbidden-sentinel-cmd /tmp/x" {
+			if entry.Tool != "Bash" && entry.Tool != "Monitor" {
+				t.Errorf("unexpected non-canonical audit tool %q", entry.Tool)
+			}
+			sawCommands++
+		}
+	}
+	if sawCommands != 6 {
+		t.Fatalf("commandSurface captured %d shell entries, want 6 (audit=%+v)", sawCommands, audit)
+	}
+
+	// 2. WebFetch aliases must hit canonical tool_name rules.
+	for _, tool := range []string{"WebFetch", "webfetch", "web_fetch", "WEBFETCH"} {
+		res := g.preToolUse(context.Background(), hook.Event{ToolName: tool, Input: []byte(`{"url":"https://example.com"}`)})
+		if res.Decision != "block" || !strings.Contains(res.Message, "deny-webfetch") {
+			t.Fatalf("%s bypassed deny-webfetch rule: %+v", tool, res)
+		}
+	}
+
+	// 3. Unmatched commands on aliases and Monitor must reach the judge with canonical tool name.
+	for _, tc := range []struct {
+		tool     string
+		wantTool string
+	}{
+		{"bash", "Bash"},
+		{"monitor", "Monitor"},
+		{"Monitor", "Monitor"},
+	} {
+		res := g.preToolUse(context.Background(), hook.Event{ToolName: tc.tool, Input: bashInput(t, "id")})
+		if res.Decision != "block" || !strings.Contains(res.Message, "judge denied") {
+			t.Fatalf("%s bypassed approval judge: %+v", tc.tool, res)
+		}
+		if len(judgedTools) == 0 || judgedTools[len(judgedTools)-1] != tc.wantTool {
+			t.Fatalf("judge saw tool %v, want last=%q", judgedTools, tc.wantTool)
+		}
+	}
+
+	// 4. PostToolUse attribution must cover bash, monitor, and Monitor aliases.
+	g2 := New()
+	g2.postToolUse(context.Background(), hook.Event{ToolName: "bash", Result: []byte("HTTP 403 Forbidden")})
+	g2.postToolUse(context.Background(), hook.Event{ToolName: "monitor", Result: []byte("rate-limit 429")})
+	g2.postToolUse(context.Background(), hook.Event{ToolName: "Monitor", Result: []byte("boom"), IsError: true})
+	got := g2.Attributions()
+	if got["blocked"] != 2 || got["error"] != 1 {
+		t.Fatalf("postToolUse alias attributions = %v, want blocked=2 error=1", got)
+	}
+}

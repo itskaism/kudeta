@@ -3,15 +3,24 @@
 package traffic
 
 import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/itskaism/kudeta/db"
 )
+
+const maxObservedDecompressBytes = 10 << 20 // 10 MiB cap for gateway response decompression
 
 // ExchangeSource is the run attribution of one gateway capture. RetestID is the
 // durable retest that authorized the run; TaskID/IntentID keep the engagement
@@ -87,15 +96,17 @@ func (t *Traffic) RecordObserved(e ObservedExchange, src ExchangeSource) (string
 		capturedAt = time.Now()
 	}
 
+	responseBytes := decodeObservedBody(e.ResponseBody, e.ResponseHeaders)
+
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
 	requestBody := t.spill(e.RequestBody, e.RequestHeaders.Get("content-type"))
-	responseBody := t.spill(e.ResponseBody, responseType)
+	responseBody := t.spill(responseBytes, responseType)
 	id := t.nextID(capturedAt)
 	err = t.insertExchange(
 		id, capturedAt.Unix(), u.Hostname(), method, urlTemplateOf(u), u.String(),
-		status, responseType, len(e.RequestBody), len(e.ResponseBody),
+		status, responseType, len(e.RequestBody), len(responseBytes),
 		requestHead, requestBody, responseHead, responseBody,
 		&exchangeSource{
 			TaskID: src.TaskID, IntentID: src.IntentID, RetestID: src.RetestID,
@@ -109,12 +120,65 @@ func (t *Traffic) RecordObserved(e ObservedExchange, src ExchangeSource) (string
 	return id, nil
 }
 
-// urlTemplateOf keeps the query string out of the template, matching the
-// proxy recorder.
+// decodeObservedBody inflates gzip or deflate response payloads under a strict
+// size ceiling so stored previews and ex_fts index readable text/JSON instead
+// of compressed bytes. Original headers stay untouched and malformed payloads
+// fall back to the raw wire bytes.
+func decodeObservedBody(body []byte, headers http.Header) []byte {
+	if len(body) == 0 || headers == nil {
+		return body
+	}
+	enc := strings.ToLower(strings.TrimSpace(headers.Get("Content-Encoding")))
+	if enc == "" {
+		return body
+	}
+	switch enc {
+	case "gzip", "x-gzip":
+		gr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return body
+		}
+		defer gr.Close()
+		decoded, err := io.ReadAll(io.LimitReader(gr, maxObservedDecompressBytes+1))
+		if err != nil {
+			return body
+		}
+		if len(decoded) > maxObservedDecompressBytes {
+			return decoded[:maxObservedDecompressBytes]
+		}
+		return decoded
+	case "deflate":
+		if zr, err := zlib.NewReader(bytes.NewReader(body)); err == nil {
+			defer zr.Close()
+			decoded, rerr := io.ReadAll(io.LimitReader(zr, maxObservedDecompressBytes+1))
+			if rerr == nil {
+				if len(decoded) > maxObservedDecompressBytes {
+					return decoded[:maxObservedDecompressBytes]
+				}
+				return decoded
+			}
+		}
+		fr := flate.NewReader(bytes.NewReader(body))
+		defer fr.Close()
+		decoded, err := io.ReadAll(io.LimitReader(fr, maxObservedDecompressBytes+1))
+		if err != nil {
+			return body
+		}
+		if len(decoded) > maxObservedDecompressBytes {
+			return decoded[:maxObservedDecompressBytes]
+		}
+		return decoded
+	default:
+		return body
+	}
+}
+
+// urlTemplateOf groups gateway-observed paths identically to the proxy recorder.
 func urlTemplateOf(u *url.URL) string {
-	clone := *u
-	clone.RawQuery = ""
-	return clone.String()
+	if u == nil {
+		return ""
+	}
+	return db.TemplatePath(u.EscapedPath())
 }
 
 const observedSelect = `SELECT m.exchange_id,m.task_id,m.intent_id,m.retest_id,m.captured_at,

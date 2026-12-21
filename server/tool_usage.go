@@ -33,6 +33,10 @@ func meterTool(t actool.CoreTool, recorder toolUsageRecorder, toolKey, agentKey 
 	return &meteredTool{CoreTool: t, recorder: recorder, toolKey: toolKey, agentKey: agentKey, ri: ri}
 }
 
+// Unwrap exposes the underlying tool so boundary checks can inspect adapters
+// wrapped by metering.
+func (m *meteredTool) Unwrap() actool.CoreTool { return m.CoreTool }
+
 func (m *meteredTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	if err := m.recorder.InsertToolUsage(&db.ToolUsage{
 		ToolKey:       m.toolKey,

@@ -919,6 +919,7 @@ export const api = {
   testWebSearch: (payload: {
     web_search_backend?: string;
     web_search_proxy?: string;
+    web_search_searxng_url?: string;
     brave_search_api_key?: string;
     tavily_search_api_key?: string;
   }) => post<{ ok: boolean; error?: string; count?: number; backend?: string }>("/settings/web-search/test", payload),
@@ -1125,6 +1126,16 @@ export const api = {
     get<{ profile_id: string; accounts: LLMOAuthPoolAccountStatus[] }>(
       `/llm/oauth/${encodeURIComponent(profileId)}/accounts`,
     ).then((response) => arr(response.accounts)),
+  llmOAuthAccountRefresh: (profileId: string, accountId: string) =>
+    post<{ ok: boolean; account_id?: string; accounts?: LLMOAuthPoolAccountStatus[]; profile?: LLMProfile }>(
+      `/llm/oauth/${encodeURIComponent(profileId)}/accounts/${encodeURIComponent(accountId)}/refresh`,
+      {},
+    ),
+  llmOAuthAccountClearCooldown: (profileId: string, accountId: string) =>
+    post<{ ok: boolean; account_id?: string; accounts?: LLMOAuthPoolAccountStatus[] }>(
+      `/llm/oauth/${encodeURIComponent(profileId)}/accounts/${encodeURIComponent(accountId)}/clear-cooldown`,
+      {},
+    ),
   deleteLLMOAuthPoolAccount: (profileId: string, accountId: string) =>
     del<{ ok: boolean }>(`/llm/oauth/${encodeURIComponent(profileId)}/accounts/${encodeURIComponent(accountId)}`),
 
@@ -1253,8 +1264,17 @@ export const api = {
     tool: Pick<Tool, "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">,
   ) => put<{ ok: boolean }>(`/tools/custom/${key}`, tool),
   deleteCustomTool: (key: string) => del<{ deleted: string }>(`/tools/custom/${key}`),
-  testCustomTool: (body: { kind: string; exec: Record<string, unknown>; params: Record<string, unknown> }) =>
-    post<{ output: string; is_error: boolean }>("/tools/custom/test", body),
+  testCustomTool: (body: {
+    kind: string;
+    exec: Record<string, unknown>;
+    params: Record<string, unknown>;
+    task_id?: number | string;
+  }) =>
+    post<{ output: string; is_error: boolean }>("/tools/custom/test", {
+      ...body,
+      // Backend decodes testToolReq.TaskID as a string.
+      ...(body.task_id !== undefined && String(body.task_id).trim() !== "" ? { task_id: String(body.task_id) } : {}),
+    }),
   detectPython: () => post<{ python_interpreter: string }>("/settings/python/detect", {}),
 
   mcpServers: () => get<{ servers: MCPServer[] }>("/mcp").then((response) => arr(response.servers)),

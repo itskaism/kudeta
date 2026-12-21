@@ -4,6 +4,7 @@
 import * as React from "react";
 
 import {
+  ClockIcon,
   CpuIcon,
   FlaskConicalIcon,
   KeyboardIcon,
@@ -31,6 +32,8 @@ import { UpdateCard } from "./_components/update-card";
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
+  const [findingRetestAuto, setFindingRetestAuto] = React.useState(true);
+  const [savingFindingRetestAuto, setSavingFindingRetestAuto] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
   const [backend, setBackend] = React.useState("ddgs");
   const [braveKeySet, setBraveKeySet] = React.useState(false);
@@ -38,6 +41,8 @@ export default function SystemSettingsPage() {
   const [tavilyKeySet, setTavilyKeySet] = React.useState(false);
   const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
   const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
+  const [searxngUrlInput, setSearxngUrlInput] = React.useState("");
+  const [savingSearxngUrl, setSavingSearxngUrl] = React.useState(false);
   const [proxyInput, setProxyInput] = React.useState("");
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
@@ -48,6 +53,13 @@ export default function SystemSettingsPage() {
   const [pyInterp, setPyInterp] = React.useState("");
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
+  const [targetRps, setTargetRps] = React.useState("0");
+  const [targetBurst, setTargetBurst] = React.useState("0");
+  const [savingRateLimit, setSavingRateLimit] = React.useState(false);
+  const [retentionDays, setRetentionDays] = React.useState("0");
+  const [savingRetentionDays, setSavingRetentionDays] = React.useState(false);
+  const [retentionTasks, setRetentionTasks] = React.useState(false);
+  const [savingRetentionTasks, setSavingRetentionTasks] = React.useState(false);
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
   const [antiSlopResponses, setAntiSlopResponses] = React.useState(true);
@@ -62,14 +74,20 @@ export default function SystemSettingsPage() {
   const apply = React.useCallback((settings: Settings) => {
     setTrafficCapture(!!settings.traffic_capture);
     setAgentTrafficBinding(!!settings.agent_traffic_binding);
+    setFindingRetestAuto(settings.finding_retest_auto !== false);
     setWebSearch(!!settings.web_search_enabled);
     setBackend(settings.web_search_backend || "ddgs");
     setBraveKeySet(!!settings.brave_key_set);
     setTavilyKeySet(!!settings.tavily_key_set);
+    setSearxngUrlInput(settings.web_search_searxng_url ?? "");
     setProxyInput(settings.web_search_proxy ?? "");
     setGlobalProxyInput(settings.global_proxy ?? "");
     setPyInterp(settings.python_interpreter ?? "");
     setWorkers(String(settings.workers ?? 3));
+    setTargetRps(String(settings.target_rps ?? 0));
+    setTargetBurst(String(settings.target_burst ?? 0));
+    setRetentionDays(String(settings.retention_days ?? 0));
+    setRetentionTasks(!!settings.retention_tasks);
     setInjectPlanner(settings.constraints_inject_planner !== false);
     setInjectWorker(settings.constraints_inject_worker !== false);
     setAntiSlopResponses(settings.antislop_responses !== false);
@@ -124,6 +142,74 @@ export default function SystemSettingsPage() {
       })
       .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
       .finally(() => setSavingWorkers(false));
+  }
+
+  function saveTargetRateLimit() {
+    const rps = Number(targetRps);
+    const burst = Number(targetBurst);
+    if (!Number.isFinite(rps) || rps < 0 || !Number.isFinite(burst) || burst < 0) {
+      toast.error("Enter non-negative numbers for rate limit and burst size");
+      return;
+    }
+    setSavingRateLimit(true);
+    api
+      .setSettings({ target_rps: rps, target_burst: burst })
+      .then((settings) => {
+        setTargetRps(String(settings.target_rps ?? 0));
+        setTargetBurst(String(settings.target_burst ?? 0));
+        toast.success(rps > 0 && burst > 0 ? "Target rate limit saved" : "Target rate limiting disabled");
+      })
+      .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
+      .finally(() => setSavingRateLimit(false));
+  }
+
+  function saveRetentionDays() {
+    const days = Number(retentionDays);
+    if (!Number.isInteger(days) || days < 0) {
+      toast.error("Enter a whole number of days (0 or higher)");
+      return;
+    }
+    setSavingRetentionDays(true);
+    api
+      .setSettings({ retention_days: days })
+      .then((settings) => {
+        setRetentionDays(String(settings.retention_days ?? 0));
+        toast.success(days > 0 ? `Retention set to ${days} days` : "Workspace retention disabled");
+      })
+      .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
+      .finally(() => setSavingRetentionDays(false));
+  }
+
+  function toggleRetentionTasks(value: boolean) {
+    setRetentionTasks(value);
+    setSavingRetentionTasks(true);
+    api
+      .setSettings({ retention_tasks: value })
+      .then((settings) => {
+        setRetentionTasks(!!settings.retention_tasks);
+        toast.success(value ? "Expired task record deletion on" : "Expired task record deletion off");
+      })
+      .catch((error) => {
+        setRetentionTasks(!value);
+        toast.error(`Couldn't save: ${(error as Error).message}`);
+      })
+      .finally(() => setSavingRetentionTasks(false));
+  }
+
+  function toggleFindingRetestAuto(value: boolean) {
+    setFindingRetestAuto(value);
+    setSavingFindingRetestAuto(true);
+    api
+      .setSettings({ finding_retest_auto: value })
+      .then((settings) => {
+        setFindingRetestAuto(settings.finding_retest_auto !== false);
+        toast.success(value ? "Auto-retest for reported findings on" : "Auto-retest for reported findings off");
+      })
+      .catch((error) => {
+        setFindingRetestAuto(!value);
+        toast.error(`Couldn't save: ${(error as Error).message}`);
+      })
+      .finally(() => setSavingFindingRetestAuto(false));
   }
 
   function savePython() {
@@ -235,6 +321,7 @@ export default function SystemSettingsPage() {
       .then((settings) => {
         if (patch.web_search_enabled !== undefined) setWebSearch(!!settings.web_search_enabled);
         if (patch.web_search_backend !== undefined) setBackend(settings.web_search_backend || "ddgs");
+        if (patch.web_search_searxng_url !== undefined) setSearxngUrlInput(settings.web_search_searxng_url ?? "");
         toast.success("Search settings saved");
       })
       .catch((error) => {
@@ -243,6 +330,18 @@ export default function SystemSettingsPage() {
         if (patch.web_search_backend !== undefined) setBackend(backend);
       })
       .finally(() => setSaving(false));
+  }
+
+  function saveSearxngUrl() {
+    setSavingSearxngUrl(true);
+    api
+      .setSettings({ web_search_searxng_url: searxngUrlInput.trim() })
+      .then((settings) => {
+        setSearxngUrlInput(settings.web_search_searxng_url ?? "");
+        toast.success(searxngUrlInput.trim() ? "SearXNG URL saved" : "SearXNG URL cleared");
+      })
+      .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
+      .finally(() => setSavingSearxngUrl(false));
   }
 
   function saveBraveKey() {
@@ -289,7 +388,9 @@ export default function SystemSettingsPage() {
       .setSettings({ global_proxy: globalProxyInput.trim() })
       .then((settings) => {
         setGlobalProxyInput(settings.global_proxy ?? "");
-        toast.success(globalProxyInput.trim() ? "Global proxy saved" : "Global proxy cleared (direct connection)");
+        toast.success(
+          globalProxyInput.trim() ? "Global proxy saved" : "Global proxy cleared (using deployment egress policy)",
+        );
       })
       .catch((error) => toast.error(`Couldn't save: ${(error as Error).message}`))
       .finally(() => setSavingGlobalProxy(false));
@@ -301,6 +402,7 @@ export default function SystemSettingsPage() {
       .testWebSearch({
         web_search_backend: backend,
         web_search_proxy: proxyInput.trim(),
+        web_search_searxng_url: searxngUrlInput.trim(),
         brave_search_api_key: braveKeyInput,
         tavily_search_api_key: tavilyKeyInput,
       })
@@ -389,28 +491,38 @@ export default function SystemSettingsPage() {
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
                   <RadioTowerIcon className="size-4" />
-                  Automatic agent traffic binding
+                  Finding automation
                 </CardTitle>
                 <CardDescription id="agent-traffic-binding-description">
-                  Off by default. When on, the report agent triggered by a new vulnerability reviews captured HTTP and
-                  links matching traffic before writing the report. Reading traffic adds token cost.
-                  <br />
-                  Reports still work for TCP, uncaptured traffic, or when nothing matches. This switch does not affect
-                  capture, manual binding, or saved evidence. It applies to the next agent round; once off, new
-                  automatic bindings are rejected.
+                  Controls for automatic follow-up work when a finding is reported. Traffic binding links captured HTTP
+                  evidence before report generation (adds token cost, off by default). Auto-retest runs a verification
+                  pass on newly reported findings.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="flex items-center justify-between gap-4">
-                <Label htmlFor="agent-traffic-binding" className="text-muted-foreground text-sm font-normal">
-                  {agentTrafficBinding ? "On, adds token cost" : "Off, manual binding available"}
-                </Label>
-                <Switch
-                  id="agent-traffic-binding"
-                  aria-describedby="agent-traffic-binding-description"
-                  checked={agentTrafficBinding}
-                  disabled={!loaded || saving}
-                  onCheckedChange={toggleAgentTrafficBinding}
-                />
+              <CardContent className="flex flex-col gap-4">
+                <div className="flex items-center justify-between gap-4">
+                  <Label htmlFor="agent-traffic-binding" className="text-muted-foreground text-sm font-normal">
+                    Automatic agent traffic binding ({agentTrafficBinding ? "on, adds token cost" : "off"})
+                  </Label>
+                  <Switch
+                    id="agent-traffic-binding"
+                    aria-describedby="agent-traffic-binding-description"
+                    checked={agentTrafficBinding}
+                    disabled={!loaded || saving}
+                    onCheckedChange={toggleAgentTrafficBinding}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-4 border-t pt-4">
+                  <Label htmlFor="finding-retest-auto" className="text-muted-foreground text-sm font-normal">
+                    Auto-retest reported findings
+                  </Label>
+                  <Switch
+                    id="finding-retest-auto"
+                    checked={findingRetestAuto}
+                    disabled={!loaded || savingFindingRetestAuto}
+                    onCheckedChange={toggleFindingRetestAuto}
+                  />
+                </div>
               </CardContent>
             </Card>
 
@@ -422,7 +534,8 @@ export default function SystemSettingsPage() {
                 </CardTitle>
                 <CardDescription>
                   All target traffic from agents leaves through this proxy, to hide the source IP or use a jump host.
-                  Supports http, https, and socks5, with optional <code>user:pass</code>. Empty means direct.
+                  Supports http, https, and socks5, with optional <code>user:pass</code>. Leave empty to follow the
+                  deployment egress policy (fail-closed unless <code>KUDETA_EGRESS_ALLOW_DIRECT=1</code> is enabled).
                   <br />
                   With capture on, this is the recording proxy&apos;s upstream and traffic is still stored. With capture
                   off, it is injected into agent bash and WebFetch. It is separate from the search and LLM proxies.
@@ -439,7 +552,7 @@ export default function SystemSettingsPage() {
                   <Input
                     id="global-proxy"
                     autoComplete="off"
-                    placeholder="socks5://user:pass@host:1080 or http://host:port (empty = direct)"
+                    placeholder="socks5://user:pass@host:1080 or http://host:port"
                     value={globalProxyInput}
                     disabled={!loaded || savingGlobalProxy}
                     onChange={(event) => setGlobalProxyInput(event.target.value)}
@@ -451,7 +564,7 @@ export default function SystemSettingsPage() {
                 <p className="text-muted-foreground text-xs">
                   {globalProxyInput.trim()
                     ? "Configured. All target traffic uses this proxy."
-                    : "Not configured. Traffic goes out directly."}
+                    : "Leave empty to follow the deployment egress policy (fail-closed unless KUDETA_EGRESS_ALLOW_DIRECT=1 is enabled)."}
                 </p>
               </CardContent>
             </Card>
@@ -568,9 +681,10 @@ export default function SystemSettingsPage() {
                   titles, links, and snippets; WebFetch fetches page bodies. Search does not use the recording proxy.
                   <br />
                   Sources: <b>DuckDuckGo (ddgs)</b> or <b>Public meta-search</b> (DuckDuckGo, Startpage, Mojeek, HN), no
-                  key; <b>Brave free tier</b>, key required; <b>Tavily</b>, key required; <b>DeepSeek</b>, reuses the
-                  active LLM config. Keyed sources fall back automatically to public meta-search on rate limits. With
-                  the master switch off, per-agent search switches are unavailable.
+                  key; <b>SearXNG</b>, self-hosted JSON API URL; <b>Brave free tier</b>, key required; <b>Tavily</b>,
+                  key required; <b>DeepSeek</b>, reuses the active LLM config. Keyed sources fall back automatically to
+                  public meta-search on rate limits. With the master switch off, per-agent search switches are
+                  unavailable.
                 </CardDescription>
               </CardHeader>
               <CardContent className="flex flex-col gap-4">
@@ -599,20 +713,49 @@ export default function SystemSettingsPage() {
                       disabled={!loaded || saving}
                       onValueChange={(value) => {
                         setBackend(value);
-                        saveWebSearch({ web_search_backend: value });
+                        saveWebSearch({
+                          web_search_backend: value,
+                          ...(value === "searxng" ? { web_search_searxng_url: searxngUrlInput.trim() } : {}),
+                        });
                       }}
                     >
-                      <SelectTrigger id="search-source" aria-label="Search source" className="w-48 shrink-0">
+                      <SelectTrigger id="search-source" aria-label="Search source" className="w-56 shrink-0">
                         <SelectValue placeholder="Choose a source" />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="ddgs">DuckDuckGo (ddgs · free, no key)</SelectItem>
                         <SelectItem value="public">Public meta-search (multi-engine · free)</SelectItem>
+                        <SelectItem value="searxng">SearXNG (self-hosted JSON API)</SelectItem>
                         <SelectItem value="brave-free">Brave (free tier · requires key)</SelectItem>
                         <SelectItem value="tavily">Tavily (requires key)</SelectItem>
                         <SelectItem value="deepseek">DeepSeek (official)</SelectItem>
                       </SelectContent>
                     </Select>
+                  </div>
+                )}
+
+                {webSearch && backend === "searxng" && (
+                  <div className="flex flex-col gap-2">
+                    <Label htmlFor="searxng-url" className="text-muted-foreground text-sm font-normal">
+                      SearXNG URL
+                    </Label>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="searxng-url"
+                        autoComplete="off"
+                        className="font-mono text-sm"
+                        placeholder="http://127.0.0.1:8888"
+                        value={searxngUrlInput}
+                        disabled={!loaded || savingSearxngUrl}
+                        onChange={(event) => setSearxngUrlInput(event.target.value)}
+                      />
+                      <Button type="button" onClick={saveSearxngUrl} disabled={!loaded || savingSearxngUrl}>
+                        Save
+                      </Button>
+                    </div>
+                    <p className="text-muted-foreground text-xs">
+                      Base URL of your SearXNG instance with JSON output enabled in settings.yml.
+                    </p>
                   </div>
                 )}
 
@@ -784,28 +927,117 @@ export default function SystemSettingsPage() {
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
                   <CpuIcon className="size-4" />
-                  Worker concurrency
+                  Worker concurrency and target rate limits
                 </CardTitle>
                 <CardDescription>
-                  Worker agents running at once per task (default 3). More workers mean more parallel probing and higher
-                  token use. Applies to tasks started afterwards.
+                  Worker agents running at once per task (default 3) and optional per-host request throttling. Setting
+                  either rate limit value to 0 disables throttling.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="flex flex-col gap-3">
-                <div className="flex items-center gap-2">
-                  <Input
-                    type="number"
-                    min={1}
-                    aria-label="Worker agents per task"
-                    className="w-32 font-mono text-sm"
-                    placeholder="3"
-                    value={workers}
-                    disabled={!loaded || savingWorkers}
-                    onChange={(event) => setWorkers(event.target.value)}
+              <CardContent className="flex flex-col gap-4">
+                <div className="grid gap-1.5">
+                  <Label htmlFor="worker-concurrency" className="text-muted-foreground text-sm font-normal">
+                    Worker agents per task
+                  </Label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id="worker-concurrency"
+                      type="number"
+                      min={1}
+                      aria-label="Worker agents per task"
+                      className="w-32 font-mono text-sm"
+                      placeholder="3"
+                      value={workers}
+                      disabled={!loaded || savingWorkers}
+                      onChange={(event) => setWorkers(event.target.value)}
+                    />
+                    <Button type="button" onClick={saveWorkers} disabled={!loaded || savingWorkers}>
+                      Save
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid gap-3 border-t pt-4">
+                  <p className="text-sm font-medium">Target rate limiting</p>
+                  <div className="flex flex-wrap items-end gap-3">
+                    <div className="grid gap-1.5">
+                      <Label htmlFor="target-rps" className="text-muted-foreground text-xs font-normal">
+                        Requests/sec per host (0 disables)
+                      </Label>
+                      <Input
+                        id="target-rps"
+                        type="number"
+                        min={0}
+                        step="any"
+                        className="w-36 font-mono text-sm"
+                        value={targetRps}
+                        disabled={!loaded || savingRateLimit}
+                        onChange={(event) => setTargetRps(event.target.value)}
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label htmlFor="target-burst" className="text-muted-foreground text-xs font-normal">
+                        Burst size (0 disables)
+                      </Label>
+                      <Input
+                        id="target-burst"
+                        type="number"
+                        min={0}
+                        step="any"
+                        className="w-36 font-mono text-sm"
+                        value={targetBurst}
+                        disabled={!loaded || savingRateLimit}
+                        onChange={(event) => setTargetBurst(event.target.value)}
+                      />
+                    </div>
+                    <Button type="button" onClick={saveTargetRateLimit} disabled={!loaded || savingRateLimit}>
+                      Save
+                    </Button>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card className="mb-4 break-inside-avoid md:mb-6">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <ClockIcon className="size-4" />
+                  Retention
+                </CardTitle>
+                <CardDescription>
+                  Clean up completed task workspaces after a retention window (0 disables automatic cleanup).
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-4">
+                <div className="grid gap-1.5">
+                  <Label htmlFor="retention-days" className="text-muted-foreground text-sm font-normal">
+                    Days (0 disables)
+                  </Label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id="retention-days"
+                      type="number"
+                      min={0}
+                      step={1}
+                      className="w-32 font-mono text-sm"
+                      value={retentionDays}
+                      disabled={!loaded || savingRetentionDays}
+                      onChange={(event) => setRetentionDays(event.target.value)}
+                    />
+                    <Button type="button" onClick={saveRetentionDays} disabled={!loaded || savingRetentionDays}>
+                      Save
+                    </Button>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-4 border-t pt-4">
+                  <Label htmlFor="retention-tasks" className="text-muted-foreground text-sm font-normal">
+                    Delete expired task records
+                  </Label>
+                  <Switch
+                    id="retention-tasks"
+                    checked={retentionTasks}
+                    disabled={!loaded || savingRetentionTasks}
+                    onCheckedChange={toggleRetentionTasks}
                   />
-                  <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
-                    Save
-                  </Button>
                 </div>
               </CardContent>
             </Card>

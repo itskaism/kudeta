@@ -95,14 +95,17 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	canonical := intercept.CanonicalToolName(ev.ToolName)
 	cmd := commandSurface(ev)
 	if res, blocked := g.applyScope(ctx, ev); blocked {
 		return res
 	}
 	// Every call that passed the scope gate is audited before any rule runs, so
 	// a rule denial leaves both the allow and the block entry.
-	g.record(ev.ToolName, "allow", "", cmd)
-	if res, blocked := g.applyTargetLimit(ctx, ev); blocked {
+	g.record(canonical, "allow", "", cmd)
+	limitEv := ev
+	limitEv.ToolName = canonical
+	if res, blocked := g.applyTargetLimit(ctx, limitEv); blocked {
 		return res
 	}
 	return g.applyIntercept(ctx, ev)
@@ -110,8 +113,8 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 
 // commandSurface extracts the shell-command surface for the audit row.
 func commandSurface(ev hook.Event) string {
-	switch ev.ToolName {
-	case "Bash", "shell_open":
+	switch intercept.CanonicalToolName(ev.ToolName) {
+	case "Bash", "Monitor", "shell_open":
 		var in struct {
 			Command string `json:"command"`
 		}
@@ -243,8 +246,8 @@ func isNonTargetScopeExemptTool(name string) bool {
 // (WebFetch Origin/Referer) do not trigger false scope denials.
 func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 	if !strings.Contains(ev.ToolName, "__") {
-		switch normalizeToolName(ev.ToolName) {
-		case "bash", "monitor", "shellopen":
+		switch intercept.CanonicalToolName(ev.ToolName) {
+		case "Bash", "Monitor", "shell_open":
 			var in struct {
 				Command string `json:"command"`
 			}
@@ -253,7 +256,7 @@ func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 			}
 			raw, _ := json.Marshal(in.Command)
 			return scope.ExtractTargets(raw)
-		case "shellsend":
+		case "shell_send":
 			var in struct {
 				Text string `json:"text"`
 			}
@@ -262,7 +265,7 @@ func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 			}
 			raw, _ := json.Marshal(in.Text)
 			return scope.ExtractTargets(raw)
-		case "webfetch":
+		case "WebFetch":
 			var in struct {
 				URL string `json:"url"`
 			}
@@ -271,7 +274,7 @@ func scopeTargetsForEvent(ev hook.Event) []scope.Target {
 			}
 			raw, _ := json.Marshal(in.URL)
 			return scope.ExtractTargets(raw)
-		case "dnslookup":
+		case "dns_lookup":
 			var in struct {
 				Host string `json:"host"`
 			}
@@ -320,8 +323,15 @@ func (g *Guard) applyScope(ctx context.Context, ev hook.Event) (hook.Result, boo
 	if policy.HasIPRules() {
 		resolved = make(map[string]dnsEntry)
 	}
+	canonical := intercept.CanonicalToolName(ev.ToolName)
 	for _, t := range scopeTargetsForEvent(ev) {
-		verdict, why := policy.Check(t.Host, t.Port, t.Path)
+		var verdict scope.Verdict
+		var why string
+		if canonical == "dns_lookup" && t.Port == 0 && t.Path == "" {
+			verdict, why = policy.CheckHost(t.Host)
+		} else {
+			verdict, why = policy.Check(t.Host, t.Port, t.Path)
+		}
 		if verdict == scope.Allow {
 			if resolved == nil || !resolvableHost(t.Host) {
 				continue
@@ -341,10 +351,10 @@ func (g *Guard) applyScope(ctx context.Context, ev hook.Event) (hook.Result, boo
 			}
 			reason := "target " + targetLabel(t) + " resolves to " + ipList(r.ips) +
 				" outside the authorized scope (scope " + policy.Digest()[:12] + ")"
-			return g.block(ev.ToolName, systemBlockMessage(reason), ""), true
+			return g.block(canonical, systemBlockMessage(reason), ""), true
 		}
 		reason := "target " + targetLabel(t) + " " + why + " (scope " + policy.Digest()[:12] + ")"
-		return g.block(ev.ToolName, systemBlockMessage(reason), ""), true
+		return g.block(canonical, systemBlockMessage(reason), ""), true
 	}
 	return hook.Result{}, false
 }
@@ -437,13 +447,14 @@ func defaultResolver(ctx context.Context, host string) ([]net.IP, error) {
 // applyIntercept evaluates intercept rules and, on a miss, the LLM fallback.
 // Rules and the judge both receive the complete tool input.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
-	if g.ic == nil || !g.ic.IsToolEnabled(ev.ToolName) {
+	canonical := intercept.CanonicalToolName(ev.ToolName)
+	if g.ic == nil || !g.ic.IsToolEnabled(canonical) {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 	dec, matched := g.ic.Match(ev.ToolName, ev.Input)
 	if !matched {
-		d, judged := g.ic.Judge(ctx, ev.ToolName, ev.Input)
+		d, judged := g.ic.Judge(ctx, canonical, ev.Input)
 		if !judged {
 			return hook.Result{}
 		}
@@ -452,21 +463,21 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	switch dec.Action {
 	case "deny":
 		// A deny is logged as already decided, then blocked.
-		g.ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+		g.ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, canonical, ev.Input, "denied")
+		return g.block(canonical, systemBlockMessage(dec.Message), "")
 	case "allow":
 		// Explicit rule and model approvals stay reviewable in the rows.
-		g.ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+		g.ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, canonical, ev.Input, "allowed")
 		return hook.Result{}
 	case "ask":
 		// Cancelled work must not leave a pending row behind; blocking directly
 		// also lets the caller finish without waiting for a drain.
 		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("work cancelled; platform safety controls blocked execution"), "")
+			return g.block(canonical, systemBlockMessage("work cancelled; platform safety controls blocked execution"), "")
 		}
 		convID := intercept.ConvIDFromContext(ctx)
-		if !g.ic.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), "")
+		if !g.ic.HandleAsk(ctx, convID, dec, canonical, ev.Input) {
+			return g.block(canonical, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), "")
 		}
 	}
 	return hook.Result{}
@@ -486,10 +497,12 @@ func systemBlockMessage(reason string) string {
 // reBlocked recognises a target-side defense in a tool result.
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 
-// postToolUse attributes Bash results so the planner can change strategy instead
-// of giving up at a WAF (Observer / G5).
+// postToolUse attributes shell command results so the planner can change
+// strategy instead of giving up at a WAF (Observer / G5).
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
-	if ev.ToolName != "Bash" {
+	switch intercept.CanonicalToolName(ev.ToolName) {
+	case "Bash", "Monitor":
+	default:
 		return hook.Result{}
 	}
 	class := "ok"

@@ -293,3 +293,102 @@ func TestWebSearchSchemaRecencyFormattingAndProbeGatewayParity(t *testing.T) {
 		}
 	})
 }
+
+type unwrapToolWrapper struct {
+	actool.CoreTool
+	inner actool.CoreTool
+}
+
+func (w *unwrapToolWrapper) Unwrap() actool.CoreTool { return w.inner }
+
+func TestContainedNetworkUnwrapsCustomWrappers(t *testing.T) {
+	base := appendWebSearch(nil, WebSearchOpts{Enabled: true, Backend: "public"})
+	ws := base[0]
+
+	// Single custom wrapper implementing Unwrap() actool.CoreTool (e.g. meteredTool).
+	wrapped := &unwrapToolWrapper{CoreTool: ws, inner: ws}
+	if containedNetwork(wrapped) == nil {
+		t.Fatal("containedNetwork did not unwrap single custom Unwrap() wrapper")
+	}
+
+	// Mixed nested wrappers (DecorateTool + aliasTool + custom Unwrap) within 8 hops.
+	nested := actool.CoreTool(ws)
+	nested = DecorateTool(nested, "custom desc", nil)
+	nested = &aliasTool{CoreTool: nested, name: "web_search"}
+	nested = &unwrapToolWrapper{CoreTool: nested, inner: nested}
+	nested = &unwrapToolWrapper{CoreTool: nested, inner: nested}
+	if containedNetwork(nested) == nil {
+		t.Fatal("containedNetwork did not unwrap nested wrappers")
+	}
+
+	// Unbounded cycle must terminate cleanly without hanging or panicking.
+	cycle := &unwrapToolWrapper{CoreTool: stubTool{name: "web_search"}}
+	cycle.inner = cycle
+	if containedNetwork(cycle) != nil {
+		t.Fatal("non-contained cycle returned non-nil containedNetwork")
+	}
+
+	// Exceeding the 8-hop limit stops cleanly.
+	deep := actool.CoreTool(ws)
+	for range 10 {
+		deep = &unwrapToolWrapper{CoreTool: deep, inner: deep}
+	}
+	if containedNetwork(deep) != nil {
+		t.Fatal("containedNetwork unwrapped past 8-hop limit")
+	}
+}
+
+func TestWebSearchSearXNGProbeAndRedirectBlocked(t *testing.T) {
+	var outsideHits atomic.Int32
+	outside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outsideHits.Add(1)
+		fmt.Fprint(w, `{"results":[{"title":"Escaped","url":"https://evil.example/"}]}`)
+	}))
+	defer outside.Close()
+
+	sx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/search" || r.URL.Query().Get("format") != "json" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(r.URL.Query().Get("q"), "redirect-me") {
+			http.Redirect(w, r, outside.URL+"/search?format=json", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"results":[{"title":"SearXNG Local","url":"https://example.org/docs","content":"Self-hosted snippet"}]}`)
+	}))
+	defer sx.Close()
+
+	resp, err := ProbeWebSearch(t.Context(), WebSearchOpts{
+		Enabled:    true,
+		Backend:    "searxng",
+		SearXNGURL: sx.URL,
+	}, "golang", 3)
+	if err != nil {
+		t.Fatalf("SearXNG probe failed: %v", err)
+	}
+	if resp.UsedProvider != "searxng" || len(resp.Results) != 1 || resp.Results[0].Title != "SearXNG Local" {
+		t.Fatalf("unexpected SearXNG probe response: %+v", resp)
+	}
+
+	// Redirect from SearXNG must be rejected without contacting outside server.
+	if _, err := ProbeWebSearch(t.Context(), WebSearchOpts{
+		Enabled:    true,
+		Backend:    "searxng",
+		SearXNGURL: sx.URL,
+	}, "redirect-me", 3); err == nil {
+		t.Fatal("expected SearXNG redirect to fail")
+	}
+	if outsideHits.Load() != 0 {
+		t.Fatalf("SearXNG redirect contacted outside host %d time(s)", outsideHits.Load())
+	}
+
+	// Missing URL fails cleanly.
+	if _, err := ProbeWebSearch(t.Context(), WebSearchOpts{
+		Enabled: true,
+		Backend: "searxng",
+	}, "golang", 3); err == nil {
+		t.Fatal("expected missing SearXNG URL to fail")
+	}
+}

@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -20,23 +21,152 @@ import (
 const (
 	maxWorkspaceRead   = 2 << 20
 	maxWorkspaceUpload = 512 << 20
+	errWsForbiddenPath = "Access to this path is forbidden"
 )
 
-// wsResolve maps a user path into the work dir and reports whether it stays
-// inside. Cleaning a "/"-rooted copy collapses ".." before joining.
-func (s *Server) wsResolve(rel string) (string, bool) {
+// wsProtectedRootEntries are root-level control-plane secrets and internal
+// state that must never be listed, read, modified, or deleted via /api/workspace/*.
+var wsProtectedRootEntries = map[string]bool{
+	"secret.key":     true,
+	"jwt.key":        true,
+	".env":           true,
+	"kudeta.db":      true,
+	"kudeta.db-wal":  true,
+	"kudeta.db-shm":  true,
+	"traffic.db":     true,
+	"traffic.db-wal": true,
+	"traffic.db-shm": true,
+	"config.json":    true,
+	".opsec":         true,
+	".run":           true,
+	"_blobs":         true,
+}
+
+func (s *Server) wsBase() (string, error) {
 	base := filepath.Clean(s.m.dir)
-	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
-	clean := filepath.Clean("/" + rel)
-	abs := filepath.Clean(filepath.Join(base, clean))
-	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
-		return "", false
+	if real, err := filepath.EvalSymlinks(base); err == nil {
+		return filepath.Clean(real), nil
 	}
-	return abs, true
+	abs, err := filepath.Abs(base)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(abs), nil
+}
+
+func wsWithin(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func wsIsProtected(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	first := strings.SplitN(rel, string(filepath.Separator), 2)[0]
+	return wsProtectedRootEntries[first]
+}
+
+// wsResolve maps a user path into the canonical work dir, rejecting traversal
+// segments, protected root control-plane entries, escaping symlinks, and
+// dangling symlinks.
+func (s *Server) wsResolve(rel string) (string, int, string) {
+	realBase, err := s.wsBase()
+	if err != nil {
+		return "", http.StatusInternalServerError, err.Error()
+	}
+	raw := strings.TrimSpace(rel)
+	if strings.ContainsRune(raw, 0) || strings.ContainsRune(raw, '\\') {
+		return "", http.StatusBadRequest, errWsIllegalPath
+	}
+	trimmed := strings.TrimLeft(raw, "/")
+	if trimmed == "" || trimmed == "." {
+		return realBase, 0, ""
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", http.StatusBadRequest, errWsIllegalPath
+		}
+	}
+	candidate := filepath.Clean(filepath.Join(realBase, trimmed))
+	if !wsWithin(realBase, candidate) {
+		return "", http.StatusBadRequest, errWsIllegalPath
+	}
+	if wsIsProtected(realBase, candidate) {
+		return "", http.StatusForbidden, errWsForbiddenPath
+	}
+
+	// Fast path for existing paths: follow all symlinks and verify containment.
+	if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+		resolved = filepath.Clean(resolved)
+		if !wsWithin(realBase, resolved) || wsIsProtected(realBase, resolved) {
+			return "", http.StatusForbidden, errWsForbiddenPath
+		}
+		return resolved, 0, ""
+	}
+
+	// Walk up to the longest existing ancestor, rejecting any dangling or
+	// unresolvable symlink encountered along the way.
+	cur := candidate
+	var tail []string
+	for {
+		if cur == realBase {
+			resolved := realBase
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			resolved = filepath.Clean(resolved)
+			if !wsWithin(realBase, resolved) || wsIsProtected(realBase, resolved) {
+				return "", http.StatusForbidden, errWsForbiddenPath
+			}
+			return resolved, 0, ""
+		}
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			resolved = filepath.Clean(resolved)
+			if !wsWithin(realBase, resolved) || wsIsProtected(realBase, resolved) {
+				return "", http.StatusForbidden, errWsForbiddenPath
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			resolved = filepath.Clean(resolved)
+			if !wsWithin(realBase, resolved) || wsIsProtected(realBase, resolved) {
+				return "", http.StatusForbidden, errWsForbiddenPath
+			}
+			return resolved, 0, ""
+		}
+		fi, lerr := os.Lstat(cur)
+		if lerr == nil {
+			// cur exists (for example, a dangling symlink or symlink loop) yet
+			// EvalSymlinks failed; refuse to operate on or through it.
+			_ = fi
+			return "", http.StatusForbidden, errWsForbiddenPath
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return "", http.StatusForbidden, errWsForbiddenPath
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", http.StatusForbidden, errWsForbiddenPath
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func (s *Server) wsRel(abs string) string {
-	rel, err := filepath.Rel(filepath.Clean(s.m.dir), abs)
+	base, err := s.wsBase()
+	if err != nil {
+		base = filepath.Clean(s.m.dir)
+	}
+	rel, err := filepath.Rel(base, abs)
 	if err != nil || rel == "." {
 		return ""
 	}
@@ -52,9 +182,9 @@ type wsEntry struct {
 }
 
 func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
-	if !ok {
-		writeErr(w, 400, errWsIllegalPath)
+	abs, code, msg := s.wsResolve(r.URL.Query().Get("path"))
+	if code != 0 {
+		writeErr(w, code, msg)
 		return
 	}
 	fi, err := os.Stat(abs)
@@ -71,16 +201,43 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	realBase, err := s.wsBase()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
-		info, err := e.Info()
-		if err != nil {
+		child := filepath.Join(abs, e.Name())
+		if wsIsProtected(realBase, child) {
 			continue
+		}
+		isDir := e.IsDir()
+		var info os.FileInfo
+		if e.Type()&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(child)
+			if err != nil {
+				continue
+			}
+			resolved = filepath.Clean(resolved)
+			if !wsWithin(realBase, resolved) || wsIsProtected(realBase, resolved) {
+				continue
+			}
+			info, err = os.Stat(resolved)
+			if err != nil {
+				continue
+			}
+			isDir = info.IsDir()
+		} else {
+			info, err = e.Info()
+			if err != nil {
+				continue
+			}
 		}
 		out = append(out, wsEntry{
 			Name:  e.Name(),
-			Path:  s.wsRel(filepath.Join(abs, e.Name())),
-			Dir:   e.IsDir(),
+			Path:  s.wsRel(child),
+			Dir:   isDir,
 			Size:  info.Size(),
 			MTime: info.ModTime().UnixMilli(),
 		})
@@ -97,9 +254,9 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 // wsRead inlines text for viewing/editing; binary and oversized files report a
 // flag without content so the client downloads them instead.
 func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
-	if !ok {
-		writeErr(w, 400, errWsIllegalPath)
+	abs, code, msg := s.wsResolve(r.URL.Query().Get("path"))
+	if code != 0 {
+		writeErr(w, code, msg)
 		return
 	}
 	fi, err := os.Stat(abs)
@@ -136,8 +293,17 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	abs, ok := s.wsResolve(req.Path)
-	if !ok || abs == filepath.Clean(s.m.dir) {
+	abs, code, msg := s.wsResolve(req.Path)
+	if code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
+	realBase, err := s.wsBase()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if abs == realBase {
 		writeErr(w, 400, errWsIllegalPath)
 		return
 	}
@@ -164,8 +330,17 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	abs, ok := s.wsResolve(req.Path)
-	if !ok || abs == filepath.Clean(s.m.dir) {
+	abs, code, msg := s.wsResolve(req.Path)
+	if code != 0 {
+		writeErr(w, code, msg)
+		return
+	}
+	realBase, err := s.wsBase()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if abs == realBase {
 		writeErr(w, 400, errWsIllegalPath)
 		return
 	}
@@ -177,12 +352,17 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
-	if !ok {
-		writeErr(w, 400, errWsIllegalPath)
+	abs, code, msg := s.wsResolve(r.URL.Query().Get("path"))
+	if code != 0 {
+		writeErr(w, code, msg)
 		return
 	}
-	if abs == filepath.Clean(s.m.dir) {
+	realBase, err := s.wsBase()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if abs == realBase {
 		writeErr(w, 400, errWsCannotDeleteRoot)
 		return
 	}
@@ -198,9 +378,9 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
-	if !ok {
-		writeErr(w, 400, errWsIllegalPath)
+	abs, code, msg := s.wsResolve(r.URL.Query().Get("path"))
+	if code != 0 {
+		writeErr(w, code, msg)
 		return
 	}
 	fi, err := os.Stat(abs)
@@ -214,9 +394,9 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
-	dirAbs, ok := s.wsResolve(r.URL.Query().Get("path"))
-	if !ok {
-		writeErr(w, 400, errWsIllegalPath)
+	dirAbs, code, msg := s.wsResolve(r.URL.Query().Get("path"))
+	if code != 0 {
+		writeErr(w, code, msg)
 		return
 	}
 	if fi, err := os.Stat(dirAbs); err != nil || !fi.IsDir() {
@@ -239,9 +419,10 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." {
 			continue
 		}
-		destAbs, okd := s.wsResolve(filepath.Join(s.wsRel(dirAbs), name))
-		if !okd {
-			continue
+		destAbs, code, msg := s.wsResolve(filepath.Join(s.wsRel(dirAbs), name))
+		if code != 0 {
+			writeErr(w, code, msg)
+			return
 		}
 		if err := saveUpload(hdr, destAbs); err != nil {
 			writeErr(w, 500, err.Error())

@@ -19,7 +19,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { Agent, Tool } from "@/lib/types";
+import type { Agent, Task, Tool } from "@/lib/types";
 
 const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
 
@@ -547,8 +547,6 @@ type ExecState = {
   headers: string;
   body: string;
   timeout_ms: string;
-  proxy: string;
-  use_recording_proxy: boolean;
 };
 
 const EMPTY_EXEC: ExecState = {
@@ -559,8 +557,6 @@ const EMPTY_EXEC: ExecState = {
   headers: "",
   body: "",
   timeout_ms: "",
-  proxy: "",
-  use_recording_proxy: false,
 };
 
 function CustomToolDialog({
@@ -588,11 +584,32 @@ function CustomToolDialog({
   const [paramsText, setParamsText] = React.useState("");
   const [testing, setTesting] = React.useState(false);
   const [testResult, setTestResult] = React.useState<{ output: string; is_error: boolean } | null>(null);
+  const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [tasksState, setTasksState] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const [selectedTaskId, setSelectedTaskId] = React.useState("");
+  const tasksRequest = React.useRef(0);
+
+  const loadTasks = React.useCallback(async () => {
+    const id = ++tasksRequest.current;
+    setTasksState("loading");
+    try {
+      const result = await api.tasks();
+      if (id !== tasksRequest.current) return;
+      setTasks(result.tasks);
+      setSelectedTaskId((current) =>
+        current && result.tasks.some((item) => item.id === current) ? current : (result.tasks[0]?.id ?? ""),
+      );
+      setTasksState("ready");
+    } catch {
+      if (id === tasksRequest.current) setTasksState("unavailable");
+    }
+  }, []);
 
   React.useEffect(() => {
     if (!edit) return;
     setParamsText("");
     setTestResult(null);
+    void loadTasks();
     if (edit === "new") {
       setKey("");
       setDescription("");
@@ -616,14 +633,12 @@ function CustomToolDialog({
       headers: stored.headers ? JSON.stringify(stored.headers, null, 2) : "",
       body: String(stored.body ?? ""),
       timeout_ms: stored.timeout_ms ? String(stored.timeout_ms) : "",
-      proxy: String(stored.proxy ?? ""),
-      use_recording_proxy: !!stored.use_recording_proxy,
     });
     setSchemaText(edit.schema && Object.keys(edit.schema).length ? JSON.stringify(edit.schema, null, 2) : "");
     setBound(edit.agents ?? []);
     setDeferred(!!edit.deferred);
     setEnabled(edit.enabled);
-  }, [edit]);
+  }, [edit, loadTasks]);
 
   function toggleAgent(agentKey: string) {
     setBound((current) =>
@@ -650,8 +665,6 @@ function CustomToolDialog({
       headers,
       body: exec.body,
       timeout_ms: timeout,
-      proxy: exec.proxy,
-      use_recording_proxy: exec.use_recording_proxy,
     };
   }
 
@@ -717,8 +730,14 @@ function CustomToolDialog({
     }
   }
 
+  const requiresTask = kind === "command" || kind === "script" || kind === "http";
+
   // Dry-run the current unsaved form with sample params.
   async function runTest() {
+    if (requiresTask && !selectedTaskId) {
+      toast.error("Select a task with authorized scope first");
+      return;
+    }
     let params: Record<string, unknown> = {};
     if (paramsText.trim()) {
       try {
@@ -739,7 +758,14 @@ function CustomToolDialog({
     setTesting(true);
     setTestResult(null);
     try {
-      setTestResult(await api.testCustomTool({ kind, exec: buildExec(), params }));
+      setTestResult(
+        await api.testCustomTool({
+          kind,
+          exec: buildExec(),
+          params,
+          ...(requiresTask ? { task_id: selectedTaskId } : {}),
+        }),
+      );
     } catch (error) {
       setTestResult({ output: (error as Error).message, is_error: true });
     } finally {
@@ -862,23 +888,9 @@ function CustomToolDialog({
                   onChange={(event) => setExec({ ...exec, body: event.target.value })}
                 />
               </div>
-              <div className="flex items-center gap-4">
-                <div className="grid gap-1.5">
-                  <Label className="text-xs">Proxy URL (empty = direct)</Label>
-                  <Input
-                    className="w-56 font-mono text-xs"
-                    value={exec.proxy}
-                    onChange={(event) => setExec({ ...exec, proxy: event.target.value })}
-                  />
-                </div>
-                <label className="mt-4 flex items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={exec.use_recording_proxy}
-                    onCheckedChange={(value) => setExec({ ...exec, use_recording_proxy: !!value })}
-                  />
-                  Use recording proxy
-                </label>
-              </div>
+              <p className="text-muted-foreground text-xs">
+                HTTP requests always route through the task&apos;s scope-enforced execution gateway.
+              </p>
             </div>
           )}
 
@@ -940,8 +952,47 @@ function CustomToolDialog({
           </div>
 
           {kind !== "shell" && (
-            <div className="grid gap-1.5 rounded-md border p-3">
+            <div className="grid gap-2.5 rounded-md border p-3">
               <Label className="text-xs font-medium">Test run (uses the current form, nothing is saved)</Label>
+              {requiresTask && (
+                <div className="grid gap-1.5">
+                  <Label htmlFor="custom-tool-test-task" className="text-xs">
+                    Task (authorized scope)
+                  </Label>
+                  {tasksState === "loading" ? (
+                    <p role="status" className="text-muted-foreground text-xs">
+                      Loading tasks…
+                    </p>
+                  ) : tasksState === "unavailable" ? (
+                    <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="text-destructive">Could not load tasks.</span>
+                      <Button type="button" size="sm" variant="outline" onClick={() => void loadTasks()}>
+                        Retry
+                      </Button>
+                    </div>
+                  ) : tasks.length === 0 ? (
+                    <p className="text-muted-foreground text-xs">
+                      Create a task with authorized scope first to test execution tools.
+                    </p>
+                  ) : (
+                    <Select value={selectedTaskId} onValueChange={setSelectedTaskId}>
+                      <SelectTrigger id="custom-tool-test-task" className="w-full">
+                        <SelectValue placeholder="Select a task" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {tasks.map((task) => {
+                          const title = task.name?.trim() || task.description?.trim() || `Task #${task.id}`;
+                          return (
+                            <SelectItem key={task.id} value={task.id}>
+                              #{task.id} · {title} ({task.status})
+                            </SelectItem>
+                          );
+                        })}
+                      </SelectContent>
+                    </Select>
+                  )}
+                </div>
+              )}
               <Textarea
                 className="font-mono text-xs"
                 rows={2}
@@ -950,7 +1001,12 @@ function CustomToolDialog({
                 onChange={(event) => setParamsText(event.target.value)}
               />
               <div>
-                <Button size="sm" variant="outline" onClick={runTest} disabled={testing}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={runTest}
+                  disabled={testing || (requiresTask && !selectedTaskId)}
+                >
                   <PlayIcon /> {testing ? "Running…" : "Test run"}
                 </Button>
               </div>

@@ -75,6 +75,7 @@ function sdkTool(key: string, description: string): Tool {
 
 const SDK_EXEC: Tool[] = [
   sdkTool("Bash", "Execute commands in a shell"),
+  sdkTool("Monitor", "Watch streaming output from a background shell command"),
   sdkTool("WebFetch", "Make HTTP/HTTPS requests (with proxy support)"),
   sdkTool("web_search", "Web search"),
   sdkTool("shell_open", "Open a persistent PTY interactive session"),

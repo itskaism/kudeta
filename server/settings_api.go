@@ -57,6 +57,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
+		"web_search_searxng_url":   s.m.WebSearchSearXNGURL(),
 		"web_search_proxy":         proxy,                       // dedicated egress proxy; empty = direct
 		"global_proxy":             s.m.GlobalProxy(),           // fixed target-traffic route; empty fails closed without deployment opt-in
 		"python_interpreter":       strings.TrimSpace(pyStored), // empty = runtime detection
@@ -123,11 +124,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		LLMRecord           *bool `json:"llm_record"` // LLM recording, off by default, takes effect immediately
 		// Web search. The enabled/backend pair toggles the tool; the keys are
 		// optional — null keeps a stored key, "" clears it.
-		WebSearchEnabled *bool   `json:"web_search_enabled"`
-		WebSearchBackend *string `json:"web_search_backend"`
-		BraveKey         *string `json:"brave_search_api_key"`
-		TavilyKey        *string `json:"tavily_search_api_key"`
-		WebSearchProxy   *string `json:"web_search_proxy"`   // dedicated egress proxy; null keeps, "" clears
+		WebSearchEnabled    *bool   `json:"web_search_enabled"`
+		WebSearchBackend    *string `json:"web_search_backend"`
+		BraveKey            *string `json:"brave_search_api_key"`
+		TavilyKey           *string `json:"tavily_search_api_key"`
+		WebSearchSearXNGURL *string `json:"web_search_searxng_url"` // self-hosted SearXNG base URL; null keeps, "" clears
+		WebSearchProxy      *string `json:"web_search_proxy"`       // dedicated egress proxy; null keeps, "" clears
 		GlobalProxy      *string `json:"global_proxy"`       // fixed egress route; null keeps, empty fails closed without deployment opt-in
 		PythonInterp     *string `json:"python_interpreter"` // interpreter path for the custom script tool
 		Workers          *int    `json:"workers"`            // worker concurrency (>0), for tasks started later
@@ -430,6 +432,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true // capture-off egress is baked into agents at build time
 	}
+	if req.WebSearchSearXNGURL != nil {
+		if err := s.m.SetWebSearchSearXNGURL(*req.WebSearchSearXNGURL); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		changed = true
+	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
 		// Fill missing fields from current state so a partial PUT does not reset them.
 		on, backend, _, _, _ := s.m.WebSearch()
@@ -438,7 +447,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.WebSearchBackend != nil {
 			if !validWebSearchBackend(*req.WebSearchBackend) {
-				writeErr(w, 400, "invalid web_search_backend (expected ddgs, public, brave-free, tavily, or deepseek)")
+				writeErr(w, 400, "invalid web_search_backend (expected ddgs, public, brave-free, tavily, deepseek, or searxng)")
 				return
 			}
 			backend = *req.WebSearchBackend
@@ -466,33 +475,43 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.settingsPayload())
 }
 
+var probeWebSearchFn = agent.ProbeWebSearch
+
 // testWebSearch runs one real search against the submitted (or saved) backend,
-// proxy and key, mirroring testLLM. Backend and proxy come from the request so
-// unsaved edits are what gets tested; blank keys fall back to stored values so
-// nothing must be retyped. Always 200 with {ok, error?, count?, backend?}.
+// proxy, SearXNG URL and key, mirroring testLLM. Submitted fields override
+// saved values so unsaved edits can be tested; omitted fields fall back to
+// stored values, while explicit empty strings test direct/cleared values.
+// Always 200 with {ok, error?, count?, backend?}.
 func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Backend   string `json:"web_search_backend"`
-		Proxy     string `json:"web_search_proxy"`
-		BraveKey  string `json:"brave_search_api_key"`
-		TavilyKey string `json:"tavily_search_api_key"`
+		Backend    string  `json:"web_search_backend"`
+		Proxy      *string `json:"web_search_proxy"`
+		SearXNGURL *string `json:"web_search_searxng_url"`
+		BraveKey   string  `json:"brave_search_api_key"`
+		TavilyKey  string  `json:"tavily_search_api_key"`
 	}
 	// An empty body is fine and falls back entirely to the saved config.
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
+	_, backend, storedBraveKey, storedTavilyKey, storedProxy := s.m.WebSearch()
 	if strings.TrimSpace(req.Backend) != "" {
 		backend = strings.ToLower(strings.TrimSpace(req.Backend))
 	}
 	if !validWebSearchBackend(backend) {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "invalid web_search_backend (expected ddgs, public, brave-free, tavily, or deepseek)", "backend": backend})
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "invalid web_search_backend (expected ddgs, public, brave-free, tavily, deepseek, or searxng)", "backend": backend})
 		return
 	}
-	// The proxy is used as typed (empty means direct) so the test matches what is
-	// on screen, including an intentional direct test before saving a clear.
-	proxy := strings.TrimSpace(req.Proxy)
+	// Omitted proxy falls back to the stored proxy; explicit "" tests direct.
+	proxy := storedProxy
+	if req.Proxy != nil {
+		proxy = strings.TrimSpace(*req.Proxy)
+	}
+	searxngURL := s.m.WebSearchSearXNGURL()
+	if req.SearXNGURL != nil {
+		searxngURL = strings.TrimSpace(*req.SearXNGURL)
+	}
 	// Keys are hidden once stored, so fall back to them.
 	braveKey := storedBraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {
@@ -503,11 +522,12 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		tavilyKey = req.TavilyKey
 	}
 	opts := agent.WebSearchOpts{
-		Enabled:   true,
-		Backend:   backend,
-		BraveKey:  braveKey,
-		TavilyKey: tavilyKey,
-		Proxy:     proxy,
+		Enabled:    true,
+		Backend:    backend,
+		BraveKey:   braveKey,
+		TavilyKey:  tavilyKey,
+		SearXNGURL: searxngURL,
+		Proxy:      proxy,
 	}
 	// A hard wall keeps a stuck proxy from hanging the request.
 	wall := 30 * time.Second
@@ -525,7 +545,7 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wall)
 	defer cancel()
-	resp, err := agent.ProbeWebSearch(ctx, opts, probeQuery, 3)
+	resp, err := probeWebSearchFn(ctx, opts, probeQuery, 3)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
 		return

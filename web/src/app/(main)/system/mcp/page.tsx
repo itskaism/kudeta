@@ -27,6 +27,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { formatShellArgs, parseShellArgs } from "@/lib/shell-args";
 import type { Agent, MCPServer, MCPTool } from "@/lib/types";
 
 type Transport = "stdio" | "http" | "sse";
@@ -176,7 +177,7 @@ export default function MCPPage() {
       name: server.name,
       transport: server.transport,
       command: server.command ?? "",
-      args: (server.args ?? []).join(" "),
+      args: formatShellArgs(server.args ?? []),
       url: server.url ?? "",
       env: Object.entries(server.env ?? {})
         .map(([key, value]) => `${key}=${value}`)
@@ -234,7 +235,7 @@ export default function MCPPage() {
           : {
               transport: "stdio" as const,
               command: form.command.trim(),
-              args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
+              args: parseShellArgs(form.args),
               env: parseEnv(form.env),
               insecure: false,
             }),
@@ -327,11 +328,11 @@ export default function MCPPage() {
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="m-args">Arguments (space-separated)</Label>
+              <Label htmlFor="m-args">Arguments (space-separated; quote values with spaces)</Label>
               <Input
                 id="m-args"
                 className="font-mono"
-                placeholder="-y @modelcontextprotocol/server-filesystem /data"
+                placeholder='-y @modelcontextprotocol/server-filesystem "/data/my dir"'
                 value={form.args}
                 onChange={(event) => setField({ args: event.target.value })}
               />

@@ -47,7 +47,7 @@ RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.lis
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
       masscan whatweb gobuster dnsrecon gcc g++ libc6-dev proxychains4 hashcat john bubblewrap mingw-w64 nasm \
       checksec binwalk apktool default-jre-headless gdb smbclient samba-common-bin ldap-utils \
-      wine wine64 file binutils procps sqlite3 awscli adb android-sdk-platform-tools android-sdk-build-tools \
+      wine wine64 file binutils poppler-utils procps sqlite3 awscli adb android-sdk-platform-tools android-sdk-build-tools \
     && curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*

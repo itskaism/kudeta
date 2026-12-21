@@ -9,13 +9,39 @@ import (
 	"github.com/itskaism/kudeta/agent"
 )
 
+const settingWebSearchSearXNGURL = "web_search_searxng_url"
+
 func validWebSearchBackend(backend string) bool {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
-	case "", "ddgs", "public", "brave-free", "tavily", deepSeekWebSearchBackend:
+	case "", "ddgs", "public", "brave-free", "tavily", deepSeekWebSearchBackend, "searxng":
 		return true
 	default:
 		return false
 	}
+}
+
+// WebSearchSearXNGURL returns the persisted self-hosted SearXNG base URL.
+func (m *Manager) WebSearchSearXNGURL() string {
+	if m == nil || m.pg == nil {
+		return ""
+	}
+	v, _, _ := m.pg.GetSetting(settingWebSearchSearXNGURL)
+	return strings.TrimSpace(v)
+}
+
+// SetWebSearchSearXNGURL validates and persists the self-hosted SearXNG base
+// URL. An empty string clears the setting.
+func (m *Manager) SetWebSearchSearXNGURL(raw string) error {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed != "" {
+		if _, err := agent.ValidateSearXNGURL(trimmed); err != nil {
+			return err
+		}
+	}
+	if m == nil || m.pg == nil {
+		return nil
+	}
+	return m.pg.SetSetting(settingWebSearchSearXNGURL, trimmed)
 }
 
 // WebSearch returns the current search config: switch, backend ("ddgs" |
@@ -32,17 +58,28 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy stri
 }
 
 // WebSearchOpts reshapes the config into the agent struct each agent receives.
-// Search turns itself off when a keyed backend lacks its key, so a half-configured
-// backend never silently loses the tool at session build.
+// Search turns itself off when a keyed or URL-backed backend lacks its config,
+// so a half-configured backend never silently loses the tool at session build.
 func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	on, backend, braveKey, tavilyKey, proxy := m.WebSearch()
+	searxngURL := m.WebSearchSearXNGURL()
 	if on && backend == "brave-free" && strings.TrimSpace(braveKey) == "" {
 		on = false
 	}
 	if on && backend == "tavily" && strings.TrimSpace(tavilyKey) == "" {
 		on = false
 	}
-	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
+	if on && backend == "searxng" && strings.TrimSpace(searxngURL) == "" {
+		on = false
+	}
+	o := agent.WebSearchOpts{
+		Enabled:    on,
+		Backend:    backend,
+		BraveKey:   braveKey,
+		TavilyKey:  tavilyKey,
+		SearXNGURL: searxngURL,
+		Proxy:      proxy,
+	}
 	if backend == deepSeekWebSearchBackend {
 		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
 	}
@@ -74,7 +111,7 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 		backend = defaultWebSearchBackend
 	}
 	if !validWebSearchBackend(backend) {
-		return fmt.Errorf("unknown web search backend %q (expected ddgs, public, brave-free, tavily, or deepseek)", backend)
+		return fmt.Errorf("unknown web search backend %q (expected ddgs, public, brave-free, tavily, deepseek, or searxng)", backend)
 	}
 	if err := m.pg.SetBool(settingWebSearchOn, on); err != nil {
 		return err

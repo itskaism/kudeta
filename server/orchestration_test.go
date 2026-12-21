@@ -436,3 +436,89 @@ func TestUpgradeReporterTriggerMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestRefreshBuiltinToolSchemasUpdatesWebFetchAndAddTaskScope(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v)", err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer pg.Close()
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("manager unavailable (%v)", err)
+	}
+	defer m.Close()
+	s := &Server{m: m}
+
+	// Seed a stale pre-Wave-2 web_fetch row with custom binding and disabled state.
+	_, _ = pg.Exec(`DELETE FROM tools WHERE key = 'web_fetch'`)
+	if err := pg.SeedTool("web_fetch", "stale web_fetch description", json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}}}`), json.RawMessage(`["custom_agent"]`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.UpdateTool("web_fetch", "stale web_fetch description", json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}}}`), json.RawMessage(`["custom_agent"]`), false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM tools WHERE key = 'web_fetch'`)
+		_, _ = pg.Exec(`DELETE FROM settings WHERE key = 'tool_schema_refresh_v9_fetch_search_dns_scope'`)
+	})
+
+	// Ensure add_task_scope exists with a stale pre-Wave-3 description.
+	if err := pg.SeedTool("add_task_scope", "old scope desc", json.RawMessage(`{}`), json.RawMessage(`["worker"]`)); err != nil {
+		t.Fatal(err)
+	}
+	origScopeRow, _ := pg.GetTool("add_task_scope")
+	if err := pg.UpdateTool("add_task_scope", "old scope desc", json.RawMessage(`{}`), json.RawMessage(`["worker","planner"]`), true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if origScopeRow != nil {
+			agentsRaw, _ := json.Marshal(origScopeRow.Agents)
+			_ = pg.UpdateTool("add_task_scope", origScopeRow.Description, origScopeRow.Schema, agentsRaw, origScopeRow.Enabled)
+		}
+	})
+
+	_, _ = pg.Exec(`DELETE FROM settings WHERE key LIKE 'tool_schema_refresh_%'`)
+	s.refreshBuiltinToolSchemas()
+
+	if v, _, _ := pg.GetSetting("tool_schema_refresh_v9_fetch_search_dns_scope"); v != "true" {
+		t.Fatalf("refresh flag=%q, want true", v)
+	}
+
+	wfRow, err := pg.GetTool("web_fetch")
+	if err != nil || wfRow == nil {
+		t.Fatalf("web_fetch row missing: %v", err)
+	}
+	if wfRow.Enabled {
+		t.Fatal("refresh re-enabled disabled web_fetch row")
+	}
+	if len(wfRow.Agents) != 1 || wfRow.Agents[0] != "custom_agent" {
+		t.Fatalf("refresh changed web_fetch bindings: %v", wfRow.Agents)
+	}
+	if !strings.Contains(wfRow.Description, "Markdown") {
+		t.Fatalf("web_fetch description not refreshed: %q", wfRow.Description)
+	}
+	var wfSchema map[string]any
+	if err := json.Unmarshal(wfRow.Schema, &wfSchema); err != nil {
+		t.Fatalf("unmarshal web_fetch schema: %v", err)
+	}
+	props, _ := wfSchema["properties"].(map[string]any)
+	for _, field := range []string{"url", "extract", "raw", "start_line", "max_lines", "headers"} {
+		if props[field] == nil {
+			t.Fatalf("refreshed web_fetch schema missing %q: %s", field, string(wfRow.Schema))
+		}
+	}
+
+	scopeRow, err := pg.GetTool("add_task_scope")
+	if err != nil || scopeRow == nil {
+		t.Fatalf("add_task_scope row missing: %v", err)
+	}
+	if !strings.Contains(scopeRow.Description, "NEVER modifies or expands the operator-pinned authorized execution scope") {
+		t.Fatalf("add_task_scope description not refreshed: %q", scopeRow.Description)
+	}
+}

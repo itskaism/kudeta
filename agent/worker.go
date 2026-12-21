@@ -36,11 +36,12 @@ import (
 // messages API. Each search costs a model call and is issued by DeepSeek's
 // servers, so it bypasses both the local Proxy and traffic recording.
 type WebSearchOpts struct {
-	Enabled   bool
-	Backend   string
-	BraveKey  string
-	TavilyKey string
-	Proxy     string
+	Enabled    bool
+	Backend    string
+	BraveKey   string
+	TavilyKey  string
+	SearXNGURL string
+	Proxy      string
 	// DeepSeek* follows the active LLM config rather than separate settings.
 	DeepSeekBaseURL string
 	DeepSeekAPIKey  string

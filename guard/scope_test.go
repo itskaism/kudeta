@@ -227,3 +227,31 @@ func TestScopeStillBlocksNetworkMCPAndCustomTools(t *testing.T) {
 		}
 	}
 }
+
+func TestScopeAliasesAndURLPrefixDNSLookup(t *testing.T) {
+	g := New()
+	p := compilePolicy(t, "allow https://example.com/api\n")
+	g.WithScope(func(context.Context) (*scope.Policy, bool) { return p, true })
+
+	// Aliases must enforce destination scope identically to canonical names.
+	for _, tc := range []struct {
+		tool  string
+		input string
+		block bool
+	}{
+		{"bash", `{"command":"curl https://example.com/api/v1","description":"compare with evil.com"}`, false},
+		{"bash", `{"command":"curl https://example.com/admin"}`, true},
+		{"monitor", `{"command":"curl https://example.com/api/health","description":"watch evil.com"}`, false},
+		{"monitor", `{"command":"curl https://evil.com/"}`, true},
+		{"webfetch", `{"url":"https://example.com/api/v1","headers":{"Origin":"https://evil.com"}}`, false},
+		{"web_fetch", `{"url":"https://example.com/admin"}`, true},
+		{"dns_lookup", `{"host":"example.com"}`, false},
+		{"dns_lookup", `{"host":"evil.com"}`, true},
+	} {
+		res := pre(t, g, tc.tool, tc.input)
+		blocked := res.Decision == "block"
+		if blocked != tc.block {
+			t.Errorf("%s(%s) blocked=%v, want %v (res=%+v)", tc.tool, tc.input, blocked, tc.block, res)
+		}
+	}
+}

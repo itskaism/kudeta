@@ -4,9 +4,11 @@ package llmauth
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -414,4 +416,121 @@ func TestCredentialPoolSecondaryAccountRewritesAPIEndpointAndRaceSafeClock(t *te
 		}
 	}()
 	wg.Wait()
+}
+
+func TestCredentialPoolWrapTransportAutoFailoverOn401(t *testing.T) {
+	now := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
+
+	t.Run("multi-account pool rotates immediately on 401 and stays sticky on sibling", func(t *testing.T) {
+		store := &memPoolStore{
+			accounts: []PoolAccount{
+				{
+					ID:        "primary",
+					IsPrimary: true,
+					Credentials: Credentials{
+						ProviderID:  "anthropic",
+						AuthMode:    AuthOAuthPKCE,
+						AccessToken: "revoked-tok-a",
+						ExpiresAt:   now.Add(time.Hour),
+					},
+				},
+				{
+					ID:        "pool:2",
+					IsPrimary: false,
+					Credentials: Credentials{
+						ProviderID:  "anthropic",
+						AuthMode:    AuthOAuthPKCE,
+						AccessToken: "healthy-tok-b",
+						ExpiresAt:   now.Add(time.Hour),
+					},
+				},
+			},
+		}
+		pool := NewCredentialPool("anthropic", store, nil)
+		pool.SetClock(func() time.Time { return now })
+
+		var seenAuth []string
+		rt := pool.WrapTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			auth := req.Header.Get("Authorization")
+			seenAuth = append(seenAuth, auth)
+			rec := httptest.NewRecorder()
+			if auth == "Bearer revoked-tok-a" {
+				rec.WriteHeader(http.StatusUnauthorized)
+				_, _ = rec.WriteString(`{"error":"invalid_token"}`)
+			} else {
+				rec.WriteHeader(http.StatusOK)
+				_, _ = rec.WriteString(`{"ok":true}`)
+			}
+			return rec.Result(), nil
+		}))
+
+		ctx := transcript.WithSessionID(context.Background(), "sess-401-multi")
+		req1, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"ping":1}`))
+		resp1, err := rt.RoundTrip(req1)
+		if err != nil || resp1.StatusCode != http.StatusOK {
+			t.Fatalf("req1 expected immediate failover to 200 on 401, got status=%v err=%v", resp1, err)
+		}
+		_ = resp1.Body.Close()
+
+		if !pool.IsCoolingDown("primary") {
+			t.Fatal("expected primary placed on cooldown after HTTP 401")
+		}
+		if pool.IsCoolingDown("pool:2") {
+			t.Fatal("healthy sibling pool:2 should not be on cooldown")
+		}
+
+		req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"ping":2}`))
+		resp2, err := rt.RoundTrip(req2)
+		if err != nil || resp2.StatusCode != http.StatusOK {
+			t.Fatalf("req2 status=%v err=%v", resp2, err)
+		}
+		_ = resp2.Body.Close()
+
+		if len(seenAuth) != 3 || seenAuth[0] != "Bearer revoked-tok-a" || seenAuth[1] != "Bearer healthy-tok-b" || seenAuth[2] != "Bearer healthy-tok-b" {
+			t.Fatalf("unexpected auth sequence: %v", seenAuth)
+		}
+	})
+
+	t.Run("single-account pool preserves original 401 response and body", func(t *testing.T) {
+		store := &memPoolStore{
+			accounts: []PoolAccount{
+				{
+					ID:        "primary",
+					IsPrimary: true,
+					Credentials: Credentials{
+						ProviderID:  "anthropic",
+						AuthMode:    AuthOAuthPKCE,
+						AccessToken: "only-tok",
+						ExpiresAt:   now.Add(time.Hour),
+					},
+				},
+			},
+		}
+		pool := NewCredentialPool("anthropic", store, nil)
+		pool.SetClock(func() time.Time { return now })
+
+		var attempts atomic.Int32
+		rt := pool.WrapTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusUnauthorized)
+			_, _ = rec.WriteString(`{"error":"token_revoked"}`)
+			return rec.Result(), nil
+		}))
+
+		ctx := transcript.WithSessionID(context.Background(), "sess-401-single")
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{}`))
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("single-account 401 transport error: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), "token_revoked") {
+			t.Fatalf("single-account 401 altered: status=%d body=%q", resp.StatusCode, string(body))
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("single-account attempts=%d, want 1", attempts.Load())
+		}
+	})
 }

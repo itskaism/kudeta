@@ -2,9 +2,14 @@
 package traffic
 
 import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -99,5 +104,172 @@ func TestRecordObservedValidationAndTruncationFlag(t *testing.T) {
 	rec, err := tr.ObservedExchange(t.Context(), 1, id)
 	if err != nil || !rec.ResponseTruncated {
 		t.Fatalf("truncated flag: %+v %v", rec, err)
+	}
+}
+
+func gzipBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func zlibBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func rawFlateBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestRecordObservedDecompressesGzipAndDeflateForFTS(t *testing.T) {
+	tr, _ := openTraffic(t)
+	now := time.Now()
+
+	t.Run("gzip JSON indexed in ex_fts while preserving Content-Encoding header", func(t *testing.T) {
+		plain := []byte(`{"status":"ok","needle":"gzip_observed_secret_marker_991"}`)
+		id, err := tr.RecordObserved(ObservedExchange{
+			Method: "GET", URL: "https://lab.local/api/users/42", Status: 200,
+			ResponseHeaders: http.Header{
+				"Content-Type":     {"application/json"},
+				"Content-Encoding": {"gzip"},
+			},
+			ResponseBody: gzipBytes(t, plain),
+			CapturedAt:   now,
+		}, ExchangeSource{TaskID: 9, RetestID: 1, CapturedAt: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var respHead string
+		var respBody []byte
+		if err := tr.DB().QueryRow(`SELECT resp_head, resp_body FROM exchange_bodies WHERE id=?`, id).Scan(&respHead, &respBody); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.ToLower(respHead), "content-encoding: gzip") {
+			t.Fatalf("original Content-Encoding header lost:\n%s", respHead)
+		}
+		if string(respBody) != string(plain) {
+			t.Fatalf("stored body=%q, want decompressed %q", string(respBody), string(plain))
+		}
+
+		var ftsHits int
+		if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM ex_fts WHERE ex_fts MATCH ?`, `"gzip_observed_secret_marker_991"`).Scan(&ftsHits); err != nil {
+			t.Fatal(err)
+		}
+		if ftsHits != 1 {
+			t.Fatalf("ex_fts hits=%d, want 1", ftsHits)
+		}
+	})
+
+	t.Run("zlib and raw deflate HTML indexed in ex_fts", func(t *testing.T) {
+		zlibPlain := []byte(`<html><body>zlib_marker_alpha_772</body></html>`)
+		if _, err := tr.RecordObserved(ObservedExchange{
+			Method: "GET", URL: "https://lab.local/z", Status: 200,
+			ResponseHeaders: http.Header{"Content-Type": {"text/html"}, "Content-Encoding": {"deflate"}},
+			ResponseBody:    zlibBytes(t, zlibPlain),
+			CapturedAt:      now,
+		}, ExchangeSource{TaskID: 9, CapturedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+
+		rawPlain := []byte(`<html><body>rawflate_marker_beta_883</body></html>`)
+		if _, err := tr.RecordObserved(ObservedExchange{
+			Method: "GET", URL: "https://lab.local/f", Status: 200,
+			ResponseHeaders: http.Header{"Content-Type": {"text/html"}, "Content-Encoding": {"deflate"}},
+			ResponseBody:    rawFlateBytes(t, rawPlain),
+			CapturedAt:      now,
+		}, ExchangeSource{TaskID: 9, CapturedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, needle := range []string{`"zlib_marker_alpha_772"`, `"rawflate_marker_beta_883"`} {
+			var hits int
+			if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM ex_fts WHERE ex_fts MATCH ?`, needle).Scan(&hits); err != nil {
+				t.Fatal(err)
+			}
+			if hits != 1 {
+				t.Fatalf("ex_fts hits for %s = %d, want 1", needle, hits)
+			}
+		}
+	})
+
+	t.Run("malformed gzip falls back cleanly to raw bytes", func(t *testing.T) {
+		malformed := []byte("not-valid-gzip-payload")
+		id, err := tr.RecordObserved(ObservedExchange{
+			Method: "GET", URL: "https://lab.local/bad-gzip", Status: 200,
+			ResponseHeaders: http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"gzip"}},
+			ResponseBody:    malformed,
+			CapturedAt:      now,
+		}, ExchangeSource{TaskID: 9, CapturedAt: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var respBody []byte
+		if err := tr.DB().QueryRow(`SELECT resp_body FROM exchange_bodies WHERE id=?`, id).Scan(&respBody); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(respBody, malformed) {
+			t.Fatalf("malformed fallback stored %q, want %q", respBody, malformed)
+		}
+	})
+
+	t.Run("gzip decompression strictly capped at 10 MiB", func(t *testing.T) {
+		huge := bytes.Repeat([]byte("A"), maxObservedDecompressBytes+512*1024)
+		compressed := gzipBytes(t, huge)
+		decoded := decodeObservedBody(compressed, http.Header{"Content-Encoding": {"gzip"}})
+		if len(decoded) != maxObservedDecompressBytes {
+			t.Fatalf("decompressed len=%d, want capped %d", len(decoded), maxObservedDecompressBytes)
+		}
+	})
+}
+
+func TestRecordObservedURLTemplateMatchesProxy(t *testing.T) {
+	tr, _ := openTraffic(t)
+	now := time.Now()
+	id, err := tr.RecordObserved(ObservedExchange{
+		Method: "GET",
+		URL:    "https://lab.local/api/users/12345/orders/550e8400-e29b-41d4-a716-446655440000?page=2&sort=asc",
+		Status: 200,
+		ResponseBody: []byte("ok"),
+		CapturedAt:   now,
+	}, ExchangeSource{TaskID: 10, CapturedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tmpl string
+	if err := tr.DB().QueryRow(`SELECT url_template FROM exchanges WHERE id=?`, id).Scan(&tmpl); err != nil {
+		t.Fatal(err)
+	}
+	want := "/api/users/{id}/orders/{uuid}"
+	if tmpl != want {
+		t.Fatalf("url_template=%q, want %q", tmpl, want)
 	}
 }

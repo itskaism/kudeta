@@ -293,6 +293,63 @@ func TestDNSLookup_RefusesUnscopedUnpinnedMismatchAndOutOfScope(t *testing.T) {
 	}
 }
 
+func TestDNSLookup_URLPrefixScopeAllowsHostAndRespectsDeny(t *testing.T) {
+	// URL-prefix allow scope permits DNS lookups for the rule's host.
+	src, digest := compiledScopeDoc(t, "allow https://example.com/api\n")
+	resolver := &fakeDNSResolver{
+		a: map[string][]net.IP{
+			"example.com": {net.ParseIP("93.184.216.34")},
+		},
+	}
+	withFakeDNS(t, src, digest, resolver)
+	ctx := WithRunInfo(context.Background(), RunInfo{TaskID: 11})
+	tool := NewToolSet(nil, "worker").dnsLookup()
+
+	res, err := tool.Call(ctx, json.RawMessage(`{"host":"example.com","types":["A"]}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("dns_lookup on URL-prefix host failed: err=%v res=%s", err, resultText(res))
+	}
+	var got dnsLookupResponse
+	if err := json.Unmarshal([]byte(resultText(res)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got.Records["A"], ",") != "93.184.216.34" {
+		t.Fatalf("A records = %v, want [93.184.216.34]", got.Records["A"])
+	}
+
+	// Out-of-scope hosts and unlisted subdomains remain refused.
+	for _, host := range []string{"other.com", "sub.example.com"} {
+		before := resolver.calls.Load()
+		res, err := tool.Call(ctx, json.RawMessage(`{"host":"`+host+`","types":["A"]}`), nil)
+		if err != nil || !res.IsError || !strings.Contains(resultText(res), "not covered by the authorized scope") {
+			t.Fatalf("host %q expected refusal, got err=%v res=%+v", host, err, res)
+		}
+		if resolver.calls.Load() != before {
+			t.Fatalf("resolver called on out-of-scope host %q", host)
+		}
+	}
+
+	// Path-only deny does not block DNS lookup on the authorized host.
+	pathDenySrc, pathDenyDigest := compiledScopeDoc(t, "allow https://example.com/api\ndeny https://example.com/api/admin\n")
+	withFakeDNS(t, pathDenySrc, pathDenyDigest, resolver)
+	res, err = tool.Call(ctx, json.RawMessage(`{"host":"example.com","types":["A"]}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("path-only deny blocked dns_lookup: err=%v res=%s", err, resultText(res))
+	}
+
+	// Host-level deny blocks DNS lookup even with a URL-prefix allow rule.
+	hostDenySrc, hostDenyDigest := compiledScopeDoc(t, "allow https://example.com/api\ndeny example.com\n")
+	denyResolver := &fakeDNSResolver{}
+	withFakeDNS(t, hostDenySrc, hostDenyDigest, denyResolver)
+	res, err = tool.Call(ctx, json.RawMessage(`{"host":"example.com","types":["A"]}`), nil)
+	if err != nil || !res.IsError || !strings.Contains(resultText(res), "excluded by rule") {
+		t.Fatalf("host-level deny expected refusal, got err=%v res=%+v", err, res)
+	}
+	if denyResolver.calls.Load() != 0 {
+		t.Fatalf("resolver called %d times on denied host", denyResolver.calls.Load())
+	}
+}
+
 func TestDNSLookup_ContainedInExecutionBoundarySeededAndFenced(t *testing.T) {
 	// 1. Seeded for worker, planner, mainagent, pentest.
 	byKey := map[string]ToolSeed{}

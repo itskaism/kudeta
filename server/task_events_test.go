@@ -795,3 +795,120 @@ func TestTaskEventsCatchupReSignalsUnreadMessages(t *testing.T) {
 	}
 }
 
+func TestTaskEventsPushesMessageStateTransitions(t *testing.T) {
+	m, s := newTestServer(t)
+	s.engine = NewEngine(m)
+
+	origPoll := taskEventPollInterval
+	origIdle := taskEventIdlePollInterval
+	origPing := taskEventHeartbeatInterval
+	taskEventPollInterval = 10 * time.Second
+	taskEventIdlePollInterval = 10 * time.Second
+	taskEventHeartbeatInterval = 30 * time.Second
+	t.Cleanup(func() {
+		taskEventPollInterval = origPoll
+		taskEventIdlePollInterval = origIdle
+		taskEventHeartbeatInterval = origPing
+	})
+
+	task, err := m.CreateTask("SSE message transitions", "verify queued delivered acknowledged push", nil, 0, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	mux := http.NewServeMux()
+	s.registerTaskEventRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/tasks/"+task.ID+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	for _, want := range []string{"agents", "messages", "budget"} {
+		f, err := readSSEFrame(ctx, reader)
+		if err != nil || f.Event != want {
+			t.Fatalf("initial %s frame=%+v err=%v", want, f, err)
+		}
+	}
+
+	spawnRec := runtimeCall(s, http.MethodPost, task.ID, "", `{"client_id":"trans-spawn-1","name":"trans-worker","brief":"check transitions","tool_names":["Bash"]}`)
+	if spawnRec.Code != http.StatusCreated {
+		t.Fatalf("spawn status=%d body=%s", spawnRec.Code, spawnRec.Body.String())
+	}
+	var spawned struct {
+		Agent db.RuntimeAgent `json:"agent"`
+	}
+	if err := json.Unmarshal(spawnRec.Body.Bytes(), &spawned); err != nil {
+		t.Fatal(err)
+	}
+
+	sendRec := runtimeCall(s, http.MethodPost, task.ID, fmt.Sprint(spawned.Agent.ID), `{"client_id":"trans-msg-1","body":"track my state"}`)
+	if sendRec.Code != http.StatusCreated {
+		t.Fatalf("send status=%d body=%s", sendRec.Code, sendRec.Body.String())
+	}
+	var sent struct {
+		Message db.RuntimeMessage `json:"message"`
+	}
+	if err := json.Unmarshal(sendRec.Body.Bytes(), &sent); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForMsgState := func(wantState string) {
+		t.Helper()
+		for {
+			f, err := readSSEFrame(ctx, reader)
+			if err != nil {
+				t.Fatalf("waiting for message %d state=%q: %v", sent.Message.ID, wantState, err)
+			}
+			if f.Event != "messages" {
+				continue
+			}
+			var page struct {
+				Messages []db.RuntimeMessage `json:"messages"`
+			}
+			if err := json.Unmarshal([]byte(f.Data), &page); err != nil {
+				t.Fatalf("unmarshal messages: %v", err)
+			}
+			for _, msg := range page.Messages {
+				if msg.ID == sent.Message.ID && msg.State == wantState {
+					return
+				}
+			}
+		}
+	}
+
+	// 1. Initial queued message arrives over SSE.
+	waitForMsgState(db.RuntimeMessageQueued)
+
+	// 2. Claim intent & deliver message -> SSE pushes state="delivered".
+	claim, err := task.Store.ClaimIntent(spawned.Agent.IntentID, "test-worker")
+	if err != nil || claim == nil {
+		t.Fatalf("ClaimIntent: %v", err)
+	}
+	actor := db.RuntimeActor{AgentID: spawned.Agent.ID, Generation: claim.Agent.Generation}
+	if _, err := task.Store.DeliverRuntimeMessages(actor, 10); err != nil {
+		t.Fatalf("DeliverRuntimeMessages: %v", err)
+	}
+	s.notifyTaskEvents(task.ID)
+	waitForMsgState(db.RuntimeMessageDelivered)
+
+	// 3. Acknowledge message -> SSE pushes state="acknowledged".
+	if err := task.Store.AckRuntimeMessages(actor, []int64{sent.Message.ID}); err != nil {
+		t.Fatalf("AckRuntimeMessages: %v", err)
+	}
+	s.notifyTaskEvents(task.ID)
+	waitForMsgState(db.RuntimeMessageAcknowledged)
+}
+

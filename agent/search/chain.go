@@ -219,7 +219,7 @@ type Request struct {
 
 // ChainConfig configures a multi-provider fallback Chain.
 type ChainConfig struct {
-	Backend         string // "ddgs" | "public" | "brave-free" | "tavily" | "deepseek"
+	Backend         string // "ddgs" | "public" | "brave-free" | "tavily" | "deepseek" | "searxng"
 	Primary         Provider
 	DDG             Provider
 	Public          *PublicMetaProvider
@@ -328,7 +328,7 @@ func (c *Chain) Search(ctx context.Context, req Request) (Response, error) {
 	var resp Response
 	var err error
 	switch c.backend {
-	case "brave-free", "tavily", "deepseek":
+	case "brave-free", "tavily", "deepseek", "searxng":
 		resp, err = c.searchKeyed(ctx, sq, limit, fetchLimit)
 	case "public":
 		resp, err = c.searchPublic(ctx, sq, limit, fetchLimit, nil, "", "")
@@ -359,7 +359,7 @@ func (c *Chain) Probe(ctx context.Context, req Request) (Response, error) {
 	now := c.now().UTC()
 
 	switch c.backend {
-	case "brave-free", "tavily", "deepseek":
+	case "brave-free", "tavily", "deepseek", "searxng":
 		if c.primary == nil {
 			return Response{}, fmt.Errorf("%s backend is not configured", c.backend)
 		}

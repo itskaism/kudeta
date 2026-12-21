@@ -437,3 +437,101 @@ func TestGatewayPreservesExplicitSessionCookie(t *testing.T) {
 		t.Fatal("observer not called")
 	}
 }
+
+func TestGatewayConditionalPathAmbiguity(t *testing.T) {
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, r.RequestURI)
+	}))
+	defer target.Close()
+	tu, _ := url.Parse(target.URL)
+	_, port, _ := net.SplitHostPort(tu.Host)
+
+	lookup := func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("203.0.113.9")}, nil
+	}
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, tu.Host)
+	}
+
+	// Host-wide scope: traversal, encoded slashes, double-encoding, and null-byte payloads are allowed.
+	hostGw, hostClient := gatewayClient(t, Options{
+		Policy: testPolicy(t, "allow example.com:"+port+"\nallow 203.0.113.0/24:"+port),
+		Lookup: lookup,
+		Dial:   dial,
+	})
+	baseURL := "http://example.com:" + port
+	for _, rawPath := range []string{
+		"/../../etc/passwd",
+		"/%2e%2e/%2f",
+		"/%252e%252e/etc/passwd",
+		"/file%00.png",
+		"/..%5cetc%5cpasswd",
+	} {
+		status, body := response(t, hostClient, "GET", baseURL+rawPath)
+		if status != 200 {
+			t.Fatalf("host-wide scope rejected %q: status=%d body=%q", rawPath, status, body)
+		}
+		if body != rawPath {
+			t.Fatalf("upstream saw RequestURI %q, want verbatim %q", body, rawPath)
+		}
+	}
+
+	// Invalid authority (userinfo or invalid port) must still be rejected with 400 on host-wide scope.
+	for _, badURL := range []string{
+		"http://user:pass@example.com:" + port + "/ok",
+		"http://example.com:99999/ok",
+		"ftp://example.com:" + port + "/ok",
+	} {
+		req := httptest.NewRequest(http.MethodGet, badURL, nil)
+		rec := httptest.NewRecorder()
+		hostGw.ServeHTTP(rec, req)
+		if rec.Code != 400 {
+			t.Fatalf("invalid authority %q status=%d, want 400", badURL, rec.Code)
+		}
+	}
+
+	// URL-prefix allow scope: path ambiguity remains strictly rejected with 400.
+	hits.Store(0)
+	_, prefixClient := gatewayClient(t, Options{
+		Policy: testPolicy(t, "allow http://example.com:"+port+"/api\nallow 203.0.113.0/24:"+port),
+		Lookup: lookup,
+		Dial:   dial,
+	})
+	for _, rawPath := range []string{
+		"/../../etc/passwd",
+		"/%2e%2e/%2f",
+		"/api/../private",
+		"/api/%2e%2e/private",
+		"/api/%252e%252e/private",
+		"/api/file%00.png",
+	} {
+		if status, body := response(t, prefixClient, "GET", baseURL+rawPath); status != 400 {
+			t.Fatalf("URL-prefix scope path %q status=%d body=%q, want 400", rawPath, status, body)
+		}
+	}
+	if status, _ := response(t, prefixClient, "GET", baseURL+"/private"); status != 403 {
+		t.Fatalf("outside URL-prefix path status=%d, want 403", status)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("blocked URL-prefix requests reached upstream: hits=%d", hits.Load())
+	}
+	if status, body := response(t, prefixClient, "GET", baseURL+"/api/items"); status != 200 || body != "/api/items" {
+		t.Fatalf("valid URL-prefix path = %d %q, want 200 /api/items", status, body)
+	}
+
+	// Host-wide allow combined with a URL-prefix deny also enforces path ambiguity.
+	hits.Store(0)
+	_, denyPrefixClient := gatewayClient(t, Options{
+		Policy: testPolicy(t, "allow example.com:"+port+"\ndeny http://example.com:"+port+"/admin\nallow 203.0.113.0/24:"+port),
+		Lookup: lookup,
+		Dial:   dial,
+	})
+	if status, body := response(t, denyPrefixClient, "GET", baseURL+"/public/../admin"); status != 400 {
+		t.Fatalf("URL-prefix deny bypass status=%d body=%q, want 400", status, body)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("ambiguous request against URL-prefix deny reached upstream: hits=%d", hits.Load())
+	}
+}

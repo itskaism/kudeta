@@ -19,6 +19,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/itskaism/kudeta/agent"
+	"github.com/itskaism/kudeta/traffic"
 )
 
 func TestPublicFetchBoundaryGateConditions(t *testing.T) {
@@ -403,5 +404,22 @@ func TestPublicFetchUnscopedChatAgentIntegration(t *testing.T) {
 	pfrt, ok := tr.(*publicFetchRoundTripper)
 	if !ok || pfrt.base.TLSClientConfig == nil || pfrt.base.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("public transport missing strict TLS 1.2 minimum")
+	}
+}
+
+func TestExecutionTrafficObserveGate(t *testing.T) {
+	tr := &traffic.Traffic{}
+
+	if (&Server{m: &Manager{traffic: nil, trafficOn: true}}).shouldObserveExecutionTraffic(agent.RunInfo{TaskID: 1}) {
+		t.Fatal("nil traffic store should not observe")
+	}
+	if (&Server{m: &Manager{traffic: tr, trafficOn: false}}).shouldObserveExecutionTraffic(agent.RunInfo{TaskID: 1}) {
+		t.Fatal("disabled traffic capture should not observe regular task runs")
+	}
+	if !(&Server{m: &Manager{traffic: tr, trafficOn: true}}).shouldObserveExecutionTraffic(agent.RunInfo{TaskID: 1}) {
+		t.Fatal("enabled traffic capture should observe task runs")
+	}
+	if !(&Server{m: &Manager{traffic: tr, trafficOn: false}}).shouldObserveExecutionTraffic(agent.RunInfo{TaskID: 1, RetestID: 9}) {
+		t.Fatal("retest run should observe traffic even when global traffic capture is off")
 	}
 }

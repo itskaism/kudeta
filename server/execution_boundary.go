@@ -144,6 +144,10 @@ func isControlPlaneDestination(address string, peerIPs map[netip.Addr]struct{}) 
 	return false
 }
 
+func (s *Server) shouldObserveExecutionTraffic(info agent.RunInfo) bool {
+	return s != nil && s.m != nil && s.m.traffic != nil && (s.m.TrafficEnabled() || info.RetestID > 0)
+}
+
 func (s *Server) openExecutionBoundary(ctx context.Context, info agent.RunInfo, workdir string) (*agent.ExecutionSession, error) {
 	if info.TaskID <= 0 || s.m == nil || s.m.pg == nil {
 		return nil, errors.New("external execution requires an authorized task; unscoped chat is offline")
@@ -215,24 +219,28 @@ func (s *Server) openExecutionBoundary(ctx context.Context, info agent.RunInfo, 
 		return nil, err
 	}
 	controlPlanePeers := resolveControlPlanePeers(ctx)
-	gateway, err := egress.New(egress.Options{Policy: policySource, Observe: func(ex egress.Exchange) {
-		if s.m.traffic == nil {
-			return
+	var observe func(egress.Exchange)
+	if s.shouldObserveExecutionTraffic(info) {
+		observe = func(ex egress.Exchange) {
+			if !s.shouldObserveExecutionTraffic(info) {
+				return
+			}
+			_, rerr := s.m.traffic.RecordObserved(traffic.ObservedExchange{
+				Method: ex.Method, URL: ex.URL, Status: ex.Status,
+				RequestHeaders: ex.RequestHeaders, ResponseHeaders: ex.ResponseHeaders,
+				RequestBody: ex.RequestBody, ResponseBody: ex.ResponseBody,
+				RequestTruncated: ex.RequestTruncated, ResponseTruncated: ex.ResponseTruncated,
+				CapturedAt: ex.CapturedAt,
+			}, traffic.ExchangeSource{
+				TaskID: info.TaskID, IntentID: info.IntentID, RetestID: info.RetestID,
+				CapturedAt: ex.CapturedAt, RequestTruncated: ex.RequestTruncated, ResponseTruncated: ex.ResponseTruncated,
+			})
+			if rerr != nil {
+				log.Printf("[egress] capture task=%d retest=%d: %v", info.TaskID, info.RetestID, rerr)
+			}
 		}
-		_, rerr := s.m.traffic.RecordObserved(traffic.ObservedExchange{
-			Method: ex.Method, URL: ex.URL, Status: ex.Status,
-			RequestHeaders: ex.RequestHeaders, ResponseHeaders: ex.ResponseHeaders,
-			RequestBody: ex.RequestBody, ResponseBody: ex.ResponseBody,
-			RequestTruncated: ex.RequestTruncated, ResponseTruncated: ex.ResponseTruncated,
-			CapturedAt: ex.CapturedAt,
-		}, traffic.ExchangeSource{
-			TaskID: info.TaskID, IntentID: info.IntentID, RetestID: info.RetestID,
-			CapturedAt: ex.CapturedAt, RequestTruncated: ex.RequestTruncated, ResponseTruncated: ex.ResponseTruncated,
-		})
-		if rerr != nil {
-			log.Printf("[egress] capture task=%d retest=%d: %v", info.TaskID, info.RetestID, rerr)
-		}
-	}, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+	}
+	gateway, err := egress.New(egress.Options{Policy: policySource, Observe: observe, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 		// The agent cannot turn engagement scope into control-plane access.
 		if isControlPlaneDestination(address, controlPlanePeers) {
 			return nil, errors.New("control-plane destination is not an executor target")

@@ -282,7 +282,7 @@ func runDNSLookup(ctx context.Context, in json.RawMessage) (actool.Result, error
 	if policy.Digest() != doc.Digest {
 		return actool.Errorf("KUDETA platform control: authorized task scope digest mismatch"), nil
 	}
-	if verdict, why := policy.Check(host, 0, ""); verdict != scope.Allow {
+	if verdict, why := policy.CheckHost(host); verdict != scope.Allow {
 		return actool.Errorf(fmt.Sprintf("KUDETA platform control: dns_lookup refused for host %q: %s (scope %s)", host, why, policy.Digest()[:12])), nil
 	}
 

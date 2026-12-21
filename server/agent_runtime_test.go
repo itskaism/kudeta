@@ -784,3 +784,65 @@ func TestControlRuntimeAgentSteerPauseStop(t *testing.T) {
 		t.Fatalf("pause stopped agent=%d want 409 (body=%s)", rec.Code, rec.Body)
 	}
 }
+
+func TestComputeRuntimeToolCatalogueIncludesNodriver(t *testing.T) {
+	m, s := newTestServer(t)
+
+	worker, err := m.pg.GetAgentByKey("worker")
+	if err != nil || worker == nil {
+		t.Fatalf("worker agent missing: %v", err)
+	}
+
+	var nodriver *db.MCPServer
+	servers, err := m.pg.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, srv := range servers {
+		if srv.Name == "nodriver" {
+			nodriver = srv
+			break
+		}
+	}
+	if nodriver == nil {
+		t.Fatal("nodriver mcp row missing")
+	}
+	origEnabled := nodriver.Enabled
+	origCached := append([]db.MCPTool(nil), nodriver.CachedTools...)
+	t.Cleanup(func() {
+		_, _ = m.pg.Exec(`UPDATE mcp_servers SET enabled=$1 WHERE id=$2`, origEnabled, nodriver.ID)
+		_ = m.pg.SaveMCPTools(nodriver.ID, origCached)
+		_ = m.pg.ToggleVisibility(worker.ID, "mcp", nodriver.ID, false)
+		s.invalidateToolCatalogueCache()
+	})
+
+	const toolName = "nodriver__browse_url"
+	if _, err := m.pg.Exec(`UPDATE mcp_servers SET enabled=true WHERE id=$1`, nodriver.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SaveMCPTools(nodriver.ID, []db.MCPTool{{Name: toolName, Description: "browse via nodriver"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.ToggleVisibility(worker.ID, "mcp", nodriver.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	s.invalidateToolCatalogueCache()
+
+	cat, cacheable := s.computeRuntimeToolCatalogue()
+	if !cacheable {
+		t.Fatal("expected cacheable catalogue")
+	}
+	if !cat[toolName] {
+		t.Fatalf("enabled visible nodriver tool %q missing from runtime tool catalogue", toolName)
+	}
+
+	// Disabling nodriver removes its tools from the catalogue.
+	if _, err := m.pg.Exec(`UPDATE mcp_servers SET enabled=false WHERE id=$1`, nodriver.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.invalidateToolCatalogueCache()
+	cat, _ = s.computeRuntimeToolCatalogue()
+	if cat[toolName] {
+		t.Fatalf("disabled nodriver tool %q leaked into runtime tool catalogue", toolName)
+	}
+}

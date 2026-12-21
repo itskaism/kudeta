@@ -54,3 +54,52 @@ describe("conversation token usage", () => {
     await expect(api.conversationTokens()).rejects.toThrow("Offline");
   });
 });
+
+describe("OAuth account pool and custom tool APIs", () => {
+  it("posts per-account refresh and clear-cooldown requests with encoded ids", async () => {
+    request.mockResolvedValueOnce(Response.json({ ok: true })).mockResolvedValueOnce(Response.json({ ok: true }));
+
+    expect(await api.llmOAuthAccountRefresh("5", "pool:12")).toEqual({ ok: true });
+    expect(await api.llmOAuthAccountClearCooldown("5", "primary")).toEqual({ ok: true });
+
+    expect(request.mock.calls[0][0]).toBe("/api/llm/oauth/5/accounts/pool%3A12/refresh");
+    expect(request.mock.calls[0][1]?.method).toBe("POST");
+    expect(request.mock.calls[1][0]).toBe("/api/llm/oauth/5/accounts/primary/clear-cooldown");
+    expect(request.mock.calls[1][1]?.method).toBe("POST");
+  });
+
+  it("serializes task_id as a string in custom tool test requests", async () => {
+    request
+      .mockResolvedValueOnce(Response.json({ output: "ok", is_error: false }))
+      .mockResolvedValueOnce(Response.json({ output: "ok", is_error: false }));
+
+    await api.testCustomTool({ kind: "command", exec: { command: "echo ok" }, params: {}, task_id: 42 });
+    await api.testCustomTool({ kind: "command", exec: { command: "echo ok" }, params: {} });
+
+    expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({
+      kind: "command",
+      exec: { command: "echo ok" },
+      params: {},
+      task_id: "42",
+    });
+    expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
+      kind: "command",
+      exec: { command: "echo ok" },
+      params: {},
+    });
+  });
+
+  it("forwards web_search_searxng_url in testWebSearch", async () => {
+    request.mockResolvedValueOnce(Response.json({ ok: true, count: 3, backend: "searxng" }));
+
+    await api.testWebSearch({
+      web_search_backend: "searxng",
+      web_search_searxng_url: "http://127.0.0.1:8888",
+    });
+
+    expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({
+      web_search_backend: "searxng",
+      web_search_searxng_url: "http://127.0.0.1:8888",
+    });
+  });
+});

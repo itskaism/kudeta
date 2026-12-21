@@ -198,6 +198,7 @@ WHERE a.key = 'planner'`).Scan(&plannerVars); err != nil {
 		"intercept_default_rules_v1",
 		"intercept_default_rules_v2",
 		"intercept_default_rules_v3",
+		"intercept_default_rules_v4_ask_paths",
 		"asset_intercept_default_rules_v1",
 	} {
 		if v, ok, err := d.GetSetting(key); err != nil || !ok || v == "" {
@@ -400,4 +401,66 @@ func TestDBSchemaDigestFastPath(t *testing.T) {
 		t.Fatalf("second Open via schema_digest fast path failed: %v", err)
 	}
 	_ = d2.Close()
+}
+
+func TestDBInterceptDefaultRulesV4AskPaths(t *testing.T) {
+	d := openTest(t)
+
+	const (
+		bulkName   = "[built-in] Bulk clear / wipe endpoint paths"
+		deleteName = "[built-in] Delete-style endpoint paths"
+	)
+
+	getAction := func(name string) string {
+		t.Helper()
+		var action string
+		if err := d.QueryRow(`SELECT action FROM intercept_rules WHERE name=$1`, name).Scan(&action); err != nil {
+			t.Fatalf("query action for %q: %v", name, err)
+		}
+		return action
+	}
+
+	// Freshly seeded rules default to ask.
+	if got := getAction(bulkName); got != "ask" {
+		t.Fatalf("%q action=%q, want ask", bulkName, got)
+	}
+	if got := getAction(deleteName); got != "ask" {
+		t.Fatalf("%q action=%q, want ask", deleteName, got)
+	}
+
+	// Simulate an upgraded DB where both rows still had deny and v4 has not run.
+	if _, err := d.Exec(`UPDATE intercept_rules SET action='deny' WHERE name IN ($1,$2)`, bulkName, deleteName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM settings WHERE key='intercept_default_rules_v4_ask_paths'`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`UPDATE intercept_rules SET action='ask' WHERE name IN ($1,$2)`, bulkName, deleteName)
+		_ = d.SetSetting("intercept_default_rules_v4_ask_paths", "done")
+	})
+
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		t.Fatalf("seedDefaultInterceptRulesV4: %v", err)
+	}
+	if got := getAction(bulkName); got != "ask" {
+		t.Fatalf("after v4 %q action=%q, want ask", bulkName, got)
+	}
+	if got := getAction(deleteName); got != "ask" {
+		t.Fatalf("after v4 %q action=%q, want ask", deleteName, got)
+	}
+
+	// Custom non-deny action must be preserved if v4 runs.
+	if _, err := d.Exec(`UPDATE intercept_rules SET action='allow' WHERE name=$1`, bulkName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM settings WHERE key='intercept_default_rules_v4_ask_paths'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		t.Fatalf("seedDefaultInterceptRulesV4 custom: %v", err)
+	}
+	if got := getAction(bulkName); got != "allow" {
+		t.Fatalf("custom action overwritten: %q, want allow", got)
+	}
 }

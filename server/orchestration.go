@@ -840,7 +840,7 @@ func (s *Server) seedOrchestrationTools() {
 // once per version, leaving bindings and enabled state intact. Bump the flag
 // whenever those definitions change.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_operator_questions"
+	const flag = "tool_schema_refresh_v9_fetch_search_dns_scope"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -851,8 +851,21 @@ func (s *Server) refreshBuiltinToolSchemas() {
 			log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
 		}
 	}
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
-	for _, seed := range agent.BuiltinToolSeeds() {
+	refreshBuiltin := map[string]bool{
+		"goal_met":           true,
+		"insert_assets":      true,
+		"list_facts":         true,
+		"WebFetch":           true,
+		"web_fetch":          true,
+		"web_search":         true,
+		"Bash":               true,
+		"add_task_scope":     true,
+		"checkpoint_context": true,
+		"dns_lookup":         true,
+		"TaskOutput":         true,
+	}
+	allSeeds := append(agent.BuiltinToolSeeds(), agent.RuntimeBuiltinToolSeeds()...)
+	for _, seed := range allSeeds {
 		if !refreshBuiltin[seed.Key] {
 			continue
 		}
@@ -923,15 +936,15 @@ func (s *Server) reseedGoalsPrompt() {
 }
 
 func (s *Server) reseedMainAgentPrompt() {
-	s.reseedPromptDefault("mainagent_prompt_goalless_intent_v1", "mainagent", "adds the ask-about-registering-a-goal-after-met step")
+	s.reseedPromptDefault("mainagent_prompt_research_ladder_v2", "mainagent", "adds 3-tier web research ladder and screenshot verification guidance")
 }
 
 func (s *Server) reseedPlannerPrompt() {
-	s.reseedPromptDefault("planner_prompt_compact_realistic_v2", "planner", "slimmed rework + restraint demoted to dedup + depth-first + bounded negative re-checks")
+	s.reseedPromptDefault("planner_prompt_sandbox_dns_v3", "planner", "adds sandbox DNS boundary and 3-tier browser research ladder guidance")
 }
 
 func (s *Server) reseedWorkerPrompt() {
-	s.reseedPromptDefault("worker_prompt_compact_v4", "worker", "context-lookup section narrowed to list_assets/list_findings")
+	s.reseedPromptDefault("worker_prompt_sandbox_dns_v5", "worker", "adds sandbox DNS boundary and 3-tier browser research ladder guidance")
 }
 
 // reporterToolCallMessage now always requires reading get_finding_traffic first.

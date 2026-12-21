@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,6 +114,28 @@ func webFetchSchema() map[string]any {
 			},
 		},
 	}
+}
+
+// RuntimeBuiltinToolSeeds returns code-default metadata for execution/runtime
+// built-in tools assembled outside BuiltinToolSeeds so schema refresh
+// migrations can update pre-seeded catalog rows without inserting new ones.
+func RuntimeBuiltinToolSeeds() []ToolSeed {
+	bash := actool.NewBash()
+	bashDesc := bash.Description()
+	if !strings.Contains(bashDesc, "no raw UDP/53") {
+		bashDesc += bashSandboxNetworkNote
+	}
+	taskOut := actool.NewTaskOutput()
+	seeds := []ToolSeed{
+		{Key: "WebFetch", Desc: webFetchDescription, Schema: webFetchSchema()},
+		{Key: "web_fetch", Desc: webFetchDescription, Schema: webFetchSchema()},
+		{Key: "Bash", Desc: bashDesc, Schema: bash.InputSchema()},
+		{Key: "TaskOutput", Desc: taskOut.Description(), Schema: taskOut.InputSchema()},
+	}
+	if ws := appendWebSearch(nil, WebSearchOpts{Enabled: true}); len(ws) > 0 {
+		seeds = append(seeds, ToolSeed{Key: ws[0].Name(), Desc: ws[0].Description(), Schema: ws[0].InputSchema()})
+	}
+	return seeds
 }
 
 func newWebFetchBaseTool() actool.CoreTool {
@@ -942,6 +965,91 @@ func decodeWebPDimensions(data []byte) (int, int, bool) {
 	return 0, 0, false
 }
 
+var (
+	pdfToTextLookPath = exec.LookPath
+	pdfBwrapLookPath  = exec.LookPath
+)
+
+var pdfMinimalEnv = []string{
+	"PATH=/usr/bin:/bin",
+	"LANG=C.UTF-8",
+}
+
+func buildPDFBwrapArgs(pdfToText string) []string {
+	return []string{
+		"--unshare-net",
+		"--die-with-parent",
+		"--new-session",
+		"--clearenv",
+		"--setenv", "PATH", "/usr/bin:/bin",
+		"--setenv", "LANG", "C.UTF-8",
+		"--ro-bind", "/usr", "/usr",
+		"--ro-bind", "/lib", "/lib",
+		"--ro-bind-try", "/lib64", "/lib64",
+		"--ro-bind-try", "/bin", "/bin",
+		"--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+		"--ro-bind-try", "/etc/ld.so.conf", "/etc/ld.so.conf",
+		"--ro-bind-try", "/etc/ld.so.conf.d", "/etc/ld.so.conf.d",
+		"--ro-bind-try", "/etc/poppler", "/etc/poppler",
+		"--ro-bind-try", "/etc/fonts", "/etc/fonts",
+		"--ro-bind-try", "/usr/share", "/usr/share",
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--tmpfs", "/tmp",
+		"--",
+		pdfToText, "-", "-",
+	}
+}
+
+func runPDFToTextCmd(ctx context.Context, name string, args []string, data []byte) (string, bool, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append([]string(nil), pdfMinimalEnv...)
+	cmd.Stdin = bytes.NewReader(data)
+	var out limitedBuffer
+	out.limit = maxWebFetchPDFTextBytes
+	var stderr limitedBuffer
+	stderr.limit = 4 << 10
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return strings.TrimSpace(normalizeNewlines(out.buf.String())), out.truncated, stderr.buf.String(), err
+}
+
+func extractPDFText(ctx context.Context, data []byte) (string, bool, bool) {
+	pdfToText, err := pdfToTextLookPath("pdftotext")
+	if err != nil {
+		return "", false, false
+	}
+	pctx, cancel := context.WithTimeout(ctx, webFetchPDFTimeout)
+	defer cancel()
+
+	// Prefer bubblewrap containment on Linux when bwrap is available and the
+	// binary resides under standard read-only system trees. Fall back to direct
+	// stripped-env execution only if bwrap is absent or the container blocks
+	// namespace creation (never re-run a malformed PDF outside bwrap when
+	// pdftotext itself ran and rejected it inside the sandbox).
+	if runtime.GOOS == "linux" && (strings.HasPrefix(pdfToText, "/usr/") || strings.HasPrefix(pdfToText, "/bin/")) {
+		if bwrap, berr := pdfBwrapLookPath("bwrap"); berr == nil {
+			extracted, truncated, stderr, runErr := runPDFToTextCmd(pctx, bwrap, buildPDFBwrapArgs(pdfToText), data)
+			if runErr == nil {
+				if extracted != "" {
+					return extracted, truncated, true
+				}
+				return "", false, false
+			}
+			if !strings.Contains(strings.ToLower(stderr), "bwrap:") {
+				return "", false, false
+			}
+		}
+	}
+
+	extracted, truncated, _, runErr := runPDFToTextCmd(pctx, pdfToText, []string{"-", "-"}, data)
+	if runErr == nil && extracted != "" {
+		return extracted, truncated, true
+	}
+	return "", false, false
+}
+
 func handlePDFResponse(ctx context.Context, r io.Reader, workDir string) (string, []string) {
 	data, err := io.ReadAll(io.LimitReader(r, maxWebFetchPDFBytes+1))
 	if err != nil {
@@ -960,24 +1068,12 @@ func handlePDFResponse(ctx context.Context, r io.Reader, workDir string) (string
 		}
 	}
 
-	if pdfToText, err := exec.LookPath("pdftotext"); err == nil {
-		pctx, cancel := context.WithTimeout(ctx, webFetchPDFTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(pctx, pdfToText, "-", "-")
-		cmd.Stdin = bytes.NewReader(data)
-		var out limitedBuffer
-		out.limit = maxWebFetchPDFTextBytes
-		cmd.Stdout = &out
-		if runErr := cmd.Run(); runErr == nil {
-			extracted := strings.TrimSpace(normalizeNewlines(out.buf.String()))
-			if extracted != "" {
-				notes = append(notes, "extracted via pdftotext")
-				if out.truncated {
-					notes = append(notes, "PDF text truncated at 512 KiB")
-				}
-				return extracted, notes
-			}
+	if extracted, truncated, ok := extractPDFText(ctx, data); ok {
+		notes = append(notes, "extracted via pdftotext")
+		if truncated {
+			notes = append(notes, "PDF text truncated at 512 KiB")
 		}
+		return extracted, notes
 	}
 
 	notes = append(notes, "PDF text extraction unavailable or empty")

@@ -88,6 +88,19 @@ type LLMState = "loading" | "ready" | "unconfigured" | "inactive" | "load_failed
 const DISMISSED_SCOPE_STORAGE_KEY = "kudeta_dismissed_scope_tasks";
 const RECENT_SCOPE_WINDOW_MS = 60 * 60 * 1000;
 const TERMINAL_TASK_STATUSES = new Set(["done", "failed", "timeout"]);
+const TASK_LINK_RE = /\/function\/tasks\/detail\?[^)\s]*\bid=\d+/;
+
+function maxSpawnedTaskSignalSeq(items: Activity[]): number {
+  let maxSeq = 0;
+  for (const entry of items) {
+    const isSignal =
+      (entry.tool === "spawn_task" && !entry.is_error) ||
+      TASK_LINK_RE.test(entry.summary ?? "") ||
+      TASK_LINK_RE.test(entry.detail ?? "");
+    if (isSignal && entry.seq > maxSeq) maxSeq = entry.seq;
+  }
+  return maxSeq;
+}
 
 function readDismissedScopeTaskIds(): Set<string> {
   if (typeof window === "undefined") return new Set();
@@ -770,6 +783,7 @@ function ChatView({
   profiles,
   scopeApprovalBar,
   onConvUpdated,
+  onTaskSpawned,
   onRename,
   onTogglePinned,
   onDelete,
@@ -779,6 +793,7 @@ function ChatView({
   profiles: LLMProfile[];
   scopeApprovalBar?: React.ReactNode;
   onConvUpdated: () => void;
+  onTaskSpawned?: () => void;
   onRename: (id: number, title: string) => Promise<void>;
   onTogglePinned: (conversation: Conversation) => Promise<void>;
   onDelete: (id: number) => Promise<void>;
@@ -839,6 +854,18 @@ function ChatView({
   const earliestRef = React.useRef(0);
   const hasMoreRef = React.useRef(false);
   const loadingMoreRef = React.useRef(false);
+  const lastTaskSignalSeqRef = React.useRef(0);
+
+  const notifyIfTaskSpawned = React.useCallback(
+    (items: Activity[], emit = true) => {
+      const signalSeq = maxSpawnedTaskSignalSeq(items);
+      if (signalSeq > lastTaskSignalSeqRef.current) {
+        lastTaskSignalSeqRef.current = signalSeq;
+        if (emit) onTaskSpawned?.();
+      }
+    },
+    [onTaskSpawned],
+  );
   const [history, setHistory] = React.useState<"loading" | "loaded" | "error">("loading");
   const historyLoaded = history === "loaded";
   const [earlierError, setEarlierError] = React.useState(false);
@@ -884,6 +911,7 @@ function ChatView({
         setHasMore(page.hasMore);
         setRunning((current) => current || page.running);
         setHistory("loaded");
+        notifyIfTaskSpawned(page.items);
       })
       .catch(() => {
         if (live) setHistory("error");
@@ -891,7 +919,7 @@ function ChatView({
     return () => {
       live = false;
     };
-  }, [conv.id, history]);
+  }, [conv.id, history, notifyIfTaskSpawned]);
 
   React.useEffect(() => {
     if (conv.running) setRunning(true);
@@ -910,7 +938,11 @@ function ChatView({
       try {
         const page = await api.conversationMessages(conv.id, cursorRef.current);
         if (!live) return;
-        if (page.items.length) setMessages((previous) => mergeActivities(previous, page.items));
+        if (page.items.length) {
+          setMessages((previous) => mergeActivities(previous, page.items));
+          // When page.running is false, onConvUpdated below already refreshes sessions.
+          notifyIfTaskSpawned(page.items, page.running);
+        }
         cursorRef.current = Math.max(cursorRef.current, page.cursor);
         setTailError(false);
         delay = 1000;
@@ -949,7 +981,7 @@ function ChatView({
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [running, historyLoaded, conv.id, onConvUpdated]);
+  }, [running, historyLoaded, conv.id, onConvUpdated, notifyIfTaskSpawned]);
 
   // Revalidate message cursor when regaining tab visibility even if running is false,
   // so replies completed in another tab appear immediately.
@@ -964,6 +996,7 @@ function ChatView({
           if (!live) return;
           if (page.items.length > 0) {
             setMessages((previous) => mergeActivities(previous, page.items));
+            notifyIfTaskSpawned(page.items, page.running);
           }
           cursorRef.current = Math.max(cursorRef.current, page.cursor);
           if (page.running) {
@@ -981,7 +1014,7 @@ function ChatView({
       live = false;
       document.removeEventListener("visibilitychange", handleVisibilityRevalidate);
     };
-  }, [historyLoaded, conv.id, onConvUpdated]);
+  }, [historyLoaded, conv.id, onConvUpdated, notifyIfTaskSpawned]);
 
   const loadFocusPage = React.useCallback(
     (before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE),
@@ -1481,11 +1514,13 @@ export default function ChatPage() {
     }
   }, []);
 
+  const sessionsRequestSeq = React.useRef(0);
   const refreshSessionsOnce = React.useCallback(() => {
+    const seq = ++sessionsRequestSeq.current;
     void api
       .sessions()
       .then((response) => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== sessionsRequestSeq.current) return;
         setRailSessions(Array.isArray(response?.sessions) ? response.sessions : []);
       })
       .catch(() => {
@@ -1534,6 +1569,11 @@ export default function ChatPage() {
     if (!isDesktopRail) refreshSessionsOnce();
   }, [reloadConvs, bumpRail, isDesktopRail, refreshSessionsOnce]);
 
+  const handleTaskSpawned = React.useCallback(() => {
+    bumpRail();
+    if (!isDesktopRail) refreshSessionsOnce();
+  }, [bumpRail, isDesktopRail, refreshSessionsOnce]);
+
   const handleSessionMutated = React.useCallback(
     (event: SessionMutationEvent) => {
       if (event.kind !== "conversation") return;
@@ -1564,14 +1604,17 @@ export default function ChatPage() {
   React.useEffect(() => {
     void reloadConvs();
     const handleVisibilityChange = () => {
-      if (!document.hidden) void reloadConvs();
+      if (!document.hidden) {
+        void reloadConvs();
+        if (!isDesktopRail) refreshSessionsOnce();
+      }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       conversationListSeq.current++;
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [reloadConvs]);
+  }, [reloadConvs, isDesktopRail, refreshSessionsOnce]);
 
   React.useEffect(() => {
     const syncFromLocation = () => {
@@ -1635,6 +1678,7 @@ export default function ChatPage() {
         setTaskDetailsById((current) => ({ ...current, [taskId]: detail }));
       })
       .catch(() => {
+        fetchedTaskIdsRef.current.delete(taskId);
         if (!mountedRef.current) return;
         setTaskDetailsById((current) => ({ ...current, [taskId]: null }));
       });
@@ -1852,6 +1896,7 @@ export default function ChatPage() {
         profiles={profiles}
         scopeApprovalBar={scopeApprovalBar}
         onConvUpdated={handleConvUpdated}
+        onTaskSpawned={handleTaskSpawned}
         onRename={commitRename}
         onTogglePinned={togglePinned}
         onDelete={removeConversation}
@@ -1910,6 +1955,7 @@ export default function ChatPage() {
           });
           void reloadConvs();
           bumpRail();
+          if (!isDesktopRail) refreshSessionsOnce();
           if (draftNavGenRef.current !== startGen) return;
           if (typeof window !== "undefined" && !window.location.pathname.startsWith("/chat")) return;
           setInvalidRequested(false);

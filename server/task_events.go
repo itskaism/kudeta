@@ -27,7 +27,13 @@ const (
 	defaultTaskEventIdlePollInterval   = 15 * time.Second
 	defaultTaskEventBudgetFallbackTick = 30 * time.Second
 	taskEventMessageRingCap            = 512
+	taskEventPendingMsgCap             = 512
 )
+
+type taskMsgUpdate struct {
+	seq uint64
+	msg db.RuntimeMessage
+}
 
 var (
 	taskEventPollInterval      = defaultTaskEventPollInterval
@@ -53,6 +59,7 @@ type taskEventChannel struct {
 	lastLLMCallGen     int64
 	lastBudgetGen      int64
 	lastBudgetCheck    time.Time
+	emittedMsgStatus   map[int64]string
 
 	// Guarded by hub.mu.
 	subs         map[*taskEventSub]struct{}
@@ -69,6 +76,8 @@ type taskEventChannel struct {
 	ringBaseID   int64
 	maxMsgID     int64
 	msgRing      []db.RuntimeMessage
+	msgUpdateSeq uint64
+	msgUpdates   []taskMsgUpdate
 
 	// Lifecycle signaling.
 	wake      chan struct{}
@@ -371,6 +380,24 @@ func (ch *taskEventChannel) pollInitial(ctx context.Context, fallback *Task) (*T
 			`SELECT COALESCE(MAX(id), 0) FROM runtime_agent_messages WHERE exploration_id=$1`,
 			t.ExpID,
 		).Scan(&maxID)
+		if maxID > 0 {
+			rows, qerr := s.m.pg.QueryContext(ctx,
+				`SELECT id, state FROM runtime_agent_messages WHERE exploration_id=$1 AND state IN ($2,$3) ORDER BY id DESC LIMIT $4`,
+				t.ExpID, db.RuntimeMessageQueued, db.RuntimeMessageDelivered, taskEventPendingMsgCap,
+			)
+			if qerr == nil {
+				for rows.Next() {
+					var (
+						id    int64
+						state string
+					)
+					if err := rows.Scan(&id, &state); err == nil {
+						ch.trackPendingMsgState(id, state)
+					}
+				}
+				_ = rows.Close()
+			}
+		}
 	}
 
 	h := ch.hub
@@ -406,6 +433,98 @@ func (ch *taskEventChannel) queryBudget(ctx context.Context, t *Task) ([]byte, [
 	return s.buildTaskBudgetEventPayload(ctx, t)
 }
 
+func isPendingMessageState(state string) bool {
+	return state == db.RuntimeMessageQueued || state == db.RuntimeMessageDelivered
+}
+
+func (ch *taskEventChannel) trackPendingMsgState(id int64, state string) {
+	if id <= 0 {
+		return
+	}
+	if !isPendingMessageState(state) {
+		delete(ch.emittedMsgStatus, id)
+		return
+	}
+	if ch.emittedMsgStatus == nil {
+		ch.emittedMsgStatus = make(map[int64]string)
+	}
+	if _, exists := ch.emittedMsgStatus[id]; !exists && len(ch.emittedMsgStatus) >= taskEventPendingMsgCap {
+		var oldestID int64
+		for k := range ch.emittedMsgStatus {
+			if oldestID == 0 || k < oldestID {
+				oldestID = k
+			}
+		}
+		if oldestID != 0 {
+			delete(ch.emittedMsgStatus, oldestID)
+		}
+	}
+	ch.emittedMsgStatus[id] = state
+}
+
+func (ch *taskEventChannel) pollRuntimeMessages(t *Task, prevMaxMsgID int64) (newMsgs, updatedMsgs []db.RuntimeMessage, err error) {
+	if t.Store == nil {
+		return nil, nil, nil
+	}
+	if len(ch.emittedMsgStatus) == 0 {
+		newMsgs, err = t.Store.RuntimeMessages(hubRuntimeActor, prevMaxMsgID, runtimeRosterPage)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, m := range newMsgs {
+			ch.trackPendingMsgState(m.ID, m.State)
+		}
+		return newMsgs, nil, nil
+	}
+
+	var minTracked int64
+	for id := range ch.emittedMsgStatus {
+		if minTracked == 0 || id < minTracked {
+			minTracked = id
+		}
+	}
+
+	cursor := minTracked - 1
+	const maxPendingScanPages = 10
+	for range maxPendingScanPages {
+		page, perr := t.Store.RuntimeMessages(hubRuntimeActor, cursor, runtimeRosterPage)
+		if perr != nil {
+			return nil, nil, perr
+		}
+		if len(page) == 0 {
+			cursor = prevMaxMsgID
+			break
+		}
+		for _, m := range page {
+			if m.ID <= prevMaxMsgID {
+				if prevState, tracked := ch.emittedMsgStatus[m.ID]; tracked && m.State != prevState {
+					updatedMsgs = append(updatedMsgs, m)
+					ch.trackPendingMsgState(m.ID, m.State)
+				}
+			} else {
+				newMsgs = append(newMsgs, m)
+				ch.trackPendingMsgState(m.ID, m.State)
+			}
+		}
+		lastID := page[len(page)-1].ID
+		cursor = lastID
+		if len(page) < runtimeRosterPage || lastID > prevMaxMsgID {
+			break
+		}
+	}
+	if cursor < prevMaxMsgID {
+		tail, terr := t.Store.RuntimeMessages(hubRuntimeActor, prevMaxMsgID, runtimeRosterPage)
+		if terr != nil {
+			return nil, updatedMsgs, terr
+		}
+		for _, m := range tail {
+			newMsgs = append(newMsgs, m)
+			ch.trackPendingMsgState(m.ID, m.State)
+		}
+	}
+	return newMsgs, updatedMsgs, nil
+}
+
 func (ch *taskEventChannel) pollIncremental(ctx context.Context, fromTimer bool) (*Task, bool) {
 	s := ch.hub.s
 	t, exists := s.m.Task(ch.taskID)
@@ -426,13 +545,7 @@ func (ch *taskEventChannel) pollIncremental(ctx context.Context, fromTimer bool)
 	if agentsErr == nil && t.Store != nil {
 		ch.coordinatorEnsured = true
 	}
-	var (
-		newMsgs []db.RuntimeMessage
-		msgsErr error
-	)
-	if t.Store != nil {
-		newMsgs, msgsErr = t.Store.RuntimeMessages(hubRuntimeActor, prevMaxMsgID, runtimeRosterPage)
-	}
+	newMsgs, updatedMsgs, msgsErr := ch.pollRuntimeMessages(t, prevMaxMsgID)
 
 	curLLMGen := int64(0)
 	if s.engine != nil {
@@ -464,6 +577,25 @@ func (ch *taskEventChannel) pollIncremental(ctx context.Context, fromTimer bool)
 		ch.agentsDigest = agentsDigest
 		ch.agentsData = agentsPayload
 		ch.agentsVer++
+		changed = true
+	}
+	if msgsErr == nil && len(updatedMsgs) > 0 {
+		for _, m := range updatedMsgs {
+			for i := range ch.msgRing {
+				if ch.msgRing[i].ID == m.ID {
+					ch.msgRing[i] = m
+					break
+				}
+			}
+			ch.msgUpdateSeq++
+			ch.msgUpdates = append(ch.msgUpdates, taskMsgUpdate{seq: ch.msgUpdateSeq, msg: m})
+		}
+		if len(ch.msgUpdates) > taskEventMessageRingCap {
+			drop := len(ch.msgUpdates) - taskEventMessageRingCap
+			trimmed := make([]taskMsgUpdate, taskEventMessageRingCap)
+			copy(trimmed, ch.msgUpdates[drop:])
+			ch.msgUpdates = trimmed
+		}
 		changed = true
 	}
 	if msgsErr == nil && len(newMsgs) > 0 {
@@ -594,6 +726,7 @@ func (s *Server) streamTaskEvents(w http.ResponseWriter, r *http.Request) {
 		sentAgentsVer uint64
 		sentBudgetVer uint64
 		lastMsgID     = after
+		lastUpdateSeq uint64
 	)
 
 	// Initial snapshot hydration from the shared channel state.
@@ -615,6 +748,7 @@ func (s *Server) streamTaskEvents(w http.ResponseWriter, r *http.Request) {
 			sentBudgetVer = ch.budgetVer
 			initBudget = ch.budgetData
 		}
+		lastUpdateSeq = ch.msgUpdateSeq
 		if lastMsgID < ch.ringBaseID {
 			needInitialDB = true
 		} else if ch.maxMsgID > lastMsgID {
@@ -684,11 +818,12 @@ func (s *Server) streamTaskEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-sub.notify:
 			var (
-				sendAgents []byte
-				sendBudget []byte
-				ringMsgs   []db.RuntimeMessage
-				needDBPage bool
-				isDeleted  bool
+				sendAgents   []byte
+				sendBudget   []byte
+				ringMsgs     []db.RuntimeMessage
+				stateUpdates []db.RuntimeMessage
+				needDBPage   bool
+				isDeleted    bool
 			)
 			hub.mu.Lock()
 			isDeleted = ch.deleted
@@ -696,6 +831,21 @@ func (s *Server) streamTaskEvents(w http.ResponseWriter, r *http.Request) {
 				if ch.hasAgents && ch.agentsVer != sentAgentsVer {
 					sentAgentsVer = ch.agentsVer
 					sendAgents = ch.agentsData
+				}
+				if ch.msgUpdateSeq > lastUpdateSeq {
+					seen := make(map[int64]int)
+					for _, u := range ch.msgUpdates {
+						if u.seq <= lastUpdateSeq || u.msg.ID > lastMsgID {
+							continue
+						}
+						if idx, ok := seen[u.msg.ID]; ok {
+							stateUpdates[idx] = u.msg
+						} else {
+							seen[u.msg.ID] = len(stateUpdates)
+							stateUpdates = append(stateUpdates, u.msg)
+						}
+					}
+					lastUpdateSeq = ch.msgUpdateSeq
 				}
 				if ch.maxMsgID > lastMsgID {
 					if lastMsgID >= ch.ringBaseID {
@@ -722,6 +872,11 @@ func (s *Server) streamTaskEvents(w http.ResponseWriter, r *http.Request) {
 				writeEvent("agents", 0, sendAgents)
 			}
 			if needDBPage {
+				if len(stateUpdates) > 0 {
+					if payload, nextAfter, err := marshalTaskMessagesPayload(stateUpdates, lastMsgID); err == nil {
+						writeEvent("messages", nextAfter, payload)
+					}
+				}
 				if current, exists := s.m.Task(t.ID); exists {
 					t = current
 					if payload, nextAfter, count, err := s.buildTaskMessagesEventPayload(t, actor, lastMsgID); err == nil {
@@ -743,8 +898,11 @@ func (s *Server) streamTaskEvents(w http.ResponseWriter, r *http.Request) {
 						log.Printf("[task-events] task=%s catchup messages: %v", t.ID, err)
 					}
 				}
-			} else if len(ringMsgs) > 0 {
-				if payload, nextAfter, err := marshalTaskMessagesPayload(ringMsgs, lastMsgID); err == nil {
+			} else if len(stateUpdates) > 0 || len(ringMsgs) > 0 {
+				batch := make([]db.RuntimeMessage, 0, len(stateUpdates)+len(ringMsgs))
+				batch = append(batch, stateUpdates...)
+				batch = append(batch, ringMsgs...)
+				if payload, nextAfter, err := marshalTaskMessagesPayload(batch, lastMsgID); err == nil {
 					lastMsgID = nextAfter
 					writeEvent("messages", nextAfter, payload)
 				}

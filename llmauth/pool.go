@@ -612,7 +612,7 @@ func (p *CredentialPool) replaceAccountCredsLocked(accountID string, creds Crede
 }
 
 // WrapTransport wraps base with credential injection and automatic cooldown
-// reporting when upstream responds with HTTP 429 or 402.
+// reporting when upstream responds with HTTP 429, 402, or 401.
 func (p *CredentialPool) WrapTransport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
@@ -661,12 +661,17 @@ func (rt poolRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 		if err != nil || resp == nil {
 			return resp, err
 		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusPaymentRequired {
-			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), rt.pool.nowSafe())
+		if resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusPaymentRequired ||
+			resp.StatusCode == http.StatusUnauthorized {
+			retryAfter := defaultRateLimitCooldown
+			if resp.StatusCode != http.StatusUnauthorized {
+				retryAfter = ParseRetryAfter(resp.Header.Get("Retry-After"), rt.pool.nowSafe())
+			}
 			rt.pool.ReportRateLimitWithReason(accountID, retryAfter, fmt.Sprintf("HTTP %d from upstream", resp.StatusCode))
 			tried[accountID] = true
 
-			// Fail over immediately within the pool on both 429 and 402 while
+			// Fail over immediately within the pool on 429, 402, or 401 while
 			// another healthy account remains and the request body can be replayed.
 			if req.Context().Err() == nil &&
 				(req.Body == nil || req.GetBody != nil) &&

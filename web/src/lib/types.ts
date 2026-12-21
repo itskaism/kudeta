@@ -999,6 +999,7 @@ export interface TrafficHost {
 export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean;
+  finding_retest_auto?: boolean;
   llm_record: boolean;
   web_search_enabled: boolean;
   web_search_backend: string;
@@ -1006,10 +1007,15 @@ export interface Settings {
   tavily_key_set: boolean;
   brave_search_api_key?: string;
   tavily_search_api_key?: string;
+  web_search_searxng_url?: string;
   web_search_proxy?: string;
   global_proxy?: string;
   python_interpreter?: string;
   workers?: number;
+  target_rps?: number;
+  target_burst?: number;
+  retention_days?: number;
+  retention_tasks?: boolean;
   task_concurrency_enabled?: boolean;
   task_concurrency_limit?: number;
   llm_pool_enabled?: boolean;

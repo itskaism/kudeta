@@ -147,6 +147,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.forward(w, r, "")
 }
 
+type admitError struct {
+	status int
+	msg    string
+}
+
+func (e *admitError) Error() string { return e.msg }
+
 func authority(u *url.URL) (string, int, error) {
 	if u == nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" {
 		return "", 0, errors.New("only absolute HTTP(S) targets are supported")
@@ -154,20 +161,6 @@ func authority(u *url.URL) (string, int, error) {
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "" || strings.ContainsAny(host, "\x00\r\n/%") {
 		return "", 0, errors.New("invalid target host")
-	}
-	for _, segment := range strings.Split(u.Path, "/") {
-		if segment == "." || segment == ".." {
-			return "", 0, errors.New("ambiguous path is not admitted")
-		}
-	}
-	escaped := strings.ToLower(u.EscapedPath())
-	for _, marker := range []string{"%2f", "%5c", "%25", "%00"} {
-		if strings.Contains(escaped, marker) {
-			return "", 0, errors.New("ambiguous encoded path is not admitted")
-		}
-	}
-	if strings.Contains(u.Path, "\\") {
-		return "", 0, errors.New("ambiguous path is not admitted")
 	}
 	port := 80
 	if u.Scheme == "https" {
@@ -183,10 +176,30 @@ func authority(u *url.URL) (string, int, error) {
 	return host, port, nil
 }
 
+// checkPathAmbiguity rejects dot-segments, backslashes, and encoded delimiters
+// or null bytes when the target host has path-level scope rules.
+func checkPathAmbiguity(u *url.URL) error {
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." {
+			return errors.New("ambiguous path is not admitted")
+		}
+	}
+	escaped := strings.ToLower(u.EscapedPath())
+	for _, marker := range []string{"%2f", "%5c", "%25", "%00"} {
+		if strings.Contains(escaped, marker) {
+			return errors.New("ambiguous encoded path is not admitted")
+		}
+	}
+	if strings.Contains(u.Path, "\\") {
+		return errors.New("ambiguous path is not admitted")
+	}
+	return nil
+}
+
 func (g *Gateway) admit(ctx context.Context, u *url.URL) (string, error) {
 	host, port, err := authority(u)
 	if err != nil {
-		return "", err
+		return "", &admitError{status: http.StatusBadRequest, msg: err.Error()}
 	}
 	policy, err := g.opts.Policy(ctx)
 	if err != nil {
@@ -194,6 +207,11 @@ func (g *Gateway) admit(ctx context.Context, u *url.URL) (string, error) {
 	}
 	if policy == nil || policy.Open() {
 		return "", errors.New("an explicit authorized scope is required")
+	}
+	if policy.HasPathRestrictions(host) {
+		if err := checkPathAmbiguity(u); err != nil {
+			return "", &admitError{status: http.StatusBadRequest, msg: err.Error()}
+		}
 	}
 	if v, why := policy.Check(host, port, u.EscapedPath()); v != scope.Allow {
 		return "", fmt.Errorf("scope denied: %s", why)
@@ -259,7 +277,12 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 	}
 	address, err := g.admit(r.Context(), &u)
 	if err != nil {
-		denied(w, 403, err.Error())
+		status := http.StatusForbidden
+		var ae *admitError
+		if errors.As(err, &ae) && ae.status != 0 {
+			status = ae.status
+		}
+		denied(w, status, err.Error())
 		return
 	}
 	out := r.Clone(r.Context())

@@ -35,7 +35,10 @@ type containedNetworkTool interface {
 }
 
 func containedNetwork(t actool.CoreTool) containedNetworkTool {
-	for {
+	for range 8 {
+		if t == nil {
+			return nil
+		}
 		switch v := t.(type) {
 		case containedNetworkTool:
 			return v
@@ -43,10 +46,26 @@ func containedNetwork(t actool.CoreTool) containedNetworkTool {
 			t = v.CoreTool
 		case *aliasTool:
 			t = v.CoreTool
+		case interface{ Unwrap() actool.CoreTool }:
+			next := v.Unwrap()
+			if next == nil {
+				return nil
+			}
+			t = next
 		default:
 			return nil
 		}
 	}
+	if v, ok := t.(containedNetworkTool); ok {
+		return v
+	}
+	return nil
+}
+
+// ValidateSearXNGURL validates and normalizes an admin-configured self-hosted
+// SearXNG base URL.
+func ValidateSearXNGURL(raw string) (string, error) {
+	return search.SearXNGEndpoint(raw)
 }
 
 type boundedSearchTool struct {
@@ -270,9 +289,87 @@ func searchEndpoints(opts WebSearchOpts, probe bool) (backend string, deepseekUR
 			return backend, ep, []string{ep}, nil
 		}
 		return backend, ep, append([]string{ep}, publicEndpoints...), nil
+	case "searxng":
+		if _, sxErr := search.SearXNGEndpoint(opts.SearXNGURL); sxErr != nil {
+			return "", "", nil, sxErr
+		}
+		if probe {
+			return backend, "", nil, nil
+		}
+		return backend, "", publicEndpoints, nil
 	default:
-		return "", "", nil, fmt.Errorf("unknown search backend %q (expected ddgs, public, brave-free, tavily, or deepseek)", backend)
+		return "", "", nil, fmt.Errorf("unknown search backend %q (expected ddgs, public, brave-free, tavily, deepseek, or searxng)", backend)
 	}
+}
+
+type pinnedSearXNGRoundTripper struct {
+	scheme string
+	host   string
+	base   *http.Transport
+}
+
+func (rt *pinnedSearXNGRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("%w: missing request URL", search.ErrGatewayDenied)
+	}
+	if !strings.EqualFold(req.URL.Scheme, rt.scheme) || !strings.EqualFold(req.URL.Host, rt.host) {
+		return nil, fmt.Errorf("%w: SearXNG transport refused off-host request", search.ErrGatewayDenied)
+	}
+	return rt.base.RoundTrip(req)
+}
+
+// newSearXNGClient builds an HTTP client bound exclusively to the validated
+// admin-configured SearXNG scheme and host:port with redirects disabled.
+func newSearXNGClient(rawURL string, roots *x509.CertPool, dialTracker *dialFailureTracker) (*http.Client, func(), error) {
+	endpoint, err := search.SearXNGEndpoint(rawURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, nil, err
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	wantAddr := net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if !strings.EqualFold(addr, wantAddr) {
+				return nil, fmt.Errorf("%w: SearXNG transport refused dial to %s", search.ErrGatewayDenied, addr)
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, wantAddr)
+			if dialErr != nil && dialTracker != nil {
+				dialTracker.count.Add(1)
+			}
+			return conn, dialErr
+		},
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    roots,
+		},
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 35 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	client := &http.Client{
+		Transport: &pinnedSearXNGRoundTripper{
+			scheme: u.Scheme,
+			host:   u.Host,
+			base:   tr,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return client, tr.CloseIdleConnections, nil
 }
 
 // openSearchChain opens ONE multi-endpoint HTTPS-only SSRF-pinned egress.Gateway
@@ -286,110 +383,138 @@ func openSearchChain(opts WebSearchOpts, roots *x509.CertPool, probe bool) (*sea
 		return nil, nil, err
 	}
 
-	var policyLines []string
-	for _, ep := range endpoints {
-		policyLines = append(policyLines, "allow "+ep)
-	}
-	policy, err := scope.Compile(strings.Join(policyLines, "\n"))
-	if err != nil {
-		return nil, nil, err
-	}
-
-	baseDial, err := egress.FixedDialer(opts.Proxy, strings.TrimSpace(opts.Proxy) == "")
-	if err != nil {
-		return nil, nil, err
-	}
 	dialTracker := &dialFailureTracker{}
-	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, dialErr := baseDial(ctx, network, address)
-		if dialErr != nil {
-			dialTracker.count.Add(1)
+	var closers []func()
+	closeAll := func() {
+		for _, fn := range closers {
+			if fn != nil {
+				fn()
+			}
 		}
-		return conn, dialErr
 	}
 
-	gateway, err := egress.New(egress.Options{
-		Policy: func(context.Context) (*scope.Policy, error) { return policy, nil },
-		Dial:   dial,
-		Roots:  roots,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		_ = gateway.Close()
-		return nil, nil, err
-	}
-
-	// Scope checks host, port and path, but a redirect can downgrade on the same port.
-	httpsOnly := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			http.Error(w, "search requires HTTPS", http.StatusForbidden)
-			return
+	var sxClient *http.Client
+	if backend == "searxng" {
+		var sxClose func()
+		sxClient, sxClose, err = newSearXNGClient(opts.SearXNGURL, roots, dialTracker)
+		if err != nil {
+			return nil, nil, err
 		}
-		gateway.ServeHTTP(w, r)
-	})
-	server := &http.Server{
-		Handler:           httpsOnly,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       30 * time.Second,
-		MaxHeaderBytes:    64 << 10,
+		closers = append(closers, sxClose)
 	}
 
-	clientRoots := x509.NewCertPool()
-	if !clientRoots.AppendCertsFromPEM(gateway.RootPEM()) {
-		_ = server.Close()
-		_ = listener.Close()
-		_ = gateway.Close()
-		return nil, nil, errors.New("invalid search gateway CA")
-	}
+	var client *http.Client
+	if len(endpoints) > 0 {
+		var policyLines []string
+		for _, ep := range endpoints {
+			policyLines = append(policyLines, "allow "+ep)
+		}
+		policy, err := scope.Compile(strings.Join(policyLines, "\n"))
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
 
-	proxyURL, err := url.Parse("http://" + listener.Addr().String())
-	if err != nil {
-		_ = server.Close()
-		_ = listener.Close()
-		_ = gateway.Close()
-		return nil, nil, err
-	}
-
-	transport := &http.Transport{
-		Proxy: http.ProxyURL(proxyURL),
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    clientRoots,
-		},
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 35 * time.Second,
-		IdleConnTimeout:       30 * time.Second,
-	}
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("%w: too many redirects", search.ErrGatewayDenied)
+		baseDial, err := egress.FixedDialer(opts.Proxy, strings.TrimSpace(opts.Proxy) == "")
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, dialErr := baseDial(ctx, network, address)
+			if dialErr != nil {
+				dialTracker.count.Add(1)
 			}
-			if req.URL.Scheme != "https" {
-				return fmt.Errorf("%w: redirect downgraded to non-HTTPS", search.ErrGatewayDenied)
-			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-				req.Header.Del("Authorization")
-				req.Header.Del("X-Api-Key")
-				req.Header.Del("X-Subscription-Token")
-			}
-			return nil
-		},
-	}
+			return conn, dialErr
+		}
 
-	closeFn := func() {
-		transport.CloseIdleConnections()
-		_ = server.Close()
-		_ = listener.Close()
-		_ = gateway.Close()
-	}
+		gateway, err := egress.New(egress.Options{
+			Policy: func(context.Context) (*scope.Policy, error) { return policy, nil },
+			Dial:   dial,
+			Roots:  roots,
+		})
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
 
-	go func() { _ = server.Serve(listener) }()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = gateway.Close()
+			closeAll()
+			return nil, nil, err
+		}
+
+		// Scope checks host, port and path, but a redirect can downgrade on the same port.
+		httpsOnly := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "search requires HTTPS", http.StatusForbidden)
+				return
+			}
+			gateway.ServeHTTP(w, r)
+		})
+		server := &http.Server{
+			Handler:           httpsOnly,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			MaxHeaderBytes:    64 << 10,
+		}
+
+		clientRoots := x509.NewCertPool()
+		if !clientRoots.AppendCertsFromPEM(gateway.RootPEM()) {
+			_ = server.Close()
+			_ = listener.Close()
+			_ = gateway.Close()
+			closeAll()
+			return nil, nil, errors.New("invalid search gateway CA")
+		}
+
+		proxyURL, err := url.Parse("http://" + listener.Addr().String())
+		if err != nil {
+			_ = server.Close()
+			_ = listener.Close()
+			_ = gateway.Close()
+			closeAll()
+			return nil, nil, err
+		}
+
+		transport := &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    clientRoots,
+			},
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 35 * time.Second,
+			IdleConnTimeout:       30 * time.Second,
+		}
+		client = &http.Client{
+			Transport: transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return fmt.Errorf("%w: too many redirects", search.ErrGatewayDenied)
+				}
+				if req.URL.Scheme != "https" {
+					return fmt.Errorf("%w: redirect downgraded to non-HTTPS", search.ErrGatewayDenied)
+				}
+				if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+					req.Header.Del("Authorization")
+					req.Header.Del("X-Api-Key")
+					req.Header.Del("X-Subscription-Token")
+				}
+				return nil
+			},
+		}
+
+		closers = append(closers, func() {
+			transport.CloseIdleConnections()
+			_ = server.Close()
+			_ = listener.Close()
+			_ = gateway.Close()
+		})
+
+		go func() { _ = server.Serve(listener) }()
+	}
 
 	var cooldowns *search.CooldownTracker
 	var cache *search.Cache
@@ -398,9 +523,12 @@ func openSearchChain(opts WebSearchOpts, roots *x509.CertPool, probe bool) (*sea
 		cache = search.NewCache(256, 5*time.Minute, nil)
 	}
 
-	ddg := &search.DDGProvider{Client: client, DialFailures: dialTracker}
+	var ddg search.Provider
+	if client != nil {
+		ddg = &search.DDGProvider{Client: client, DialFailures: dialTracker}
+	}
 	var public *search.PublicMetaProvider
-	if !probe || backend == "public" {
+	if client != nil && (!probe || backend == "public") {
 		public = search.NewPublicMetaProvider(client, dialTracker, cooldowns)
 	}
 
@@ -418,6 +546,12 @@ func openSearchChain(opts WebSearchOpts, roots *x509.CertPool, probe bool) (*sea
 			Endpoint:     deepseekURL,
 			DialFailures: dialTracker,
 		}
+	case "searxng":
+		primary = &search.SearXNGProvider{
+			Client:       sxClient,
+			BaseURL:      strings.TrimSpace(opts.SearXNGURL),
+			DialFailures: dialTracker,
+		}
 	}
 
 	chain := search.NewChain(search.ChainConfig{
@@ -429,7 +563,7 @@ func openSearchChain(opts WebSearchOpts, roots *x509.CertPool, probe bool) (*sea
 		Cache:     cache,
 		Secrets:   searchSecrets(opts),
 	})
-	return chain, closeFn, nil
+	return chain, closeAll, nil
 }
 
 const maxSearchOutputBytes = 50000

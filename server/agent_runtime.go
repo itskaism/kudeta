@@ -195,12 +195,12 @@ func (s *Server) computeRuntimeToolCatalogue() (map[string]bool, bool) {
 	if err != nil || worker == nil {
 		return allowed, err == nil
 	}
-	browserSkill := false
+	skillMCPs := map[string]bool{}
 	if reg := visibleSkills(s.m.pg, worker.ID, s.skillDir); reg != nil {
 		allowed[reg.Tool().Name()] = true
 		for _, skill := range reg.List() {
 			for _, name := range skill.MCPs {
-				browserSkill = browserSkill || name == "browser"
+				skillMCPs[name] = true
 			}
 		}
 	}
@@ -214,7 +214,7 @@ func (s *Server) computeRuntimeToolCatalogue() (map[string]bool, bool) {
 		return allowed, false
 	}
 	for _, m := range servers {
-		if m.Name == "browser" && m.Transport == "stdio" && m.Enabled && (visible[m.ID] || browserSkill) {
+		if isIsolatedBrowserMCP(m) && m.Enabled && (visible[m.ID] || skillMCPs[m.Name]) {
 			for _, tool := range m.Tools {
 				allowed[tool] = true
 			}

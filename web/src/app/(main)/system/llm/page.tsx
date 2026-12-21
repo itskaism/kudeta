@@ -898,30 +898,49 @@ type ProviderLogin = {
   refreshAccounts?: () => void;
 };
 
+type AccountBusyAction = "refresh" | "clear-cooldown" | "remove";
+
 function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (login: ProviderLogin) => void }) {
   const [accounts, setAccounts] = React.useState<LLMOAuthPoolAccountStatus[] | null>(null);
   const [loadError, setLoadError] = React.useState("");
   const [loading, setLoading] = React.useState(true);
-  const [removing, setRemoving] = React.useState<string | null>(null);
+  const [busyAction, setBusyAction] = React.useState<Record<string, AccountBusyAction>>({});
   const [now, setNow] = React.useState(Date.now);
   const requestId = React.useRef(0);
   const addRef = React.useRef<HTMLButtonElement>(null);
+  const hasAnyBusy = Object.keys(busyAction).length > 0;
 
-  const reload = React.useCallback(async () => {
-    const id = ++requestId.current;
-    setLoading(true);
-    setLoadError("");
-    try {
-      const result = await api.llmOAuthAccounts(profile.id);
-      if (id !== requestId.current) return;
-      setAccounts(result);
-      setNow(Date.now());
-    } catch (error) {
-      if (id === requestId.current) setLoadError(error instanceof Error ? error.message : "Please try again.");
-    } finally {
-      if (id === requestId.current) setLoading(false);
-    }
-  }, [profile.id]);
+  const setRowBusy = React.useCallback((accountId: string, action: AccountBusyAction) => {
+    setBusyAction((current) => ({ ...current, [accountId]: action }));
+  }, []);
+
+  const clearRowBusy = React.useCallback((accountId: string) => {
+    setBusyAction((current) => {
+      if (!(accountId in current)) return current;
+      const next = { ...current };
+      delete next[accountId];
+      return next;
+    });
+  }, []);
+
+  const reload = React.useCallback(
+    async (silent = false) => {
+      const id = ++requestId.current;
+      if (!silent) setLoading(true);
+      setLoadError("");
+      try {
+        const result = await api.llmOAuthAccounts(profile.id);
+        if (id !== requestId.current) return;
+        setAccounts(result);
+        setNow(Date.now());
+      } catch (error) {
+        if (id === requestId.current) setLoadError(error instanceof Error ? error.message : "Please try again.");
+      } finally {
+        if (id === requestId.current) setLoading(false);
+      }
+    },
+    [profile.id],
+  );
 
   React.useEffect(() => {
     void reload();
@@ -931,7 +950,7 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
   }, [reload]);
 
   React.useEffect(() => {
-    if (!accounts || loading || loadError || removing) return;
+    if (!accounts || loading || loadError || hasAnyBusy) return;
     let nextChange = Infinity;
     let nextTick = Infinity;
     for (const account of accounts) {
@@ -948,24 +967,61 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
     const delay = Math.min(2_147_483_647, Math.min(nextChange, nextTick) - Date.now());
     const timer = window.setTimeout(() => {
       const time = Date.now();
-      if (time >= nextChange) void reload();
+      if (time >= nextChange) void reload(true);
       else setNow(time);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [accounts, now, loading, loadError, removing, reload]);
+  }, [accounts, now, loading, loadError, hasAnyBusy, reload]);
+
+  async function refreshAccount(account: LLMOAuthPoolAccountStatus, label: string) {
+    if (busyAction[account.id]) return;
+    setRowBusy(account.id, "refresh");
+    try {
+      const result = await api.llmOAuthAccountRefresh(profile.id, account.id);
+      if (result.accounts) {
+        setAccounts(result.accounts);
+        setNow(Date.now());
+      }
+      toast.success(`Refreshed token for ${label}`);
+      await reload(true);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not refresh the OAuth token.");
+    } finally {
+      clearRowBusy(account.id);
+    }
+  }
+
+  async function clearAccountCooldown(account: LLMOAuthPoolAccountStatus, label: string) {
+    if (busyAction[account.id]) return;
+    setRowBusy(account.id, "clear-cooldown");
+    try {
+      const result = await api.llmOAuthAccountClearCooldown(profile.id, account.id);
+      if (result.accounts) {
+        setAccounts(result.accounts);
+        setNow(Date.now());
+      }
+      toast.success(`Cleared cooldown for ${label}`);
+      await reload(true);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not clear cooldown.");
+    } finally {
+      clearRowBusy(account.id);
+    }
+  }
 
   async function removeAccount(accountId: string) {
-    setRemoving(accountId);
+    if (busyAction[accountId]) return;
+    setRowBusy(accountId, "remove");
     try {
       await api.deleteLLMOAuthPoolAccount(profile.id, accountId);
       setAccounts((list) => list?.filter((entry) => entry.id !== accountId) ?? null);
       toast.success("Backup account removed");
-      void reload();
+      void reload(true);
       addRef.current?.focus();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Could not remove the backup account.");
     } finally {
-      setRemoving(null);
+      clearRowBusy(accountId);
     }
   }
 
@@ -981,7 +1037,7 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
             {accounts ? "Account details may be out of date. " : "Could not load accounts. "}
             {loadError}
           </p>
-          <Button type="button" variant="outline" size="sm" onClick={reload}>
+          <Button type="button" variant="outline" size="sm" onClick={() => void reload(false)}>
             Retry
           </Button>
         </div>
@@ -993,6 +1049,8 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
             const label = account.email || account.account_id || (account.is_primary ? "Primary account" : account.id);
             const remaining = account.cooldown_until ? Math.ceil((Date.parse(account.cooldown_until) - now) / 1000) : 0;
             const expired = account.expires_at && Date.parse(account.expires_at) <= now;
+            const rowBusy = busyAction[account.id];
+            const rowDisabled = Boolean(rowBusy) || loading || Boolean(loadError);
             return (
               <li key={account.id} className="grid grid-cols-1 gap-1.5 py-3 first:pt-0 last:pb-0">
                 <span className="select-text text-sm font-medium">{label}</span>
@@ -1008,6 +1066,37 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
                     </Badge>
                   )}
                   {expired && <Badge variant="outline">Token expired</Badge>}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="min-h-11 sm:min-h-8"
+                    disabled={rowDisabled}
+                    aria-label={`Refresh token for ${label}`}
+                    onClick={() => void refreshAccount(account, label)}
+                  >
+                    <RefreshCwIcon
+                      aria-hidden="true"
+                      className={cn("size-3.5", rowBusy === "refresh" && "motion-safe:animate-spin")}
+                    />
+                    {rowBusy === "refresh" ? "Refreshing…" : "Refresh token"}
+                  </Button>
+                  {account.on_cooldown && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="min-h-11 sm:min-h-8"
+                      disabled={rowDisabled}
+                      aria-label={`Clear cooldown for ${label}`}
+                      onClick={() => void clearAccountCooldown(account, label)}
+                    >
+                      <RotateCcwIcon aria-hidden="true" className="size-3.5" />
+                      {rowBusy === "clear-cooldown" ? "Clearing…" : "Clear cooldown"}
+                    </Button>
+                  )}
                   {!account.is_primary && (
                     <AlertDialog>
                       <AlertDialogTrigger asChild>
@@ -1016,10 +1105,10 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
                           size="sm"
                           variant="ghost"
                           className="ml-auto min-h-11 sm:min-h-8"
-                          disabled={!!removing || loading || !!loadError}
+                          disabled={rowDisabled}
                           aria-label={`Remove ${label}`}
                         >
-                          {removing === account.id ? "Removing…" : "Remove"}
+                          {rowBusy === "remove" ? "Removing…" : "Remove"}
                         </Button>
                       </AlertDialogTrigger>
                       <AlertDialogContent className="[overflow-wrap:anywhere]">
@@ -1033,10 +1122,10 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
                           <AlertDialogCancel>Cancel</AlertDialogCancel>
                           <AlertDialogAction
                             variant="destructive"
-                            disabled={!!removing}
+                            disabled={rowBusy === "remove"}
                             onClick={() => void removeAccount(account.id)}
                           >
-                            {removing === account.id ? "Removing…" : "Remove account"}
+                            {rowBusy === "remove" ? "Removing…" : "Remove account"}
                           </AlertDialogAction>
                         </AlertDialogFooter>
                       </AlertDialogContent>
@@ -1061,8 +1150,8 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
         type="button"
         variant="outline"
         className="h-auto min-h-11 whitespace-normal"
-        disabled={!!removing}
-        onClick={() => onLogin({ profile, refreshAccounts: reload })}
+        disabled={Object.values(busyAction).includes("remove")}
+        onClick={() => onLogin({ profile, refreshAccounts: () => void reload(true) })}
       >
         <PlusIcon aria-hidden="true" /> Add backup account
       </Button>

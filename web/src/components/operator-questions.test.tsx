@@ -242,7 +242,16 @@ describe("operator question inline scope helper", () => {
         }),
       );
 
-    render(<OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[scopeQuestion]} />);
+    const onScopeUpdated = vi.fn();
+    render(
+      <OperatorQuestions
+        owner="tasks"
+        ownerId="9"
+        activity={activity}
+        providedQuestions={[scopeQuestion]}
+        onScopeUpdated={onScopeUpdated}
+      />,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Add api.refuseless.com to scope" }));
     await advance();
@@ -257,6 +266,7 @@ describe("operator question inline scope helper", () => {
       digest: "digest-9",
       auto_resume: true,
     });
+    expect(onScopeUpdated).toHaveBeenCalledTimes(1);
     expect(
       screen.getByText("Added allow api.refuseless.com to authorized scope. Answer below to continue."),
     ).toBeInTheDocument();
@@ -279,7 +289,16 @@ describe("operator question inline scope helper", () => {
       .mockResolvedValueOnce(Response.json({ source: "allow refuseless.com", digest: "digest-2", open: false }))
       .mockResolvedValueOnce(Response.json({ error: "Scope digest conflict" }, { status: 409 }));
 
-    render(<OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[scopeQuestion]} />);
+    const onScopeUpdated = vi.fn();
+    render(
+      <OperatorQuestions
+        owner="tasks"
+        ownerId="9"
+        activity={activity}
+        providedQuestions={[scopeQuestion]}
+        onScopeUpdated={onScopeUpdated}
+      />,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "+ subdomains" }));
     await advance();
@@ -289,6 +308,7 @@ describe("operator question inline scope helper", () => {
       digest: "digest-1",
       auto_resume: true,
     });
+    expect(onScopeUpdated).toHaveBeenCalledTimes(1);
     expect(
       screen.getByText("Added allow *.refuseless.com to authorized scope. Answer below to continue."),
     ).toBeInTheDocument();
@@ -296,19 +316,51 @@ describe("operator question inline scope helper", () => {
     fireEvent.click(screen.getByRole("button", { name: "+ subdomains" }));
     await advance();
     expect(screen.getByText("Already covered by authorized scope.")).toBeInTheDocument();
+    expect(onScopeUpdated).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledTimes(3);
 
     fireEvent.click(screen.getByRole("button", { name: "Add api.refuseless.com to scope" }));
     await advance();
     expect(screen.getByRole("alert")).toHaveTextContent("Scope digest conflict");
+    expect(onScopeUpdated).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["authorize", "Please authorize staging.example.com before I continue."],
+    ["authorized", "Is api.example.com authorized for active testing?"],
+    ["allowlist", "Should I add api.example.com to the allowlist?"],
+    ["whitelist", "Can we whitelist api.example.com?"],
+    ["allow host", "Should we allow api.example.com for this run?"],
+    ["out-of-scope", "Host api.example.com is currently out-of-scope."],
+    ["izin", "Apakah ada izin untuk menguji api.example.com?"],
+    ["cakupan", "Target api.example.com berada di luar cakupan."],
+  ])("shows the inline scope helper for %s phrasing", (_label, text) => {
+    const prompt: OperatorQuestion = {
+      ...scopeQuestion,
+      id: `q-${_label}`,
+      request: { question: text, multiple: false, options: [] },
+    };
+    render(<OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[prompt]} />);
+
+    expect(screen.getByText("Answering a question does not change authorized scope.")).toBeInTheDocument();
   });
 
   it("does not show the scope helper strip for non-scope questions or conversation questions", () => {
+    const redirectQuestion: OperatorQuestion = {
+      ...question,
+      id: "q-redirect",
+      request: { question: "Should I allow redirects during login checks?", multiple: false, options: [] },
+    };
     const { rerender } = render(
       <OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[question]} />,
     );
     expect(screen.queryByText("Answering a question does not change authorized scope.")).toBeNull();
     expect(screen.queryByRole("link", { name: "Open scope rules" })).toBeNull();
+
+    rerender(
+      <OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[redirectQuestion]} />,
+    );
+    expect(screen.queryByText("Answering a question does not change authorized scope.")).toBeNull();
 
     rerender(
       <OperatorQuestions owner="conversations" ownerId="4" activity={activity} providedQuestions={[scopeQuestion]} />,

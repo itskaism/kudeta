@@ -142,12 +142,13 @@ type Reviewer func(ctx context.Context, profileID int64, prompt string, input Re
 // Interceptor holds the rule cache, the enabled-tool cache and the in-flight
 // approvals. It is safe for concurrent use.
 type Interceptor struct {
-	db           *db.DB
-	mu           sync.RWMutex
-	cached       []compiledRule  // priority DESC; nil = not loaded
-	enabledTools map[string]bool // nil = not loaded
-	pending      *pendingManager
-	reviewer     Reviewer // nil = judge not wired
+	db               *db.DB
+	mu               sync.RWMutex
+	cached           []compiledRule  // priority DESC; nil = not loaded
+	enabledTools     map[string]bool // nil = not loaded
+	enabledToolsNorm map[string]bool // normalized fallback keys; nil = not loaded
+	pending          *pendingManager
+	reviewer         Reviewer // nil = judge not wired
 }
 
 // SetReviewer installs the judge callback; nil disables it.
@@ -159,9 +160,78 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 
 // defaultEnabledTools enter the rule system when no setting has been saved.
 var defaultEnabledTools = []string{
-	"Bash", "WebFetch", "web_search",
+	"Bash", "Monitor", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
+}
+
+// canonicalToolNames maps normalized tool names (lowercased, underscores
+// removed) to their official canonical names so model-facing aliases such as
+// "bash", "web_fetch", or "monitor" resolve to the same policy surface.
+var canonicalToolNames = map[string]string{
+	"bash":       "Bash",
+	"monitor":    "Monitor",
+	"webfetch":   "WebFetch",
+	"websearch":  "web_search",
+	"shellopen":  "shell_open",
+	"shellsend":  "shell_send",
+	"shellread":  "shell_read",
+	"shellclose": "shell_close",
+	"shelllist":  "shell_list",
+	"write":      "Write",
+	"edit":       "Edit",
+	"multiedit":  "MultiEdit",
+	"read":       "Read",
+	"ls":         "LS",
+	"glob":       "Glob",
+	"grep":       "Grep",
+	"taskoutput": "TaskOutput",
+	"taskstop":   "TaskStop",
+	"tasklist":   "TaskList",
+	"todowrite":  "TodoWrite",
+	"skill":      "Skill",
+	"dnslookup":  "dns_lookup",
+}
+
+// CanonicalToolName maps known tool aliases (case or snake_case variants) to
+// their canonical name while preserving custom and MCP tool names unchanged.
+func CanonicalToolName(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || strings.Contains(trimmed, "__") {
+		return trimmed
+	}
+	if canon, ok := canonicalToolNames[toolMatchKey(trimmed)]; ok {
+		return canon
+	}
+	return trimmed
+}
+
+// toolMatchKey builds a case-insensitive lookup key. Non-MCP names also ignore
+// underscores so CamelCase and snake_case custom tool aliases match.
+func toolMatchKey(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if strings.Contains(lower, "__") {
+		return lower
+	}
+	return strings.ReplaceAll(lower, "_", "")
+}
+
+func canonicalizeToolList(tools []string) []string {
+	out := make([]string, 0, len(tools))
+	seen := make(map[string]bool, len(tools))
+	for _, name := range tools {
+		canon := CanonicalToolName(name)
+		if canon == "" {
+			continue
+		}
+		key := toolMatchKey(canon)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, canon)
+	}
+	return out
 }
 
 // New creates an interceptor over d. The caches load lazily.
@@ -175,6 +245,7 @@ func (i *Interceptor) Invalidate() {
 	i.mu.Lock()
 	i.cached = nil
 	i.enabledTools = nil
+	i.enabledToolsNorm = nil
 	i.mu.Unlock()
 }
 
@@ -203,24 +274,33 @@ func (i *Interceptor) loadLocked() error {
 
 	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
 	if !ok {
-		m := make(map[string]bool, len(defaultEnabledTools))
-		for _, n := range defaultEnabledTools {
-			m[n] = true
-		}
-		i.enabledTools = m
+		i.setEnabledToolsCacheLocked(defaultEnabledTools)
 		return nil
 	}
 	var names []string
 	if json.Unmarshal([]byte(val), &names) != nil {
 		i.enabledTools = map[string]bool{}
+		i.enabledToolsNorm = map[string]bool{}
 		return nil
 	}
+	i.setEnabledToolsCacheLocked(names)
+	return nil
+}
+
+func (i *Interceptor) setEnabledToolsCacheLocked(names []string) {
 	m := make(map[string]bool, len(names))
+	norm := make(map[string]bool, len(names))
 	for _, n := range names {
-		m[n] = true
+		canon := CanonicalToolName(n)
+		if canon == "" {
+			continue
+		}
+		m[canon] = true
+		m[strings.TrimSpace(n)] = true
+		norm[toolMatchKey(canon)] = true
 	}
 	i.enabledTools = m
-	return nil
+	i.enabledToolsNorm = norm
 }
 
 func (i *Interceptor) rules() ([]compiledRule, error) {
@@ -243,11 +323,18 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 	return i.cached, nil
 }
 
-// IsToolEnabled reports whether the tool enters rule evaluation.
+// IsToolEnabled reports whether the tool enters rule evaluation. Aliases and
+// case variants resolve against canonical and normalized enabled keys.
 func (i *Interceptor) IsToolEnabled(name string) bool {
+	canon := CanonicalToolName(name)
+	if canon == "" {
+		return false
+	}
+	key := toolMatchKey(canon)
+
 	i.mu.RLock()
 	if i.enabledTools != nil {
-		v := i.enabledTools[name]
+		v := i.enabledTools[canon] || i.enabledToolsNorm[key]
 		i.mu.RUnlock()
 		return v
 	}
@@ -258,7 +345,7 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	if i.enabledTools == nil {
 		_ = i.loadLocked()
 	}
-	return i.enabledTools[name]
+	return i.enabledTools[canon] || i.enabledToolsNorm[key]
 }
 
 // GetEnabledTools returns the configured tool names, or a copy of the defaults
@@ -278,12 +365,13 @@ func (i *Interceptor) GetEnabledTools() ([]string, error) {
 	if err := json.Unmarshal([]byte(val), &names); err != nil {
 		return []string{}, nil
 	}
-	return names, nil
+	return canonicalizeToolList(names), nil
 }
 
-// SetEnabledTools persists the tool list and invalidates the caches.
+// SetEnabledTools persists the canonicalized tool list and invalidates the
+// caches.
 func (i *Interceptor) SetEnabledTools(tools []string) error {
-	b, err := json.Marshal(tools)
+	b, err := json.Marshal(canonicalizeToolList(tools))
 	if err != nil {
 		return err
 	}
@@ -448,6 +536,7 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		defer cancel()
 	}
 
+	tool = CanonicalToolName(tool)
 	input, contextErr := BuildReviewInput(cctx, tool, arguments)
 	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
 	var out Decision
@@ -521,15 +610,24 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 }
 
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
-	var subject string
 	switch r.MatchTarget {
 	case "tool_name":
-		subject = toolName
+		canon := CanonicalToolName(toolName)
+		if matchSubject(r, canon) {
+			return true
+		}
+		if toolName != canon {
+			return matchSubject(r, toolName)
+		}
+		return false
 	case "tool_input":
-		subject = string(input)
+		return matchSubject(r, string(input))
 	default:
 		return false
 	}
+}
+
+func matchSubject(r compiledRule, subject string) bool {
 	if r.MatchType == "regex" {
 		return r.re != nil && r.re.MatchString(subject)
 	}

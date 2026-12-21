@@ -397,6 +397,12 @@ function TaskView({ id }: { id: string }) {
     refreshQuestions();
   }, [load, refreshQuestions, reloadAuthScope]);
 
+  const handleScopeUpdated = React.useCallback(() => {
+    reloadAuthScope();
+    load();
+    rosterResource.retry();
+  }, [load, reloadAuthScope, rosterResource]);
+
   async function togglePause() {
     if (TERMINAL_STATUSES[task.status] || controlling) return;
     setControlling(true);
@@ -723,6 +729,8 @@ function TaskView({ id }: { id: string }) {
             sharedRosterLoading={!sharedRoster && rosterResource.loading}
             sharedRosterError={sharedRosterError}
             onRefreshSharedRoster={rosterResource.retry}
+            onOpenScopeRules={openScopeSettings}
+            onScopeUpdated={handleScopeUpdated}
           />
         </div>
       </div>
