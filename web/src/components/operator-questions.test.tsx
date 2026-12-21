@@ -197,3 +197,122 @@ describe("operator question refresh", () => {
     expect(request).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("operator question inline scope helper", () => {
+  const scopeQuestion: OperatorQuestion = {
+    ...question,
+    id: "q-scope",
+    request: {
+      question: "Could you update the authorized scope to include api.refuseless.com?",
+      multiple: false,
+      options: [
+        { id: "saved", label: "Scope saved, retry", description: "Retry api.refuseless.com once authorized." },
+        { id: "skip", label: "Skip subdomain" },
+      ],
+    },
+  };
+
+  it("renders the warning, 1-click scope actions, and scope rules link for scope questions", () => {
+    render(<OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[scopeQuestion]} />);
+
+    expect(screen.getByText("Answering a question does not change authorized scope.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add api.refuseless.com to scope" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "+ subdomains" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open scope rules" })).toHaveAttribute(
+      "href",
+      "/function/tasks/detail?id=9&tab=overview",
+    );
+  });
+
+  it("merges detected host into existing scope and saves with auto_resume=true", async () => {
+    request
+      .mockResolvedValueOnce(
+        Response.json({
+          source: "# Task 9 scope\nallow refuseless.com\nallow www.refuseless.com",
+          digest: "digest-9",
+          open: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          source: "# Task 9 scope\nallow refuseless.com\nallow www.refuseless.com\nallow api.refuseless.com",
+          digest: "digest-10",
+          open: false,
+          resumed: true,
+        }),
+      );
+
+    render(<OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[scopeQuestion]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Add api.refuseless.com to scope" }));
+    await advance();
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0][0]).toBe("/api/tasks/9/authorized-scope");
+    const [putUrl, putInit] = request.mock.calls[1];
+    expect(putUrl).toBe("/api/tasks/9/authorized-scope");
+    expect(putInit?.method).toBe("PUT");
+    expect(JSON.parse(String(putInit?.body))).toEqual({
+      source: "# Task 9 scope\nallow refuseless.com\nallow www.refuseless.com\nallow api.refuseless.com",
+      digest: "digest-9",
+      auto_resume: true,
+    });
+    expect(
+      screen.getByText("Added allow api.refuseless.com to authorized scope. Answer below to continue."),
+    ).toBeInTheDocument();
+  });
+
+  it("supports + subdomains merge, reports already-covered scope, and surfaces save errors", async () => {
+    request
+      .mockResolvedValueOnce(Response.json({ source: "allow refuseless.com", digest: "digest-1", open: false }))
+      .mockResolvedValueOnce(
+        Response.json({
+          source: "allow refuseless.com\nallow *.refuseless.com",
+          digest: "digest-2",
+          open: false,
+          resumed: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ source: "allow refuseless.com\nallow *.refuseless.com", digest: "digest-2", open: false }),
+      )
+      .mockResolvedValueOnce(Response.json({ source: "allow refuseless.com", digest: "digest-2", open: false }))
+      .mockResolvedValueOnce(Response.json({ error: "Scope digest conflict" }, { status: 409 }));
+
+    render(<OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[scopeQuestion]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "+ subdomains" }));
+    await advance();
+    const [, firstPut] = request.mock.calls[1];
+    expect(JSON.parse(String(firstPut?.body))).toEqual({
+      source: "allow refuseless.com\nallow *.refuseless.com",
+      digest: "digest-1",
+      auto_resume: true,
+    });
+    expect(
+      screen.getByText("Added allow *.refuseless.com to authorized scope. Answer below to continue."),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "+ subdomains" }));
+    await advance();
+    expect(screen.getByText("Already covered by authorized scope.")).toBeInTheDocument();
+    expect(request).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(screen.getByRole("button", { name: "Add api.refuseless.com to scope" }));
+    await advance();
+    expect(screen.getByRole("alert")).toHaveTextContent("Scope digest conflict");
+  });
+
+  it("does not show the scope helper strip for non-scope questions or conversation questions", () => {
+    const { rerender } = render(
+      <OperatorQuestions owner="tasks" ownerId="9" activity={activity} providedQuestions={[question]} />,
+    );
+    expect(screen.queryByText("Answering a question does not change authorized scope.")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Open scope rules" })).toBeNull();
+
+    rerender(
+      <OperatorQuestions owner="conversations" ownerId="4" activity={activity} providedQuestions={[scopeQuestion]} />,
+    );
+    expect(screen.queryByText("Answering a question does not change authorized scope.")).toBeNull();
+  });
+});

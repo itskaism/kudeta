@@ -584,11 +584,11 @@ func (g *executionJobs) readOutput(record db.ExecutionJob, offset, maxBytes int6
 func (g *executionJobs) command(ctx context.Context, in json.RawMessage, monitor bool, tc *actool.ToolContext) (actool.Result, error) {
 	var input commandJobInput
 	if err := decodeJobInput(in, &input); err != nil {
-		return actool.Errorf(err.Error()), nil
+		return actool.Errorf("KUDETA platform control: " + err.Error()), nil
 	}
 	job, err := g.start(ctx, input, monitor, tc)
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		return actool.Errorf("KUDETA platform control: " + err.Error()), nil
 	}
 	if !monitor && !input.Background {
 		wait := 10 * time.Second
@@ -600,7 +600,7 @@ func (g *executionJobs) command(ctx context.Context, in json.RawMessage, monitor
 		}
 		if !g.wait(ctx, job, wait) && (ctx.Err() != nil || g.ctx.Err() != nil) {
 			record, _ := job.snapshot()
-			return actool.Errorf("run cancelled or deadline reached while waiting for process " + record.ID), nil
+			return actool.Errorf("KUDETA platform control: run cancelled or deadline reached while waiting for process " + record.ID), nil
 		}
 	}
 	record, persistErr := job.snapshot()
@@ -630,7 +630,7 @@ type jobLookupInput struct {
 func (g *executionJobs) lookup(ctx context.Context, in json.RawMessage, stop bool) (actool.Result, error) {
 	var input jobLookupInput
 	if err := decodeJobInput(in, &input); err != nil {
-		return actool.Errorf(err.Error()), nil
+		return actool.Errorf("KUDETA platform control: " + err.Error()), nil
 	}
 	if stop && input.TaskID == "" {
 		return g.stopAll(ctx)
@@ -644,13 +644,13 @@ func (g *executionJobs) lookup(ctx context.Context, in json.RawMessage, stop boo
 		maxBytes = *input.MaxBytes
 	}
 	if wait < 0 || wait > 60000 || maxBytes < 1 || maxBytes > 65536 || input.OffsetBytes < 0 {
-		return actool.Errorf("wait must be 0 to 60000 ms; page size 1 to 65536 bytes; offset nonnegative"), nil
+		return actool.Errorf("KUDETA platform control: wait must be 0 to 60000 ms; page size 1 to 65536 bytes; offset nonnegative"), nil
 	}
 	g.mu.Lock()
 	job := g.jobs[input.TaskID]
 	g.mu.Unlock()
 	if stop && job == nil {
-		return actool.Errorf("only this run may stop its own process"), nil
+		return actool.Errorf("KUDETA platform control: only this run may stop its own process"), nil
 	}
 	if job != nil {
 		if stop {
@@ -660,7 +660,7 @@ func (g *executionJobs) lookup(ctx context.Context, in json.RawMessage, stop boo
 		}
 		if input.Block {
 			if !g.wait(ctx, job, time.Duration(wait)*time.Millisecond) && (ctx.Err() != nil || g.ctx.Err() != nil) {
-				return actool.Errorf("run cancelled or deadline reached while waiting for process " + input.TaskID), nil
+				return actool.Errorf("KUDETA platform control: run cancelled or deadline reached while waiting for process " + input.TaskID), nil
 			}
 		}
 	}
@@ -677,10 +677,10 @@ func (g *executionJobs) lookup(ctx context.Context, in json.RawMessage, stop boo
 		}
 	}
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		return actool.Errorf("KUDETA platform control: " + err.Error()), nil
 	}
 	if record == nil {
-		return actool.Errorf("process was not found in this workspace"), nil
+		return actool.Errorf("KUDETA platform control: process was not found in this workspace"), nil
 	}
 	result := executionJobResult{Job: *record, Verdict: "unverified"}
 	if !stop {

@@ -2,6 +2,7 @@
 package scope
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -210,5 +211,132 @@ func TestExtractTargets_SkipsUnexpandedShellVariables(t *testing.T) {
 	}
 	if got := ExtractTargets([]byte(`{"command":"curl https://$ip:8080/"}`)); len(got) != 0 {
 		t.Fatalf("variable host produced targets: %+v", got)
+	}
+}
+
+func targetHosts(targets []Target) []string {
+	hosts := make([]string, 0, len(targets))
+	for _, tg := range targets {
+		hosts = append(hosts, tg.Host)
+	}
+	return hosts
+}
+
+func TestExtractTargets_SkipsHTTPHeaderFlagsAndEchoBanners(t *testing.T) {
+	cases := []struct {
+		name      string
+		cmd       string
+		wantHosts []string
+	}{
+		{
+			name:      "curl single-quoted Origin CORS header",
+			cmd:       `curl https://www.refuseless.com/api/v1/models -H 'Origin: https://evil.example'`,
+			wantHosts: []string{"www.refuseless.com"},
+		},
+		{
+			name:      "curl double-quoted Referer and Host headers",
+			cmd:       `curl https://www.refuseless.com/ -H "Referer: https://attacker.example" -H "Host: admin.other.com"`,
+			wantHosts: []string{"www.refuseless.com"},
+		},
+		{
+			name:      "curl --header= syntax",
+			cmd:       `curl --header='X-Forwarded-Host: evil.test' https://www.refuseless.com/`,
+			wantHosts: []string{"www.refuseless.com"},
+		},
+		{
+			name:      "echo literal banner followed by curl",
+			cmd:       `echo "--- sitemap.com ---"; curl -sS https://refuseless.com/sitemap.xml`,
+			wantHosts: []string{"refuseless.com"},
+		},
+		{
+			name:      "printf literal banner followed by curl",
+			cmd:       `printf '--- %s ---\n' 'test.example.com' && curl -sS https://refuseless.com/`,
+			wantHosts: []string{"refuseless.com"},
+		},
+		{
+			name:      "echo banner inside loop",
+			cmd:       `for p in a b; do echo "--- sitemap.com ---"; curl -sS https://refuseless.com/$p; done`,
+			wantHosts: []string{"refuseless.com"},
+		},
+		{
+			name:      "curl Origin header does not hide outside destination",
+			cmd:       `curl -H 'Origin: https://evil.example' https://outside.example`,
+			wantHosts: []string{"outside.example"},
+		},
+		{
+			name:      "command substitution inside header is still scanned",
+			cmd:       `curl -H "Origin: $(curl https://outside.example)" https://refuseless.com`,
+			wantHosts: []string{"outside.example", "refuseless.com"},
+		},
+		{
+			name:      "backtick substitution inside header is still scanned",
+			cmd:       "curl -H \"Origin: `curl https://outside.example`\" https://refuseless.com",
+			wantHosts: []string{"outside.example", "refuseless.com"},
+		},
+		{
+			name:      "piped echo is still scanned",
+			cmd:       `echo "https://outside.example" | xargs curl`,
+			wantHosts: []string{"outside.example"},
+		},
+		{
+			name:      "file-redirected echo is still scanned",
+			cmd:       `echo "https://outside.example" > urls.txt; curl https://refuseless.com/`,
+			wantHosts: []string{"outside.example", "refuseless.com"},
+		},
+		{
+			name:      "command substitution inside echo is still scanned",
+			cmd:       `echo "--- $(curl https://outside.example) ---"; curl https://refuseless.com/`,
+			wantHosts: []string{"outside.example", "refuseless.com"},
+		},
+		{
+			name:      "non-HTTP-header -H URL stays scanned",
+			cmd:       `ldapsearch -H 'ldap://outside.com'`,
+			wantHosts: []string{"outside.com"},
+		},
+		{
+			name:      "proxy flag -x is never blanked",
+			cmd:       `curl -x http://203.0.113.9:3128 https://refuseless.com`,
+			wantHosts: []string{"203.0.113.9", "refuseless.com"},
+		},
+		{
+			name:      "resolve flag is never blanked",
+			cmd:       `curl --resolve refuseless.com:443:203.0.113.9 https://refuseless.com`,
+			wantHosts: []string{"refuseless.com", "203.0.113.9"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in, err := json.Marshal(map[string]string{"command": tc.cmd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := ExtractTargets(in)
+			hosts := targetHosts(got)
+			if len(hosts) != len(tc.wantHosts) {
+				t.Fatalf("ExtractTargets(%q) hosts = %v (%+v), want %v", tc.cmd, hosts, got, tc.wantHosts)
+			}
+			have := map[string]bool{}
+			for _, h := range hosts {
+				have[h] = true
+			}
+			for _, want := range tc.wantHosts {
+				if !have[want] {
+					t.Fatalf("ExtractTargets(%q) missing %q in %v", tc.cmd, want, hosts)
+				}
+			}
+		})
+	}
+
+	// Verify proxy port is preserved on -x.
+	in, _ := json.Marshal(map[string]string{"command": `curl -x http://203.0.113.9:3128 https://refuseless.com`})
+	foundProxy := false
+	for _, tg := range ExtractTargets(in) {
+		if tg.Host == "203.0.113.9" && tg.Port == 3128 {
+			foundProxy = true
+		}
+	}
+	if !foundProxy {
+		t.Fatalf("proxy host:port 203.0.113.9:3128 not preserved: %+v", ExtractTargets(in))
 	}
 }

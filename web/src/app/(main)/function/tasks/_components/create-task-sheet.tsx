@@ -431,6 +431,18 @@ export function CreateTaskSheet({
                   >
                     <span className="truncate">Use detected target: allow {detectedScope.primaryLabel}</span>
                   </Button>
+                  {detectedScope.wildcardSource && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="min-h-11 shrink-0 font-mono text-xs sm:min-h-8"
+                      title={`Fill authorized scope with ${detectedScope.wildcardRules.join(", ")}`}
+                      onClick={() => setAuthorizedScope(detectedScope.wildcardSource)}
+                    >
+                      + subdomains
+                    </Button>
+                  )}
                 </div>
               )}
               <p className="text-muted-foreground text-xs">

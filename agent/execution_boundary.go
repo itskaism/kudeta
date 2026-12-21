@@ -229,18 +229,28 @@ type executionTool struct {
 	kind  string
 }
 
+const bashSandboxNetworkNote = " Sandbox network boundary: Bash runs in an isolated network namespace with no raw UDP/53 or direct sockets, so dig, nslookup, and whois cannot reach external resolvers. HTTP/HTTPS commands route through HTTP_PROXY/HTTPS_PROXY via the scope-enforced gateway. Use dns_lookup for authorized in-scope DNS records (A/AAAA/CNAME/MX/NS/TXT) and web_search for public OSINT, Certificate Transparency, or WHOIS discovery."
+
 func (t *executionTool) Description() string {
 	if t.kind == "fetch" {
 		return webFetchDescription
 	}
-	return t.CoreTool.Description()
+	desc := t.CoreTool.Description()
+	if executionName(t.Name()) == "bash" && !strings.Contains(desc, "no raw UDP/53") {
+		return desc + bashSandboxNetworkNote
+	}
+	return desc
 }
 
 func (t *executionTool) Prompt() string {
 	if t.kind == "fetch" {
 		return webFetchDescription
 	}
-	return t.CoreTool.Prompt()
+	prompt := t.CoreTool.Prompt()
+	if executionName(t.Name()) == "bash" && !strings.Contains(prompt, "no raw UDP/53") {
+		return prompt + bashSandboxNetworkNote
+	}
+	return prompt
 }
 
 func (t *executionTool) InputSchema() map[string]any {
@@ -275,7 +285,7 @@ func (t *executionTool) Call(ctx context.Context, in json.RawMessage, tc *actool
 	if name == "bash" || name == "monitor" || t.kind == "task" {
 		jobs, err := t.state.jobManager()
 		if err != nil {
-			return actool.Errorf(err.Error()), nil
+			return actool.Errorf("KUDETA platform control: " + err.Error()), nil
 		}
 		switch name {
 		case "bash", "monitor":
@@ -289,7 +299,7 @@ func (t *executionTool) Call(ctx context.Context, in json.RawMessage, tc *actool
 	if t.kind == "shell" {
 		manager, err := t.state.taskManager()
 		if err != nil {
-			return actool.Errorf(err.Error()), nil
+			return actool.Errorf("KUDETA platform control: " + err.Error()), nil
 		}
 		copyTC.Tasks = manager
 	}

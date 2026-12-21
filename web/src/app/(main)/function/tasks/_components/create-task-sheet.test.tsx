@@ -149,4 +149,27 @@ describe("Create task sheet", () => {
     );
     expect(screen.queryByRole("button", { name: /Use detected target:/ })).not.toBeInTheDocument();
   });
+
+  it("fills apex and wildcard subdomain rules in one click with + subdomains", () => {
+    click("New task");
+    fill("Target and scope", "Audit https://www.refuseless.com/login for auth bypass");
+    fill("Goal", "Verify admin access on 10.0.0.0/24");
+
+    const wildcardChip = screen.getByRole("button", { name: "+ subdomains" });
+    expect(wildcardChip).toBeVisible();
+
+    fireEvent.click(wildcardChip);
+
+    expect(screen.getByLabelText("Authorized scope (allow rules)")).toHaveValue(
+      "allow refuseless.com\nallow *.refuseless.com\nallow 10.0.0.0/24",
+    );
+    expect(screen.queryByRole("button", { name: "+ subdomains" })).not.toBeInTheDocument();
+
+    // Clear scope and enter an IP-only target: + subdomains should not appear.
+    fill("Authorized scope (allow rules)", "");
+    fill("Target and scope", "Scan 10.0.0.5");
+    fill("Goal", "Check open ports");
+    expect(screen.getByRole("button", { name: "Use detected target: allow 10.0.0.5" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "+ subdomains" })).not.toBeInTheDocument();
+  });
 });

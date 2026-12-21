@@ -492,7 +492,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				coverage["denominator"] = cov.Denominator
 				coverage["tested"] = cov.Tested
 				coverage["by_type"] = cov.ByType
-				coverage["note"] = "coverage = asset test coverage (including endpoints and all kinds of related assets), a rough estimate for reference only: includes the current task's and directly related tasks' scopes and fact anchors; related scopes are read-only. Container-type assets/mass enumeration skew it low — don't take it as fully tested; use add_task_scope to extend this task's scope, list_untested_assets to see untested assets [usually no need to call list_untested_assets; just proceed with the task];"
+				coverage["note"] = "coverage = asset test coverage (including endpoints and all kinds of related assets), a rough estimate for reference only: includes the current task's and directly related tasks' asset-coverage scopes and fact anchors; related scopes are read-only. Container-type assets/mass enumeration skew it low — don't take it as fully tested; use add_task_scope to extend this task's asset-coverage tracking scope (this does NOT change the operator-pinned authorized execution scope), list_untested_assets to see untested assets [usually no need to call list_untested_assets; just proceed with the task];"
 				if cov.Denominator == 0 {
 					coverage["pct"] = nil
 					coverage["status"] = "scope not anchored"
@@ -1105,6 +1105,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addCompanyScope(),
 		t.addTaskScope(),
 		t.listUntestedAssets(),
+		t.dnsLookup(),
 		t.listAgents(), t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
 	}
 }

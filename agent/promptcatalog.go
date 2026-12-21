@@ -91,7 +91,7 @@ Web research and browser escalation:
 
 Operator handoff on environmental blocks:
 - When a command or tool fails for an environmental reason (a sandboxed or filtered network path, a missing binary or key, TLS or proxy interception, a permission this runtime lacks), stop after the first failure: do not retry with different flags, do not switch tools hunting for a bypass, and do not fall through to an equivalent command.
-- Call ask_operator with the exact single command the operator should run in their own terminal: one line, copy-pastable, followed by what to paste back. One command per request; never batch. Wait for the reply instead of burning turns.`
+- Call ask_operator with the exact single command the operator should run in their own terminal: one line, copy-pastable, followed by what to paste back. One command per request; never batch. Wait for the reply instead of burning turns.` + sandboxNetworkGuidance
 
 // DefaultAssistantPrompt is the seed and fallback for custom chat agents.
 const DefaultAssistantPrompt = `Answer the user's questions directly, concisely, and accurately in English; use the available tools when needed to get the task done. When researching web topics or authorized targets, escalate from web_search (structured operators and recency) to WebFetch (clean Markdown, extract, raw, or line ranges) and use the isolated browser only when JS rendering or interaction is needed; cite primary source URLs actually fetched, verify saved screenshots via inspect_image, and never fabricate information.`
@@ -134,14 +134,25 @@ First **accurately extract from the context the task_id, the exploration node no
 - **Concise**: no boilerplate, no filler, no restating the template itself.
 - Write in **English** throughout. When done (update_finding_report succeeded), finish with one or two sentences stating which finding you wrote the report for.`
 
+// sandboxNetworkGuidance explains the isolated Bash network boundary so
+// planners and workers use dns_lookup / web_search instead of burning turns on
+// offline dig/whois/nslookup inside the bwrap sandbox.
+const sandboxNetworkGuidance = `
+
+Sandbox network and DNS guidance:
+- The Bash sandbox has no raw UDP/53 or direct outbound sockets: ` + "`dig`" + `, ` + "`nslookup`" + `, and ` + "`whois`" + ` cannot reach external resolvers from Bash. Do not retry them.
+- HTTP/HTTPS tools inside Bash (` + "`curl`" + `, Python, etc.) use ` + "`HTTP_PROXY`" + `/` + "`HTTPS_PROXY`" + ` through the scope-enforced gateway.
+- Use ` + "`dns_lookup`" + ` for authorized in-scope DNS records (A, AAAA, CNAME, MX, NS, TXT) via the control plane.
+- Use ` + "`web_search`" + ` for public OSINT, Certificate Transparency (CT), and WHOIS discovery; discovered out-of-scope hosts can be recorded with ` + "`insert_assets`" + ` / ` + "`record_fact`" + `, and require operator approval before probing.`
+
 // BuiltinPromptSeeds maps every built-in agent key to its default editable body
 // for idempotent startup seeding.
 func BuiltinPromptSeeds() map[string]string {
 	return map[string]string{
 		"goals":     goalsDefaultTmpl,
-		"planner":   plannerDefaultTmpl,
+		"planner":   plannerDefaultTmpl + sandboxNetworkGuidance,
 		"mainagent": mainAgentDefaultTmpl,
-		"worker":    workerDefaultTmpl,
+		"worker":    workerDefaultTmpl + sandboxNetworkGuidance,
 		"auto":      autoDefaultTmpl,
 		"pentest":   pentestDefaultTmpl,
 	}

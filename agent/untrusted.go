@@ -34,6 +34,7 @@ const (
 // structured index fields and are skipped again in Call.
 var untrustedTools = map[string]bool{
 	"Bash": true, "WebFetch": true, "WebSearch": true, "web_search": true,
+	"dns_lookup": true,
 	"Read": true, "read": true, "READ": true,
 	"Grep": true, "grep": true, "GREP": true,
 	"browser": true, "browser_screenshot": true, "shell_open": true, "shell_send": true,
@@ -43,7 +44,7 @@ var untrustedTools = map[string]bool{
 func isUntrustedTool(name string) bool {
 	execName := executionName(name)
 	switch execName {
-	case "bash", "monitor", "taskoutput", "shellopen", "shellsend", "shellread":
+	case "bash", "monitor", "taskoutput", "shellopen", "shellsend", "shellread", "dnslookup":
 		return true
 	}
 	if untrustedTools[name] {

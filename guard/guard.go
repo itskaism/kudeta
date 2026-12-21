@@ -127,6 +127,171 @@ func commandSurface(ev hook.Event) string {
 	return ""
 }
 
+// normalizeToolName lowercases and strips underscores so canonical names and
+// SDK aliases (e.g. WebSearch / web_search, TodoWrite / todo_write) resolve
+// consistently.
+func normalizeToolName(name string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "_", "")
+}
+
+// nonTargetScopeExemptTools lists verified control-plane, graph, asset,
+// mailbox, operator-question, checkpoint, local-workspace, local-traffic, and
+// SSRF-pinned public search tools that never initiate direct target network
+// requests. Network tools (Bash, Monitor, shell_open, shell_send, WebFetch,
+// dns_lookup, browser*, mcp__*, custom external tools) must never appear here.
+var nonTargetScopeExemptTools = map[string]bool{
+	// Evidence, graph, assets, and findings.
+	"recordfact":             true,
+	"reportfinding":          true,
+	"addfinding":             true,
+	"listfacts":              true,
+	"listfindings":           true,
+	"listtaskfindings":       true,
+	"listassets":             true,
+	"getasset":               true,
+	"assetneighbors":         true,
+	"insertassets":           true,
+	"updateasset":            true,
+	"listcompanies":          true,
+	"addcompanyscope":        true,
+	"addtaskscope":           true,
+	"listuntestedassets":     true,
+	"graphoverview":          true,
+	"gettaskgraph":           true,
+	"nodedetail":             true,
+	"gettasknodedetail":      true,
+	"expanddigest":           true,
+	"getworkeroutput":        true,
+	"getworkertrace":         true,
+	"gettaskworkertrace":     true,
+	"listworkertraces":       true,
+	"listtaskworkertraces":   true,
+	"searchallworkertraces":  true,
+	"searchtaskworkertraces": true,
+	"addgoal":                true,
+	"listgoals":              true,
+	"setgoals":               true,
+	"setconstraints":         true,
+	"provegoal":              true,
+	"refutegoal":             true,
+	"reopengoal":             true,
+	"goalmet":                true,
+	"addintent":              true,
+	"updateintent":           true,
+	"addhint":                true,
+	"addtaskhint":            true,
+	"recordhint":             true,
+	"listhints":              true,
+	"savetaskcredential":     true,
+	"listtaskcredentials":    true,
+	"updatefindingreport":    true,
+	"getfindingtraffic":      true,
+	"bindfindingtraffic":     true,
+
+	// Coordination, operator handoff, memory, and local process lifecycle.
+	"askoperator":       true,
+	"sendagentmessage":  true,
+	"readagentmessages": true,
+	"ackagentmessages":  true,
+	"spawnagent":        true,
+	"awaitagent":        true,
+	"awaitagents":       true,
+	"listagents":        true,
+	"steerwork":         true,
+	"killwork":          true,
+	"checkpointcontext": true,
+	"createtask":        true,
+	"spawntask":         true,
+	"listtasks":         true,
+	"pausetask":         true,
+	"listllmprofiles":   true,
+	"todowrite":         true,
+	"skill":             true,
+	"taskoutput":        true,
+	"tasklist":          true,
+	"taskstop":          true,
+	"shellread":         true,
+	"shellclose":        true,
+	"shelllist":         true,
+
+	// Workspace files, local captured traffic, and vision.
+	"read":          true,
+	"write":         true,
+	"edit":          true,
+	"multiedit":     true,
+	"ls":            true,
+	"glob":          true,
+	"grep":          true,
+	"inspectimage":  true,
+	"trafficsearch": true,
+	"trafficget":    true,
+	"trafficblob":   true,
+
+	// Configured public search provider (SSRF-pinned HTTPS-only gateway).
+	"websearch": true,
+}
+
+func isNonTargetScopeExemptTool(name string) bool {
+	if strings.Contains(name, "__") {
+		return false
+	}
+	return nonTargetScopeExemptTools[normalizeToolName(name)]
+}
+
+// scopeTargetsForEvent extracts only the destination-bearing fields for known
+// network tools so non-destination prose (Bash description) or request headers
+// (WebFetch Origin/Referer) do not trigger false scope denials.
+func scopeTargetsForEvent(ev hook.Event) []scope.Target {
+	if !strings.Contains(ev.ToolName, "__") {
+		switch normalizeToolName(ev.ToolName) {
+		case "bash", "monitor", "shellopen":
+			var in struct {
+				Command string `json:"command"`
+			}
+			if json.Unmarshal(ev.Input, &in) != nil || strings.TrimSpace(in.Command) == "" {
+				return nil
+			}
+			raw, _ := json.Marshal(in.Command)
+			return scope.ExtractTargets(raw)
+		case "shellsend":
+			var in struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(ev.Input, &in) != nil || strings.TrimSpace(in.Text) == "" {
+				return nil
+			}
+			raw, _ := json.Marshal(in.Text)
+			return scope.ExtractTargets(raw)
+		case "webfetch":
+			var in struct {
+				URL string `json:"url"`
+			}
+			if json.Unmarshal(ev.Input, &in) != nil || strings.TrimSpace(in.URL) == "" {
+				return nil
+			}
+			raw, _ := json.Marshal(in.URL)
+			return scope.ExtractTargets(raw)
+		case "dnslookup":
+			var in struct {
+				Host string `json:"host"`
+			}
+			if json.Unmarshal(ev.Input, &in) != nil {
+				return nil
+			}
+			host := strings.TrimSpace(in.Host)
+			if host == "" {
+				return nil
+			}
+			raw, _ := json.Marshal(host)
+			if targets := scope.ExtractTargets(raw); len(targets) > 0 {
+				return targets
+			}
+			return []scope.Target{{Host: strings.Trim(host, "[]")}}
+		}
+	}
+	return scope.ExtractTargets(ev.Input)
+}
+
 // applyScope blocks a call whose targets leave the pinned scope. A resolved
 // policy that cannot be obtained leaves the call alone.
 //
@@ -135,9 +300,9 @@ func commandSurface(ev hook.Event) string {
 // points an authorized name at an unauthorized neighbour. Resolution failure
 // (NXDOMAIN, timeout) keeps the hostname verdict.
 func (g *Guard) applyScope(ctx context.Context, ev hook.Event) (hook.Result, bool) {
-	// Evidence persistence may describe targets and proxies without contacting them.
-	switch ev.ToolName {
-	case "record_fact", "report_finding":
+	// Verified non-target control-plane, workspace, and public search tools may
+	// mention out-of-scope hosts without contacting them.
+	if isNonTargetScopeExemptTool(ev.ToolName) {
 		return hook.Result{}, false
 	}
 	resolve := g.scopeFor
@@ -155,7 +320,7 @@ func (g *Guard) applyScope(ctx context.Context, ev hook.Event) (hook.Result, boo
 	if policy.HasIPRules() {
 		resolved = make(map[string]dnsEntry)
 	}
-	for _, t := range scope.ExtractTargets(ev.Input) {
+	for _, t := range scopeTargetsForEvent(ev) {
 		verdict, why := policy.Check(t.Host, t.Port, t.Path)
 		if verdict == scope.Allow {
 			if resolved == nil || !resolvableHost(t.Host) {

@@ -1401,7 +1401,7 @@ export default function ChatPage() {
     readDismissedScopeTaskIds(),
   );
   const [taskDetailsById, setTaskDetailsById] = React.useState<Record<string, Task | null>>({});
-  const [authorizingTaskId, setAuthorizingTaskId] = React.useState<string | null>(null);
+  const [authorizingTask, setAuthorizingTask] = React.useState<{ id: string; mode: "exact" | "wildcard" } | null>(null);
   const conversationListSeq = React.useRef(0);
   const draftNavGenRef = React.useRef(0);
   const mountedRef = React.useRef(true);
@@ -1659,35 +1659,37 @@ export default function ChatPage() {
     return suggestScopeRulesFromText(sourceText);
   }, [pendingScopeTask, taskDetailsById]);
 
-  const authorizeAndOpenPendingTask = React.useCallback(async () => {
-    if (!pendingScopeTask || !pendingScopeSuggestion?.source || authorizingTaskId) return;
-    const taskId = pendingScopeTask.id;
-    setAuthorizingTaskId(taskId);
-    try {
-      const current = await api.taskAuthorizedScope(taskId);
-      const saved = await api.putTaskAuthorizedScope(taskId, pendingScopeSuggestion.source, current.digest, true);
-      dismissScopeTask(taskId);
-      setRailSessions((items) =>
-        items.map((item) =>
-          item.kind === "task" && item.id === taskId ? { ...item, authorized_scope_configured: true } : item,
-        ),
-      );
-      bumpRail();
-      toast.success(
-        saved.resumed
-          ? `Authorized ${pendingScopeSuggestion.primaryLabel} and started task`
-          : `Authorized ${pendingScopeSuggestion.primaryLabel}`,
-      );
-      draftNavGenRef.current++;
-      router.push(`/function/tasks/detail?id=${encodeURIComponent(taskId)}`);
-    } catch (error) {
-      toast.error(
-        `Could not authorize scope: ${error instanceof Error && error.message ? error.message : "please retry"}`,
-      );
-    } finally {
-      if (mountedRef.current) setAuthorizingTaskId(null);
-    }
-  }, [authorizingTaskId, bumpRail, dismissScopeTask, pendingScopeSuggestion, pendingScopeTask, router]);
+  const authorizeAndOpenPendingTask = React.useCallback(
+    async (mode: "exact" | "wildcard") => {
+      if (!pendingScopeTask || !pendingScopeSuggestion || authorizingTask) return;
+      const source = mode === "wildcard" ? pendingScopeSuggestion.wildcardSource : pendingScopeSuggestion.source;
+      const label = mode === "wildcard" ? pendingScopeSuggestion.wildcardLabel : pendingScopeSuggestion.primaryLabel;
+      if (!source) return;
+      const taskId = pendingScopeTask.id;
+      setAuthorizingTask({ id: taskId, mode });
+      try {
+        const current = await api.taskAuthorizedScope(taskId);
+        const saved = await api.putTaskAuthorizedScope(taskId, source, current.digest, true);
+        dismissScopeTask(taskId);
+        setRailSessions((items) =>
+          items.map((item) =>
+            item.kind === "task" && item.id === taskId ? { ...item, authorized_scope_configured: true } : item,
+          ),
+        );
+        bumpRail();
+        toast.success(saved.resumed ? `Authorized ${label} and started task` : `Authorized ${label}`);
+        draftNavGenRef.current++;
+        router.push(`/function/tasks/detail?id=${encodeURIComponent(taskId)}`);
+      } catch (error) {
+        toast.error(
+          `Could not authorize scope: ${error instanceof Error && error.message ? error.message : "please retry"}`,
+        );
+      } finally {
+        if (mountedRef.current) setAuthorizingTask(null);
+      }
+    },
+    [authorizingTask, bumpRail, dismissScopeTask, pendingScopeSuggestion, pendingScopeTask, router],
+  );
 
   const scopeApprovalBar = pendingScopeTask ? (
     <div
@@ -1713,11 +1715,29 @@ export default function ChatPage() {
             type="button"
             size="sm"
             className="min-h-11 shrink-0 px-2.5 text-xs sm:min-h-7"
-            disabled={authorizingTaskId === pendingScopeTask.id}
-            onClick={() => void authorizeAndOpenPendingTask()}
+            disabled={authorizingTask?.id === pendingScopeTask.id}
+            onClick={() => void authorizeAndOpenPendingTask("exact")}
           >
-            {authorizingTaskId === pendingScopeTask.id && <Spinner data-icon="inline-start" />}
+            {authorizingTask?.id === pendingScopeTask.id && authorizingTask.mode === "exact" && (
+              <Spinner data-icon="inline-start" />
+            )}
             Authorize &amp; open task
+          </Button>
+        )}
+        {pendingScopeSuggestion && pendingScopeSuggestion.wildcardSource && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="min-h-11 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent sm:min-h-7"
+            title={`Authorize ${pendingScopeSuggestion.wildcardRules.join(", ")} and open task`}
+            disabled={authorizingTask?.id === pendingScopeTask.id}
+            onClick={() => void authorizeAndOpenPendingTask("wildcard")}
+          >
+            {authorizingTask?.id === pendingScopeTask.id && authorizingTask.mode === "wildcard" && (
+              <Spinner data-icon="inline-start" />
+            )}
+            + subdomains
           </Button>
         )}
         <Button
@@ -1738,7 +1758,7 @@ export default function ChatPage() {
           type="button"
           size="icon-sm"
           variant="ghost"
-          className="size-9 shrink-0 sm:size-7"
+          className="size-11 shrink-0 sm:size-7"
           aria-label={`Dismiss scope approval for ${pendingScopeTask.title}`}
           onClick={() => dismissScopeTask(pendingScopeTask.id)}
         >

@@ -47,7 +47,7 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		// Auto and pentest get their reporting/asset baseline. Other domain
 		// tools stay available for manual binding.
 		"auto":    {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
-		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.saveTaskCredential(), ts.listTaskCredentials()},
+		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.saveTaskCredential(), ts.listTaskCredentials(), ts.dnsLookup()},
 	}
 }
 

@@ -230,7 +230,8 @@ function TaskView({ id }: { id: string }) {
   const [currentMainSeg, setCurrentMainSeg] = React.useState(0);
   const [liveRoster, setLiveRoster] = React.useState<RuntimeRoster | null>(null);
   const [inspectorSseConnected, setInspectorSseConnected] = React.useState(false);
-  const [authorizingScope, setAuthorizingScope] = React.useState(false);
+  const [authorizingScopeMode, setAuthorizingScopeMode] = React.useState<"exact" | "wildcard" | null>(null);
+  const authorizingScope = authorizingScopeMode !== null;
 
   // Sync deep-link ?tab= changes (including all 11 legacy task tabs).
   React.useEffect(() => {
@@ -331,30 +332,32 @@ function TaskView({ id }: { id: string }) {
     handleNavigateInspector("evidence", "reviews");
   }, [handleNavigateInspector]);
 
-  const handleAuthorizeSuggestedScope = React.useCallback(async () => {
-    if (!scopeSuggestion?.source || authorizingScope) return;
-    setAuthorizingScope(true);
-    try {
-      const digest = authScope?.digest ?? (await api.taskAuthorizedScope(id)).digest;
-      const saved = await api.putTaskAuthorizedScope(id, scopeSuggestion.source, digest, true);
-      updateAuthScope({ ...saved, open: false });
-      toast.success(
-        saved.resumed
-          ? `Authorized ${scopeSuggestion.primaryLabel} and started task`
-          : `Authorized ${scopeSuggestion.primaryLabel}`,
-      );
-      load();
-      reloadAuthScope();
-      rosterResource.retry();
-    } catch (error) {
-      toast.error(
-        `Could not save authorized scope: ${error instanceof Error && error.message ? error.message : "please retry"}`,
-      );
-      reloadAuthScope();
-    } finally {
-      setAuthorizingScope(false);
-    }
-  }, [authScope, authorizingScope, id, load, reloadAuthScope, rosterResource, scopeSuggestion, updateAuthScope]);
+  const handleAuthorizeSuggestedScope = React.useCallback(
+    async (mode: "exact" | "wildcard") => {
+      if (!scopeSuggestion || authorizingScopeMode) return;
+      const source = mode === "wildcard" ? scopeSuggestion.wildcardSource : scopeSuggestion.source;
+      const label = mode === "wildcard" ? scopeSuggestion.wildcardLabel : scopeSuggestion.primaryLabel;
+      if (!source) return;
+      setAuthorizingScopeMode(mode);
+      try {
+        const digest = authScope?.digest ?? (await api.taskAuthorizedScope(id)).digest;
+        const saved = await api.putTaskAuthorizedScope(id, source, digest, true);
+        updateAuthScope({ ...saved, open: false });
+        toast.success(saved.resumed ? `Authorized ${label} and started task` : `Authorized ${label}`);
+        load();
+        reloadAuthScope();
+        rosterResource.retry();
+      } catch (error) {
+        toast.error(
+          `Could not save authorized scope: ${error instanceof Error && error.message ? error.message : "please retry"}`,
+        );
+        reloadAuthScope();
+      } finally {
+        setAuthorizingScopeMode(null);
+      }
+    },
+    [authScope, authorizingScopeMode, id, load, reloadAuthScope, rosterResource, scopeSuggestion, updateAuthScope],
+  );
 
   const handleSelectAgentTranscript = React.useCallback(
     (agent: RuntimeAgentRosterEntry) => {
@@ -621,10 +624,24 @@ function TaskView({ id }: { id: string }) {
                   size="sm"
                   className="min-h-11 shrink-0 px-2.5 text-xs sm:min-h-7"
                   disabled={authorizingScope}
-                  onClick={() => void handleAuthorizeSuggestedScope()}
+                  onClick={() => void handleAuthorizeSuggestedScope("exact")}
                 >
-                  {authorizingScope && <Spinner data-icon="inline-start" />}
+                  {authorizingScopeMode === "exact" && <Spinner data-icon="inline-start" />}
                   Authorize {scopeSuggestion.primaryLabel} &amp; start
+                </Button>
+              )}
+              {scopeSuggestion && scopeSuggestion.wildcardSource && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="min-h-11 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent sm:min-h-7"
+                  title={`Authorize ${scopeSuggestion.wildcardRules.join(", ")}`}
+                  disabled={authorizingScope}
+                  onClick={() => void handleAuthorizeSuggestedScope("wildcard")}
+                >
+                  {authorizingScopeMode === "wildcard" && <Spinner data-icon="inline-start" />}
+                  Authorize + subdomains &amp; start
                 </Button>
               )}
               <Button

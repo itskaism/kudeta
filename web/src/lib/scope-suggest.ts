@@ -4,7 +4,161 @@ export interface ScopeSuggestion {
   rules: string[];
   primaryLabel: string;
   source: string;
+  wildcardRules: string[];
+  wildcardSource: string;
+  wildcardLabel: string;
 }
+
+const EMPTY_SCOPE_SUGGESTION: ScopeSuggestion = {
+  rules: [],
+  primaryLabel: "",
+  source: "",
+  wildcardRules: [],
+  wildcardSource: "",
+  wildcardLabel: "",
+};
+
+// Multi-part public suffixes whose registrable domains require 3 labels.
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  // UK
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "me.uk",
+  "net.uk",
+  "ltd.uk",
+  "plc.uk",
+  // Australia & New Zealand
+  "com.au",
+  "net.au",
+  "org.au",
+  "edu.au",
+  "gov.au",
+  "asn.au",
+  "id.au",
+  "co.nz",
+  "net.nz",
+  "org.nz",
+  "govt.nz",
+  "ac.nz",
+  // Indonesia
+  "co.id",
+  "or.id",
+  "ac.id",
+  "go.id",
+  "web.id",
+  "my.id",
+  "biz.id",
+  "net.id",
+  "sch.id",
+  "mil.id",
+  // Japan & Korea
+  "co.jp",
+  "or.jp",
+  "ne.jp",
+  "ac.jp",
+  "go.jp",
+  "ed.jp",
+  "gr.jp",
+  "lg.jp",
+  "co.kr",
+  "or.kr",
+  "go.kr",
+  "ac.kr",
+  "ne.kr",
+  "re.kr",
+  // Brazil, Singapore, Asia-Pacific & others
+  "com.br",
+  "net.br",
+  "org.br",
+  "gov.br",
+  "edu.br",
+  "mil.br",
+  "com.sg",
+  "net.sg",
+  "org.sg",
+  "gov.sg",
+  "edu.sg",
+  "com.cn",
+  "net.cn",
+  "org.cn",
+  "gov.cn",
+  "edu.cn",
+  "com.hk",
+  "org.hk",
+  "gov.hk",
+  "edu.hk",
+  "com.tw",
+  "org.tw",
+  "gov.tw",
+  "edu.tw",
+  "co.in",
+  "net.in",
+  "org.in",
+  "gov.in",
+  "ac.in",
+  "res.in",
+  "edu.in",
+  "com.my",
+  "net.my",
+  "org.my",
+  "gov.my",
+  "edu.my",
+  "com.ph",
+  "org.ph",
+  "gov.ph",
+  "edu.ph",
+  "co.th",
+  "or.th",
+  "ac.th",
+  "go.th",
+  "in.th",
+  "com.vn",
+  "net.vn",
+  "org.vn",
+  "gov.vn",
+  "edu.vn",
+  "co.za",
+  "org.za",
+  "gov.za",
+  "ac.za",
+  "net.za",
+  "com.mx",
+  "org.mx",
+  "gob.mx",
+  "edu.mx",
+  "com.ar",
+  "org.ar",
+  "gov.ar",
+  "edu.ar",
+  "com.tr",
+  "org.tr",
+  "gov.tr",
+  "edu.tr",
+  "co.il",
+  "org.il",
+  "gov.il",
+  "ac.il",
+  "com.ua",
+  "org.ua",
+  "gov.ua",
+  "edu.ua",
+  "co.ke",
+  "or.ke",
+  "ac.ke",
+  "go.ke",
+  "com.ng",
+  "org.ng",
+  "gov.ng",
+  "edu.ng",
+  "co.ae",
+  "com.sa",
+  "com.pk",
+  "com.bd",
+  "com.co",
+  "com.pe",
+]);
 
 const FILE_EXTENSIONS = new Set([
   "apk",
@@ -347,9 +501,62 @@ function maskRange(chars: string[], start: number, end: number): void {
   }
 }
 
+function extractRegistrableDomain(target: string): string | null {
+  const lower = target.toLowerCase().replace(/\.$/, "");
+  if (!lower || lower.includes("/") || isValidIPv4(lower)) return null;
+
+  const withoutWildcard = lower.startsWith("*.") ? lower.slice(2) : lower;
+  const labels = withoutWildcard.split(".");
+  if (labels.length < 2) return null;
+
+  const lastTwo = labels.slice(-2).join(".");
+  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo)) {
+    // Reject bare public suffixes like "co.uk" so we never generate "*.co.uk".
+    if (labels.length < 3) return null;
+    return labels.slice(-3).join(".");
+  }
+
+  return lastTwo;
+}
+
+function normalizeScopeRuleLine(line: string): string {
+  return line.replace(/#.*$/, "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export function mergeAuthorizedScopeRules(
+  existingSource: string,
+  rulesToAdd: string[],
+): { source: string; added: string[] } {
+  const existingKeys = new Set<string>();
+  for (const line of existingSource.split(/\r?\n/)) {
+    const key = normalizeScopeRuleLine(line);
+    if (key) existingKeys.add(key);
+  }
+
+  const added: string[] = [];
+  for (const rawRule of rulesToAdd) {
+    const trimmed = rawRule.trim();
+    const key = normalizeScopeRuleLine(trimmed);
+    if (!key || existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    added.push(trimmed);
+  }
+
+  if (added.length === 0) {
+    return { source: existingSource, added: [] };
+  }
+
+  if (!existingSource.trim()) {
+    return { source: added.join("\n"), added };
+  }
+
+  const base = existingSource.replace(/(?:\r?\n)+$/, "");
+  return { source: `${base}\n${added.join("\n")}`, added };
+}
+
 export function suggestScopeRulesFromText(text: string): ScopeSuggestion {
   if (!text || !text.trim()) {
-    return { rules: [], primaryLabel: "", source: "" };
+    return EMPTY_SCOPE_SUGGESTION;
   }
 
   const hits: { index: number; target: string }[] = [];
@@ -414,14 +621,66 @@ export function suggestScopeRulesFromText(text: string): ScopeSuggestion {
   }
 
   if (targets.length === 0) {
-    return { rules: [], primaryLabel: "", source: "" };
+    return EMPTY_SCOPE_SUGGESTION;
   }
 
   const rules = targets.map((target) => `allow ${target}`);
   const primaryLabel = targets.length === 1 ? targets[0] : `${targets[0]} (+${targets.length - 1})`;
+  const source = rules.join("\n");
+
+  const wildcardRules: string[] = [];
+  const wildcardSeen = new Set<string>();
+  const domainRoots: string[] = [];
+  const seenRoots = new Set<string>();
+  let passthroughCount = 0;
+
+  for (const target of targets) {
+    const apex = extractRegistrableDomain(target);
+    if (apex) {
+      if (!seenRoots.has(apex)) {
+        seenRoots.add(apex);
+        domainRoots.push(apex);
+      }
+      for (const rule of [`allow ${apex}`, `allow *.${apex}`]) {
+        if (wildcardSeen.has(rule)) continue;
+        wildcardSeen.add(rule);
+        wildcardRules.push(rule);
+      }
+    } else {
+      const rule = `allow ${target}`;
+      if (wildcardSeen.has(rule)) continue;
+      wildcardSeen.add(rule);
+      wildcardRules.push(rule);
+      passthroughCount += 1;
+    }
+  }
+
+  const ruleSet = new Set(rules);
+  const identicalToRules = wildcardRules.length === rules.length && wildcardRules.every((rule) => ruleSet.has(rule));
+
+  if (domainRoots.length === 0 || identicalToRules) {
+    return {
+      rules,
+      primaryLabel,
+      source,
+      wildcardRules: [],
+      wildcardSource: "",
+      wildcardLabel: "",
+    };
+  }
+
+  const extraWildcardTargets = domainRoots.length - 1 + passthroughCount;
+  const wildcardLabel =
+    extraWildcardTargets === 0
+      ? `${domainRoots[0]} + subdomains`
+      : `${domainRoots[0]} + subdomains (+${extraWildcardTargets})`;
+
   return {
     rules,
     primaryLabel,
-    source: rules.join("\n"),
+    source,
+    wildcardRules,
+    wildcardSource: wildcardRules.join("\n"),
+    wildcardLabel,
   };
 }

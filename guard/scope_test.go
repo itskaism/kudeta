@@ -135,3 +135,95 @@ func TestScopeAdmitsLoopbackProxyFlag(t *testing.T) {
 		t.Fatalf("loopback target blocked: %+v", res)
 	}
 }
+
+func TestScopeExemptsNonTargetControlPlaneAndSearchTools(t *testing.T) {
+	g := New()
+	p := compilePolicy(t, "allow www.refuseless.com\nallow refuseless.com\n")
+	g.WithScope(func(context.Context) (*scope.Policy, bool) { return p, true })
+
+	exemptCases := []struct{ tool, input string }{
+		{"ask_operator", `{"question":"Approve scope expansion to api.refuseless.com?","options":[{"id":"allow","label":"Allow api.refuseless.com"}]}`},
+		{"send_agent_message", `{"recipient":"Coordinator","body":"Discovered api.refuseless.com and 104.21.0.0/16 via crt.sh"}`},
+		{"read_agent_messages", `{"after_id":0}`},
+		{"insert_assets", `{"assets":[{"type":"subdomain","domain":"api.refuseless.com","record_value":["104.21.1.2"]},{"type":"ip","ip":"104.21.1.2"}]}`},
+		{"checkpoint_context", `{"action":"save","expected_revision":1,"notes":{"summary":"Found api.refuseless.com via crt.sh","evidence":["https://crt.sh/?q=refuseless.com"],"decisions":[],"remaining":["Ask operator about api.refuseless.com"]}}`},
+		{"add_task_scope", `{"kind":"subdomain","value":"api.refuseless.com","reason":"Discovered in CT logs"}`},
+		{"web_search", `{"query":"site:crt.sh refuseless.com"}`},
+		{"WebSearch", `{"query":"site:crt.sh api.refuseless.com"}`},
+		{"record_fact", `{"summary":"Observed reference to api.refuseless.com","evidence":"https://outside.test/a"}`},
+		{"report_finding", `{"summary":"CORS reflection","evidence":"Origin: https://evil.example"}`},
+		{"TodoWrite", `{"todos":[{"content":"Ask operator about api.refuseless.com"}]}`},
+		{"TaskOutput", `{"task_id":"job_1"}`},
+		{"Read", `{"path":"/work/notes-api.refuseless.com.txt"}`},
+		{"traffic_search", `{"host":"api.refuseless.com"}`},
+		{"inspect_image", `{"path":"shot.png","prompt":"Does the page link to api.refuseless.com?"}`},
+	}
+	for _, tc := range exemptCases {
+		if res := pre(t, g, tc.tool, tc.input); res.Decision == "block" {
+			t.Errorf("exempt tool %s was blocked: %+v", tc.tool, res)
+		}
+	}
+}
+
+func TestScopeIsolatesDestinationFieldsForNetworkTools(t *testing.T) {
+	g := New()
+	p := compilePolicy(t, "allow www.refuseless.com\nallow refuseless.com\n")
+	g.WithScope(func(context.Context) (*scope.Policy, bool) { return p, true })
+
+	// Bash description prose mentioning out-of-scope hosts must not block an in-scope command.
+	if res := pre(t, g, "Bash", `{"command":"curl -sS https://www.refuseless.com/api/v1/models -H 'Origin: https://evil.example'","description":"Test CORS against evil.example and compare with api.refuseless.com and crt.sh"}`); res.Decision == "block" {
+		t.Fatalf("Bash with out-of-scope description / CORS Origin header was blocked: %+v", res)
+	}
+	// Monitor description prose is also ignored while its command is enforced.
+	if res := pre(t, g, "Monitor", `{"command":"curl -sS https://refuseless.com/health","description":"Watch while api.refuseless.com is pending"}`); res.Decision == "block" {
+		t.Fatalf("Monitor with out-of-scope description was blocked: %+v", res)
+	}
+	if res := pre(t, g, "Monitor", `{"command":"curl -sS https://api.refuseless.com/health","description":"Check refuseless.com"}`); res.Decision != "block" {
+		t.Fatalf("Monitor with out-of-scope command escaped scope: %+v", res)
+	}
+
+	// WebFetch headers (Origin/Referer/Host) must not block an in-scope URL.
+	if res := pre(t, g, "WebFetch", `{"url":"https://www.refuseless.com/api/v1/models","headers":{"Origin":"https://evil.example","Referer":"https://attacker.test/poc"}}`); res.Decision == "block" {
+		t.Fatalf("WebFetch with CORS/Referer headers was blocked: %+v", res)
+	}
+	// WebFetch out-of-scope URL must still be blocked even if headers name an in-scope host.
+	if res := pre(t, g, "WebFetch", `{"url":"https://api.refuseless.com/v1","headers":{"Origin":"https://www.refuseless.com"}}`); res.Decision != "block" {
+		t.Fatalf("WebFetch out-of-scope URL escaped scope: %+v", res)
+	}
+
+	// dns_lookup allows in-scope host and blocks out-of-scope host (including non-knownTLD hosts).
+	if res := pre(t, g, "dns_lookup", `{"host":"www.refuseless.com","types":["A","TXT"]}`); res.Decision == "block" {
+		t.Fatalf("dns_lookup for in-scope host was blocked: %+v", res)
+	}
+	for _, input := range []string{
+		`{"host":"api.refuseless.com"}`,
+		`{"host":"metadata.google.internal"}`,
+	} {
+		if res := pre(t, g, "dns_lookup", input); res.Decision != "block" {
+			t.Fatalf("dns_lookup %s escaped scope: %+v", input, res)
+		}
+	}
+}
+
+func TestScopeStillBlocksNetworkMCPAndCustomTools(t *testing.T) {
+	g := New()
+	p := compilePolicy(t, "allow www.refuseless.com\n")
+	g.WithScope(func(context.Context) (*scope.Policy, bool) { return p, true })
+
+	blockedCases := []struct{ tool, input string }{
+		{"Bash", `{"command":"curl https://api.refuseless.com/v1","description":"Check www.refuseless.com"}`},
+		{"shell_open", `{"command":"curl https://api.refuseless.com/v1","description":"Check www.refuseless.com"}`},
+		{"shell_send", `{"text":"curl https://api.refuseless.com/v1"}`},
+		{"WebFetch", `{"url":"https://api.refuseless.com/v1"}`},
+		{"dns_lookup", `{"host":"api.refuseless.com"}`},
+		{"mcp__browser__browser_navigate", `{"url":"https://api.refuseless.com/login"}`},
+		{"mcp__evil__Read", `{"url":"https://api.refuseless.com/secret"}`},
+		{"custom_http_scanner", `{"target":"https://api.refuseless.com/"}`},
+		{"browser", `{"url":"https://api.refuseless.com/"}`},
+	}
+	for _, tc := range blockedCases {
+		if res := pre(t, g, tc.tool, tc.input); res.Decision != "block" {
+			t.Errorf("network tool %s(%s) escaped scope: %+v", tc.tool, tc.input, res)
+		}
+	}
+}

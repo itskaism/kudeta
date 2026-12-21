@@ -4,11 +4,18 @@
 import * as React from "react";
 
 import Image from "next/image";
+import Link from "next/link";
+
+import { ShieldAlertIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { mergeAuthorizedScopeRules, suggestScopeRulesFromText } from "@/lib/scope-suggest";
 import type { Activity, OperatorQuestion } from "@/lib/types";
+
+const SCOPE_QUESTION_RE = /\b(?:authorized\s+)?scope\b/i;
 
 type Owner = "tasks" | "conversations";
 const terminalLabels: Record<OperatorQuestion["state"], string> = {
@@ -93,21 +100,71 @@ function QuestionCard({
   owner,
   ownerId,
   refresh,
+  onOpenScopeRules,
 }: {
   question: OperatorQuestion;
   owner: Owner;
   ownerId: string;
   refresh: () => void;
+  onOpenScopeRules?: () => void;
 }) {
   const [choices, setChoices] = React.useState<string[]>([]);
   const [note, setNote] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [saved, setSaved] = React.useState<"answered" | "declined" | null>(null);
   const [error, setError] = React.useState("");
+  const [scopeBusy, setScopeBusy] = React.useState<"exact" | "wildcard" | null>(null);
+  const [scopeNotice, setScopeNotice] = React.useState("");
+  const [scopeError, setScopeError] = React.useState("");
   const locked = React.useRef(false);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const state = q.state === "pending" && saved ? saved : q.state;
   const pending = state === "pending";
   const noteId = `operator-note-${q.id}`;
+  const taskId = owner === "tasks" && ownerId ? ownerId : null;
+  const isScopeQuestion = Boolean(pending && taskId && SCOPE_QUESTION_RE.test(q.request.question));
+  const scopeSuggestion = React.useMemo(() => {
+    if (!isScopeQuestion) return null;
+    const text = `${q.request.question} ${q.request.options
+      .map((option) => `${option.label} ${option.description ?? ""}`)
+      .join(" ")}`;
+    return suggestScopeRulesFromText(text);
+  }, [isScopeQuestion, q.request.options, q.request.question]);
+
+  async function addScopeRules(mode: "exact" | "wildcard") {
+    if (!taskId || !scopeSuggestion || scopeBusy) return;
+    const rulesToAdd = mode === "wildcard" ? scopeSuggestion.wildcardRules : scopeSuggestion.rules;
+    if (rulesToAdd.length === 0) return;
+    setScopeBusy(mode);
+    setScopeNotice("");
+    setScopeError("");
+    try {
+      const current = await api.taskAuthorizedScope(taskId);
+      const merged = mergeAuthorizedScopeRules(current.source ?? "", rulesToAdd);
+      if (merged.added.length === 0) {
+        if (mountedRef.current) setScopeNotice("Already covered by authorized scope.");
+        return;
+      }
+      await api.putTaskAuthorizedScope(taskId, merged.source, current.digest ?? "", true);
+      if (mountedRef.current) {
+        setScopeNotice(`Added ${merged.added.join(", ")} to authorized scope. Answer below to continue.`);
+      }
+    } catch (failure) {
+      if (mountedRef.current) {
+        setScopeError(
+          failure instanceof Error && failure.message ? failure.message : "Could not update authorized scope.",
+        );
+      }
+    } finally {
+      if (mountedRef.current) setScopeBusy(null);
+    }
+  }
 
   async function submit(decline: boolean) {
     if (locked.current || !pending) return;
@@ -152,6 +209,68 @@ function QuestionCard({
         {q.request.question}
       </h3>
       {q.has_image && <QuestionImage owner={owner} ownerId={ownerId} questionId={q.id} />}
+      {isScopeQuestion && taskId && (
+        <div className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-950 dark:text-amber-200">
+          <div className="flex items-start gap-2">
+            <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+            <p className="min-w-0 font-medium">Answering a question does not change authorized scope.</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {scopeSuggestion && scopeSuggestion.rules.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                className="min-h-11 max-w-full px-2.5 text-xs focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-solid focus-visible:outline-offset-2 sm:min-h-8"
+                disabled={scopeBusy !== null}
+                onClick={() => void addScopeRules("exact")}
+              >
+                {scopeBusy === "exact" && <Spinner data-icon="inline-start" />}
+                <span className="truncate">Add {scopeSuggestion.primaryLabel} to scope</span>
+              </Button>
+            )}
+            {scopeSuggestion && scopeSuggestion.wildcardSource && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="min-h-11 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-solid focus-visible:outline-offset-2 sm:min-h-8"
+                title={`Add ${scopeSuggestion.wildcardRules.join(", ")} to authorized scope`}
+                disabled={scopeBusy !== null}
+                onClick={() => void addScopeRules("wildcard")}
+              >
+                {scopeBusy === "wildcard" && <Spinner data-icon="inline-start" />}
+                <span>+ subdomains</span>
+              </Button>
+            )}
+            {onOpenScopeRules ? (
+              <button
+                type="button"
+                onClick={onOpenScopeRules}
+                className="inline-flex min-h-11 cursor-pointer items-center px-1 text-xs font-medium text-amber-950 underline underline-offset-4 hover:text-amber-800 focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-solid focus-visible:outline-offset-2 sm:min-h-8 dark:text-amber-200 dark:hover:text-amber-100"
+              >
+                Open scope rules
+              </button>
+            ) : (
+              <Link
+                href={`/function/tasks/detail?id=${encodeURIComponent(taskId)}&tab=overview`}
+                className="inline-flex min-h-11 items-center px-1 text-xs font-medium text-amber-950 underline underline-offset-4 hover:text-amber-800 focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-solid focus-visible:outline-offset-2 sm:min-h-8 dark:text-amber-200 dark:hover:text-amber-100"
+              >
+                Open scope rules
+              </Link>
+            )}
+          </div>
+          {scopeNotice && (
+            <p aria-live="polite" className="break-words text-xs font-medium text-emerald-800 dark:text-emerald-300">
+              {scopeNotice}
+            </p>
+          )}
+          {scopeError && (
+            <p role="alert" className="break-words text-xs font-medium text-destructive">
+              {scopeError}
+            </p>
+          )}
+        </div>
+      )}
       {pending ? (
         <form
           className="space-y-3"
@@ -297,6 +416,7 @@ export function OperatorQuestions({
   live,
   providedQuestions,
   onRefreshProvided,
+  onOpenScopeRules,
 }: {
   owner: Owner;
   ownerId: string;
@@ -304,6 +424,7 @@ export function OperatorQuestions({
   live?: boolean;
   providedQuestions?: OperatorQuestion[];
   onRefreshProvided?: () => void;
+  onOpenScopeRules?: () => void;
 }) {
   const calls = new Set<string>();
   for (const entry of activity) {
@@ -321,10 +442,20 @@ export function OperatorQuestions({
         questions={providedQuestions}
         live={live}
         onRefresh={onRefreshProvided}
+        onOpenScopeRules={onOpenScopeRules}
       />
     );
   }
-  return <TrackedQuestions key={`${owner}:${ownerId}`} owner={owner} ownerId={ownerId} toolIDs={toolIDs} live={live} />;
+  return (
+    <TrackedQuestions
+      key={`${owner}:${ownerId}`}
+      owner={owner}
+      ownerId={ownerId}
+      toolIDs={toolIDs}
+      live={live}
+      onOpenScopeRules={onOpenScopeRules}
+    />
+  );
 }
 
 function ProvidedQuestions({
@@ -334,6 +465,7 @@ function ProvidedQuestions({
   questions,
   live,
   onRefresh,
+  onOpenScopeRules,
 }: {
   owner: Owner;
   ownerId: string;
@@ -341,6 +473,7 @@ function ProvidedQuestions({
   questions: OperatorQuestion[];
   live?: boolean;
   onRefresh?: () => void;
+  onOpenScopeRules?: () => void;
 }) {
   const calls = React.useMemo(() => new Set<string>(JSON.parse(toolIDs)), [toolIDs]);
   const visibleQuestions = React.useMemo(
@@ -371,6 +504,7 @@ function ProvidedQuestions({
           owner={owner}
           ownerId={ownerId}
           refresh={() => onRefresh?.()}
+          onOpenScopeRules={onOpenScopeRules}
         />
       ))}
     </div>
@@ -382,11 +516,13 @@ function TrackedQuestions({
   ownerId,
   toolIDs,
   live,
+  onOpenScopeRules,
 }: {
   owner: Owner;
   ownerId: string;
   toolIDs: string;
   live?: boolean;
+  onOpenScopeRules?: () => void;
 }) {
   const calls = React.useMemo(() => new Set<string>(JSON.parse(toolIDs)), [toolIDs]);
   const [questions, setQuestions] = React.useState<OperatorQuestion[]>([]);
@@ -469,6 +605,7 @@ function TrackedQuestions({
           owner={owner}
           ownerId={ownerId}
           refresh={() => void refreshQuestions.current?.()}
+          onOpenScopeRules={onOpenScopeRules}
         />
       ))}
     </div>

@@ -110,8 +110,8 @@ func checkpointTool() actool.CoreTool {
 				}
 				return state.readResult(), nil
 			case "save":
-				if args.Revision == nil || args.Notes == nil || args.Offset != 0 {
-					return actool.Errorf("save requires expected_revision and complete notes, without a scope offset"), nil
+				if msg := checkpointSaveMissingFieldError(args.Revision, args.Notes, args.Offset, checkpoint.Revision); msg != "" {
+					return actool.Errorf(msg), nil
 				}
 				if strings.TrimSpace(args.Notes.Summary) == "" || len(args.Notes.Summary) > 4096 || args.Notes.Evidence == nil || args.Notes.Decisions == nil || args.Notes.Remaining == nil {
 					return actool.Errorf("notes require a nonempty summary up to 4096 bytes and explicit evidence, decisions and remaining arrays"), nil
@@ -153,6 +153,16 @@ func checkpointTool() actool.CoreTool {
 			}
 		},
 	})
+}
+
+func checkpointSaveMissingFieldError(revision *int64, notes *checkpointNotes, offset int, currentRevision int64) string {
+	if revision == nil && notes != nil && offset == 0 {
+		return fmt.Sprintf("save requires expected_revision (current checkpoint revision is %d; call action=read first or pass expected_revision: %d)", currentRevision, currentRevision)
+	}
+	if revision == nil || notes == nil || offset != 0 {
+		return "save requires expected_revision and complete notes, without a scope offset"
+	}
+	return ""
 }
 
 func (r *runLifecycle) claimCheckpoint(ctx context.Context, store *db.DB) (*db.RunCheckpoint, error) {

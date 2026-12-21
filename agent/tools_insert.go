@@ -344,9 +344,10 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 func (t *ToolSet) addTaskScope() actool.CoreTool {
 	return writeTool(
 		"add_task_scope",
-		"Add test scope to [this task] — this is the task's authorization boundary, and also the denominator of asset test coverage.\n"+
+		"Record entries in [this task's] asset-coverage tracking scope ONLY (the denominator for asset test coverage and list_assets/list_untested_assets). "+
+			"This tool NEVER modifies or expands the operator-pinned authorized execution scope (task_scopes); newly discovered hosts remain blocked by the execution gateway until the operator adds an allow rule.\n"+
 			"Supported kinds: company (all assets under the company) / root_domain (a whole root domain, including all subdomains) / subdomain (a single precise subdomain) / ip / cidr / icp / keyword.\n"+
-			"Note: hosts a worker touches one by one are [automatically] added to the scope by the system (precise subdomains); this tool is for [deliberate widening] — pulling in a whole root domain / whole company, or adding a specific subdomain/IP.\n"+
+			"Note: hosts a worker touches one by one are [automatically] added to asset-coverage tracking by the system (precise subdomains); this tool is for [deliberate asset-tracking widening] — pulling in a whole root domain / whole company, or tracking a specific subdomain/IP.\n"+
 			"value: for company pass the company name or id (the company must already exist); for root_domain/subdomain pass a domain; for ip/cidr pass an IP or range; for icp/keyword pass an ICP number or company keyword.\n"+
 			"Always give reason explaining the basis (auditable). Use the entries array for multiple entries.",
 		obj(map[string]any{
@@ -386,7 +387,11 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				}
 				added = append(added, map[string]any{"kind": row.Kind, "domain": row.Domain, "net": row.Net, "value": row.Value, "company_id": row.CompanyID})
 			}
-			out := map[string]any{"added": added}
+			out := map[string]any{
+				"added":                   added,
+				"execution_scope_changed": false,
+				"note":                    "Recorded in asset-coverage tracking only; operator-pinned authorized execution scope (task_scopes) is unchanged. Newly discovered hosts remain blocked until the operator adds an allow rule.",
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
@@ -550,6 +555,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.saveTaskCredential(), t.listTaskCredentials(),
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		t.nodeDetail(),
+		t.dnsLookup(),
 		t.listAgents(), t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
 	}
 }
@@ -568,6 +574,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.addFinding(), t.recordFact(),
 		t.addTaskScope(),
 		t.listUntestedAssets(),
+		t.dnsLookup(),
 		t.listAgents(), t.spawnAgent(), t.sendAgentMessage(), t.readAgentMessages(), t.ackAgentMessages(), t.awaitAgent(), t.awaitAgents(),
 	}
 }

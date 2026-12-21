@@ -375,7 +375,7 @@ type Target struct {
 }
 
 var (
-	urlRE      = regexp.MustCompile(`(?i)\b(?:https?|ftp|ws|wss)://[^\s"'<>\\]+`)
+	urlRE      = regexp.MustCompile("(?i)\\b(?:https?|ftp|ws|wss)://[^\\s\"'<>\\\\`]+")
 	hostPortRE = regexp.MustCompile(`\b((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}|localhost)(?::(\d{1,5}))?\b`)
 	ipv4RE     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::(\d{1,5}))?\b`)
 	bracketRE  = regexp.MustCompile(`\[([0-9A-Fa-f:.]+)\](?::(\d{1,5}))?`)
@@ -459,10 +459,269 @@ func splitHostPortLoose(tok string) (string, int, bool) {
 	return host, n, true
 }
 
+// scrubShellNonDestinations blanks quoted HTTP header flag values (-H / --header)
+// and plain literal quoted banner arguments to echo / printf so test headers
+// (Origin, Referer, Host, X-Forwarded-Host) and progress labels do not cause
+// false scope denials. Command substitutions ($(...) / `...`), piped or
+// file-redirected echo/printf commands, and transport flags (-x, --proxy,
+// --resolve, --connect-to, --noproxy) are never blanked.
+func scrubShellNonDestinations(text string) string {
+	buf := []byte(text)
+	blank := func(start, end int) {
+		for i := start; i < end && i < len(buf); i++ {
+			if buf[i] != '\n' {
+				buf[i] = ' '
+			}
+		}
+	}
+
+	n := len(text)
+	for i := 0; i < n; {
+		if isTokenBoundaryBefore(text, i) {
+			if qStart, ok := matchHeaderFlagQuote(text, i); ok {
+				if qEnd, inner, closed := scanQuoted(text, qStart); closed {
+					if !hasCommandSubstitution(inner) && looksLikeHTTPHeader(inner) {
+						blank(qStart, qEnd)
+					}
+					i = qEnd
+					continue
+				}
+			}
+		}
+
+		if isCommandBoundaryBefore(text, i) {
+			if cmdLen := matchEchoOrPrintf(text, i); cmdLen > 0 {
+				next, spans, ok := scanEchoPrintfSpans(text, i+cmdLen)
+				if ok {
+					for _, sp := range spans {
+						blank(sp[0], sp[1])
+					}
+				}
+				i = next
+				continue
+			}
+		}
+
+		i++
+	}
+	return string(buf)
+}
+
+func isTokenBoundaryBefore(text string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	switch text[i-1] {
+	case ' ', '\t', '\n', '\r', ';', '&', '|', '(', '{':
+		return true
+	}
+	return false
+}
+
+func isCommandBoundaryBefore(text string, i int) bool {
+	j := i - 1
+	for j >= 0 && (text[j] == ' ' || text[j] == '\t') {
+		j--
+	}
+	if j < 0 {
+		return true
+	}
+	switch text[j] {
+	case '\n', '\r', ';', '&', '|', '(', '{':
+		return true
+	}
+	wordEnd := j + 1
+	for j >= 0 && ((text[j] >= 'a' && text[j] <= 'z') || (text[j] >= 'A' && text[j] <= 'Z')) {
+		j--
+	}
+	wordStart := j + 1
+	switch text[wordStart:wordEnd] {
+	case "then", "do", "else", "elif":
+		return isTokenBoundaryBefore(text, wordStart)
+	}
+	return false
+}
+
+func matchHeaderFlagQuote(text string, i int) (int, bool) {
+	var j int
+	switch {
+	case strings.HasPrefix(text[i:], "-H"):
+		j = i + 2
+		if j < len(text) && (text[j] == '\'' || text[j] == '"') {
+			return j, true
+		}
+		if j >= len(text) || (text[j] != ' ' && text[j] != '\t') {
+			return 0, false
+		}
+	case strings.HasPrefix(text[i:], "--header"):
+		j = i + len("--header")
+		if j < len(text) && text[j] == '=' {
+			j++
+			if j < len(text) && (text[j] == '\'' || text[j] == '"') {
+				return j, true
+			}
+			return 0, false
+		}
+		if j >= len(text) || (text[j] != ' ' && text[j] != '\t') {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	for j < len(text) && (text[j] == ' ' || text[j] == '\t') {
+		j++
+	}
+	if j < len(text) && (text[j] == '\'' || text[j] == '"') {
+		return j, true
+	}
+	return 0, false
+}
+
+func scanQuoted(text string, i int) (int, string, bool) {
+	if i >= len(text) {
+		return 0, "", false
+	}
+	switch text[i] {
+	case '\'':
+		for j := i + 1; j < len(text); j++ {
+			if text[j] == '\'' {
+				return j + 1, text[i+1 : j], true
+			}
+		}
+	case '"':
+		for j := i + 1; j < len(text); j++ {
+			if text[j] == '\\' && j+1 < len(text) {
+				j++
+				continue
+			}
+			if text[j] == '"' {
+				return j + 1, text[i+1 : j], true
+			}
+		}
+	}
+	return 0, "", false
+}
+
+func hasCommandSubstitution(s string) bool {
+	return strings.Contains(s, "$(") || strings.ContainsRune(s, '`')
+}
+
+// looksLikeHTTPHeader checks for `Header-Name: ...` while rejecting URL schemes
+// such as `ldap://host` (so tools like `ldapsearch -H 'ldap://...'` stay scanned).
+func looksLikeHTTPHeader(inner string) bool {
+	colon := strings.IndexByte(inner, ':')
+	if colon <= 0 || strings.HasPrefix(inner[colon:], "://") {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		c := inner[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func matchEchoOrPrintf(text string, i int) int {
+	if strings.HasPrefix(text[i:], "echo") && i+4 < len(text) && (text[i+4] == ' ' || text[i+4] == '\t') {
+		return 4
+	}
+	if strings.HasPrefix(text[i:], "printf") && i+6 < len(text) && (text[i+6] == ' ' || text[i+6] == '\t') {
+		return 6
+	}
+	return 0
+}
+
+func isShellMetaOrSpace(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '{', '}':
+		return true
+	}
+	return false
+}
+
+func scanEchoPrintfSpans(text string, start int) (int, [][2]int, bool) {
+	p := start
+	n := len(text)
+	var spans [][2]int
+	valid := true
+	for p < n {
+		for p < n && (text[p] == ' ' || text[p] == '\t') {
+			p++
+		}
+		if p >= n {
+			return p, spans, valid
+		}
+		switch text[p] {
+		case '\n', '\r', ';', ')', '}':
+			return p, spans, valid
+		case '&':
+			return p, spans, valid
+		case '|':
+			if p+1 < n && text[p+1] == '|' {
+				return p, spans, valid
+			}
+			// Single pipe feeds stdout to another command; do not blank.
+			return p, nil, false
+		case '(', '`':
+			return p, nil, false
+		case '<':
+			valid = false
+			p++
+		case '>':
+			if strings.HasPrefix(text[p:], ">&2") && (p+3 >= n || isShellMetaOrSpace(text[p+3])) {
+				p += 3
+				continue
+			}
+			valid = false
+			p++
+		case '\'', '"':
+			qEnd, inner, closed := scanQuoted(text, p)
+			if !closed {
+				return n, nil, false
+			}
+			if hasCommandSubstitution(inner) {
+				valid = false
+			} else {
+				spans = append(spans, [2]int{p, qEnd})
+			}
+			p = qEnd
+		default:
+			if text[p] == '$' && p+1 < n && text[p+1] == '(' {
+				return p, nil, false
+			}
+			tokStart := p
+			for p < n && !isShellMetaOrSpace(text[p]) && text[p] != '\'' && text[p] != '"' && text[p] != '>' && text[p] != '<' && text[p] != '`' {
+				if text[p] == '$' && p+1 < n && text[p+1] == '(' {
+					return p, nil, false
+				}
+				p++
+			}
+			if p == tokStart {
+				p++
+				valid = false
+				continue
+			}
+			if p < n && text[p] == '>' {
+				fd := text[tokStart:p]
+				if (fd == "1" || fd == "2") && (strings.HasPrefix(text[p:], ">&2") || strings.HasPrefix(text[p:], ">&1")) &&
+					(p+3 >= n || isShellMetaOrSpace(text[p+3])) {
+					p += 3
+					continue
+				}
+				valid = false
+				p++
+			}
+		}
+	}
+	return p, spans, valid
+}
+
 // ExtractTargets pulls destinations out of a tool call. It is deliberately
 // best-effort: a call with no recognisable host (ls, cat) yields nothing and is
 // never blocked. Fields are read from JSON plus any embedded shell command.
-// Values of exclusion flags and URL text are not scanned again for literals.
+// Values of exclusion flags, HTTP header flags, echo/printf banners and URL
+// text are not scanned again for literals.
 func ExtractTargets(input json.RawMessage) []Target {
 	var v any
 	if json.Unmarshal(input, &v) != nil {
@@ -470,7 +729,7 @@ func ExtractTargets(input json.RawMessage) []Target {
 	}
 	var sb strings.Builder
 	collectStrings(v, &sb)
-	text := scrubExclusions(sb.String())
+	text := scrubExclusions(scrubShellNonDestinations(sb.String()))
 	buf := []byte(text)
 	var out []Target
 	seen := map[string]int{}
