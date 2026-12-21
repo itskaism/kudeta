@@ -45,6 +45,7 @@ const sampleProviders: LLMProviderCatalogEntry[] = [
     format: "openai",
     base_url: "https://api.deepseek.com",
     default_model: "deepseek-chat",
+    sample_models: ["deepseek-chat", "deepseek-reasoner"],
     env_configured: true,
     refreshable: false,
   },
@@ -451,5 +452,101 @@ describe("ProviderLoginDialog", () => {
     request.mockResolvedValueOnce(Response.json({ status: "completed", profile: connectedProfile }));
     await advance(1500);
     expect(onConnected).toHaveBeenCalledWith(connectedProfile);
+  });
+
+  it("matches catalog entries by sample_models during search", async () => {
+    request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }, { status: 200 }));
+    render(<ProviderLoginDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} onSelectPreset={vi.fn()} />);
+
+    expect(await screen.findByText("Anthropic (Claude Pro/Max)")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Search providers"), { target: { value: "deepseek-reasoner" } });
+
+    expect(screen.getByText("DeepSeek")).toBeInTheDocument();
+    expect(screen.queryByText("Anthropic (Claude Pro/Max)")).not.toBeInTheDocument();
+  });
+
+  it("shows live PKCE expiry countdown, disables completion on expiry, and lets the user start over", async () => {
+    const startTime = Date.parse("2026-12-21T12:00:00Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(startTime);
+
+    request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }));
+    render(<ProviderLoginDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} onSelectPreset={vi.fn()} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Anthropic \(Claude Pro\/Max\)/i }));
+    request.mockResolvedValueOnce(
+      Response.json({
+        ...pkceSession,
+        auto_callback: false,
+        expires_at: new Date(startTime + 5000).toISOString(),
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Start sign-in" }));
+    });
+
+    expect(screen.getByText("Sign-in link expires in 5s")).toBeVisible();
+    const codeInput = screen.getByLabelText("Authorization code or callback URL");
+    fireEvent.change(codeInput, { target: { value: "code_abc" } });
+    expect(screen.getByRole("button", { name: "Complete sign-in" })).toBeEnabled();
+
+    await advance(2000);
+    expect(screen.getByText("Sign-in link expires in 3s")).toBeVisible();
+
+    await advance(3000);
+    expect(screen.getByRole("alert")).toHaveTextContent("This sign-in session has expired");
+    expect(screen.getByRole("button", { name: "Complete sign-in" })).toBeDisabled();
+    expect(codeInput).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Copy link" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Start over" }));
+    expect(screen.getByRole("button", { name: "Start sign-in" })).toBeEnabled();
+  });
+
+  it("shows live Device Code expiry countdown, stops polling on expiry, and offers Start over", async () => {
+    const startTime = Date.parse("2026-12-21T12:00:00Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(startTime);
+
+    request.mockResolvedValueOnce(Response.json({ providers: sampleProviders }));
+    render(<ProviderLoginDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} onSelectPreset={vi.fn()} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /GitHub Copilot/i }));
+    request.mockResolvedValueOnce(
+      Response.json({
+        session_id: "sess_dev_exp",
+        provider_id: "github-copilot",
+        provider_name: "GitHub Copilot",
+        auth_mode: "device_code",
+        user_code: "EXP-1234",
+        verification_uri: "https://github.com/login/device",
+        interval_seconds: 5,
+        instructions: "Enter code.",
+        expires_at: new Date(startTime + 4000).toISOString(),
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Generate device code" }));
+    });
+
+    expect(screen.getByText("Verification code expires in 4s")).toBeVisible();
+    await advance(4000);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("This device code has expired");
+    expect(screen.getByRole("button", { name: "Copy code" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Open verification page" })).toBeDisabled();
+
+    // No poll requests fire after expiration.
+    await advance(10_000);
+    expect(request).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Start over" }));
+    expect(screen.getByRole("button", { name: "Generate device code" })).toBeEnabled();
   });
 });

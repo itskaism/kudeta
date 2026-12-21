@@ -143,9 +143,39 @@ export function useSideQuestions(parent: string | null): SideQuestions {
   // While the panel is open, poll for exchanges written by other surfaces.
   useEffect(() => {
     if (!open || !parent) return;
-    void load();
-    const timer = setInterval(() => void load(), 2000);
-    return () => clearInterval(timer);
+    let disposed = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    const poll = () => {
+      if (disposed || inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
+      void load().finally(() => {
+        inFlight = false;
+      });
+    };
+
+    const stop = () => {
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+    };
+
+    const sync = () => {
+      stop();
+      if (document.visibilityState === "hidden") return;
+      poll();
+      timer = setInterval(poll, 2000);
+    };
+
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      disposed = true;
+      stop();
+      document.removeEventListener("visibilitychange", sync);
+    };
   }, [open, parent, load]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: streamEpoch reconnects after a clear.

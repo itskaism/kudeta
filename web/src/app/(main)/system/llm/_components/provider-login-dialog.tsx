@@ -85,6 +85,18 @@ function defaultPollStatus(started: LLMOAuthStartResponse): string {
     : "2. Waiting for automatic sign-in confirmation...";
 }
 
+function formatSessionCountdown(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) {
+    const mins = Math.floor(seconds / 60);
+    const secs = String(seconds % 60).padStart(2, "0");
+    return `${mins}m ${secs}s`;
+  }
+  const hours = Math.floor(seconds / 3600);
+  const mins = String(Math.floor((seconds % 3600) / 60)).padStart(2, "0");
+  return `${hours}h ${mins}m`;
+}
+
 export function ProviderLoginDialog({
   open,
   onOpenChange,
@@ -121,6 +133,8 @@ export function ProviderLoginDialog({
   const [pollError, setPollError] = React.useState("");
   const [flowError, setFlowError] = React.useState("");
   const [copiedKey, setCopiedKey] = React.useState("");
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const [sessionCompleted, setSessionCompleted] = React.useState(false);
 
   const pollTimerRef = React.useRef<number | null>(null);
   const flowRef = React.useRef(0);
@@ -149,6 +163,7 @@ export function ProviderLoginDialog({
     setStarting(false);
     setCompleting(false);
     setSession(null);
+    setSessionCompleted(false);
     setCodeInput("");
     setFlowError("");
     setPollStatus("");
@@ -199,6 +214,36 @@ export function ProviderLoginDialog({
     if (session) authorizeRef.current?.focus();
   }, [session]);
 
+  const expiresAtMs = session?.expires_at ? Date.parse(session.expires_at) : Number.NaN;
+  const hasExpiry = Boolean(session && Number.isFinite(expiresAtMs));
+  const sessionExpired = hasExpiry && nowMs >= expiresAtMs;
+  const remainingSec = hasExpiry ? Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000)) : null;
+
+  React.useEffect(() => {
+    if (!session || !hasExpiry || sessionCompleted) return;
+    const expireNow = () => {
+      clearPollTimer();
+      setPollStatus("");
+      setPollPaused(false);
+      setPollError("");
+    };
+    const initialNow = Date.now();
+    setNowMs(initialNow);
+    if (initialNow >= expiresAtMs) {
+      expireNow();
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= expiresAtMs) {
+        window.clearInterval(timer);
+        expireNow();
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [session, hasExpiry, expiresAtMs, sessionCompleted, clearPollTimer]);
+
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     return providers.filter((item) => {
@@ -209,6 +254,7 @@ export function ProviderLoginDialog({
         item.id.toLowerCase().includes(q) ||
         item.format.toLowerCase().includes(q) ||
         item.default_model.toLowerCase().includes(q) ||
+        (item.sample_models?.some((sample) => sample.toLowerCase().includes(q)) ?? false) ||
         (item.description?.toLowerCase().includes(q) ?? false)
       );
     });
@@ -216,6 +262,7 @@ export function ProviderLoginDialog({
 
   function connected(profile: LLMProfile) {
     stopFlow();
+    setSessionCompleted(true);
     setPollStatus("");
     toast.success(addToPool ? `Backup account added to ${profile.name}` : `Signed in to ${profile.name}`);
     onConnected(profile);
@@ -276,7 +323,7 @@ export function ProviderLoginDialog({
   }
 
   function resumePoll() {
-    if (!session || completing) return;
+    if (!session || completing || sessionExpired) return;
     const flow = flowRef.current;
     clearPollTimer();
     setPollPaused(false);
@@ -326,8 +373,12 @@ export function ProviderLoginDialog({
         ...(domain.trim() ? { domain: domain.trim() } : {}),
       });
       if (flow !== flowRef.current) return;
+      setSessionCompleted(false);
+      setNowMs(Date.now());
       setSession(started);
-      if (started.auth_mode === "device_code" || started.auto_callback) {
+      const startedExpiry = started.expires_at ? Date.parse(started.expires_at) : Number.NaN;
+      const alreadyExpired = Number.isFinite(startedExpiry) && Date.now() >= startedExpiry;
+      if (!alreadyExpired && (started.auth_mode === "device_code" || started.auto_callback)) {
         setPollStatus(defaultPollStatus(started));
         schedulePoll(started, flow, basePollDelay(started), 0);
       }
@@ -340,7 +391,8 @@ export function ProviderLoginDialog({
 
   async function completePKCE(event: React.FormEvent) {
     event.preventDefault();
-    if (!session || completing) return;
+    const expired = sessionExpired || (hasExpiry && Date.now() >= expiresAtMs);
+    if (!session || completing || expired) return;
     if (!codeInput.trim()) {
       setFlowError("Paste the authorization code or callback URL");
       return;
@@ -358,7 +410,7 @@ export function ProviderLoginDialog({
       if (flow !== flowRef.current) return;
       setCompleting(false);
       setFlowError(reason instanceof Error ? reason.message : "Could not verify the code.");
-      if (session.auto_callback) {
+      if (session.auto_callback && !(hasExpiry && Date.now() >= expiresAtMs)) {
         setPollPaused(false);
         setPollError("");
         setPollStatus(defaultPollStatus(session));
@@ -617,12 +669,17 @@ export function ProviderLoginDialog({
                       <Input
                         id="oauth-code-input"
                         value={codeInput}
+                        disabled={completing || sessionExpired}
                         onChange={(event) => setCodeInput(event.target.value)}
                         autoComplete="off"
                         spellCheck={false}
                       />
                     </div>
-                    <Button type="submit" disabled={completing || !codeInput.trim()} className="min-h-11">
+                    <Button
+                      type="submit"
+                      disabled={completing || sessionExpired || !codeInput.trim()}
+                      className="min-h-11"
+                    >
                       {completing && <Loader2Icon className="size-4 motion-safe:animate-spin" />}
                       {completing ? "Verifying code…" : "Complete sign-in"}
                     </Button>
@@ -635,21 +692,29 @@ export function ProviderLoginDialog({
                       <h3 className="font-semibold">1. Sign in in your browser</h3>
                       {session.authorize_url && (
                         <div className="flex flex-wrap items-center gap-2">
-                          <Button asChild className="min-h-11">
-                            <a
-                              ref={authorizeRef}
-                              href={session.authorize_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
+                          {sessionExpired ? (
+                            <Button type="button" disabled className="min-h-11">
                               Open sign-in page
                               <ExternalLinkIcon aria-hidden="true" />
-                            </a>
-                          </Button>
+                            </Button>
+                          ) : (
+                            <Button asChild className="min-h-11">
+                              <a
+                                ref={authorizeRef}
+                                href={session.authorize_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                Open sign-in page
+                                <ExternalLinkIcon aria-hidden="true" />
+                              </a>
+                            </Button>
+                          )}
                           <Button
                             type="button"
                             variant="outline"
                             className="min-h-11"
+                            disabled={sessionExpired}
                             onClick={() => void copyText("auth-url", session.authorize_url ?? "")}
                           >
                             {copiedKey === "auth-url" ? <CheckIcon /> : <CopyIcon />}
@@ -657,14 +722,39 @@ export function ProviderLoginDialog({
                           </Button>
                         </div>
                       )}
+                      {!sessionExpired && remainingSec !== null && (
+                        <p
+                          className={cn(
+                            "text-xs tabular-nums",
+                            remainingSec <= 60
+                              ? "font-medium text-amber-800 dark:text-amber-300"
+                              : "text-muted-foreground",
+                          )}
+                        >
+                          Sign-in link expires in {formatSessionCountdown(remainingSec)}
+                        </p>
+                      )}
                     </div>
-                    {pollStatus && !completing && (
+                    {sessionExpired && (
+                      <div
+                        role="alert"
+                        className="border-destructive/40 bg-destructive/5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-sm"
+                      >
+                        <span className="text-destructive">
+                          This sign-in session has expired. Start over to get a new link.
+                        </span>
+                        <Button type="button" size="sm" variant="outline" onClick={restart}>
+                          Start over
+                        </Button>
+                      </div>
+                    )}
+                    {!sessionExpired && pollStatus && !completing && (
                       <p role="status" className="flex items-center gap-2 font-medium">
                         <Loader2Icon aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
                         {pollStatus}
                       </p>
                     )}
-                    {pollPaused && !completing && (
+                    {!sessionExpired && pollPaused && !completing && (
                       <div
                         role="alert"
                         className="border-destructive/40 bg-destructive/5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
@@ -688,7 +778,7 @@ export function ProviderLoginDialog({
                         {manualPasteForm}
                       </div>
                     )}
-                    {flowError && (
+                    {!sessionExpired && flowError && (
                       <p role="alert" className="text-destructive text-sm">
                         {flowError}
                       </p>
@@ -710,33 +800,63 @@ export function ProviderLoginDialog({
                     type="button"
                     size="sm"
                     variant="outline"
+                    disabled={sessionExpired}
                     onClick={() => void copyText("user-code", session.user_code ?? "")}
                   >
                     {copiedKey === "user-code" ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
                     {copiedKey === "user-code" ? "Copied" : "Copy code"}
                   </Button>
                 </div>
-                {(session.verification_uri_complete || session.verification_uri) && (
-                  <a
-                    ref={authorizeRef}
-                    href={session.verification_uri_complete || session.verification_uri}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                {!sessionExpired && remainingSec !== null && (
+                  <p
                     className={cn(
-                      "border-input bg-background hover:bg-accent inline-flex min-h-11 items-center justify-center gap-2 rounded-md border px-4 py-2 text-sm font-medium transition-colors",
+                      "text-xs tabular-nums",
+                      remainingSec <= 60 ? "font-medium text-amber-800 dark:text-amber-300" : "text-muted-foreground",
                     )}
                   >
-                    Open verification page
-                    <ExternalLinkIcon className="size-4" />
-                  </a>
+                    Verification code expires in {formatSessionCountdown(remainingSec)}
+                  </p>
                 )}
-                {pollStatus && (
+                {(session.verification_uri_complete || session.verification_uri) &&
+                  (sessionExpired ? (
+                    <Button type="button" variant="outline" disabled className="min-h-11">
+                      Open verification page
+                      <ExternalLinkIcon className="size-4" aria-hidden="true" />
+                    </Button>
+                  ) : (
+                    <a
+                      ref={authorizeRef}
+                      href={session.verification_uri_complete || session.verification_uri}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={cn(
+                        "border-input bg-background hover:bg-accent inline-flex min-h-11 items-center justify-center gap-2 rounded-md border px-4 py-2 text-sm font-medium transition-colors",
+                      )}
+                    >
+                      Open verification page
+                      <ExternalLinkIcon className="size-4" aria-hidden="true" />
+                    </a>
+                  ))}
+                {sessionExpired && (
+                  <div
+                    role="alert"
+                    className="border-destructive/40 bg-destructive/5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-sm"
+                  >
+                    <span className="text-destructive">
+                      This device code has expired. Start over to generate a new code.
+                    </span>
+                    <Button type="button" size="sm" variant="outline" onClick={restart}>
+                      Start over
+                    </Button>
+                  </div>
+                )}
+                {!sessionExpired && pollStatus && (
                   <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
                     <Loader2Icon className="size-4 motion-safe:animate-spin" />
                     {pollStatus}
                   </p>
                 )}
-                {pollPaused && (
+                {!sessionExpired && pollPaused && (
                   <div
                     role="alert"
                     className="border-destructive/40 bg-destructive/5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
@@ -747,7 +867,7 @@ export function ProviderLoginDialog({
                     </Button>
                   </div>
                 )}
-                {flowError && (
+                {!sessionExpired && flowError && (
                   <p role="alert" className="text-destructive text-sm">
                     {flowError}
                   </p>

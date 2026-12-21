@@ -295,25 +295,85 @@ export function OperatorQuestions({
   ownerId,
   activity,
   live,
+  providedQuestions,
+  onRefreshProvided,
 }: {
   owner: Owner;
   ownerId: string;
   activity: Activity[];
   live?: boolean;
+  providedQuestions?: OperatorQuestion[];
+  onRefreshProvided?: () => void;
 }) {
   const calls = new Set<string>();
   for (const entry of activity) {
     if (entry.tool === "ask_operator" && entry.tool_use_id) calls.add(entry.tool_use_id);
   }
   if (calls.size === 0) return null;
+  const toolIDs = JSON.stringify([...calls]);
+  if (providedQuestions !== undefined) {
+    return (
+      <ProvidedQuestions
+        key={`${owner}:${ownerId}`}
+        owner={owner}
+        ownerId={ownerId}
+        toolIDs={toolIDs}
+        questions={providedQuestions}
+        live={live}
+        onRefresh={onRefreshProvided}
+      />
+    );
+  }
+  return <TrackedQuestions key={`${owner}:${ownerId}`} owner={owner} ownerId={ownerId} toolIDs={toolIDs} live={live} />;
+}
+
+function ProvidedQuestions({
+  owner,
+  ownerId,
+  toolIDs,
+  questions,
+  live,
+  onRefresh,
+}: {
+  owner: Owner;
+  ownerId: string;
+  toolIDs: string;
+  questions: OperatorQuestion[];
+  live?: boolean;
+  onRefresh?: () => void;
+}) {
+  const calls = React.useMemo(() => new Set<string>(JSON.parse(toolIDs)), [toolIDs]);
+  const visibleQuestions = React.useMemo(
+    () => questions.filter((question) => calls.has(question.tool_use_id)).reverse(),
+    [calls, questions],
+  );
+  const missingLiveCall = live && new Set(visibleQuestions.map((question) => question.tool_use_id)).size < calls.size;
+  const requestedMissingRef = React.useRef("");
+
+  React.useEffect(() => {
+    if (!missingLiveCall || !onRefresh) return;
+    if (requestedMissingRef.current === toolIDs) return;
+    requestedMissingRef.current = toolIDs;
+    onRefresh();
+  }, [missingLiveCall, onRefresh, toolIDs]);
+
   return (
-    <TrackedQuestions
-      key={`${owner}:${ownerId}`}
-      owner={owner}
-      ownerId={ownerId}
-      toolIDs={JSON.stringify([...calls])}
-      live={live}
-    />
+    <div className="min-w-0">
+      {visibleQuestions.length === 0 && (
+        <p role="status" className="py-2 text-muted-foreground text-xs">
+          {live ? "Waiting for the operator request..." : "No operator request was recorded for this call."}
+        </p>
+      )}
+      {visibleQuestions.map((question) => (
+        <QuestionCard
+          key={`${question.run_id}:${question.id}`}
+          question={question}
+          owner={owner}
+          ownerId={ownerId}
+          refresh={() => onRefresh?.()}
+        />
+      ))}
+    </div>
   );
 }
 

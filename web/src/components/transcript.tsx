@@ -31,7 +31,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/lib/api";
-import type { Activity, InterceptPending } from "@/lib/types";
+import type { Activity, InterceptPending, OperatorQuestion } from "@/lib/types";
 
 const ApprovalDetail = dynamic(() => import("@/components/approval-records").then((mod) => mod.ApprovalDetail), {
   ssr: false,
@@ -820,6 +820,8 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: GetDetail
   );
 }
 
+const MAX_DETAIL_CACHE_ENTRIES = 200;
+
 function ExecView({
   activity,
   taskId,
@@ -854,12 +856,23 @@ function ExecView({
   const getDetail = React.useCallback(
     (seq: number) => {
       const existing = cache.get(seq);
-      if (existing) return existing;
+      if (existing) {
+        cache.delete(seq);
+        cache.set(seq, existing);
+        return existing;
+      }
       const request = fetchDetail
         ? fetchDetail(seq)
         : api.activityDetail(seq, taskId).then((result) => result.detail ?? "");
       cache.set(seq, request);
-      void request.catch(() => cache.delete(seq));
+      while (cache.size > MAX_DETAIL_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+      void request.catch(() => {
+        if (cache.get(seq) === request) cache.delete(seq);
+      });
       return request;
     },
     [cache, fetchDetail, taskId],
@@ -927,6 +940,8 @@ export const Transcript = React.memo(function Transcript({
   fetchDetail,
   focusedSeq,
   attachmentScope,
+  operatorQuestions,
+  onRefreshOperatorQuestions,
 }: {
   activity: Activity[];
   live?: boolean;
@@ -936,6 +951,8 @@ export const Transcript = React.memo(function Transcript({
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
   attachmentScope?: AttachmentScope;
+  operatorQuestions?: OperatorQuestion[];
+  onRefreshOperatorQuestions?: () => void;
 }) {
   const transcriptRef = React.useRef<HTMLDivElement>(null);
   const [focusPadding, setFocusPadding] = React.useState(0);
@@ -991,6 +1008,8 @@ export const Transcript = React.memo(function Transcript({
           ownerId={String(conversationId ?? taskId)}
           activity={activity}
           live={live}
+          providedQuestions={operatorQuestions}
+          onRefreshProvided={onRefreshOperatorQuestions}
         />
       )}
       {live && (

@@ -81,6 +81,8 @@ import type {
   PromptVar,
   PromptVersion,
   RuntimeAgent,
+  RuntimeAgentControlAction,
+  RuntimeAgentControlResult,
   RuntimeMessage,
   RuntimeMessagePage,
   RuntimeRoster,
@@ -526,6 +528,11 @@ export const api = {
     agentId: number,
     input: { client_id: string; body: string; reply_to_id?: number; resume?: boolean },
   ) => post<{ message: RuntimeMessage; created: boolean }>(`/tasks/${taskId}/agents/${agentId}/messages`, input),
+  controlRuntimeAgent: (taskId: string, agentId: number, action: RuntimeAgentControlAction, message?: string) =>
+    post<RuntimeAgentControlResult>(
+      `/tasks/${encodeURIComponent(taskId)}/agents/${agentId}/control`,
+      message !== undefined ? { action, message } : { action },
+    ),
   taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
   rerunIntent: (taskId: string, intentId: string) =>
     post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
@@ -823,18 +830,19 @@ export const api = {
       assets: response.assets ?? {},
     }));
   },
-  activity: (task?: string, opts?: { intent?: string; since?: number; limit?: number }) => {
+  activity: (task?: string, opts?: { intent?: string; since?: number; limit?: number; signal?: AbortSignal }) => {
     const params = new URLSearchParams();
     if (task) params.set("task", task);
     if (opts?.intent) params.set("intent", opts.intent);
     if (opts?.since) params.set("since", String(opts.since));
     if (opts?.limit) params.set("limit", String(opts.limit));
-    return get<{ items: Activity[]; cursor: number }>(`/exploration/activity?${params.toString()}`).then(
-      (response) => ({
-        items: arr(response.items),
-        cursor: response.cursor ?? 0,
-      }),
-    );
+    return http<{ items: Activity[]; cursor: number }>(
+      `/exploration/activity?${params.toString()}`,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    ).then((response) => ({
+      items: arr(response.items),
+      cursor: response.cursor ?? 0,
+    }));
   },
   activityDetail: (id: number, task?: string) =>
     get<{ detail: string }>(`/exploration/activity/${id}${taskQuery(task)}`),
@@ -1429,9 +1437,13 @@ export const api = {
   llmRecordDetail: (id: number) => get<LLMRecordDetail>(`/llm/records/${id}`),
   llmTasks: () => get<{ tasks: LLMTask[] }>("/llm/records/tasks"),
   llmRecordsDeleteTask: (task: string) => del<{ deleted: number }>(`/llm/records?task=${encodeURIComponent(task)}`),
-  taskAuthorizedScope: (task: string) => get<AuthorizedScope>(`/tasks/${task}/authorized-scope`),
-  putTaskAuthorizedScope: (task: string, source: string, digest: string) =>
-    put<AuthorizedScope>(`/tasks/${task}/authorized-scope`, { source, digest }),
+  taskAuthorizedScope: (task: string) => get<AuthorizedScope>(`/tasks/${encodeURIComponent(task)}/authorized-scope`),
+  putTaskAuthorizedScope: (task: string, source: string, digest = "", autoResume?: boolean) =>
+    put<AuthorizedScope>(`/tasks/${encodeURIComponent(task)}/authorized-scope`, {
+      source,
+      digest,
+      ...(autoResume ? { auto_resume: true } : {}),
+    }),
   checkUpdate: (force = false) => get<UpdateCheck>(`/update/check${force ? "?force=1" : ""}`),
   applyUpdate: () => post<{ ok: boolean; target: string }>("/update/apply"),
   rollbackUpdate: () => post<{ ok: boolean }>("/update/rollback"),

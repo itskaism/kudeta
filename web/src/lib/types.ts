@@ -734,9 +734,15 @@ export type SessionStatus =
   | "deleted";
 
 export type RuntimeAgentState = "queued" | "running" | "idle" | "paused" | "blocked" | "stopped";
+export type RuntimeAgentControlAction = "pause" | "stop" | "steer";
 export type RuntimeReasoningEffort = "low" | "medium" | "high" | "max";
 export type RuntimeMessageKind = "message" | "result";
 export type RuntimeMessageState = "queued" | "delivered" | "acknowledged";
+
+export interface RuntimeAgentControlResult {
+  ok: boolean;
+  agent?: RuntimeAgent;
+}
 
 export interface RuntimeAgent {
   id: number;
@@ -1756,6 +1762,7 @@ export interface AuthorizedScope {
   source: string;
   digest: string;
   open: boolean;
+  resumed?: boolean;
 }
 
 export type OperatorRole = "admin" | "operator";

@@ -63,6 +63,29 @@ function fmtTokens(count: number): string {
   return String(count);
 }
 
+function utcDateKey(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+// Inclusive N-day UTC calendar window ending on todayKey (7d -> 7 exact dates).
+function utcCutoffDate(todayKey: string, days: number): string {
+  const [year, month, day] = todayKey.split("-").map(Number);
+  const cutoff = new Date(Date.UTC(year, month - 1, day));
+  cutoff.setUTCDate(cutoff.getUTCDate() - Math.max(0, days - 1));
+  return utcDateKey(cutoff);
+}
+
+const REMOVED_PROFILE_KEY = "removed:__unknown__";
+
+function profileTabKey(id: number | string): string {
+  return `profile:${id}`;
+}
+
+function removedNameTabKey(name?: string | null): string {
+  const trimmed = name?.trim() ?? "";
+  return trimmed ? `removed:${trimmed}` : REMOVED_PROFILE_KEY;
+}
+
 const ASSET_TYPE_LABELS: Record<string, string> = {
   root_domain: "Root domain",
   ip: "IP",
@@ -170,6 +193,18 @@ export default function DashboardPage() {
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
   const [loaded, setLoaded] = React.useState<SourceFlags>({});
   const [loadErrors, setLoadErrors] = React.useState<SourceFlags>({});
+  const [todayKey, setTodayKey] = React.useState(() => utcDateKey(new Date()));
+  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
+  const [tokenTab, setTokenTab] = React.useState<string>("all");
+  const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
+  const [usageCoveredDays, setUsageCoveredDays] = React.useState(0);
+  const usageCoveredDaysRef = React.useRef(0);
+  const loadedUsageRef = React.useRef(false);
+
+  const syncTodayKey = React.useCallback(() => {
+    const next = utcDateKey(new Date());
+    setTodayKey((prev) => (prev === next ? prev : next));
+  }, []);
 
   React.useEffect(() => {
     let alive = true;
@@ -223,10 +258,10 @@ export default function DashboardPage() {
       ),
       source("assets", api.assetCounts, (result) => setAssetCounts(result ?? {})),
       source("profiles", api.llmProfiles, setLLMProfiles),
-      source("usage", () => api.usageStats(365), setUsageStats),
     );
 
     const loadFast = () => {
+      syncTodayKey();
       void loadTasks();
       void loadOverview();
     };
@@ -253,7 +288,58 @@ export default function DashboardPage() {
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("focus", refresh);
     };
-  }, []);
+  }, [syncTodayKey]);
+
+  // Defer querying the daily llm_usage ledger until "Metered calls" is active,
+  // requesting only the active date window so idle Dashboard loads stay light.
+  React.useEffect(() => {
+    if (tokenVersion !== "new") return;
+    let alive = true;
+    let busy = false;
+    let timer: number | undefined;
+    const requestedDays = Math.max(usageCoveredDaysRef.current, tokenDays);
+
+    const fetchLedger = async () => {
+      if (!alive || document.hidden || busy) return;
+      busy = true;
+      syncTodayKey();
+      try {
+        const value = await api.usageStats(requestedDays);
+        if (!alive) return;
+        loadedUsageRef.current = true;
+        usageCoveredDaysRef.current = requestedDays;
+        setUsageCoveredDays(requestedDays);
+        setUsageStats(value);
+        setLoaded((prev) => (prev.usage ? prev : { ...prev, usage: true }));
+        setLoadErrors((prev) => (prev.usage ? { ...prev, usage: false } : prev));
+      } catch {
+        if (alive) setLoadErrors((prev) => (prev.usage ? prev : { ...prev, usage: true }));
+      } finally {
+        busy = false;
+      }
+    };
+
+    const stop = () => window.clearInterval(timer);
+    const sync = (immediate: boolean) => {
+      stop();
+      if (document.hidden) return;
+      if (immediate) void fetchLedger();
+      timer = window.setInterval(() => void fetchLedger(), 45_000);
+    };
+
+    const needsFetch = !loadedUsageRef.current || usageCoveredDaysRef.current < tokenDays;
+    sync(needsFetch);
+
+    const onWake = () => sync(true);
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
+    return () => {
+      alive = false;
+      stop();
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
+    };
+  }, [tokenVersion, tokenDays, syncTodayKey]);
 
   const tasksByStatus = React.useMemo(() => {
     const counts: Record<string, number> = {};
@@ -326,11 +412,8 @@ export default function DashboardPage() {
 
   const activeProfile = llmProfiles.find((profile) => profile.is_default);
   const pendingCount = pending.length;
-  const defaultProfileId = activeProfile ? Number(activeProfile.id) : null;
 
-  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
-  const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
-  const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
+  const knownProfileIds = React.useMemo(() => new Set(llmProfiles.map((profile) => Number(profile.id))), [llmProfiles]);
 
   const profileIdByName = React.useMemo(() => {
     const map = new Map<string, number>();
@@ -338,17 +421,25 @@ export default function DashboardPage() {
     return map;
   }, [llmProfiles]);
 
-  // "Old" buckets task/activity token totals by profile.
-  const tokenByProfileOld = React.useMemo<Map<number | null, Bucket>>(() => {
-    const map = new Map<number | null, Bucket>();
-    const fold = (
-      key: number | null,
-      input: number,
-      output: number,
-      cacheRead: number,
-      cacheWrite: number,
-      task: boolean,
-    ) => {
+  const resolveOldProfileKey = React.useCallback(
+    (profileId?: number | null): string =>
+      profileId != null && knownProfileIds.has(profileId) ? profileTabKey(profileId) : REMOVED_PROFILE_KEY,
+    [knownProfileIds],
+  );
+
+  const resolveNewProfileKey = React.useCallback(
+    (profileName?: string | null): string => {
+      const matchedId = profileName ? profileIdByName.get(profileName) : undefined;
+      return matchedId !== undefined ? profileTabKey(matchedId) : removedNameTabKey(profileName);
+    },
+    [profileIdByName],
+  );
+
+  // "Old" buckets task/activity token totals by recorded profile without
+  // folding removed or unassigned records into the current default profile.
+  const tokenByProfileOld = React.useMemo<Map<string, Bucket>>(() => {
+    const map = new Map<string, Bucket>();
+    const fold = (key: string, input: number, output: number, cacheRead: number, cacheWrite: number, task: boolean) => {
       const previous = map.get(key) ?? EMPTY_BUCKET;
       map.set(key, {
         input: previous.input + input,
@@ -360,7 +451,7 @@ export default function DashboardPage() {
     };
     for (const task of tasks) {
       fold(
-        task.llm_profile_id ?? defaultProfileId,
+        resolveOldProfileKey(task.llm_profile_id),
         task.tokens?.input_tokens ?? 0,
         task.tokens?.output_tokens ?? 0,
         task.tokens?.cache_read_tokens ?? 0,
@@ -370,7 +461,7 @@ export default function DashboardPage() {
     }
     for (const conversation of conversationTokens) {
       fold(
-        conversation.llm_profile_id ?? defaultProfileId,
+        resolveOldProfileKey(conversation.llm_profile_id),
         conversation.input_tokens,
         conversation.output_tokens,
         conversation.cache_read_tokens,
@@ -379,14 +470,15 @@ export default function DashboardPage() {
       );
     }
     return map;
-  }, [tasks, conversationTokens, defaultProfileId]);
+  }, [tasks, conversationTokens, resolveOldProfileKey]);
 
-  // "New" uses the llm_usage ledger, exact per call. Unmatched profile names
-  // fall into the default bucket but still count toward "All".
-  const tokenByProfileNew = React.useMemo<Map<number | null, Bucket>>(() => {
-    const map = new Map<number | null, Bucket>();
+  // "New" uses the llm_usage ledger, exact per call. Deleted or renamed
+  // profiles keep their recorded name (or "Removed profile") instead of
+  // being merged into the current default profile.
+  const tokenByProfileNew = React.useMemo<Map<string, Bucket>>(() => {
+    const map = new Map<string, Bucket>();
     for (const profile of usageStats?.by_profile ?? []) {
-      const key = profileIdByName.get(profile.profile_name) ?? defaultProfileId;
+      const key = resolveNewProfileKey(profile.profile_name);
       const previous = map.get(key) ?? EMPTY_BUCKET;
       map.set(key, {
         input: previous.input + profile.input_tokens,
@@ -397,12 +489,44 @@ export default function DashboardPage() {
       });
     }
     return map;
-  }, [usageStats, profileIdByName, defaultProfileId]);
+  }, [usageStats, resolveNewProfileKey]);
 
   const tokenByProfile = tokenVersion === "new" ? tokenByProfileNew : tokenByProfileOld;
 
+  const extraProfileTabs = React.useMemo(() => {
+    const tabs: { key: string; label: string; isNamed: boolean }[] = [];
+    const seen = new Set<string>();
+    const addKey = (key: string) => {
+      if (!key.startsWith("removed:") || seen.has(key)) return;
+      seen.add(key);
+      if (key === REMOVED_PROFILE_KEY) {
+        tabs.push({ key, label: "Removed profile", isNamed: false });
+      } else {
+        tabs.push({ key, label: key.slice("removed:".length), isNamed: true });
+      }
+    };
+    for (const key of tokenByProfile.keys()) addKey(key);
+    if (tokenVersion === "new") {
+      for (const day of usageStats?.daily ?? []) addKey(resolveNewProfileKey(day.profile_name));
+    }
+    return tabs.sort((left, right) => {
+      if (left.key === REMOVED_PROFILE_KEY) return 1;
+      if (right.key === REMOVED_PROFILE_KEY) return -1;
+      return left.label.localeCompare(right.label);
+    });
+  }, [tokenByProfile, tokenVersion, usageStats, resolveNewProfileKey]);
+
+  const validTabKeys = React.useMemo(() => {
+    const keys = new Set<string>(["all"]);
+    for (const profile of llmProfiles) keys.add(profileTabKey(profile.id));
+    for (const extra of extraProfileTabs) keys.add(extra.key);
+    return keys;
+  }, [llmProfiles, extraProfileTabs]);
+
+  const effectiveTokenTab = validTabKeys.has(tokenTab) ? tokenTab : "all";
+
   const displayedTokens = React.useMemo(() => {
-    if (tokenTab !== "all") return tokenByProfile.get(tokenTab as number | null) ?? EMPTY_BUCKET;
+    if (effectiveTokenTab !== "all") return tokenByProfile.get(effectiveTokenTab) ?? EMPTY_BUCKET;
     const total = { ...EMPTY_BUCKET };
     for (const bucket of tokenByProfile.values()) {
       total.input += bucket.input;
@@ -412,13 +536,9 @@ export default function DashboardPage() {
       total.taskCount += bucket.taskCount;
     }
     return total;
-  }, [tokenTab, tokenByProfile]);
+  }, [effectiveTokenTab, tokenByProfile]);
 
-  const cutoffDate = React.useMemo(() => {
-    const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - tokenDays);
-    return cutoff.toISOString().slice(0, 10);
-  }, [tokenDays]);
+  const cutoffDate = React.useMemo(() => utcCutoffDate(todayKey, tokenDays), [todayKey, tokenDays]);
 
   const dailyTokenDataOld = React.useMemo(() => {
     const map = new Map<string, { input: number; output: number; cacheRead: number }>();
@@ -432,7 +552,7 @@ export default function DashboardPage() {
       });
     };
     for (const task of tasks) {
-      if (tokenTab !== "all" && (task.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
+      if (effectiveTokenTab !== "all" && resolveOldProfileKey(task.llm_profile_id) !== effectiveTokenTab) continue;
       fold(
         task.created_at.slice(0, 10),
         task.tokens?.input_tokens ?? 0,
@@ -441,7 +561,8 @@ export default function DashboardPage() {
       );
     }
     for (const conversation of conversationTokens) {
-      if (tokenTab !== "all" && (conversation.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
+      if (effectiveTokenTab !== "all" && resolveOldProfileKey(conversation.llm_profile_id) !== effectiveTokenTab)
+        continue;
       fold(
         conversation.created_at.slice(0, 10),
         conversation.input_tokens,
@@ -452,13 +573,13 @@ export default function DashboardPage() {
     return [...map.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([date, value]) => ({ date: date.slice(5), ...value }));
-  }, [tasks, conversationTokens, cutoffDate, tokenTab, defaultProfileId]);
+  }, [tasks, conversationTokens, cutoffDate, effectiveTokenTab, resolveOldProfileKey]);
 
   const dailyTokenDataNew = React.useMemo(() => {
     const map = new Map<string, { input: number; output: number; cacheRead: number }>();
     for (const day of usageStats?.daily ?? []) {
       if (day.date < cutoffDate) continue;
-      if (tokenTab !== "all" && (profileIdByName.get(day.profile_name) ?? defaultProfileId) !== tokenTab) continue;
+      if (effectiveTokenTab !== "all" && resolveNewProfileKey(day.profile_name) !== effectiveTokenTab) continue;
       const previous = map.get(day.date) ?? { input: 0, output: 0, cacheRead: 0 };
       map.set(day.date, {
         input: previous.input + day.input_tokens,
@@ -469,7 +590,7 @@ export default function DashboardPage() {
     return [...map.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([date, value]) => ({ date: date.slice(5), ...value }));
-  }, [usageStats, cutoffDate, tokenTab, profileIdByName, defaultProfileId]);
+  }, [usageStats, cutoffDate, effectiveTokenTab, resolveNewProfileKey]);
 
   const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
 
@@ -485,8 +606,13 @@ export default function DashboardPage() {
     return "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/20";
   }
 
-  const unavailable = (Object.keys(loadErrors) as Source[]).filter((key) => loadErrors[key]);
-  const usageReady = tokenVersion === "new" ? loaded.usage : loaded.tasks && loaded.conversations;
+  const unavailable = (Object.keys(loadErrors) as Source[]).filter(
+    (key) => loadErrors[key] && (key !== "usage" || tokenVersion === "new"),
+  );
+  const usageReady =
+    tokenVersion === "new"
+      ? Boolean(loaded.usage && loaded.profiles && usageCoveredDays >= tokenDays)
+      : Boolean(loaded.tasks && loaded.conversations && loaded.profiles);
   const tokenTotal = fmtTokens(displayedTokens.input + displayedTokens.output);
   const uncachedInput = displayedTokens.input - displayedTokens.cacheRead;
   const barTotal = displayedTokens.input + displayedTokens.output;
@@ -708,10 +834,10 @@ export default function DashboardPage() {
             <button
               type="button"
               onClick={() => setTokenTab("all")}
-              aria-pressed={tokenTab === "all"}
+              aria-pressed={effectiveTokenTab === "all"}
               className={cn(
                 "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                tokenTab === "all"
+                effectiveTokenTab === "all"
                   ? "bg-foreground text-background"
                   : "bg-muted/30 text-muted-foreground hover:text-foreground",
               )}
@@ -719,18 +845,18 @@ export default function DashboardPage() {
               All
             </button>
             {llmProfiles.map((profile) => {
-              const key = Number(profile.id);
-              const hasData = tokenByProfile.has(key) || (profile.is_default && tokenByProfile.has(defaultProfileId));
-              const resolvedKey = tokenByProfile.has(key) ? key : profile.is_default ? defaultProfileId : key;
+              const key = profileTabKey(profile.id);
+              const hasData = tokenByProfile.has(key);
+              const active = effectiveTokenTab === key;
               return (
                 <button
                   type="button"
                   key={profile.id}
-                  onClick={() => setTokenTab(resolvedKey)}
-                  aria-pressed={tokenTab === resolvedKey}
+                  onClick={() => setTokenTab(key)}
+                  aria-pressed={active}
                   className={cn(
                     "flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-md px-2.5 py-1 text-left text-xs font-medium break-words transition-colors",
-                    tokenTab === resolvedKey
+                    active
                       ? "bg-foreground text-background"
                       : "bg-muted/30 text-muted-foreground hover:text-foreground",
                   )}
@@ -741,7 +867,7 @@ export default function DashboardPage() {
                     <span
                       className={cn(
                         "rounded px-1 py-0 text-xs",
-                        tokenTab === resolvedKey
+                        active
                           ? "bg-background/20 text-background"
                           : "bg-emerald-500/20 text-emerald-800 dark:text-emerald-300",
                       )}
@@ -752,6 +878,36 @@ export default function DashboardPage() {
                 </button>
               );
             })}
+            {usageReady &&
+              extraProfileTabs.map((extra) => {
+                const active = effectiveTokenTab === extra.key;
+                return (
+                  <button
+                    type="button"
+                    key={extra.key}
+                    onClick={() => setTokenTab(extra.key)}
+                    aria-pressed={active}
+                    className={cn(
+                      "flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-md px-2.5 py-1 text-left text-xs font-medium break-words transition-colors",
+                      active
+                        ? "bg-foreground text-background"
+                        : "bg-muted/30 text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <span className="min-w-0 break-words">{extra.label}</span>
+                    {extra.isNamed && (
+                      <span
+                        className={cn(
+                          "rounded px-1 py-0 text-xs",
+                          active ? "bg-background/20 text-background" : "bg-muted text-muted-foreground",
+                        )}
+                      >
+                        Removed
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
           </fieldset>
         </div>
 

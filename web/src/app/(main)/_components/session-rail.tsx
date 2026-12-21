@@ -3,32 +3,80 @@
 
 import * as React from "react";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import {
   AlertTriangleIcon,
+  ArchiveIcon,
   ChevronRightIcon,
+  ExternalLinkIcon,
   ListPlusIcon,
   Loader2Icon,
+  MoreHorizontalIcon,
   PanelLeftIcon,
+  PauseIcon,
+  PencilIcon,
   PinIcon,
+  PinOffIcon,
+  PlayIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
-import { CreateTaskSheet } from "@/app/(main)/function/tasks/_components/create-task-sheet";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetClose, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
+import { clearSessionDraft } from "@/lib/session-drafts";
 import type { UnifiedSessionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { sessionHref, sessionKey } from "./session-location";
+
+const CreateTaskSheet = dynamic(
+  () => import("@/app/(main)/function/tasks/_components/create-task-sheet").then((mod) => mod.CreateTaskSheet),
+  { ssr: false },
+);
+
+export interface SessionMutationEvent {
+  kind: "conversation" | "task";
+  id: string;
+  action: "renamed" | "pinned" | "deleted" | "paused" | "resumed" | "archived";
+}
 
 export interface SessionRailProps {
   activeKey?: string;
@@ -37,9 +85,14 @@ export interface SessionRailProps {
   className?: string;
   refreshNonce?: number;
   onNavigate?: () => void;
+  onSessionsChange?: (sessions: UnifiedSessionItem[]) => void;
+  onSessionMutated?: (event: SessionMutationEvent) => void;
 }
 
-const POLL_INTERVAL_MS = 5000;
+type SessionKindFilter = "all" | "task" | "conversation";
+
+const POLL_INTERVAL_MS = 10_000;
+const TERMINAL_TASK_STATUSES = new Set(["done", "failed", "timeout"]);
 
 export function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = React.useState(false);
@@ -136,13 +189,27 @@ function matchesSearch(item: UnifiedSessionItem, normalizedQuery: string): boole
 const SessionRow = React.memo(function SessionRow({
   item,
   active,
+  busy,
   onSelectConversation,
   onNavigate,
+  onOpenTask,
+  onRequestRename,
+  onTogglePinConversation,
+  onRequestDeleteConversation,
+  onTogglePauseTask,
+  onRequestArchiveTask,
 }: {
   item: UnifiedSessionItem;
   active: boolean;
+  busy: boolean;
   onSelectConversation?: (id: string) => void;
   onNavigate?: () => void;
+  onOpenTask: (id: string) => void;
+  onRequestRename: (item: UnifiedSessionItem) => void;
+  onTogglePinConversation: (item: UnifiedSessionItem) => void;
+  onRequestDeleteConversation: (item: UnifiedSessionItem) => void;
+  onTogglePauseTask: (item: UnifiedSessionItem) => void;
+  onRequestArchiveTask: (item: UnifiedSessionItem) => void;
 }) {
   const kindLabel = item.kind === "task" ? "Task" : "Conversation";
   const title = item.title.trim() || (item.kind === "task" ? `Task #${item.id}` : `Conversation #${item.id}`);
@@ -152,10 +219,12 @@ const SessionRow = React.memo(function SessionRow({
   const href = sessionHref(
     item.kind === "task" ? { kind: "task", id: item.id } : { kind: "conversation", id: item.id },
   );
+  const isTerminalTask = item.kind === "task" && TERMINAL_TASK_STATUSES.has(item.status);
+  const isPausedTask = item.kind === "task" && item.status === "paused";
+  const canArchiveTask = isPausedTask || isTerminalTask;
 
-  const rowClasses = cn(
-    "group flex min-h-11 w-full flex-col gap-1 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-    active ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-accent/50",
+  const primaryClasses = cn(
+    "flex min-h-11 min-w-0 flex-1 flex-col gap-1 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
   );
 
   const content = (
@@ -212,33 +281,97 @@ const SessionRow = React.memo(function SessionRow({
     </>
   );
 
-  if (item.kind === "conversation" && onSelectConversation) {
-    return (
-      <button
-        type="button"
-        onClick={() => {
-          onSelectConversation(item.id);
-          onNavigate?.();
-        }}
-        aria-current={active ? "page" : undefined}
-        data-session-key={item.key}
-        className={rowClasses}
-      >
-        {content}
-      </button>
-    );
-  }
-
   return (
-    <Link
-      href={href}
-      onClick={() => onNavigate?.()}
-      aria-current={active ? "page" : undefined}
-      data-session-key={item.key}
-      className={rowClasses}
+    <div
+      className={cn(
+        "group flex w-full items-start gap-0.5 rounded-md transition-colors",
+        active ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-accent/50",
+      )}
     >
-      {content}
-    </Link>
+      {item.kind === "conversation" && onSelectConversation ? (
+        <button
+          type="button"
+          onClick={() => {
+            onSelectConversation(item.id);
+            onNavigate?.();
+          }}
+          aria-current={active ? "page" : undefined}
+          data-session-key={item.key}
+          className={primaryClasses}
+        >
+          {content}
+        </button>
+      ) : (
+        <Link
+          href={href}
+          onClick={() => onNavigate?.()}
+          aria-current={active ? "page" : undefined}
+          data-session-key={item.key}
+          className={primaryClasses}
+        >
+          {content}
+        </Link>
+      )}
+
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            disabled={busy}
+            aria-label={`Actions for ${item.kind} #${item.id}`}
+            title={`Actions for ${title}`}
+            className="mt-1 mr-1 size-9 shrink-0 text-muted-foreground opacity-75 hover:opacity-100 focus-visible:opacity-100 lg:size-7"
+          >
+            <MoreHorizontalIcon className="size-3.5" aria-hidden />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-40">
+          {item.kind === "conversation" ? (
+            <>
+              <DropdownMenuGroup>
+                <DropdownMenuItem onSelect={() => onRequestRename(item)}>
+                  <PencilIcon aria-hidden />
+                  Rename
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => onTogglePinConversation(item)}>
+                  {item.pinned ? <PinOffIcon aria-hidden /> : <PinIcon aria-hidden />}
+                  {item.pinned ? "Unpin" : "Pin"}
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup>
+                <DropdownMenuItem variant="destructive" onSelect={() => onRequestDeleteConversation(item)}>
+                  <Trash2Icon aria-hidden />
+                  Delete
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+            </>
+          ) : (
+            <>
+              <DropdownMenuGroup>
+                <DropdownMenuItem onSelect={() => onOpenTask(item.id)}>
+                  <ExternalLinkIcon aria-hidden />
+                  Open
+                </DropdownMenuItem>
+                <DropdownMenuItem disabled={isTerminalTask} onSelect={() => onTogglePauseTask(item)}>
+                  {isPausedTask ? <PlayIcon aria-hidden /> : <PauseIcon aria-hidden />}
+                  {isPausedTask ? "Resume" : "Pause"}
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup>
+                <DropdownMenuItem disabled={!canArchiveTask} onSelect={() => onRequestArchiveTask(item)}>
+                  <ArchiveIcon aria-hidden />
+                  Archive
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+            </>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
   );
 });
 
@@ -249,15 +382,27 @@ export function SessionRail({
   className,
   refreshNonce = 0,
   onNavigate,
+  onSessionsChange,
+  onSessionMutated,
 }: SessionRailProps): React.ReactElement {
   const router = useRouter();
   const searchId = React.useId();
+  const renameInputId = React.useId();
   const [sessions, setSessions] = React.useState<UnifiedSessionItem[]>([]);
   const [loaded, setLoaded] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [degraded, setDegraded] = React.useState<string[]>([]);
   const [query, setQuery] = React.useState("");
+  const [kindFilter, setKindFilter] = React.useState<SessionKindFilter>("all");
+  const [createTaskOpen, setCreateTaskOpen] = React.useState(false);
+  const [busyKey, setBusyKey] = React.useState<string | null>(null);
+  const [renameTarget, setRenameTarget] = React.useState<UnifiedSessionItem | null>(null);
+  const [renameValue, setRenameValue] = React.useState("");
+  const [deleteTarget, setDeleteTarget] = React.useState<UnifiedSessionItem | null>(null);
+  const [archiveTarget, setArchiveTarget] = React.useState<UnifiedSessionItem | null>(null);
   const fetchSeqRef = React.useRef(0);
+  const onSessionsChangeRef = React.useRef(onSessionsChange);
+  onSessionsChangeRef.current = onSessionsChange;
 
   const loadSessions = React.useCallback(async () => {
     const seq = ++fetchSeqRef.current;
@@ -265,7 +410,11 @@ export function SessionRail({
       const response = await api.sessions();
       if (seq !== fetchSeqRef.current) return;
       const incoming = Array.isArray(response?.sessions) ? response.sessions : [];
-      setSessions((previous) => reconcileSessions(previous, incoming));
+      setSessions((previous) => {
+        const next = reconcileSessions(previous, incoming);
+        return next;
+      });
+      onSessionsChangeRef.current?.(incoming);
       setDegraded(Array.isArray(response?.degraded) ? response.degraded : []);
       setLoaded(true);
       setError(null);
@@ -318,10 +467,127 @@ export function SessionRail({
     }
   }, [refreshNonce, loadSessions]);
 
+  const handleOpenTask = React.useCallback(
+    (id: string) => {
+      onNavigate?.();
+      router.push(`/function/tasks/detail?id=${encodeURIComponent(id)}`);
+    },
+    [onNavigate, router],
+  );
+
+  const handleRequestRename = React.useCallback((item: UnifiedSessionItem) => {
+    setRenameTarget(item);
+    setRenameValue(item.title);
+  }, []);
+
+  const handleCommitRename = React.useCallback(
+    async (event: React.FormEvent) => {
+      event.preventDefault();
+      if (!renameTarget) return;
+      const trimmed = renameValue.trim();
+      if (!trimmed) return;
+      const target = renameTarget;
+      setBusyKey(target.key);
+      try {
+        await api.renameConversation(Number(target.id), trimmed);
+        setRenameTarget(null);
+        await loadSessions();
+        onSessionMutated?.({ kind: "conversation", id: target.id, action: "renamed" });
+      } catch (err) {
+        toast.error(`Rename failed: ${err instanceof Error ? err.message : "please retry"}`);
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [loadSessions, onSessionMutated, renameTarget, renameValue],
+  );
+
+  const handleTogglePinConversation = React.useCallback(
+    async (item: UnifiedSessionItem) => {
+      setBusyKey(item.key);
+      try {
+        await api.pinConversation(Number(item.id), !item.pinned);
+        await loadSessions();
+        onSessionMutated?.({ kind: "conversation", id: item.id, action: "pinned" });
+      } catch (err) {
+        toast.error(
+          `Failed to ${item.pinned ? "unpin" : "pin"}: ${err instanceof Error ? err.message : "please retry"}`,
+        );
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [loadSessions, onSessionMutated],
+  );
+
+  const handleConfirmDeleteConversation = React.useCallback(async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setBusyKey(target.key);
+    try {
+      await api.deleteConversation(Number(target.id));
+      clearSessionDraft(`conv:${target.id}`);
+      setDeleteTarget(null);
+      await loadSessions();
+      onSessionMutated?.({ kind: "conversation", id: target.id, action: "deleted" });
+    } catch (err) {
+      toast.error(`Delete failed: ${err instanceof Error ? err.message : "please retry"}`);
+    } finally {
+      setBusyKey(null);
+    }
+  }, [deleteTarget, loadSessions, onSessionMutated]);
+
+  const handleTogglePauseTask = React.useCallback(
+    async (item: UnifiedSessionItem) => {
+      const action = item.status === "paused" ? "resume" : "pause";
+      setBusyKey(item.key);
+      try {
+        await api.controlTask(item.id, action);
+        toast.success(action === "pause" ? "Task paused" : "Task resumed");
+        await loadSessions();
+        onSessionMutated?.({
+          kind: "task",
+          id: item.id,
+          action: action === "pause" ? "paused" : "resumed",
+        });
+      } catch (err) {
+        toast.error(`Operation failed: ${err instanceof Error ? err.message : "please retry"}`);
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [loadSessions, onSessionMutated],
+  );
+
+  const handleConfirmArchiveTask = React.useCallback(async () => {
+    if (!archiveTarget) return;
+    const target = archiveTarget;
+    setBusyKey(target.key);
+    try {
+      await api.archiveTask(target.id);
+      toast.success("Task queued for archiving");
+      setArchiveTarget(null);
+      await loadSessions();
+      onSessionMutated?.({ kind: "task", id: target.id, action: "archived" });
+      if (activeKey === target.key) {
+        onNavigate?.();
+        router.push("/function/tasks");
+      }
+    } catch (err) {
+      toast.error(`Archive failed: ${err instanceof Error ? err.message : "please retry"}`);
+    } finally {
+      setBusyKey(null);
+    }
+  }, [activeKey, archiveTarget, loadSessions, onNavigate, onSessionMutated, router]);
+
   const normalizedQuery = query.trim().toLowerCase();
   const filteredSessions = React.useMemo(
-    () => sessions.filter((item) => matchesSearch(item, normalizedQuery)),
-    [sessions, normalizedQuery],
+    () =>
+      sessions.filter((item) => {
+        if (kindFilter !== "all" && item.kind !== kindFilter) return false;
+        return matchesSearch(item, normalizedQuery);
+      }),
+    [sessions, kindFilter, normalizedQuery],
   );
   const pinnedSessions = React.useMemo(() => filteredSessions.filter((item) => item.pinned), [filteredSessions]);
   const recentSessions = React.useMemo(() => filteredSessions.filter((item) => !item.pinned), [filteredSessions]);
@@ -354,23 +620,16 @@ export function SessionRail({
               </Link>
             </Button>
           )}
-          <CreateTaskSheet
-            onCreated={(id) => {
-              void loadSessions();
-              onNavigate?.();
-              if (id) {
-                router.push(`/function/tasks/detail?id=${encodeURIComponent(id)}`);
-              } else {
-                router.push("/function/tasks");
-              }
-            }}
-            trigger={
-              <Button type="button" variant="outline" size="sm" className="min-h-11 shrink-0 gap-1.5 lg:min-h-9">
-                <ListPlusIcon className="size-3.5" aria-hidden />
-                New task
-              </Button>
-            }
-          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-11 shrink-0 gap-1.5 lg:min-h-9"
+            onClick={() => setCreateTaskOpen(true)}
+          >
+            <ListPlusIcon className="size-3.5" aria-hidden />
+            New task
+          </Button>
         </div>
 
         <p className="text-xs leading-4 text-muted-foreground">
@@ -396,6 +655,35 @@ export function SessionRail({
             />
           </div>
         </div>
+
+        <fieldset
+          aria-label="Filter sessions by type"
+          className="grid grid-cols-3 gap-1 rounded-md border-0 bg-muted p-0.5"
+        >
+          {(
+            [
+              { value: "all", label: "All" },
+              { value: "task", label: "Tasks" },
+              { value: "conversation", label: "Chats" },
+            ] as const
+          ).map((option) => {
+            const pressed = kindFilter === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={pressed}
+                onClick={() => setKindFilter(option.value)}
+                className={cn(
+                  "min-h-11 rounded-[5px] px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:min-h-7",
+                  pressed ? "bg-background text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </fieldset>
       </div>
 
       {loaded && error && (
@@ -466,7 +754,15 @@ export function SessionRail({
           ) : filteredSessions.length === 0 ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground">
               <p>No matching sessions.</p>
-              <Button type="button" variant="outline" size="sm" onClick={() => setQuery("")}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setQuery("");
+                  setKindFilter("all");
+                }}
+              >
                 Reset
               </Button>
             </div>
@@ -492,8 +788,15 @@ export function SessionRail({
                           <SessionRow
                             item={item}
                             active={activeKey === itemKey}
+                            busy={busyKey === itemKey}
                             onSelectConversation={onSelectConversation}
                             onNavigate={onNavigate}
+                            onOpenTask={handleOpenTask}
+                            onRequestRename={handleRequestRename}
+                            onTogglePinConversation={(entry) => void handleTogglePinConversation(entry)}
+                            onRequestDeleteConversation={setDeleteTarget}
+                            onTogglePauseTask={(entry) => void handleTogglePauseTask(entry)}
+                            onRequestArchiveTask={setArchiveTarget}
                           />
                         </li>
                       );
@@ -522,8 +825,15 @@ export function SessionRail({
                           <SessionRow
                             item={item}
                             active={activeKey === itemKey}
+                            busy={busyKey === itemKey}
                             onSelectConversation={onSelectConversation}
                             onNavigate={onNavigate}
+                            onOpenTask={handleOpenTask}
+                            onRequestRename={handleRequestRename}
+                            onTogglePinConversation={(entry) => void handleTogglePinConversation(entry)}
+                            onRequestDeleteConversation={setDeleteTarget}
+                            onTogglePauseTask={(entry) => void handleTogglePauseTask(entry)}
+                            onRequestArchiveTask={setArchiveTarget}
                           />
                         </li>
                       );
@@ -542,10 +852,83 @@ export function SessionRail({
           onClick={() => onNavigate?.()}
           className="flex min-h-10 items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <span>All records</span>
+          <span>All tasks</span>
           <ChevronRightIcon className="size-3.5 shrink-0" aria-hidden />
         </Link>
       </div>
+
+      {createTaskOpen && (
+        <CreateTaskSheet
+          open={createTaskOpen}
+          onOpenChange={setCreateTaskOpen}
+          onCreated={(id) => {
+            void loadSessions();
+            onNavigate?.();
+            if (id) {
+              router.push(`/function/tasks/detail?id=${encodeURIComponent(id)}`);
+            } else {
+              router.push("/function/tasks");
+            }
+          }}
+        />
+      )}
+
+      <Dialog open={renameTarget !== null} onOpenChange={(nextOpen) => !nextOpen && setRenameTarget(null)}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Rename conversation</DialogTitle>
+            <DialogDescription>Update the display title shown in the session rail.</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(event) => void handleCommitRename(event)} className="grid gap-4">
+            <div className="grid gap-2">
+              <Label htmlFor={renameInputId}>Title</Label>
+              <Input
+                id={renameInputId}
+                value={renameValue}
+                onChange={(event) => setRenameValue(event.target.value)}
+                autoFocus
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setRenameTarget(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={!renameValue.trim() || busyKey !== null}>
+                Save
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={deleteTarget !== null} onOpenChange={(nextOpen) => !nextOpen && setDeleteTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete conversation "{deleteTarget?.title || "Conversation"}"?</AlertDialogTitle>
+            <AlertDialogDescription>This action cannot be undone.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void handleConfirmDeleteConversation()}>Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={archiveTarget !== null} onOpenChange={(nextOpen) => !nextOpen && setArchiveTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Archive task #{archiveTarget?.id}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The task graph, exclusive assets, traffic, and files will be moved into cold storage. You can restore it
+              later from the Archived tab of the task list.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void handleConfirmArchiveTask()}>Confirm archive</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </nav>
   );
 }

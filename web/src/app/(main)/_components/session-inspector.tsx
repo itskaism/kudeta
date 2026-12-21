@@ -16,24 +16,35 @@ import {
   CircleXIcon,
   Clock3Icon,
   Loader2Icon,
+  MessageSquareIcon,
+  PauseIcon,
   PlusIcon,
+  SquareIcon,
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { AgentRuntimePanel } from "@/app/(main)/function/tasks/detail/_tabs/agent-runtime-panel";
 import { AgentSpawnDialog } from "@/app/(main)/function/tasks/detail/_tabs/agent-spawn-dialog";
-import { agentStateLabel, DEFAULT_RUNTIME_LIMITS } from "@/app/(main)/function/tasks/detail/_tabs/sessions-model";
+import {
+  agentStateLabel,
+  DEFAULT_RUNTIME_LIMITS,
+  isMainSessionId,
+  sessionIdForRuntimeAgent,
+} from "@/app/(main)/function/tasks/detail/_tabs/sessions-model";
 import { usePoll } from "@/app/(main)/function/tasks/detail/resource";
 import { Markdown } from "@/components/markdown";
 import { SideQuestionButton } from "@/components/side-question-workspace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useIsTablet } from "@/hooks/use-mobile";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api } from "@/lib/api";
 import type {
+  RuntimeAgentControlAction,
   RuntimeAgentRosterEntry,
   RuntimeAgentState,
   RuntimeLimits,
@@ -153,14 +164,11 @@ const INSPECTOR_SECTION_SUBTITLES: Record<InspectorSection, string> = {
 const AGENT_POLL_MS = 5000;
 const IRC_POLL_MS = 3000;
 const IRC_PAGE_SIZE = 100;
+const IRC_RENDER_WINDOW = 300;
 const SSE_REST_FALLBACK_DELAY_MS = 1500;
 const BOTTOM_ANCHOR_THRESHOLD_PX = 48;
 
-export function sessionIdForRuntimeAgent(agent: RuntimeAgentRosterEntry): string {
-  if (agent.agent_key === "mainagent") return "main";
-  if (agent.agent_key === "planner") return "planner";
-  return `agent-${agent.id}`;
-}
+export { sessionIdForRuntimeAgent };
 
 export function defaultSubTabForSection(section: InspectorSection): string | undefined {
   if (section === "evidence") return "findings";
@@ -247,10 +255,12 @@ export interface SessionInspectorProps {
   onOpenChange: (open: boolean) => void;
   section: InspectorSection;
   subTab?: string;
+  onNavigateInspector?: (section: InspectorSection, subTab?: string) => void;
   onSubTabChange?: (tab: string) => void;
   onSectionChange?: (section: InspectorSection) => void;
   onTaskUpdated: () => void;
   activeSessionId?: string;
+  currentMainSeg?: number;
   onSelectAgentTranscript?: (agent: RuntimeAgentRosterEntry) => void;
   sharedRoster?: RuntimeRoster | null;
   sharedRosterLoading?: boolean;
@@ -441,6 +451,20 @@ function formatIrcTime(iso: string): string {
 
 function mergeRuntimeMessages(current: RuntimeMessage[], incoming: RuntimeMessage[]): RuntimeMessage[] {
   if (incoming.length === 0) return current;
+  // Fast path: strictly monotonic append avoids re-sorting the whole buffer.
+  const lastId = current.length > 0 ? current[current.length - 1].id : -Infinity;
+  let monotonicAppend = incoming[0].id > lastId;
+  if (monotonicAppend) {
+    for (let index = 1; index < incoming.length; index++) {
+      if (incoming[index].id <= incoming[index - 1].id) {
+        monotonicAppend = false;
+        break;
+      }
+    }
+  }
+  if (monotonicAppend) {
+    return current.concat(incoming);
+  }
   const byId = new Map<number, RuntimeMessage>();
   for (const item of current) byId.set(item.id, item);
   for (const item of incoming) {
@@ -619,6 +643,7 @@ function AgentsInspectorSection({
   selectedAgentId,
   onSelectAgentId,
   activeSessionId,
+  currentMainSeg = 0,
   onSelectAgentTranscript,
   onRefreshRoster,
   onRefreshIrc,
@@ -636,6 +661,7 @@ function AgentsInspectorSection({
   selectedAgentId: number | null;
   onSelectAgentId: (id: number | null) => void;
   activeSessionId?: string;
+  currentMainSeg?: number;
   onSelectAgentTranscript?: (agent: RuntimeAgentRosterEntry) => void;
   onRefreshRoster: () => void;
   onRefreshIrc: () => void;
@@ -644,10 +670,53 @@ function AgentsInspectorSection({
 }) {
   const [spawnOpen, setSpawnOpen] = React.useState(false);
   const [unseenCount, setUnseenCount] = React.useState(0);
+  const [visibleLimit, setVisibleLimit] = React.useState(IRC_RENDER_WINDOW);
+  const [controllingKey, setControllingKey] = React.useState<string | null>(null);
+  const [steeringAgentId, setSteeringAgentId] = React.useState<number | null>(null);
+  const [steerMessage, setSteerMessage] = React.useState("");
 
   const timelineRef = React.useRef<HTMLUListElement>(null);
   const isPinnedRef = React.useRef(true);
   const prevMessageCountRef = React.useRef(messages.length);
+
+  // Reset rendered window and inline steer draft when switching tasks.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset local UI state only on task change.
+  React.useEffect(() => {
+    setVisibleLimit(IRC_RENDER_WINDOW);
+    setSteeringAgentId(null);
+    setSteerMessage("");
+  }, [taskId]);
+
+  const handleControlWorker = React.useCallback(
+    async (agent: RuntimeAgentRosterEntry, action: RuntimeAgentControlAction, message?: string) => {
+      const busyKey = `${agent.id}:${action}`;
+      if (controllingKey) return;
+      if (action === "steer" && !message?.trim()) {
+        toast.error("Enter a steering message first");
+        return;
+      }
+      setControllingKey(busyKey);
+      try {
+        await api.controlRuntimeAgent(taskId, agent.id, action, action === "steer" ? message?.trim() : undefined);
+        if (action === "pause") toast.success(`${agent.name} paused`);
+        else if (action === "stop") toast.success(`${agent.name} stopped`);
+        else {
+          toast.success(`Steering sent to ${agent.name}`);
+          setSteeringAgentId(null);
+          setSteerMessage("");
+        }
+        onRefreshRoster();
+        onRefreshIrc();
+        onTaskUpdated();
+      } catch (reason) {
+        const verb = action === "pause" ? "Pause" : action === "stop" ? "Stop" : "Steer";
+        toast.error(`${verb} failed: ${reason instanceof Error && reason.message ? reason.message : "please retry"}`);
+      } finally {
+        setControllingKey(null);
+      }
+    },
+    [controllingKey, onRefreshIrc, onRefreshRoster, onTaskUpdated, taskId],
+  );
 
   const setSpawnDialogOpen = React.useCallback(
     (next: boolean) => {
@@ -794,8 +863,14 @@ function AgentsInspectorSection({
                 const indentPx = Math.min(treeDepth, 4) * 14;
                 const isViewing =
                   Boolean(activeSessionId) &&
-                  (sessionIdForRuntimeAgent(agent) === activeSessionId ||
-                    (agent.intent_id !== undefined && String(agent.intent_id) === activeSessionId));
+                  (agent.agent_key === "mainagent"
+                    ? isMainSessionId(activeSessionId)
+                    : sessionIdForRuntimeAgent(agent, currentMainSeg) === activeSessionId ||
+                      (agent.intent_id !== undefined && String(agent.intent_id) === activeSessionId));
+                const isRunningWorker =
+                  agent.agent_key !== "mainagent" && agent.agent_key !== "planner" && agent.state === "running";
+                const agentBusy = controllingKey?.startsWith(`${agent.id}:`) ?? false;
+                const isSteering = steeringAgentId === agent.id;
                 return (
                   <li key={agent.id} style={indentPx > 0 ? { paddingLeft: `${indentPx}px` } : undefined}>
                     <div
@@ -813,7 +888,7 @@ function AgentsInspectorSection({
                           onClick={() => onSelectAgentId(agent.id)}
                           className="flex min-w-0 flex-1 items-start gap-2 rounded-sm text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                         >
-                          <BotIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+                          <BotIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden />
                           <span className="flex min-w-0 flex-1 flex-col gap-1">
                             <span className="flex min-w-0 items-center gap-1.5">
                               <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground">
@@ -854,23 +929,113 @@ function AgentsInspectorSection({
                               )}
                             </span>
                           </span>
-                          <ChevronRightIcon className="mt-1 size-3.5 shrink-0 text-muted-foreground" />
+                          <ChevronRightIcon className="mt-1 size-3.5 shrink-0 text-muted-foreground" aria-hidden />
                         </button>
                       </div>
-                      {onSelectAgentTranscript && (
-                        <div className="flex items-center justify-end pl-5">
+                      {(isRunningWorker || onSelectAgentTranscript) && (
+                        <div className="flex flex-wrap items-center justify-end gap-1 pl-5">
+                          {isRunningWorker && (
+                            <>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                aria-label={`Pause ${agent.name}`}
+                                disabled={agentBusy}
+                                className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                onClick={() => void handleControlWorker(agent, "pause")}
+                              >
+                                <PauseIcon className="size-3" aria-hidden />
+                                Pause
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                aria-label={`Stop ${agent.name}`}
+                                disabled={agentBusy}
+                                className="h-7 gap-1 px-2 text-xs text-red-700 hover:text-red-800 dark:text-red-400 dark:hover:text-red-300"
+                                onClick={() => void handleControlWorker(agent, "stop")}
+                              >
+                                <SquareIcon className="size-3" aria-hidden />
+                                Stop
+                              </Button>
+                              <Button
+                                type="button"
+                                variant={isSteering ? "secondary" : "ghost"}
+                                size="sm"
+                                aria-label={`Steer ${agent.name}`}
+                                aria-expanded={isSteering}
+                                disabled={agentBusy}
+                                className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                onClick={() => {
+                                  if (isSteering) {
+                                    setSteeringAgentId(null);
+                                    setSteerMessage("");
+                                  } else {
+                                    setSteeringAgentId(agent.id);
+                                    setSteerMessage("");
+                                  }
+                                }}
+                              >
+                                <MessageSquareIcon className="size-3" aria-hidden />
+                                Steer
+                              </Button>
+                            </>
+                          )}
+                          {onSelectAgentTranscript && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Open transcript for ${agent.name}`}
+                              className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                              onClick={() => onSelectAgentTranscript(agent)}
+                            >
+                              Open transcript
+                              <ArrowUpRightIcon className="size-3" aria-hidden />
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                      {isRunningWorker && isSteering && (
+                        <form
+                          className="flex items-center gap-1.5 pt-1 pl-5"
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            void handleControlWorker(agent, "steer", steerMessage);
+                          }}
+                        >
+                          <Input
+                            aria-label={`Steer message for ${agent.name}`}
+                            placeholder="Send steering guidance..."
+                            value={steerMessage}
+                            disabled={agentBusy}
+                            onChange={(event) => setSteerMessage(event.target.value)}
+                            className="h-8 flex-1 bg-background text-xs"
+                          />
+                          <Button
+                            type="submit"
+                            size="sm"
+                            className="h-8 shrink-0 px-2.5 text-xs"
+                            disabled={agentBusy || !steerMessage.trim()}
+                          >
+                            Send
+                          </Button>
                           <Button
                             type="button"
                             variant="ghost"
                             size="sm"
-                            aria-label={`Open transcript for ${agent.name}`}
-                            className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-                            onClick={() => onSelectAgentTranscript(agent)}
+                            className="h-8 shrink-0 px-2 text-xs"
+                            disabled={agentBusy}
+                            onClick={() => {
+                              setSteeringAgentId(null);
+                              setSteerMessage("");
+                            }}
                           >
-                            Open transcript
-                            <ArrowUpRightIcon className="size-3" />
+                            Cancel
                           </Button>
-                        </div>
+                        </form>
                       )}
                     </div>
                   </li>
@@ -922,58 +1087,79 @@ function AgentsInspectorSection({
         ) : messages.length === 0 ? (
           <p className="px-3 py-4 text-xs text-muted-foreground">No inter-agent messages recorded for this task yet.</p>
         ) : (
-          <ul
-            ref={timelineRef}
-            onScroll={handleTimelineScroll}
-            role="log"
-            aria-label="Chronological inter-agent messages"
-            className="flex min-h-0 flex-1 flex-col divide-y overflow-y-auto px-3 py-1"
-          >
-            {messages.map((message) => {
-              const sender = formatIrcActor(message.sender_name, message.sender_id, agentById);
-              const recipient = formatIrcActor(message.recipient_name, message.recipient_id, agentById);
-              const stateMeta = MESSAGE_STATE_META[message.state];
-              const isResult = message.kind === "result";
-              return (
-                <li
-                  key={message.id}
-                  className={cn(
-                    "flex flex-col gap-1 py-2 text-xs",
-                    isResult && "border-l-2 border-l-emerald-500/60 pl-2",
-                  )}
-                >
-                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                    <time
-                      dateTime={message.created_at}
-                      title={new Date(message.created_at).toLocaleString("en-US")}
-                      className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground"
+          (() => {
+            const hiddenOlderCount = Math.max(0, messages.length - visibleLimit);
+            const visibleMessages = hiddenOlderCount > 0 ? messages.slice(hiddenOlderCount) : messages;
+            return (
+              <ul
+                ref={timelineRef}
+                onScroll={handleTimelineScroll}
+                role="log"
+                aria-label="Chronological inter-agent messages"
+                className="flex min-h-0 flex-1 flex-col divide-y overflow-y-auto px-3 py-1"
+              >
+                {hiddenOlderCount > 0 && (
+                  <li className="flex items-center justify-center py-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2.5 text-xs"
+                      onClick={() => setVisibleLimit((limit) => limit + IRC_RENDER_WINDOW)}
                     >
-                      {formatIrcTime(message.created_at)}
-                    </time>
-                    <span className="text-muted-foreground">·</span>
-                    <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground">
-                      {sender} -&gt; {recipient}
-                    </span>
-                    <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                      {isResult && (
-                        <Badge
-                          variant="outline"
-                          className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-xs text-emerald-800 dark:text-emerald-300"
-                        >
-                          Result
-                        </Badge>
+                      Show older ({Math.min(hiddenOlderCount, IRC_RENDER_WINDOW)} of {hiddenOlderCount} hidden)
+                    </Button>
+                  </li>
+                )}
+                {visibleMessages.map((message) => {
+                  const sender = formatIrcActor(message.sender_name, message.sender_id, agentById);
+                  const recipient = formatIrcActor(message.recipient_name, message.recipient_id, agentById);
+                  const stateMeta = MESSAGE_STATE_META[message.state];
+                  const isResult = message.kind === "result";
+                  return (
+                    <li
+                      key={message.id}
+                      className={cn(
+                        "flex flex-col gap-1 py-2 text-xs",
+                        isResult && "border-l-2 border-l-emerald-500/60 pl-2",
                       )}
-                      <span className={cn("inline-flex items-center gap-1 text-xs font-medium", stateMeta.className)}>
-                        <MessageStateIcon state={message.state} />
-                        {stateMeta.label}
-                      </span>
-                    </span>
-                  </div>
-                  <p className="text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">{message.body}</p>
-                </li>
-              );
-            })}
-          </ul>
+                    >
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <time
+                          dateTime={message.created_at}
+                          title={new Date(message.created_at).toLocaleString("en-US")}
+                          className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground"
+                        >
+                          {formatIrcTime(message.created_at)}
+                        </time>
+                        <span className="text-muted-foreground">·</span>
+                        <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground">
+                          {sender} -&gt; {recipient}
+                        </span>
+                        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                          {isResult && (
+                            <Badge
+                              variant="outline"
+                              className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-xs text-emerald-800 dark:text-emerald-300"
+                            >
+                              Result
+                            </Badge>
+                          )}
+                          <span
+                            className={cn("inline-flex items-center gap-1 text-xs font-medium", stateMeta.className)}
+                          >
+                            <MessageStateIcon state={message.state} />
+                            {stateMeta.label}
+                          </span>
+                        </span>
+                      </div>
+                      <p className="text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">{message.body}</p>
+                    </li>
+                  );
+                })}
+              </ul>
+            );
+          })()
         )}
 
         {unseenCount > 0 && (
@@ -1017,10 +1203,12 @@ export function SessionInspector({
   onOpenChange,
   section,
   subTab,
+  onNavigateInspector,
   onSubTabChange,
   onSectionChange,
   onTaskUpdated,
   activeSessionId,
+  currentMainSeg = 0,
   onSelectAgentTranscript,
   sharedRoster,
   sharedRosterLoading,
@@ -1323,21 +1511,29 @@ export function SessionInspector({
 
   const handleSelectSection = React.useCallback(
     (nextSection: InspectorSection) => {
-      setActiveSection(nextSection);
-      onSectionChange?.(nextSection);
       const nextSub = defaultSubTabForSection(nextSection);
+      setActiveSection(nextSection);
       setActiveSubTab(nextSub);
+      if (onNavigateInspector) {
+        onNavigateInspector(nextSection, nextSub);
+        return;
+      }
+      onSectionChange?.(nextSection);
       if (nextSub) onSubTabChange?.(nextSub);
     },
-    [onSectionChange, onSubTabChange],
+    [onNavigateInspector, onSectionChange, onSubTabChange],
   );
 
   const handleSelectSubTab = React.useCallback(
     (nextSub: string) => {
       setActiveSubTab(nextSub);
+      if (onNavigateInspector) {
+        onNavigateInspector(activeSection, nextSub);
+        return;
+      }
       onSubTabChange?.(nextSub);
     },
-    [onSubTabChange],
+    [activeSection, onNavigateInspector, onSubTabChange],
   );
 
   const handleOpenAgentTranscript = React.useCallback(
@@ -1373,141 +1569,135 @@ export function SessionInspector({
         </Button>
       </div>
 
-      {/* 3 top-level segmented tabs */}
-      <div className="shrink-0 border-b px-3 py-2">
-        <div
-          role="tablist"
-          aria-label="Inspector sections"
-          className="grid grid-cols-3 gap-1 rounded-md bg-muted p-0.5"
-        >
-          {INSPECTOR_SECTIONS.map((entry) => {
-            const selected = activeSection === entry.value;
-            return (
-              <button
+      {/* 3 top-level segmented tabs using Radix Tabs for roving focus & arrow/Home/End keys */}
+      <Tabs
+        value={activeSection}
+        onValueChange={(value) => handleSelectSection(value as InspectorSection)}
+        className="flex min-h-0 flex-1 flex-col gap-0 overflow-hidden"
+      >
+        <div className="shrink-0 border-b px-3 py-2">
+          <TabsList
+            aria-label="Inspector sections"
+            className="grid h-auto w-full grid-cols-3 gap-1 rounded-md bg-muted p-0.5"
+          >
+            {INSPECTOR_SECTIONS.map((entry) => (
+              <TabsTrigger
                 key={entry.value}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                onClick={() => handleSelectSection(entry.value)}
-                className={cn(
-                  "rounded-[5px] px-2 py-1.5 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                  selected ? "bg-background text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground",
-                )}
+                value={entry.value}
+                className="min-h-9 rounded-[5px] px-2 py-1.5 text-xs font-medium data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-2xs lg:min-h-7"
               >
                 {entry.label}
-              </button>
-            );
-          })}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          <p className="mt-2 text-xs leading-4 text-muted-foreground">{INSPECTOR_SECTION_SUBTITLES[activeSection]}</p>
         </div>
-        <p className="mt-2 text-xs leading-4 text-muted-foreground">{INSPECTOR_SECTION_SUBTITLES[activeSection]}</p>
-      </div>
 
-      {/* Section body */}
-      {activeSection === "agents" && (
-        <AgentsInspectorSection
-          taskId={taskId}
-          roster={effectiveRoster}
-          rosterLoading={effectiveRosterLoading}
-          rosterError={effectiveRosterError}
-          sseConnected={sseConnected}
-          messages={messages}
-          ircLoading={ircLoading}
-          ircError={ircError}
-          selectedAgentId={selectedAgentId}
-          onSelectAgentId={setSelectedAgentId}
-          activeSessionId={activeSessionId}
-          onSelectAgentTranscript={onSelectAgentTranscript ? handleOpenAgentTranscript : undefined}
-          onRefreshRoster={refreshRoster}
-          onRefreshIrc={refreshIrc}
-          onTaskUpdated={onTaskUpdated}
-          onSpawnOpenChange={setSpawnOpen}
-        />
-      )}
+        <TabsContent value="agents" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+          <AgentsInspectorSection
+            taskId={taskId}
+            roster={effectiveRoster}
+            rosterLoading={effectiveRosterLoading}
+            rosterError={effectiveRosterError}
+            sseConnected={sseConnected}
+            messages={messages}
+            ircLoading={ircLoading}
+            ircError={ircError}
+            selectedAgentId={selectedAgentId}
+            onSelectAgentId={setSelectedAgentId}
+            activeSessionId={activeSessionId}
+            currentMainSeg={currentMainSeg}
+            onSelectAgentTranscript={onSelectAgentTranscript ? handleOpenAgentTranscript : undefined}
+            onRefreshRoster={refreshRoster}
+            onRefreshIrc={refreshIrc}
+            onTaskUpdated={onTaskUpdated}
+            onSpawnOpenChange={setSpawnOpen}
+          />
+        </TabsContent>
 
-      {activeSection === "evidence" && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div
-            role="tablist"
-            aria-label="Evidence views"
-            className="flex shrink-0 flex-wrap items-center gap-1 border-b px-3 py-2"
+        <TabsContent value="evidence" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+          <Tabs
+            value={evidenceSub}
+            onValueChange={handleSelectSubTab}
+            className="flex min-h-0 flex-1 flex-col gap-0 overflow-hidden"
           >
-            {EVIDENCE_SUB_TABS.map((entry) => {
-              const selected = evidenceSub === entry.value;
-              return (
-                <button
+            <TabsList
+              aria-label="Evidence views"
+              variant="line"
+              className="flex h-auto w-full shrink-0 flex-wrap items-center justify-start gap-1 rounded-none border-b bg-transparent px-3 py-2"
+            >
+              {EVIDENCE_SUB_TABS.map((entry) => (
+                <TabsTrigger
                   key={entry.value}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => handleSelectSubTab(entry.value)}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                    selected
-                      ? "bg-foreground text-background"
-                      : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                  )}
+                  value={entry.value}
+                  className="min-h-9 flex-none rounded-md px-2.5 py-1 text-xs font-medium after:hidden hover:bg-accent hover:text-foreground data-[state=active]:bg-foreground data-[state=active]:text-background lg:min-h-7"
                 >
                   {entry.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="@container min-h-0 flex-1 overflow-y-auto p-3">
-            {evidenceSub === "findings" && <FindingsTab taskId={taskId} />}
-            {evidenceSub === "report" && <ReportTab taskId={taskId} />}
-            {evidenceSub === "retests" && <RetestsTab key={taskId} taskId={taskId} />}
-            {evidenceSub === "reviews" && <InterceptTab taskId={taskId} />}
-          </div>
-        </div>
-      )}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            <TabsContent value="findings" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
+              <FindingsTab taskId={taskId} />
+            </TabsContent>
+            <TabsContent value="report" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
+              <ReportTab taskId={taskId} />
+            </TabsContent>
+            <TabsContent value="retests" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
+              <RetestsTab key={taskId} taskId={taskId} />
+            </TabsContent>
+            <TabsContent value="reviews" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
+              <InterceptTab taskId={taskId} />
+            </TabsContent>
+          </Tabs>
+        </TabsContent>
 
-      {activeSection === "context" && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div
-            role="tablist"
-            aria-label="Context views"
-            className="flex shrink-0 flex-wrap items-center gap-1 border-b px-3 py-2"
+        <TabsContent value="context" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+          <Tabs
+            value={contextSub}
+            onValueChange={handleSelectSubTab}
+            className="flex min-h-0 flex-1 flex-col gap-0 overflow-hidden"
           >
-            {CONTEXT_SUB_TABS.map((entry) => {
-              const selected = contextSub === entry.value;
-              return (
-                <button
+            <TabsList
+              aria-label="Context views"
+              variant="line"
+              className="flex h-auto w-full shrink-0 flex-wrap items-center justify-start gap-1 rounded-none border-b bg-transparent px-3 py-2"
+            >
+              {CONTEXT_SUB_TABS.map((entry) => (
+                <TabsTrigger
                   key={entry.value}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => handleSelectSubTab(entry.value)}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                    selected
-                      ? "bg-foreground text-background"
-                      : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                  )}
+                  value={entry.value}
+                  className="min-h-9 flex-none rounded-md px-2.5 py-1 text-xs font-medium after:hidden hover:bg-accent hover:text-foreground data-[state=active]:bg-foreground data-[state=active]:text-background lg:min-h-7"
                 >
                   {entry.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="@container min-h-0 flex-1 overflow-y-auto p-3">
-            {contextSub === "summary" && (
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            <TabsContent value="summary" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
               <OverviewTab
                 taskId={taskId}
                 onTaskUpdated={onTaskUpdated}
                 liveBudget={liveBudget}
                 liveBudgetStreaming={sseConnected}
               />
-            )}
-            {contextSub === "activity" && <BroadcastTab taskId={taskId} />}
-            {contextSub === "relationships" && <GraphTab taskId={taskId} />}
-            {contextSub === "assets" && <AssetsTab taskId={taskId} />}
-            {contextSub === "coverage" && (
+            </TabsContent>
+            <TabsContent value="activity" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
+              <BroadcastTab taskId={taskId} />
+            </TabsContent>
+            <TabsContent value="relationships" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
+              <GraphTab taskId={taskId} />
+            </TabsContent>
+            <TabsContent value="assets" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
+              <AssetsTab taskId={taskId} />
+            </TabsContent>
+            <TabsContent value="coverage" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
               <CoverageGraphTab taskId={taskId} coverageEnabled={task.coverage_enabled !== false} />
-            )}
-            {contextSub === "credentials" && <CredentialsTab taskId={taskId} />}
-          </div>
-        </div>
-      )}
+            </TabsContent>
+            <TabsContent value="credentials" className="@container mt-0 min-h-0 flex-1 overflow-y-auto p-3">
+              <CredentialsTab taskId={taskId} />
+            </TabsContent>
+          </Tabs>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 

@@ -4,10 +4,10 @@ import "@testing-library/jest-dom/vitest";
 
 import type { ReactNode } from "react";
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { SidebarProvider } from "@/components/ui/sidebar";
+import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { IntlRuntimeProvider } from "@/i18n/intl-runtime-provider";
 import { buildLeftSidebarGroups, isNavLinkActive } from "@/navigation/sidebar/sidebar-items";
@@ -92,6 +92,11 @@ describe("role-based sidebar destinations", () => {
       ["Administration", ["settings", "logs", "operators"]],
     ]);
     expect(isNavLinkActive({ id: "sessions", url: "/chat" }, "/function/tasks/detail/?id=42")).toBe(true);
+    expect(isNavLinkActive({ id: "tasks", url: "/function/tasks" }, "/function/tasks/detail/?id=42")).toBe(false);
+    expect(isNavLinkActive({ id: "findings", url: "/function/findings" }, "/function/findings/detail/?id=7")).toBe(
+      true,
+    );
+    expect(isNavLinkActive({ id: "agents", url: "/system/agents" }, "/system/agents/detail/?id=3")).toBe(true);
   });
 
   it("omits empty groups and turns single operator destinations into direct links", () => {
@@ -150,22 +155,41 @@ describe("AppSidebar", () => {
     expect(models).toHaveAttribute("data-active", "true");
   });
 
-  it("selects Findings under Records for detail routes", () => {
+  it("marks only Sessions as aria-current=page on task detail routes", () => {
+    route.pathname = "/function/tasks/detail";
+    const { container } = render(shell());
+    expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "Sessions" })).toHaveAttribute("aria-current", "page");
+    const records = screen.getByRole("button", { name: "Records", expanded: false });
+    fireEvent.click(records);
+    expect(screen.getByRole("link", { name: "Tasks" })).not.toHaveAttribute("aria-current");
+    expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
+  });
+
+  it("selects Findings under Records and Agent definitions under Models & agents for detail routes", () => {
     route.pathname = "/function/findings/detail";
-    render(shell());
+    const { container, rerender } = render(shell());
     expect(screen.getByRole("button", { name: "Records", expanded: true })).toBeVisible();
     expect(screen.getByText("Operations")).toBeVisible();
     expect(screen.getByText("Telemetry & files")).toBeVisible();
     expect(screen.getByRole("link", { name: "Findings" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("link", { name: "Tasks" })).not.toHaveAttribute("aria-current");
+    expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
+
+    route.pathname = "/system/agents/detail";
+    rerender(shell());
+    expect(screen.getByRole("button", { name: "Models & agents", expanded: true })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Agent definitions" })).toHaveAttribute("aria-current", "page");
+    expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
   });
 
-  it("moves between visible rows, enters and leaves a disclosure, and includes Search", () => {
+  it("moves between visible rows, enters and leaves a disclosure, and omits a duplicate Search trigger", () => {
     render(shell());
+    expect(screen.queryByRole("button", { name: "Search" })).not.toBeInTheDocument();
     const sessions = screen.getByRole("link", { name: "Sessions" });
     const dashboard = screen.getByRole("link", { name: "Dashboard" });
     const records = screen.getByRole("button", { name: "Records" });
-    const search = screen.getByRole("button", { name: "Search" });
+    const administration = screen.getByRole("button", { name: "Administration" });
     sessions.focus();
     fireEvent.keyDown(sessions, { key: "ArrowDown", ctrlKey: true });
     expect(sessions).toHaveFocus();
@@ -185,9 +209,66 @@ describe("AppSidebar", () => {
     fireEvent.keyDown(records, { key: "ArrowUp" });
     expect(dashboard).toHaveFocus();
     fireEvent.keyDown(dashboard, { key: "End" });
-    expect(search).toHaveFocus();
-    fireEvent.keyDown(search, { key: "Home" });
+    expect(administration).toHaveFocus();
+    fireEvent.keyDown(administration, { key: "Home" });
     expect(sessions).toHaveFocus();
+  });
+
+  it("closes the mobile drawer on any nav link click including the current route", () => {
+    vi.stubGlobal("innerWidth", 375);
+    render(
+      shell(
+        <>
+          <SidebarTrigger />
+          <AppSidebar />
+        </>,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+    const drawer = screen.getByRole("dialog");
+    expect(drawer).toBeVisible();
+    // Clicking Sessions while already on /chat must still close the mobile drawer.
+    fireEvent.click(within(drawer).getByRole("link", { name: "Sessions" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("ignores Ctrl+B while another open modal or sheet is active", () => {
+    const { container } = render(
+      shell(
+        <>
+          <AppSidebar />
+          <div role="dialog" data-state="open" aria-label="Other sheet" />
+        </>,
+      ),
+    );
+    const sidebar = container.querySelector('[data-slot="sidebar"]');
+    expect(sidebar).toHaveAttribute("data-state", "expanded");
+    fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+    expect(sidebar).toHaveAttribute("data-state", "expanded");
+
+    const otherDialog = screen.getByRole("dialog", { name: "Other sheet" });
+    otherDialog.setAttribute("data-state", "closed");
+    fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+    expect(sidebar).toHaveAttribute("data-state", "collapsed");
+  });
+
+  it("collapses the sidebar cleanly when resizing from mobile into tablet width", () => {
+    const listeners: Array<() => void> = [];
+    vi.stubGlobal("innerWidth", 375);
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: (_event: string, listener: () => void) => listeners.push(listener),
+      removeEventListener: vi.fn(),
+    }));
+    const { container } = render(shell());
+    expect(container.querySelector('[data-slot="sidebar"]')).toBeNull();
+
+    vi.stubGlobal("innerWidth", 900);
+    act(() => {
+      for (const listener of listeners) listener();
+    });
+    const sidebar = container.querySelector('[data-slot="sidebar"]');
+    expect(sidebar).toHaveAttribute("data-state", "collapsed");
   });
 
   it("reverses disclosure keys in RTL without changing vertical order", () => {

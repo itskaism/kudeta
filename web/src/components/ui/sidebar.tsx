@@ -94,19 +94,26 @@ function SidebarProvider({
   // content keeps its width, and it expands again on desktop widths. Mobile
   // (<768px) is handled separately as offcanvas and is excluded here.
   //
-  // On first load it collapses on tablet only, where a narrow content area would
-  // overlap. On desktop the stored cookie choice is kept rather than forced open.
-  // Later it switches only when crossing the desktop/tablet boundary, so a manual
-  // toggle inside the same range is not overwritten.
+  // On first load (or when resizing from mobile into tablet) it collapses on
+  // tablet only, where a narrow content area would overlap. On desktop the
+  // stored cookie choice is kept rather than forced open. Later it switches
+  // only when crossing the desktop/tablet boundary, so a manual toggle inside
+  // the same range is not overwritten.
   const prevIsTablet = React.useRef<boolean | undefined>(undefined)
+  const wasMobile = React.useRef(false)
   React.useEffect(() => {
-    if (isTablet === undefined || isMobile) {
-      prevIsTablet.current = isTablet
+    if (isTablet === undefined) return
+    if (isMobile) {
+      wasMobile.current = true
       return
     }
+    const leftMobile = wasMobile.current
+    wasMobile.current = false
+    if (leftMobile) {
+      setOpenMobile(false)
+    }
     const firstResolve = prevIsTablet.current === undefined
-    if (firstResolve) {
-      // First measurement: collapse on tablet, keep the stored state on desktop.
+    if (firstResolve || (leftMobile && isTablet)) {
       if (isTablet) setOpen(false)
     } else if (prevIsTablet.current !== isTablet) {
       setOpen(!isTablet)
@@ -119,13 +126,22 @@ function SidebarProvider({
     return isMobile ? setOpenMobile((open) => !open) : setOpen((open) => !open)
   }, [isMobile, setOpen, setOpenMobile])
 
-  // Adds a keyboard shortcut to toggle the sidebar.
+  // Adds a keyboard shortcut to toggle the sidebar, ignored while another
+  // modal or sheet is active so overlays never stack.
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
-        event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
-        (event.metaKey || event.ctrlKey)
+        event.key.toLowerCase() === SIDEBAR_KEYBOARD_SHORTCUT &&
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey
       ) {
+        const hasOtherOpenDialog = Boolean(
+          document.querySelector(
+            '[role="dialog"][data-state="open"]:not([data-sidebar="sidebar"]), [role="alertdialog"][data-state="open"]'
+          )
+        )
+        if (hasOtherOpenDialog) return
         event.preventDefault()
         toggleSidebar()
       }

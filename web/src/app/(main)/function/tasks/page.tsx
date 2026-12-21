@@ -3,6 +3,8 @@
 
 import * as React from "react";
 
+import { useRouter } from "next/navigation";
+
 import { ArchiveIcon, PauseIcon, PlayIcon, SearchIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -60,6 +62,7 @@ const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
 type DeleteCounts = Omit<DeleteTaskResult, "deleted" | "cleanup_warning">;
 
 export default function TasksPage() {
+  const router = useRouter();
   const [activeTab, setActiveTab] = React.useState("current");
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
@@ -205,7 +208,13 @@ export default function TasksPage() {
   );
 
   const lastRef = React.useRef("");
-  const requests = React.useRef({ mounted: false, tasks: 0, categories: 0, loadingTasks: false });
+  const requests = React.useRef({
+    mounted: false,
+    tasks: 0,
+    categories: 0,
+    loadingTasks: false,
+    loadingCategories: false,
+  });
 
   const load = React.useCallback(async () => {
     const state = requests.current;
@@ -233,6 +242,7 @@ export default function TasksPage() {
     const state = requests.current;
     if (!state.mounted) return;
     const seq = ++state.categories;
+    state.loadingCategories = true;
     try {
       const next = await api.taskCategories();
       if (seq !== state.categories) return;
@@ -241,6 +251,8 @@ export default function TasksPage() {
       setCategoryError(false);
     } catch {
       if (seq === state.categories) setCategoryError(true);
+    } finally {
+      if (seq === state.categories) state.loadingCategories = false;
     }
   }, []);
 
@@ -249,15 +261,52 @@ export default function TasksPage() {
     void load();
   }, [load, loadCategories]);
 
+  const handleTaskCreated = React.useCallback(
+    (taskId: string) => {
+      if (taskId) {
+        router.push(`/function/tasks/detail?id=${encodeURIComponent(taskId)}`);
+        return;
+      }
+      refreshCategoriesAndTasks();
+    },
+    [refreshCategoriesAndTasks, router],
+  );
+
   React.useEffect(() => {
     const state = requests.current;
     state.mounted = true;
-    refreshCategoriesAndTasks();
-    const timer = setInterval(() => {
-      if (!state.loadingTasks) void load();
-    }, POLL_MS);
+    let hasLoadedInitially = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    const pollTasks = () => {
+      if (document.visibilityState === "hidden" || state.loadingTasks) return;
+      void load();
+    };
+
+    const stopPolling = () => {
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+    };
+
+    const syncPolling = () => {
+      stopPolling();
+      if (document.visibilityState === "hidden") return;
+      if (!hasLoadedInitially) {
+        hasLoadedInitially = true;
+        refreshCategoriesAndTasks();
+      } else {
+        pollTasks();
+      }
+      timer = setInterval(pollTasks, POLL_MS);
+    };
+
+    syncPolling();
+    document.addEventListener("visibilitychange", syncPolling);
     return () => {
-      clearInterval(timer);
+      stopPolling();
+      document.removeEventListener("visibilitychange", syncPolling);
       state.mounted = false;
       state.tasks++;
       state.categories++;
@@ -559,7 +608,7 @@ export default function TasksPage() {
         <CreateTaskSheet
           tasks={tasks}
           categories={categories}
-          onCreated={refreshCategoriesAndTasks}
+          onCreated={handleTaskCreated}
           onCategoriesChanged={refreshCategoriesAndTasks}
         />
       </div>

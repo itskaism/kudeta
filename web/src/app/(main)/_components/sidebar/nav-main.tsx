@@ -52,6 +52,7 @@ interface NavMainProps {
 interface ParentProps {
   item: NavMainParentItem;
   activeId?: string;
+  onNavigate: () => void;
 }
 
 function useNavLabel() {
@@ -73,6 +74,10 @@ export function NavMain({ items, userKey }: NavMainProps) {
   const { state, isMobile, setOpenMobile } = useSidebar();
   const collapsedDesktop = state === "collapsed" && !isMobile;
   const previousPath = React.useRef(pathname);
+
+  const closeMobile = React.useCallback(() => {
+    setOpenMobile(false);
+  }, [setOpenMobile]);
 
   React.useEffect(() => {
     if (previousPath.current !== pathname) {
@@ -103,14 +108,21 @@ export function NavMain({ items, userKey }: NavMainProps) {
                       item={item}
                       isActive={isNavLinkActive(item, pathname)}
                       showIconFallback={collapsedDesktop}
+                      onNavigate={closeMobile}
                     />
                   );
                 }
                 const activeId = item.subItems.find((sub) => isNavLinkActive(sub, pathname))?.id;
                 return collapsedDesktop ? (
-                  <NavDropdownItem key={item.id} item={item} activeId={activeId} />
+                  <NavDropdownItem key={item.id} item={item} activeId={activeId} onNavigate={closeMobile} />
                 ) : (
-                  <NavCollapsibleItem key={`${userKey}:${item.id}`} item={item} activeId={activeId} userKey={userKey} />
+                  <NavCollapsibleItem
+                    key={`${userKey}:${item.id}`}
+                    item={item}
+                    activeId={activeId}
+                    userKey={userKey}
+                    onNavigate={closeMobile}
+                  />
                 );
               })}
             </SidebarMenu>
@@ -125,10 +137,12 @@ function NavLinkItem({
   item,
   isActive,
   showIconFallback,
+  onNavigate,
 }: {
   item: NavMainLinkItem;
   isActive: boolean;
   showIconFallback: boolean;
+  onNavigate: () => void;
 }) {
   const label = useNavLabel();
   const title = label(`item.${item.id}`, item.title);
@@ -143,6 +157,9 @@ function NavLinkItem({
           aria-current={isActive ? "page" : undefined}
           target={item.newTab ? "_blank" : undefined}
           rel={item.newTab ? "noreferrer" : undefined}
+          onClick={() => {
+            if (!item.disabled) onNavigate();
+          }}
         >
           {Icon ? <Icon /> : showIconFallback ? <CollapsedIconFallback title={title} /> : null}
           <span>{title}</span>
@@ -153,7 +170,7 @@ function NavLinkItem({
   );
 }
 
-function NavDropdownItem({ item, activeId }: ParentProps) {
+function NavDropdownItem({ item, activeId, onNavigate }: ParentProps) {
   const label = useNavLabel();
   const title = label(`item.${item.id}`, item.title);
   const Icon = item.icon;
@@ -174,6 +191,9 @@ function NavDropdownItem({ item, activeId }: ParentProps) {
           target={subItem.newTab ? "_blank" : undefined}
           rel={subItem.newTab ? "noreferrer" : undefined}
           aria-current={active ? "page" : undefined}
+          onClick={() => {
+            if (!subItem.disabled) onNavigate();
+          }}
         >
           {SubIcon && <SubIcon />}
           <span>{label(`item.${subItem.id}`, subItem.title)}</span>
@@ -212,7 +232,7 @@ function NavDropdownItem({ item, activeId }: ParentProps) {
   );
 }
 
-function NavCollapsibleItem({ item, activeId, userKey }: ParentProps & { userKey?: string }) {
+function NavCollapsibleItem({ item, activeId, userKey, onNavigate }: ParentProps & { userKey?: string }) {
   const label = useNavLabel();
   const title = label(`item.${item.id}`, item.title);
   const Icon = item.icon;
@@ -230,6 +250,9 @@ function NavCollapsibleItem({ item, activeId, userKey }: ParentProps & { userKey
             target={subItem.newTab ? "_blank" : undefined}
             rel={subItem.newTab ? "noreferrer" : undefined}
             aria-current={active ? "page" : undefined}
+            onClick={() => {
+              if (!subItem.disabled) onNavigate();
+            }}
           >
             {SubIcon && <SubIcon />}
             <span>{label(`item.${subItem.id}`, subItem.title)}</span>

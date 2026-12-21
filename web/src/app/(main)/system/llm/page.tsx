@@ -12,9 +12,11 @@ import {
   RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
+  SearchIcon,
   StarIcon,
   Trash2Icon,
   UnlinkIcon,
+  XIcon,
   ZapIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -119,26 +121,26 @@ function healthOf(profile: LLMProfile, member?: LLMPoolMember): Health {
   ) {
     return {
       label: "Token expired",
-      cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
+      cls: "border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300",
       hint: "OAuth token expired; re-authenticate to continue",
     };
   }
   if (member?.state === "tripped") {
     return {
       label: member.cooldown_secs > 0 ? `Tripped · ${cooldownText(member.cooldown_secs)}` : "Tripped",
-      cls: "border-destructive/50 text-destructive",
+      cls: "border-destructive/50 bg-destructive/10 text-destructive",
       hint: member.last_error,
     };
   }
   if (member?.state === "degraded") {
     return {
       label: `Degraded · failed ${member.fails} times`,
-      cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
+      cls: "border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300",
       hint: member.last_error,
     };
   }
   if (member?.state !== "ok") return { label: "Health unknown", cls: "text-muted-foreground" };
-  return { label: "Healthy", cls: "border-emerald-500/50 text-emerald-600 dark:text-emerald-400" };
+  return { label: "Healthy", cls: "border-emerald-500/50 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300" };
 }
 
 function PoolSheet({
@@ -302,7 +304,10 @@ function PoolSheet({
                           </span>
                           <span className="font-medium">{member.name}</span>
                           {member.active && (
-                            <Badge variant="outline" className="border-amber-400/50 text-amber-500">
+                            <Badge
+                              variant="outline"
+                              className="border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                            >
                               Active
                             </Badge>
                           )}
@@ -553,7 +558,10 @@ function ProfileSheet({
           <SheetTitle className="flex flex-wrap break-all items-center gap-2">
             {isNew ? "New model profile" : `Edit: ${profile?.name}`}
             {profile?.is_default && (
-              <Badge variant="outline" className="border-amber-400/50 text-amber-500">
+              <Badge
+                variant="outline"
+                className="border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+              >
                 Active
               </Badge>
             )}
@@ -994,7 +1002,7 @@ function AccountList({ profile, onLogin }: { profile: LLMProfile; onLogin: (logi
                   {account.on_cooldown && (
                     <Badge
                       variant="outline"
-                      className="border-amber-500/50 text-amber-800 tabular-nums dark:text-amber-300"
+                      className="border-amber-500/50 bg-amber-500/10 text-amber-800 tabular-nums dark:text-amber-300"
                     >
                       Cooldown{remaining > 0 ? ` · ${cooldownText(remaining)}` : ""}
                     </Badge>
@@ -1114,7 +1122,9 @@ export default function LLMPage() {
   const [presetDraft, setPresetDraft] = React.useState<LLMProviderCatalogEntry | null>(null);
   const [loginOpen, setLoginOpen] = React.useState(false);
   const [login, setLogin] = React.useState<ProviderLogin>({ profile: null });
-  const [refreshingId, setRefreshingId] = React.useState<string | null>(null);
+  const [refreshingIds, setRefreshingIds] = React.useState<Set<string>>(() => new Set());
+  const refreshingIdsRef = React.useRef<Set<string>>(new Set());
+  const [profileQuery, setProfileQuery] = React.useState("");
   const [deleting, setDeleting] = React.useState<LLMProfile | null>(null);
   const [removing, setRemoving] = React.useState(false);
 
@@ -1131,39 +1141,64 @@ export default function LLMPage() {
 
   const [poolState, setPoolState] = React.useState<"loading" | "ready" | "unavailable">("loading");
   const poolRequest = React.useRef(0);
-  const loadPool = React.useCallback(async () => {
+  const hasLoadedPool = React.useRef(false);
+  const loadPool = React.useCallback(async (silent = false) => {
     const id = ++poolRequest.current;
-    setPoolState("loading");
+    if (!silent || !hasLoadedPool.current) setPoolState("loading");
     try {
       const result = await api.llmPool();
       if (id !== poolRequest.current) return;
+      hasLoadedPool.current = true;
       setPool(result);
       setPoolState("ready");
     } catch {
-      if (id === poolRequest.current) setPoolState("unavailable");
+      if (id === poolRequest.current && !hasLoadedPool.current) setPoolState("unavailable");
     }
   }, []);
   const [profilesState, setProfilesState] = React.useState<"loading" | "ready" | "unavailable">("loading");
   const profilesRequest = React.useRef(0);
-  const loadProfiles = React.useCallback(async () => {
+  const hasLoadedProfiles = React.useRef(false);
+  const loadProfiles = React.useCallback(async (silent = false) => {
     const id = ++profilesRequest.current;
-    setProfilesState("loading");
+    if (!silent || !hasLoadedProfiles.current) setProfilesState("loading");
     try {
       const result = await api.llmProfiles();
       if (id !== profilesRequest.current) return;
+      hasLoadedProfiles.current = true;
       setProfiles(result);
       setProfilesState("ready");
     } catch {
-      if (id === profilesRequest.current) setProfilesState("unavailable");
+      if (id === profilesRequest.current && !hasLoadedProfiles.current) setProfilesState("unavailable");
     }
   }, []);
-  const load = React.useCallback(async () => {
-    await Promise.all([loadProfiles(), loadPool()]);
-  }, [loadProfiles, loadPool]);
+  const load = React.useCallback(
+    async (silent = false) => {
+      await Promise.all([loadProfiles(silent), loadPool(silent)]);
+    },
+    [loadProfiles, loadPool],
+  );
 
   React.useEffect(() => {
     void load();
   }, [load]);
+
+  const showProfileSearch = profiles.length >= 4;
+  React.useEffect(() => {
+    if (!showProfileSearch && profileQuery) setProfileQuery("");
+  }, [showProfileSearch, profileQuery]);
+
+  const filteredProfiles = React.useMemo(() => {
+    if (!showProfileSearch) return profiles;
+    const needle = profileQuery.trim().toLowerCase();
+    if (!needle) return profiles;
+    return profiles.filter(
+      (profile) =>
+        profile.name.toLowerCase().includes(needle) ||
+        profile.model.toLowerCase().includes(needle) ||
+        (profile.oauth_provider ?? "").toLowerCase().includes(needle) ||
+        profile.format.toLowerCase().includes(needle),
+    );
+  }, [profiles, profileQuery, showProfileSearch]);
 
   const health = React.useMemo(() => {
     const map = new Map<string, LLMPoolMember>();
@@ -1175,7 +1210,7 @@ export default function LLMPage() {
     try {
       await api.activateLLMProfile(id);
       toast.success(`Activated: ${name}`);
-      await load();
+      await load(true);
     } catch (error) {
       toast.error(`Activation failed: ${(error as Error).message}`);
     }
@@ -1191,7 +1226,7 @@ export default function LLMPage() {
     try {
       await api.deleteLLMProfile(profile.id);
       toast.success(`Deleted: ${profile.name}`);
-      await load();
+      await load(true);
     } catch (error) {
       toast.error(`Delete failed: ${(error as Error).message}`);
     } finally {
@@ -1200,16 +1235,18 @@ export default function LLMPage() {
   }
 
   async function refreshOAuth(profile: LLMProfile) {
-    if (refreshingId) return;
-    setRefreshingId(profile.id);
+    if (refreshingIdsRef.current.has(profile.id)) return;
+    refreshingIdsRef.current.add(profile.id);
+    setRefreshingIds(new Set(refreshingIdsRef.current));
     try {
       await api.refreshLLMOAuth(profile.id);
       toast.success(`Refreshed OAuth token: ${profile.name}`);
-      await load();
+      await load(true);
     } catch (error) {
       toast.error(`Token refresh failed: ${(error as Error).message}`);
     } finally {
-      setRefreshingId(null);
+      refreshingIdsRef.current.delete(profile.id);
+      setRefreshingIds(new Set(refreshingIdsRef.current));
     }
   }
 
@@ -1217,7 +1254,7 @@ export default function LLMPage() {
     try {
       await api.disconnectLLMOAuth(profile.id);
       toast.success(`Disconnected OAuth: ${profile.name}`);
-      await load();
+      await load(true);
     } catch (error) {
       toast.error(`Disconnect failed: ${(error as Error).message}`);
     }
@@ -1241,7 +1278,10 @@ export default function LLMPage() {
           <Button size="sm" variant="outline" disabled={poolState !== "ready"} onClick={() => setPoolOpen(true)}>
             <ZapIcon /> Pool settings
             {poolOn && (
-              <Badge variant="outline" className="ml-1 border-emerald-500/50 text-emerald-600 dark:text-emerald-400">
+              <Badge
+                variant="outline"
+                className="ml-1 border-emerald-500/50 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+              >
                 On
               </Badge>
             )}
@@ -1267,7 +1307,7 @@ export default function LLMPage() {
       {poolState === "unavailable" && (
         <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
           Could not load pool settings.{" "}
-          <Button type="button" variant="outline" size="sm" onClick={loadPool}>
+          <Button type="button" variant="outline" size="sm" onClick={() => void loadPool(false)}>
             Retry
           </Button>
         </div>
@@ -1283,7 +1323,7 @@ export default function LLMPage() {
           {profilesState === "unavailable" ? (
             <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
               Could not load model profiles.{" "}
-              <Button type="button" variant="outline" size="sm" onClick={loadProfiles}>
+              <Button type="button" variant="outline" size="sm" onClick={() => void loadProfiles(false)}>
                 Retry
               </Button>
             </div>
@@ -1317,132 +1357,184 @@ export default function LLMPage() {
               </CardContent>
             </Card>
           ) : (
-            <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {profiles.map((profile) => {
-                const currentHealth = healthOf(profile, health.get(profile.id));
-                return (
-                  <Card
-                    key={profile.id}
-                    className={cn("gap-0 py-4", profile.is_default && "border-amber-400/50 bg-amber-400/5")}
-                  >
-                    <CardContent className="grid min-w-0 grid-cols-1 gap-2 px-4">
-                      <div className="flex items-start gap-2">
-                        <StarIcon
-                          className={cn(
-                            "mt-0.5 size-4 shrink-0",
-                            profile.is_default ? "fill-amber-400 text-amber-400" : "text-muted-foreground",
-                          )}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => openEditor(profile)}
-                              aria-label={`Edit profile ${profile.name}`}
-                              className="max-w-full truncate rounded text-left text-sm font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
-                            >
-                              {profile.name}
-                            </button>
-                            <Badge variant="outline" className="uppercase">
-                              {profile.format}
-                            </Badge>
-                            <Badge
-                              variant="outline"
-                              className={cn("ml-auto", currentHealth.cls)}
-                              title={currentHealth.hint}
-                            >
-                              {currentHealth.label}
-                            </Badge>
-                          </div>
-                          <code className="text-muted-foreground mt-1 block truncate font-mono text-xs">
-                            {profile.model}
-                          </code>
-                        </div>
-                      </div>
-
-                      {profile.oauth_provider && (
-                        <ProfileAccounts profile={profile} onLogin={openProviderLogin}>
-                          {profile.oauth_refreshable && (
-                            <Button
-                              type="button"
-                              size="icon"
-                              variant="ghost"
-                              className="size-11 sm:size-8"
-                              aria-label={`Refresh OAuth token for ${profile.name}`}
-                              title="Refresh OAuth token"
-                              disabled={refreshingId === profile.id}
-                              onClick={() => refreshOAuth(profile)}
-                            >
-                              <RefreshCwIcon
-                                className={cn(refreshingId === profile.id && "motion-safe:animate-spin")}
-                              />
-                            </Button>
-                          )}
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            className="min-h-11 sm:min-h-8"
-                            onClick={() => openProviderLogin({ profile })}
-                          >
-                            Sign in again
-                          </Button>
-                          <Button
-                            type="button"
-                            size="icon"
-                            variant="ghost"
-                            className="size-11 sm:size-8"
-                            aria-label={`Disconnect OAuth for ${profile.name}`}
-                            title="Disconnect OAuth"
-                            onClick={() => disconnectOAuth(profile)}
-                          >
-                            <UnlinkIcon className="text-destructive" />
-                          </Button>
-                        </ProfileAccounts>
+            <div className="grid gap-4">
+              {showProfileSearch && (
+                <div className="flex flex-wrap items-end gap-3">
+                  <div className="w-full space-y-1.5 sm:max-w-sm">
+                    <Label htmlFor="llm-profile-search" className="text-xs font-medium">
+                      Filter profiles
+                    </Label>
+                    <div className="relative">
+                      <SearchIcon
+                        aria-hidden="true"
+                        className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2"
+                      />
+                      <Input
+                        id="llm-profile-search"
+                        value={profileQuery}
+                        onChange={(event) => setProfileQuery(event.target.value)}
+                        placeholder="Search by name, model, provider, or format"
+                        className="pr-10 pl-8"
+                      />
+                      {profileQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setProfileQuery("")}
+                          aria-label="Clear profile search"
+                          className="text-muted-foreground hover:text-foreground absolute top-1/2 right-0 flex size-8 -translate-y-1/2 items-center justify-center rounded-md max-sm:size-11"
+                        >
+                          <XIcon aria-hidden="true" className="size-4" />
+                        </button>
                       )}
+                    </div>
+                  </div>
+                  {profileQuery.trim() && (
+                    <span className="text-muted-foreground pb-2 text-xs tabular-nums">
+                      Showing {filteredProfiles.length} of {profiles.length} profiles
+                    </span>
+                  )}
+                </div>
+              )}
 
-                      <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-0.5 pl-6 text-xs">
-                        {profile.api_key_hint && <span>{profile.api_key_hint}</span>}
-                        <span>
-                          {profile.rate_per_second}/s · {profile.rate_per_minute}/min
-                        </span>
-                        {profile.proxy && <span className="truncate">Proxy {profile.proxy}</span>}
-                        {profile.reasoning_effort && (
-                          <span>Thinking {profile.reasoning_effort === "off" ? "off" : profile.reasoning_effort}</span>
-                        )}
-                        {poolOn &&
-                          !profile.is_default &&
-                          (profile.pool_exclude ? (
-                            <span>Excluded from pool</span>
-                          ) : (
-                            <span>Priority {profile.priority ?? 0}</span>
-                          ))}
-                      </div>
+              {filteredProfiles.length === 0 ? (
+                <div className="text-muted-foreground flex flex-col items-center gap-3 rounded-lg border border-dashed p-10 text-center text-sm">
+                  <p>No profiles match &quot;{profileQuery.trim()}&quot;.</p>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setProfileQuery("")}>
+                    Clear filter
+                  </Button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-3">
+                  {filteredProfiles.map((profile) => {
+                    const currentHealth = healthOf(profile, health.get(profile.id));
+                    const isRefreshing = refreshingIds.has(profile.id);
+                    return (
+                      <Card
+                        key={profile.id}
+                        className={cn("gap-0 py-4", profile.is_default && "border-amber-500/50 bg-amber-500/5")}
+                      >
+                        <CardContent className="grid min-w-0 grid-cols-1 gap-2 px-4">
+                          <div className="flex items-start gap-2">
+                            <StarIcon
+                              className={cn(
+                                "mt-0.5 size-4 shrink-0",
+                                profile.is_default
+                                  ? "fill-amber-500 text-amber-600 dark:fill-amber-400 dark:text-amber-400"
+                                  : "text-muted-foreground",
+                              )}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditor(profile)}
+                                  aria-label={`Edit profile ${profile.name}`}
+                                  className="max-w-full truncate rounded text-left text-sm font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                                >
+                                  {profile.name}
+                                </button>
+                                <Badge variant="outline" className="uppercase">
+                                  {profile.format}
+                                </Badge>
+                                <Badge
+                                  variant="outline"
+                                  className={cn("ml-auto", currentHealth.cls)}
+                                  title={currentHealth.hint}
+                                >
+                                  {currentHealth.label}
+                                </Badge>
+                              </div>
+                              <code className="text-muted-foreground mt-1 block truncate font-mono text-xs">
+                                {profile.model}
+                              </code>
+                            </div>
+                          </div>
 
-                      <div className="mt-1 flex flex-wrap gap-2">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="flex-1"
-                          disabled={profile.is_default}
-                          onClick={() => activate(profile.id, profile.name)}
-                        >
-                          {profile.is_default ? "Active" : "Set as active"}
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="outline"
-                          aria-label={`Delete profile ${profile.name}`}
-                          disabled={profile.is_default || removing}
-                          onClick={() => setDeleting(profile)}
-                        >
-                          <Trash2Icon className="text-destructive" />
-                        </Button>
-                      </div>
-                    </CardContent>
-                  </Card>
-                );
-              })}
+                          {profile.oauth_provider && (
+                            <ProfileAccounts profile={profile} onLogin={openProviderLogin}>
+                              {profile.oauth_refreshable && (
+                                <Button
+                                  type="button"
+                                  size="icon"
+                                  variant="ghost"
+                                  className="size-11 sm:size-8"
+                                  aria-label={`Refresh OAuth token for ${profile.name}`}
+                                  title="Refresh OAuth token"
+                                  disabled={isRefreshing}
+                                  onClick={() => refreshOAuth(profile)}
+                                >
+                                  <RefreshCwIcon className={cn(isRefreshing && "motion-safe:animate-spin")} />
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="min-h-11 sm:min-h-8"
+                                onClick={() => openProviderLogin({ profile })}
+                              >
+                                Sign in again
+                              </Button>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                className="size-11 sm:size-8"
+                                aria-label={`Disconnect OAuth for ${profile.name}`}
+                                title="Disconnect OAuth"
+                                onClick={() => disconnectOAuth(profile)}
+                              >
+                                <UnlinkIcon className="text-destructive" />
+                              </Button>
+                            </ProfileAccounts>
+                          )}
+
+                          <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-0.5 pl-6 text-xs">
+                            {profile.api_key_hint && <span>{profile.api_key_hint}</span>}
+                            <span>
+                              {profile.rate_per_second}/s · {profile.rate_per_minute}/min
+                            </span>
+                            {profile.proxy && <span className="truncate">Proxy {profile.proxy}</span>}
+                            {profile.reasoning_effort && (
+                              <span>
+                                Thinking {profile.reasoning_effort === "off" ? "off" : profile.reasoning_effort}
+                              </span>
+                            )}
+                            {poolOn &&
+                              !profile.is_default &&
+                              (profile.pool_exclude ? (
+                                <span>Excluded from pool</span>
+                              ) : (
+                                <span>Priority {profile.priority ?? 0}</span>
+                              ))}
+                          </div>
+
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="flex-1"
+                              disabled={profile.is_default}
+                              onClick={() => activate(profile.id, profile.name)}
+                            >
+                              {profile.is_default ? "Active" : "Set as active"}
+                            </Button>
+                            <Button
+                              size="icon"
+                              variant="outline"
+                              aria-label={`Delete profile ${profile.name}`}
+                              disabled={profile.is_default || removing}
+                              onClick={() => setDeleting(profile)}
+                            >
+                              <Trash2Icon className="text-destructive" />
+                            </Button>
+                          </div>
+                        </CardContent>
+                      </Card>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </TabsContent>
@@ -1476,9 +1568,15 @@ export default function LLMPage() {
         preset={presetDraft}
         open={editOpen}
         onOpenChange={setEditOpen}
-        onSaved={() => void load()}
+        onSaved={() => void load(true)}
       />
-      <PoolSheet state={poolState} open={poolOpen} onOpenChange={setPoolOpen} pool={pool} onReload={loadPool} />
+      <PoolSheet
+        state={poolState}
+        open={poolOpen}
+        onOpenChange={setPoolOpen}
+        pool={pool}
+        onReload={() => loadPool(true)}
+      />
       <ProviderLoginDialog
         open={loginOpen}
         onOpenChange={setLoginOpen}
@@ -1487,7 +1585,7 @@ export default function LLMPage() {
         addToPool={!!login.refreshAccounts}
         onConnected={() => {
           login.refreshAccounts?.();
-          void load();
+          void load(true);
         }}
         onSelectPreset={(provider) => openEditor(null, provider)}
       />

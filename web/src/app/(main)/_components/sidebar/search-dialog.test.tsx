@@ -10,10 +10,17 @@ import { IntlRuntimeProvider } from "@/i18n/intl-runtime-provider";
 import { SearchDialog, SearchTrigger } from "./search-dialog";
 
 const router = vi.hoisted(() => ({ push: vi.fn() }));
+const authState = vi.hoisted(() => ({ role: "operator" as "admin" | "operator" }));
 vi.mock("next/navigation", () => ({ useRouter: () => router }));
+vi.mock("@/lib/auth", () => ({
+  auth: {
+    getCurrentUser: () => ({ username: "alex", name: "Alex", role: authState.role, avatar: "", email: "" }),
+  },
+}));
 
 beforeEach(() => {
   router.push.mockReset();
+  authState.role = "operator";
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -73,5 +80,36 @@ describe("navigation search", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     fireEvent.keyDown(document, { metaKey: true, key: "j" });
     expect(await screen.findByRole("combobox")).toHaveValue("");
+  });
+
+  it("groups destinations under the left-sidebar taxonomy for admins and operators", async () => {
+    authState.role = "admin";
+    render(shell(false));
+    fireEvent.keyDown(document, { ctrlKey: true, key: "k" });
+    await screen.findByRole("combobox");
+    for (const heading of [
+      "Workspace",
+      "Records",
+      "Models & agents",
+      "Integrations",
+      "Policy & review",
+      "Administration",
+    ]) {
+      expect(screen.getByText(heading)).toBeVisible();
+    }
+    expect(screen.queryByText("Function")).not.toBeInTheDocument();
+    expect(screen.queryByText("System")).not.toBeInTheDocument();
+
+    cleanup();
+    authState.role = "operator";
+    render(shell(false));
+    fireEvent.keyDown(document, { ctrlKey: true, key: "k" });
+    await screen.findByRole("combobox");
+    for (const heading of ["Workspace", "Records", "Models & agents", "Policy & review", "Administration"]) {
+      expect(screen.getByText(heading)).toBeVisible();
+    }
+    expect(screen.queryByText("Integrations")).not.toBeInTheDocument();
+    expect(screen.queryByText("Function")).not.toBeInTheDocument();
+    expect(screen.queryByText("System")).not.toBeInTheDocument();
   });
 });

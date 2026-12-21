@@ -55,11 +55,11 @@ export function TablePagination({
   }, [page, safePage]);
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 lg:px-6">
-      <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
+    <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2 border-t px-4 py-2 lg:px-6">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-muted-foreground text-xs">
         <span id={pageSizeLabelId}>Rows per page</span>
         <Select value={String(pageSize)} onValueChange={(value) => onPageSizeChange(Number(value))}>
-          <SelectTrigger aria-labelledby={pageSizeLabelId} size="sm" className="h-7 w-16">
+          <SelectTrigger aria-labelledby={pageSizeLabelId} size="sm" className="min-h-11 w-16 sm:h-7 sm:min-h-0">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -80,26 +80,33 @@ export function TablePagination({
       </div>
 
       {totalPages > 1 && (
-        <Pagination className="mx-0 w-auto justify-end">
-          <PaginationContent>
+        <Pagination className="mx-0 w-full justify-between sm:w-auto sm:justify-end">
+          <PaginationContent className="w-full justify-between sm:w-auto sm:justify-end">
             <PaginationItem>
               <Button
                 variant="ghost"
-                size="icon-sm"
+                size="sm"
+                className="min-h-11 min-w-11 gap-1 px-2.5 sm:size-7 sm:min-h-0 sm:min-w-0 sm:px-0"
                 disabled={safePage === 1}
                 onClick={() => onPageChange(safePage - 1)}
                 aria-label="Previous page"
               >
-                <ChevronLeftIcon className="size-4" />
+                <ChevronLeftIcon className="size-4" aria-hidden="true" />
+                <span className="sm:hidden">Previous</span>
               </Button>
+            </PaginationItem>
+            <PaginationItem className="sm:hidden">
+              <span className="px-2 text-xs text-muted-foreground tabular-nums">
+                Page {safePage} of {totalPages}
+              </span>
             </PaginationItem>
             {pageWindows(safePage, totalPages).map((entry, index) =>
               entry === "…" ? (
-                <PaginationItem key={`ellipsis-${index}`}>
+                <PaginationItem key={`ellipsis-${index}`} className="hidden sm:list-item">
                   <PaginationEllipsis />
                 </PaginationItem>
               ) : (
-                <PaginationItem key={entry}>
+                <PaginationItem key={entry} className="hidden sm:list-item">
                   <Button
                     variant={entry === safePage ? "outline" : "ghost"}
                     size="icon-sm"
@@ -114,12 +121,14 @@ export function TablePagination({
             <PaginationItem>
               <Button
                 variant="ghost"
-                size="icon-sm"
+                size="sm"
+                className="min-h-11 min-w-11 gap-1 px-2.5 sm:size-7 sm:min-h-0 sm:min-w-0 sm:px-0"
                 disabled={safePage === totalPages}
                 onClick={() => onPageChange(safePage + 1)}
                 aria-label="Next page"
               >
-                <ChevronRightIcon className="size-4" />
+                <span className="sm:hidden">Next</span>
+                <ChevronRightIcon className="size-4" aria-hidden="true" />
               </Button>
             </PaginationItem>
           </PaginationContent>

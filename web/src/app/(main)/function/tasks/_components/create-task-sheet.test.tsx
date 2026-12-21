@@ -131,4 +131,22 @@ describe("Create task sheet", () => {
     expect(getScope).toHaveBeenCalledTimes(1);
     expect(putScope).toHaveBeenCalledTimes(1);
   });
+
+  it("detects targets from description and goal and fills authorized scope in one click", () => {
+    click("New task");
+    fill("Target and scope", "Audit https://refuseless.com/login for auth bypass");
+    fill("Goal", "Verify admin access on 10.0.0.0/24");
+
+    const suggestionButton = screen.getByRole("button", {
+      name: "Use detected target: allow refuseless.com (+1)",
+    });
+    expect(suggestionButton).toBeVisible();
+
+    fireEvent.click(suggestionButton);
+
+    expect(screen.getByLabelText("Authorized scope (allow rules)")).toHaveValue(
+      "allow refuseless.com\nallow 10.0.0.0/24",
+    );
+    expect(screen.queryByRole("button", { name: /Use detected target:/ })).not.toBeInTheDocument();
+  });
 });

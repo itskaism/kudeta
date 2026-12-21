@@ -254,27 +254,38 @@ export function ProfileRetryFields({
 
 export function RetryPolicyPanel() {
   const [policy, setPolicy] = React.useState<LLMRetryPolicy>(ZERO_POLICY);
-  const [loading, setLoading] = React.useState(true);
+  const [status, setStatus] = React.useState<"loading" | "ready" | "unavailable">("loading");
+  const [loadError, setLoadError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+  const requestId = React.useRef(0);
 
   const load = React.useCallback(async () => {
-    setLoading(true);
+    const id = ++requestId.current;
+    setStatus("loading");
+    setLoadError("");
     try {
       const loaded = await api.llmRetryPolicy();
+      if (id !== requestId.current) return;
       setPolicy({ ...ZERO_POLICY, ...loaded });
+      setStatus("ready");
     } catch (error) {
-      toast.error(`Failed to load retry policy: ${(error as Error).message}`);
-    } finally {
-      setLoading(false);
+      if (id !== requestId.current) return;
+      const message = error instanceof Error && error.message ? error.message : "Could not load retry policy.";
+      setLoadError(message);
+      setStatus("unavailable");
+      toast.error(`Failed to load retry policy: ${message}`);
     }
   }, []);
 
   React.useEffect(() => {
     void load();
+    return () => {
+      requestId.current++;
+    };
   }, [load]);
 
   async function save() {
-    if (saving) return;
+    if (saving || status !== "ready") return;
     setSaving(true);
     try {
       // Backend clamps out-of-range values and returns them; show what was stored.
@@ -290,10 +301,42 @@ export function RetryPolicyPanel() {
 
   const set = (layer: LayerKey) => (rule: LLMRetryRule) => setPolicy((current) => ({ ...current, [layer]: rule }));
 
-  if (loading) {
+  if (status === "loading") {
     return (
-      <div className="text-muted-foreground flex items-center gap-2 rounded-lg border border-dashed p-10 text-sm">
-        <Loader2Icon className="size-4 animate-spin" /> Loading retry policy…
+      <div
+        role="status"
+        className="text-muted-foreground flex items-center gap-2 rounded-lg border border-dashed p-10 text-sm"
+      >
+        <Loader2Icon className="size-4 motion-safe:animate-spin" /> Loading retry policy…
+      </div>
+    );
+  }
+
+  if (status === "unavailable") {
+    return (
+      <div className="grid gap-4">
+        <div
+          role="alert"
+          className="border-destructive/40 bg-card flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 text-sm"
+        >
+          <div className="grid gap-0.5">
+            <p className="font-medium">Could not load global retry policy. Saving is disabled until settings load.</p>
+            {loadError && <p className="text-muted-foreground text-xs">{loadError}</p>}
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={() => void load()}>
+            Retry
+          </Button>
+        </div>
+
+        <div className="flex gap-2">
+          <Button type="button" disabled>
+            <SaveIcon />
+            Save
+          </Button>
+          <Button type="button" variant="outline" disabled>
+            Reset all to defaults
+          </Button>
+        </div>
       </div>
     );
   }
@@ -319,11 +362,11 @@ export function RetryPolicyPanel() {
       </div>
 
       <div className="flex gap-2">
-        <Button onClick={save} disabled={saving}>
+        <Button onClick={save} disabled={saving || status !== "ready"}>
           {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
           Save
         </Button>
-        <Button variant="outline" onClick={() => setPolicy(ZERO_POLICY)} disabled={saving}>
+        <Button variant="outline" onClick={() => setPolicy(ZERO_POLICY)} disabled={saving || status !== "ready"}>
           Reset all to defaults
         </Button>
       </div>

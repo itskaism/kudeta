@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import * as React from "react";
+
 import "@testing-library/jest-dom/vitest";
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -6,13 +8,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeAgentRosterEntry, RuntimeMessage, RuntimeRoster, Task, TaskBudgetUsage } from "@/lib/types";
 
-import { LEGACY_TASK_TABS, legacyTabForInspector, resolveLegacyTaskTab, SessionInspector } from "./session-inspector";
+import {
+  defaultSubTabForSection,
+  type InspectorSection,
+  LEGACY_TASK_TABS,
+  legacyTabForInspector,
+  resolveLegacyTaskTab,
+  SessionInspector,
+  sessionIdForRuntimeAgent,
+} from "./session-inspector";
 
 const mockApi = vi.hoisted(() => ({
   taskAgents: vi.fn(),
   taskRuntimeMessages: vi.fn(),
   taskAgentMessages: vi.fn(),
   controlIntent: vi.fn(),
+  controlRuntimeAgent: vi.fn(),
   taskEventsUrl: vi.fn((taskId: string) => `/api/tasks/${encodeURIComponent(taskId)}/events`),
 }));
 const mockHttp = vi.hoisted(() => vi.fn());
@@ -213,6 +224,11 @@ async function flushTimers(ms = 0) {
   });
 }
 
+function activateTab(tab: HTMLElement) {
+  fireEvent.mouseDown(tab, { button: 0 });
+  fireEvent.click(tab);
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   stubDesktopViewport(1440);
@@ -226,6 +242,7 @@ beforeEach(() => {
     next_after: 0,
   });
   mockApi.controlIntent.mockReset().mockResolvedValue({});
+  mockApi.controlRuntimeAgent.mockReset().mockResolvedValue({ ok: true });
   mockApi.taskEventsUrl
     .mockReset()
     .mockImplementation((taskId: string) => `/api/tasks/${encodeURIComponent(taskId)}/events`);
@@ -565,20 +582,181 @@ describe("SessionInspector", () => {
     expect(screen.getByTestId("findings-tab")).toHaveTextContent("Findings:task-7");
     expect(screen.getByText(/Findings, reports, retests, and actions awaiting your approval/)).toBeVisible();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Reviews" }));
+    activateTab(screen.getByRole("tab", { name: "Reviews" }));
     await flushTimers(0);
     expect(onSubTabChange).toHaveBeenCalledWith("reviews");
     expect(screen.getByTestId("intercept-tab")).toHaveTextContent("Reviews:task-7");
 
-    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    activateTab(screen.getByRole("tab", { name: "Context" }));
     await flushTimers(0);
     expect(screen.getByTestId("overview-tab")).toHaveTextContent("Summary:task-7");
     expect(screen.getByText(/Task summary, activity feed, discovered assets/)).toBeVisible();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Session assets" }));
+    activateTab(screen.getByRole("tab", { name: "Session assets" }));
     await flushTimers(0);
     expect(onSubTabChange).toHaveBeenCalledWith("assets");
     expect(screen.getByTestId("assets-tab")).toHaveTextContent("Assets:task-7");
+  });
+
+  it("navigates sections and sub-tabs atomically with a single URL write (no stale closure overwrite)", async () => {
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState").mockImplementation(() => undefined);
+
+    function Harness() {
+      const [section, setSection] = React.useState<InspectorSection>("agents");
+      const [subTab, setSubTab] = React.useState<string | undefined>(undefined);
+      const handleNavigate = React.useCallback((nextSection: InspectorSection, nextSub?: string) => {
+        const resolvedSub = nextSub ?? defaultSubTabForSection(nextSection);
+        setSection(nextSection);
+        setSubTab(resolvedSub);
+        const url = new URL("http://localhost/function/tasks/detail?id=task-7");
+        url.searchParams.set("tab", legacyTabForInspector(true, nextSection, resolvedSub));
+        window.history.replaceState(null, "", url);
+      }, []);
+
+      return (
+        <SessionInspector
+          taskId="task-7"
+          task={sampleTask}
+          open={true}
+          onOpenChange={vi.fn()}
+          section={section}
+          subTab={subTab}
+          onNavigateInspector={handleNavigate}
+          onTaskUpdated={vi.fn()}
+        />
+      );
+    }
+
+    render(<Harness />);
+    await flushTimers(0);
+    replaceStateSpy.mockClear();
+
+    activateTab(screen.getByRole("tab", { name: "Evidence" }));
+    await flushTimers(0);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(1);
+    expect(String(replaceStateSpy.mock.calls[0][2])).toContain("tab=findings");
+
+    activateTab(screen.getByRole("tab", { name: "Reviews" }));
+    await flushTimers(0);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(2);
+    expect(String(replaceStateSpy.mock.calls[1][2])).toContain("tab=intercept");
+
+    activateTab(screen.getByRole("tab", { name: "Context" }));
+    await flushTimers(0);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(3);
+    expect(String(replaceStateSpy.mock.calls[2][2])).toContain("tab=overview");
+
+    activateTab(screen.getByRole("tab", { name: "Session assets" }));
+    await flushTimers(0);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(4);
+    expect(String(replaceStateSpy.mock.calls[3][2])).toContain("tab=assets");
+  });
+
+  it("unifies sessionIdForRuntimeAgent with sessions-model and exposes Radix Tabs keyboard semantics", async () => {
+    expect(sessionIdForRuntimeAgent({ id: 9, agent_key: "mainagent" }, 3)).toBe("s-main-3");
+    expect(sessionIdForRuntimeAgent({ id: 1, agent_key: "planner" })).toBe("s-planner");
+    expect(sessionIdForRuntimeAgent({ id: 2, agent_key: "worker" })).toBe("agent-2");
+
+    render(
+      <SessionInspector
+        taskId="task-7"
+        task={sampleTask}
+        open={true}
+        onOpenChange={vi.fn()}
+        section="agents"
+        activeSessionId="s-planner"
+        onTaskUpdated={vi.fn()}
+      />,
+    );
+
+    await flushTimers(0);
+
+    // Coordinator matches s-planner and shows Viewing badge.
+    expect(screen.getByText("Viewing")).toBeVisible();
+
+    const tabList = screen.getByRole("tablist", { name: "Inspector sections" });
+    const agentsTab = screen.getByRole("tab", { name: "Agents" });
+    const evidenceTab = screen.getByRole("tab", { name: "Evidence" });
+    const contextTab = screen.getByRole("tab", { name: "Context" });
+
+    // Radix Tabs provides roving tabindex and aria-controls pointing at a real tabpanel.
+    fireEvent.focus(tabList);
+    await flushTimers(0);
+    expect(agentsTab).toHaveAttribute("tabindex", "0");
+    expect(evidenceTab).toHaveAttribute("tabindex", "-1");
+    expect(agentsTab.getAttribute("aria-controls")).toBeTruthy();
+
+    fireEvent.keyDown(agentsTab, { key: "ArrowRight" });
+    await flushTimers(0);
+    expect(evidenceTab).toHaveAttribute("aria-selected", "true");
+    expect(evidenceTab).toHaveAttribute("tabindex", "0");
+    expect(agentsTab).toHaveAttribute("tabindex", "-1");
+
+    fireEvent.keyDown(evidenceTab, { key: "End" });
+    await flushTimers(0);
+    expect(contextTab).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(contextTab, { key: "Home" });
+    await flushTimers(0);
+    expect(agentsTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("supports Pause, Stop, and inline Steer controls on running workers and caps rendered IRC history at 300", async () => {
+    const runningWorker: RuntimeAgentRosterEntry = { ...sampleAgents[1], state: "running" };
+    const manyMessages: RuntimeMessage[] = Array.from({ length: 325 }, (_, index) => ({
+      id: index + 1,
+      exploration_id: 7,
+      sender_id: 1,
+      recipient_id: 2,
+      sender_generation: 1,
+      delivery_generation: 1,
+      client_id: `msg-${index + 1}`,
+      body: `IRC message #${index + 1}`,
+      kind: "message",
+      state: "acknowledged",
+      sender_name: "coordinator",
+      recipient_name: "recon-alpha",
+      created_at: "2026-12-20T00:01:00Z",
+    }));
+
+    mockApi.taskAgents.mockResolvedValue({ ...sampleRoster, agents: [sampleAgents[0], runningWorker] });
+    mockApi.taskRuntimeMessages.mockResolvedValue({ messages: manyMessages, next_after: 325 });
+
+    render(
+      <SessionInspector
+        taskId="task-7"
+        task={sampleTask}
+        open={true}
+        onOpenChange={vi.fn()}
+        section="agents"
+        onTaskUpdated={vi.fn()}
+      />,
+    );
+
+    await flushTimers(0);
+
+    // Bounded IRC window renders the latest 300 messages and reveals older ones on click.
+    expect(screen.getByText("IRC message #325")).toBeVisible();
+    expect(screen.queryByText("IRC message #1")).not.toBeInTheDocument();
+    const showOlder = screen.getByRole("button", { name: /Show older \(25 of 25 hidden\)/ });
+    fireEvent.click(showOlder);
+    expect(screen.getByText("IRC message #1")).toBeVisible();
+
+    // Pause, Stop, and Steer controls on the running worker invoke api.controlRuntimeAgent.
+    fireEvent.click(screen.getByRole("button", { name: "Pause recon-alpha" }));
+    await flushTimers(0);
+    expect(mockApi.controlRuntimeAgent).toHaveBeenCalledWith("task-7", 2, "pause", undefined);
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop recon-alpha" }));
+    await flushTimers(0);
+    expect(mockApi.controlRuntimeAgent).toHaveBeenCalledWith("task-7", 2, "stop", undefined);
+
+    fireEvent.click(screen.getByRole("button", { name: "Steer recon-alpha" }));
+    const steerInput = screen.getByLabelText("Steer message for recon-alpha");
+    fireEvent.change(steerInput, { target: { value: "Focus on /v2/admin" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await flushTimers(0);
+    expect(mockApi.controlRuntimeAgent).toHaveBeenCalledWith("task-7", 2, "steer", "Focus on /v2/admin");
   });
 
   it("highlights the active agent, opens its transcript on click, preserves state across tab toggles, and forwards SSE budget + onTaskUpdated", async () => {
@@ -648,14 +826,14 @@ describe("SessionInspector", () => {
     expect(onSelectAgentTranscript).toHaveBeenCalledWith(sampleAgents[1]);
 
     // Switch Agents -> Context -> Summary: OverviewTab receives live SSE budget + onTaskUpdated.
-    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    activateTab(screen.getByRole("tab", { name: "Context" }));
     await flushTimers(0);
     expect(screen.getByTestId("live-budget-spend")).toHaveTextContent("$1.25");
     fireEvent.click(screen.getByRole("button", { name: "Trigger scope sync" }));
     expect(onTaskUpdated).toHaveBeenCalledTimes(1);
 
     // Switch back Context -> Agents: cached roster and IRC messages stay visible immediately without wiping.
-    fireEvent.click(screen.getByRole("tab", { name: "Agents" }));
+    activateTab(screen.getByRole("tab", { name: "Agents" }));
     expect(screen.getByText("agent://recon-alpha")).toBeVisible();
     expect(screen.getByText("Prioritize auth endpoints first")).toBeVisible();
 

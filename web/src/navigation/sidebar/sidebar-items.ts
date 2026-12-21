@@ -36,6 +36,7 @@ export interface NavSubItem {
   badge?: NavBadge;
   disabled?: boolean;
   newTab?: boolean;
+  adminOnly?: boolean;
 }
 
 interface NavItemBase {
@@ -189,8 +190,9 @@ export function buildLeftSidebarGroups(role?: string): NavGroup[] {
 
 // Explicit detail-to-parent mapping avoids naive prefix collisions such as
 // `/system/intercept/approvals` matching `/system/intercept`.
+// Task detail opens inside the Sessions workspace rather than the Tasks table.
 export const DETAIL_PARENT_ROUTE: Readonly<Record<string, string>> = {
-  "/function/tasks/detail": "/function/tasks",
+  "/function/tasks/detail": "/chat",
   "/function/findings/detail": "/function/findings",
   "/system/agents/detail": "/system/agents",
 };
@@ -207,9 +209,6 @@ export function normalizePathname(rawPath: string): string {
 
 export function isNavLinkActive(item: Pick<NavMainLinkItem, "id" | "url">, rawPath: string): boolean {
   const path = normalizePathname(rawPath);
-  if (item.id === "sessions") {
-    return path === "/chat" || path === "/function/tasks/detail";
-  }
   const canonical = DETAIL_PARENT_ROUTE[path] ?? path;
   return canonical === item.url;
 }

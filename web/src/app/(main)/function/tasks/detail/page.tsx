@@ -25,7 +25,6 @@ import {
   legacyTabForInspector,
   resolveLegacyTaskTab,
   SessionInspector,
-  sessionIdForRuntimeAgent,
 } from "@/app/(main)/_components/session-inspector";
 import { SessionRail, SessionRailSheet, useMediaQuery } from "@/app/(main)/_components/session-rail";
 import { LayoutControls } from "@/app/(main)/_components/sidebar/layout-controls";
@@ -59,9 +58,11 @@ import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { suggestScopeRulesFromText } from "@/lib/scope-suggest";
 import type { LLMProfile, OperatorQuestion, RuntimeAgentRosterEntry, RuntimeRoster, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { MAIN_ID, mainSessionId, PLANNER_ID, sessionIdForRuntimeAgent } from "./_tabs/sessions-model";
 import { SessionsTab } from "./_tabs/sessions-tab";
 import { useResource } from "./resource";
 import { TaskLiveProvider, useLiveTask } from "./task-live";
@@ -225,9 +226,11 @@ function TaskView({ id }: { id: string }) {
   const [inspectorOpen, setInspectorOpen] = React.useState(initialTarget.open);
   const [inspectorSection, setInspectorSection] = React.useState<InspectorSection>(initialTarget.section);
   const [inspectorSubTab, setInspectorSubTab] = React.useState<string | undefined>(initialTarget.subTab);
-  const [selectedSessionId, setSelectedSessionId] = React.useState("main");
+  const [selectedSessionId, setSelectedSessionId] = React.useState(MAIN_ID);
+  const [currentMainSeg, setCurrentMainSeg] = React.useState(0);
   const [liveRoster, setLiveRoster] = React.useState<RuntimeRoster | null>(null);
   const [inspectorSseConnected, setInspectorSseConnected] = React.useState(false);
+  const [authorizingScope, setAuthorizingScope] = React.useState(false);
 
   // Sync deep-link ?tab= changes (including all 11 legacy task tabs).
   React.useEffect(() => {
@@ -248,28 +251,36 @@ function TaskView({ id }: { id: string }) {
     window.history.replaceState(null, "", url);
   }, []);
 
-  const { task, pending, retry: load } = useLiveTask();
-  const { data: authScope, retry: reloadAuthScope } = useResource(id, () => api.taskAuthorizedScope(id));
+  const { task, pending, questions, pollInterval, reportSseConnection, refreshQuestions, retry: load } = useLiveTask();
+
+  React.useEffect(() => {
+    reportSseConnection("inspector", inspectorSseConnected);
+    return () => reportSseConnection("inspector", false);
+  }, [inspectorSseConnected, reportSseConnection]);
+
+  const {
+    data: authScope,
+    retry: reloadAuthScope,
+    update: updateAuthScope,
+  } = useResource(id, () => api.taskAuthorizedScope(id));
   const missingAuthorizedScope = authScope !== undefined && (authScope.open || !(authScope.source ?? "").trim());
+  const scopeSuggestion = React.useMemo(
+    () => (missingAuthorizedScope ? suggestScopeRulesFromText(`${task.description ?? ""} ${task.goal ?? ""}`) : null),
+    [missingAuthorizedScope, task.description, task.goal],
+  );
 
   // Share one taskAgents roster across SessionsTab and SessionInspector; pause
   // REST polling automatically while Inspector's SSE stream is connected.
-  const rosterResource = useResource(!inspectorSseConnected ? id : null, () => api.taskAgents(id), 5000);
+  const rosterResource = useResource(!inspectorSseConnected ? id : null, () => api.taskAgents(id), pollInterval);
   React.useEffect(() => {
     if (rosterResource.data) setLiveRoster(rosterResource.data);
   }, [rosterResource.data]);
   const sharedRoster = liveRoster ?? rosterResource.data ?? null;
   const sharedRosterError = rosterResource.error?.message || (rosterResource.error ? "Failed to load agents" : "");
 
-  // Poll pending operator questions so any waiting worker or MainAgent surfaces inline.
-  const questionsResource = useResource(
-    id,
-    async () => (await api.operatorQuestions("tasks", id)).questions ?? [],
-    5000,
-  );
   const pendingQuestions = React.useMemo(
-    () => (questionsResource.data ?? []).filter((question) => question.state === "pending"),
-    [questionsResource.data],
+    () => questions.filter((question) => question.state === "pending"),
+    [questions],
   );
 
   const interceptPendingCount = pending.length;
@@ -301,56 +312,71 @@ function TaskView({ id }: { id: string }) {
     [inspectorSection, inspectorSubTab, reloadAuthScope, syncTabParam],
   );
 
-  const handleSectionChange = React.useCallback(
-    (nextSection: InspectorSection) => {
-      const nextSub = defaultSubTabForSection(nextSection);
+  const handleNavigateInspector = React.useCallback(
+    (nextSection: InspectorSection, nextSub?: string) => {
+      const resolvedSub = nextSub ?? defaultSubTabForSection(nextSection);
+      setInspectorOpen(true);
       setInspectorSection(nextSection);
-      setInspectorSubTab(nextSub);
-      syncTabParam(true, nextSection, nextSub);
+      setInspectorSubTab(resolvedSub);
+      syncTabParam(true, nextSection, resolvedSub);
     },
     [syncTabParam],
   );
 
-  const handleSubTabChange = React.useCallback(
-    (nextSub: string) => {
-      setInspectorSubTab(nextSub);
-      syncTabParam(true, inspectorSection, nextSub);
-    },
-    [inspectorSection, syncTabParam],
-  );
-
   const openScopeSettings = React.useCallback(() => {
-    setInspectorOpen(true);
-    setInspectorSection("context");
-    setInspectorSubTab("summary");
-    syncTabParam(true, "context", "summary");
-  }, [syncTabParam]);
+    handleNavigateInspector("context", "summary");
+  }, [handleNavigateInspector]);
 
   const openInterceptReviews = React.useCallback(() => {
-    setInspectorOpen(true);
-    setInspectorSection("evidence");
-    setInspectorSubTab("reviews");
-    syncTabParam(true, "evidence", "reviews");
-  }, [syncTabParam]);
+    handleNavigateInspector("evidence", "reviews");
+  }, [handleNavigateInspector]);
 
-  const handleSelectAgentTranscript = React.useCallback((agent: RuntimeAgentRosterEntry) => {
-    setSelectedSessionId(sessionIdForRuntimeAgent(agent));
-  }, []);
+  const handleAuthorizeSuggestedScope = React.useCallback(async () => {
+    if (!scopeSuggestion?.source || authorizingScope) return;
+    setAuthorizingScope(true);
+    try {
+      const digest = authScope?.digest ?? (await api.taskAuthorizedScope(id)).digest;
+      const saved = await api.putTaskAuthorizedScope(id, scopeSuggestion.source, digest, true);
+      updateAuthScope({ ...saved, open: false });
+      toast.success(
+        saved.resumed
+          ? `Authorized ${scopeSuggestion.primaryLabel} and started task`
+          : `Authorized ${scopeSuggestion.primaryLabel}`,
+      );
+      load();
+      reloadAuthScope();
+      rosterResource.retry();
+    } catch (error) {
+      toast.error(
+        `Could not save authorized scope: ${error instanceof Error && error.message ? error.message : "please retry"}`,
+      );
+      reloadAuthScope();
+    } finally {
+      setAuthorizingScope(false);
+    }
+  }, [authScope, authorizingScope, id, load, reloadAuthScope, rosterResource, scopeSuggestion, updateAuthScope]);
+
+  const handleSelectAgentTranscript = React.useCallback(
+    (agent: RuntimeAgentRosterEntry) => {
+      setSelectedSessionId(sessionIdForRuntimeAgent(agent, currentMainSeg));
+    },
+    [currentMainSeg],
+  );
 
   const jumpToQuestion = React.useCallback(
     (question: OperatorQuestion) => {
       if (question.intent_id) {
         const matched = sharedRoster?.agents.find((agent) => agent.intent_id === question.intent_id);
-        setSelectedSessionId(matched ? sessionIdForRuntimeAgent(matched) : String(question.intent_id));
+        setSelectedSessionId(matched ? sessionIdForRuntimeAgent(matched, currentMainSeg) : String(question.intent_id));
         return;
       }
       if (question.agent_key === "planner") {
-        setSelectedSessionId("planner");
+        setSelectedSessionId(PLANNER_ID);
         return;
       }
-      setSelectedSessionId("main");
+      setSelectedSessionId(mainSessionId(currentMainSeg));
     },
-    [sharedRoster],
+    [currentMainSeg, sharedRoster],
   );
 
   const toggleInspector = React.useCallback(() => {
@@ -365,8 +391,8 @@ function TaskView({ id }: { id: string }) {
   const handleTaskUpdated = React.useCallback(() => {
     load();
     reloadAuthScope();
-    questionsResource.retry();
-  }, [load, questionsResource, reloadAuthScope]);
+    refreshQuestions();
+  }, [load, refreshQuestions, reloadAuthScope]);
 
   async function togglePause() {
     if (TERMINAL_STATUSES[task.status] || controlling) return;
@@ -456,7 +482,13 @@ function TaskView({ id }: { id: string }) {
       {/* Unified Session Rail (desktop only; unmounted below 1024px so hidden rails never poll) */}
       {isDesktopRail && (
         <aside aria-label="Sessions" className="flex w-64 shrink-0 flex-col border-r bg-background">
-          <SessionRail activeKey={`task:${id}`} className="h-full" />
+          <SessionRail
+            activeKey={`task:${id}`}
+            onSessionMutated={(event) => {
+              if (event.kind === "task" && event.id === id) handleTaskUpdated();
+            }}
+            className="h-full"
+          />
         </aside>
       )}
 
@@ -465,7 +497,13 @@ function TaskView({ id }: { id: string }) {
         <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b bg-background px-3 py-1.5 lg:px-4">
           <SidebarTrigger className="-ml-1 hidden lg:inline-flex" />
           <div className="lg:hidden">
-            <SessionRailSheet activeKey={`task:${id}`} triggerLabel="Sessions" />
+            <SessionRailSheet
+              activeKey={`task:${id}`}
+              onSessionMutated={(event) => {
+                if (event.kind === "task" && event.id === id) handleTaskUpdated();
+              }}
+              triggerLabel="Sessions"
+            />
           </div>
           <SearchTrigger compact />
           <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={task.name || task.description}>
@@ -564,21 +602,42 @@ function TaskView({ id }: { id: string }) {
             role="status"
             className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-950 lg:px-4 dark:text-amber-200"
           >
-            <div className="flex min-w-0 items-center gap-2">
-              <ShieldAlertIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-400" />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <ShieldAlertIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden />
               <span className="min-w-0">
                 Authorized scope is empty. Network execution is blocked until an allow rule is saved.
               </span>
+              {scopeSuggestion && scopeSuggestion.rules.length > 0 && (
+                <code className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-xs text-foreground">
+                  {scopeSuggestion.rules[0]}
+                  {scopeSuggestion.rules.length > 1 ? ` (+${scopeSuggestion.rules.length - 1})` : ""}
+                </code>
+              )}
             </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-7 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent"
-              onClick={openScopeSettings}
-            >
-              Configure scope
-            </Button>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {scopeSuggestion && scopeSuggestion.rules.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="min-h-11 shrink-0 px-2.5 text-xs sm:min-h-7"
+                  disabled={authorizingScope}
+                  onClick={() => void handleAuthorizeSuggestedScope()}
+                >
+                  {authorizingScope && <Spinner data-icon="inline-start" />}
+                  Authorize {scopeSuggestion.primaryLabel} &amp; start
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="min-h-11 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent sm:min-h-7"
+                disabled={authorizingScope}
+                onClick={openScopeSettings}
+              >
+                Edit rules
+              </Button>
+            </div>
           </div>
         )}
 
@@ -642,6 +701,7 @@ function TaskView({ id }: { id: string }) {
             taskPaused={paused}
             selectedSessionId={selectedSessionId}
             onSelectedSessionChange={setSelectedSessionId}
+            onCurrentMainSegChange={setCurrentMainSeg}
             sharedRoster={sharedRoster}
             sharedRosterLoading={!sharedRoster && rosterResource.loading}
             sharedRosterError={sharedRosterError}
@@ -658,10 +718,10 @@ function TaskView({ id }: { id: string }) {
         onOpenChange={handleInspectorOpenChange}
         section={inspectorSection}
         subTab={inspectorSubTab}
-        onSectionChange={handleSectionChange}
-        onSubTabChange={handleSubTabChange}
+        onNavigateInspector={handleNavigateInspector}
         onTaskUpdated={handleTaskUpdated}
         activeSessionId={selectedSessionId}
+        currentMainSeg={currentMainSeg}
         onSelectAgentTranscript={handleSelectAgentTranscript}
         sharedRoster={sharedRoster}
         sharedRosterLoading={!sharedRoster && rosterResource.loading}

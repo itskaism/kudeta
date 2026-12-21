@@ -103,7 +103,10 @@ type SortField = (typeof SORT_FIELDS)[number];
 
 const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
-type DeleteMode = "filter" | "selected" | "all" | null;
+type DeleteTarget =
+  | { mode: "filter"; host: string }
+  | { mode: "selected"; hosts: string[] }
+  | { mode: "all"; count: number };
 
 function debounce(setter: (next: string) => void, value: string) {
   const timer = setTimeout(() => setter(value.trim()), 300);
@@ -142,7 +145,8 @@ export default function TrafficPage() {
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const [hostCountDirection, setHostCountDirection] = React.useState<"asc" | "desc">("desc");
 
-  const [deleteMode, setDeleteMode] = React.useState<DeleteMode>(null);
+  const [deleteTarget, setDeleteTarget] = React.useState<DeleteTarget | null>(null);
+  const [deleteError, setDeleteError] = React.useState("");
   const [deleting, setDeleting] = React.useState(false);
 
   React.useEffect(() => debounce(setHostQuery, host), [host]);
@@ -209,45 +213,55 @@ export default function TrafficPage() {
     [hosts, hostCountDirection],
   );
 
-  const deleteVerb = deleteMode === "all" ? "Purge" : "Delete";
-  const deleteTitle = deleteMode
-    ? {
-        all: "Purge all traffic records?",
-        selected: `Delete all traffic for the ${selectedHosts.length} selected targets?`,
-        filter: "Delete all traffic for this target?",
-      }[deleteMode]
+  const deleteVerb = deleteTarget?.mode === "all" ? "Purge" : "Delete";
+  const deleteTitle = deleteTarget
+    ? deleteTarget.mode === "all"
+      ? "Purge all traffic records?"
+      : deleteTarget.mode === "selected"
+        ? `Delete all traffic for the ${deleteTarget.hosts.length} selected targets?`
+        : "Delete all traffic for this target?"
     : "";
 
-  const requestDelete = (mode: Exclude<DeleteMode, null>): Promise<{ deleted: number; reclaimed?: number }> => {
-    if (mode === "all") return api.trafficDeleteAll();
-    if (mode === "selected") return api.trafficDeleteHosts(selectedHosts);
-    return api.trafficDeleteHost(hostQuery);
+  const requestDelete = (target: DeleteTarget): Promise<{ deleted: number; reclaimed?: number }> => {
+    if (target.mode === "all") return api.trafficDeleteAll();
+    if (target.mode === "selected") return api.trafficDeleteHosts(target.hosts);
+    return api.trafficDeleteHost(target.host);
   };
 
   const confirmDelete = () => {
-    if (!deleteMode) return;
+    if (!deleteTarget || deleting) return;
     setDeleting(true);
-    const mode = deleteMode;
-    requestDelete(mode)
+    setDeleteError("");
+    const target = deleteTarget;
+    requestDelete(target)
       .then((result) => {
-        setDeleteMode(null);
+        setDeleteTarget(null);
+        setDeleteError("");
         setSelected(null);
-        if (mode !== "filter") {
+        if (target.mode === "all") {
           setSelectedHosts([]);
           setPickerOpen(false);
-        }
-        if (mode === "all") {
           const reclaimed = result.reclaimed ?? 0;
           const freed = reclaimed > 0 ? `, freeing ${fmtBytes(reclaimed)} of storage` : "";
           toast.success(`Purged ${result.deleted} traffic records${freed}`);
+        } else if (target.mode === "selected") {
+          const removed = new Set(target.hosts);
+          setSelectedHosts((previous) => previous.filter((item) => !removed.has(item)));
+          setPickerOpen(false);
+          toast.success(`Deleted ${result.deleted} traffic records`);
+        } else {
+          toast.success(`Deleted ${result.deleted} traffic records for ${target.host}`);
         }
         setPage(0);
         if (page === 0) list.retry();
         targets.retry();
       })
       .catch((cause) => {
-        // Keep the confirmation open for a retry.
-        if (mode === "all") toast.error(`Purge failed: ${(cause as Error).message}`);
+        // Keep the confirmation open for retry and report all delete failures.
+        const detail = cause instanceof Error && cause.message ? cause.message : "Request failed";
+        const message = target.mode === "all" ? `Purge failed: ${detail}` : `Delete failed: ${detail}`;
+        setDeleteError(message);
+        toast.error(message);
       })
       .finally(() => setDeleting(false));
   };
@@ -377,7 +391,10 @@ export default function TrafficPage() {
                 className="w-full"
                 disabled={selectedHosts.length === 0}
                 onClick={() => {
-                  setDeleteMode("selected");
+                  const hostsToDelete = [...selectedHosts];
+                  if (hostsToDelete.length === 0) return;
+                  setDeleteError("");
+                  setDeleteTarget({ mode: "selected", hosts: hostsToDelete });
                   setPickerOpen(false);
                 }}
               >
@@ -401,7 +418,11 @@ export default function TrafficPage() {
           className="h-8"
           disabled={!hostQuery || deleting}
           title={hostQuery ? undefined : "Select a target on the left or enter a host first"}
-          onClick={() => setDeleteMode("filter")}
+          onClick={() => {
+            if (!hostQuery) return;
+            setDeleteError("");
+            setDeleteTarget({ mode: "filter", host: hostQuery });
+          }}
         >
           <Trash2Icon className="size-3.5" />
           Delete this target
@@ -420,7 +441,10 @@ export default function TrafficPage() {
                 ? "Delete all traffic and compact storage"
                 : "No traffic records yet"
           }
-          onClick={() => setDeleteMode("all")}
+          onClick={() => {
+            setDeleteError("");
+            setDeleteTarget({ mode: "all", count: traffic?.count ?? 0 });
+          }}
         >
           <EraserIcon className="size-3.5" />
           Purge all
@@ -736,19 +760,22 @@ export default function TrafficPage() {
       </Sheet>
 
       <AlertDialog
-        open={deleteMode !== null}
+        open={deleteTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setDeleteMode(null);
+          if (!open && !deleting) {
+            setDeleteTarget(null);
+            setDeleteError("");
+          }
         }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{deleteTitle}</AlertDialogTitle>
             <AlertDialogDescription>
-              {deleteMode === "all" ? (
+              {deleteTarget?.mode === "all" ? (
                 <>
                   This will permanently delete all{" "}
-                  <span className="font-semibold tabular-nums">{traffic?.count ?? 0}</span> traffic records (including
+                  <span className="font-semibold tabular-nums">{deleteTarget.count}</span> traffic records (including
                   raw requests/responses), ignoring the current filters. This action cannot be undone. Traffic evidence
                   already bound to findings lives in a separate evidence store and is unaffected.
                   <br />
@@ -758,26 +785,31 @@ export default function TrafficPage() {
                   </span>
                 </>
               ) : null}
-              {deleteMode === "selected" ? (
+              {deleteTarget?.mode === "selected" ? (
                 <>
                   This will permanently delete all traffic records for{" "}
-                  <span className="font-semibold tabular-nums">{selectedHosts.length}</span> targets (
+                  <span className="font-semibold tabular-nums">{deleteTarget.hosts.length}</span> targets (
                   <span className="font-mono">
-                    {selectedHosts.slice(0, 3).join(", ")}
-                    {selectedHosts.length > 3 ? "…" : ""}
+                    {deleteTarget.hosts.slice(0, 3).join(", ")}
+                    {deleteTarget.hosts.length > 3 ? "…" : ""}
                   </span>
                   ), including raw requests/responses. This action cannot be undone.
                 </>
               ) : null}
-              {deleteMode === "filter" ? (
+              {deleteTarget?.mode === "filter" ? (
                 <>
                   This will permanently delete all traffic records for hosts containing{" "}
-                  <span className="font-mono font-semibold">{hostQuery}</span> (including raw requests/responses). This
-                  action cannot be undone.
+                  <span className="font-mono font-semibold">{deleteTarget.host}</span> (including raw
+                  requests/responses). This action cannot be undone.
                 </>
               ) : null}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {deleteError ? (
+            <p role="alert" className="text-sm text-destructive">
+              {deleteError}
+            </p>
+          ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
             <AlertDialogAction

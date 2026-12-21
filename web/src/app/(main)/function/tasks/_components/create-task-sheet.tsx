@@ -28,6 +28,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { suggestScopeRulesFromText } from "@/lib/scope-suggest";
 import type {
   AssetInterceptRuleInput,
   ChatAttachment,
@@ -114,6 +115,10 @@ export function CreateTaskSheet({
 
   const effectiveTasks = tasks ?? loadedTasks;
   const effectiveCategories = categories ?? loadedCategories;
+  const detectedScope = React.useMemo(
+    () => (authorizedScope.trim() === "" ? suggestScopeRulesFromText(`${description}\n${goal}`) : null),
+    [authorizedScope, description, goal],
+  );
 
   React.useEffect(() => {
     if (!open) return;
@@ -415,6 +420,19 @@ export function CreateTaskSheet({
                 onChange={(event) => setAuthorizedScope(event.target.value)}
                 spellCheck={false}
               />
+              {detectedScope && detectedScope.rules.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="min-h-11 max-w-full font-mono text-xs sm:min-h-8"
+                    onClick={() => setAuthorizedScope(detectedScope.source)}
+                  >
+                    <span className="truncate">Use detected target: allow {detectedScope.primaryLabel}</span>
+                  </Button>
+                </div>
+              )}
               <p className="text-muted-foreground text-xs">
                 Optional now. Network tools require at least one allow rule before running; you can also configure rules
                 later in Inspector.

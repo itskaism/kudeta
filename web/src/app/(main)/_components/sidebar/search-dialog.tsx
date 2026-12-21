@@ -19,9 +19,8 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { SidebarMenuButton } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
+import { buildLeftSidebarGroups, type NavMainItem } from "@/navigation/sidebar/sidebar-items";
 
 const OPEN_SEARCH_EVENT = "kudeta:open-search";
 const InsideSearchDialogContext = React.createContext(false);
@@ -30,38 +29,43 @@ const InsideSearchDialogContext = React.createContext(false);
 interface SearchEntry {
   id: string;
   headingKey: string;
+  fallbackHeading: string;
   labelKey: string;
   fallbackLabel: string;
   url: string;
-  icon?: (typeof sidebarItems)[number]["items"][number]["icon"];
+  icon?: NavMainItem["icon"];
   adminOnly?: boolean;
   disabled?: boolean;
   newTab?: boolean;
 }
 
-const GROUP_MESSAGE_KEY: Record<number, string> = { 1: "function", 2: "system" };
-
+// Match the left-sidebar taxonomy (Workspace, Records, Models & agents,
+// Integrations, Policy & review, Administration) while preserving per-item role gates.
 function listSearchEntries(): SearchEntry[] {
-  return sidebarItems.flatMap((group) => {
-    const headingKey = GROUP_MESSAGE_KEY[group.id] ? `group.${GROUP_MESSAGE_KEY[group.id]}` : `group.${group.id}`;
+  return buildLeftSidebarGroups("admin").flatMap((group) => {
+    const groupHeadingKey = group.label ? `group.${group.label.toLowerCase()}` : `group.${group.id}`;
+    const groupFallbackHeading = group.label ?? "";
     return group.items.flatMap((item) => {
       if (item.subItems) {
+        const headingKey = `item.${item.id}`;
         return item.subItems.map((sub) => ({
           id: sub.id,
           headingKey,
+          fallbackHeading: item.title,
           labelKey: `item.${sub.id}`,
           fallbackLabel: sub.title,
           url: sub.url,
-          icon: item.icon,
+          icon: sub.icon ?? item.icon,
           disabled: sub.disabled,
           newTab: sub.newTab,
-          adminOnly: item.adminOnly,
+          adminOnly: sub.adminOnly ?? item.adminOnly,
         }));
       }
       return [
         {
           id: item.id,
-          headingKey,
+          headingKey: groupHeadingKey,
+          fallbackHeading: groupFallbackHeading,
           labelKey: `item.${item.id}`,
           fallbackLabel: item.title,
           url: item.url,
@@ -79,13 +83,17 @@ const searchEntries = listSearchEntries();
 const recommendations = searchEntries.filter((entry) => !entry.disabled && !entry.url.includes("coming-soon"));
 
 function groupByHeading(entries: SearchEntry[]) {
-  return [...new Set(entries.map((entry) => entry.headingKey))].map((headingKey) => ({
-    headingKey,
-    entries: entries.filter((entry) => entry.headingKey === headingKey),
-  }));
+  return [...new Set(entries.map((entry) => entry.headingKey))].map((headingKey) => {
+    const groupEntries = entries.filter((entry) => entry.headingKey === headingKey);
+    return {
+      headingKey,
+      fallbackHeading: groupEntries[0]?.fallbackHeading ?? "",
+      entries: groupEntries,
+    };
+  });
 }
 
-export function SearchTrigger({ compact = false, sidebar = false }: { compact?: boolean; sidebar?: boolean }) {
+export function SearchTrigger({ compact = false }: { compact?: boolean }) {
   const t = useTranslations("search");
   const insideDialog = React.useContext(InsideSearchDialogContext);
   const [shortcut, setShortcut] = React.useState("Ctrl+J");
@@ -96,25 +104,6 @@ export function SearchTrigger({ compact = false, sidebar = false }: { compact?: 
   const openExternal = (event: React.MouseEvent<HTMLButtonElement>) => {
     window.dispatchEvent(new CustomEvent<HTMLElement | null>(OPEN_SEARCH_EVENT, { detail: event.currentTarget }));
   };
-
-  if (sidebar) {
-    const button = (
-      <SidebarMenuButton
-        type="button"
-        tooltip={`${t("button")} (${shortcut})`}
-        aria-label={t("button")}
-        aria-keyshortcuts="Control+J Meta+J Control+K Meta+K"
-        onClick={insideDialog ? undefined : openExternal}
-      >
-        <Search />
-        <span>{t("button")}</span>
-        <kbd className="ml-auto hidden h-5 select-none items-center rounded border bg-muted px-1.5 font-medium text-xs text-muted-foreground group-data-[collapsible=icon]:hidden sm:inline-flex">
-          {shortcut}
-        </kbd>
-      </SidebarMenuButton>
-    );
-    return insideDialog ? <DialogTrigger asChild>{button}</DialogTrigger> : button;
-  }
 
   const triggerButton = (
     <Button
@@ -195,8 +184,8 @@ export function SearchDialog({ children }: { children: React.ReactNode }) {
   }
 
   function renderGroups(entries: SearchEntry[]) {
-    return groupByHeading(entries).map(({ headingKey, entries: groupEntries }, index) => {
-      const heading = tNav(headingKey);
+    return groupByHeading(entries).map(({ headingKey, fallbackHeading, entries: groupEntries }, index) => {
+      const heading = tNav.has(headingKey) ? tNav(headingKey) : fallbackHeading;
       return (
         <React.Fragment key={headingKey}>
           {index > 0 && <CommandSeparator />}

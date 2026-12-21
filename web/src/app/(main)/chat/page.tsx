@@ -3,6 +3,7 @@
 
 import * as React from "react";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
@@ -19,6 +20,7 @@ import {
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  ShieldAlertIcon,
   SlidersHorizontalIcon,
   Square,
   Trash2Icon,
@@ -26,7 +28,6 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { CreateTaskSheet } from "@/app/(main)/function/tasks/_components/create-task-sheet";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
@@ -55,17 +56,61 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
-import { clearSessionDraft, getSessionDraft, setSessionDraft } from "@/lib/session-drafts";
+import { suggestScopeRulesFromText } from "@/lib/scope-suggest";
+import {
+  clearSessionDraft,
+  getSessionDraft,
+  getSessionDraftAttachments,
+  setSessionDraft,
+  setSessionDraftAttachments,
+  setSessionDraftState,
+} from "@/lib/session-drafts";
 import { isBtwCommand } from "@/lib/side-questions";
-import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
+import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile, Task, UnifiedSessionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { sessionKey } from "../_components/session-location";
-import { SessionRail, SessionRailSheet, useMediaQuery } from "../_components/session-rail";
+import { type SessionMutationEvent, SessionRail, SessionRailSheet, useMediaQuery } from "../_components/session-rail";
+
+const CreateTaskSheet = dynamic(
+  () => import("@/app/(main)/function/tasks/_components/create-task-sheet").then((mod) => mod.CreateTaskSheet),
+  { ssr: false },
+);
+
+type LLMState = "loading" | "ready" | "unconfigured" | "inactive" | "load_failed";
+
+const DISMISSED_SCOPE_STORAGE_KEY = "kudeta_dismissed_scope_tasks";
+const RECENT_SCOPE_WINDOW_MS = 60 * 60 * 1000;
+const TERMINAL_TASK_STATUSES = new Set(["done", "failed", "timeout"]);
+
+function readDismissedScopeTaskIds(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.sessionStorage.getItem(DISMISSED_SCOPE_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((item): item is string => typeof item === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function writeDismissedScopeTaskIds(ids: Set<string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(DISMISSED_SCOPE_STORAGE_KEY, JSON.stringify([...ids].slice(-100)));
+  } catch {
+    // Storage unavailable; keep in-memory state only.
+  }
+}
 
 function fmtBytes(size: number): string {
   if (size >= 1 << 20) return `${(size / (1 << 20)).toFixed(1)} MB`;
@@ -378,20 +423,34 @@ function DraftChat({
   agents,
   agentsLoaded,
   agentsError,
+  allChatAgentsDisabled,
   onRetryAgents,
   profiles,
-  profilesLoaded,
+  llmState,
+  onRetryProfiles,
+  isAdmin,
+  scopeApprovalBar,
+  getDraftNavGen,
   onOpenNewTask,
   onStarted,
 }: {
   agents: Agent[];
   agentsLoaded: boolean;
   agentsError: boolean;
+  allChatAgentsDisabled: boolean;
   onRetryAgents: () => void;
   profiles: LLMProfile[];
-  profilesLoaded: boolean;
+  llmState: LLMState;
+  onRetryProfiles: () => void;
+  isAdmin: boolean;
+  scopeApprovalBar?: React.ReactNode;
+  getDraftNavGen: () => number;
   onOpenNewTask: () => void;
-  onStarted: (conversation: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
+  onStarted: (
+    conversation: Conversation,
+    navGen: number,
+    pending?: { input?: string; attachments?: ChatAttachment[] },
+  ) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState(
     () => agents.find((entry) => entry.key === "auto")?.key ?? agents[0]?.key ?? "",
@@ -402,6 +461,14 @@ function DraftChat({
   const [input, setInput] = React.useState(() => getSessionDraft(DRAFT_SCOPE_KEY));
   const [sending, setSending] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
+  const aliveRef = React.useRef(true);
+
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const handleInputChange = React.useCallback((nextValue: string) => {
     setInput(nextValue);
@@ -409,7 +476,10 @@ function DraftChat({
   }, []);
 
   React.useEffect(() => {
-    if (agents.length === 0) return;
+    if (agents.length === 0) {
+      if (agentKey) setAgentKey("");
+      return;
+    }
     if (!agentKey || !agents.some((entry) => entry.key === agentKey)) {
       const preferred = agents.find((entry) => entry.key === "auto") ?? agents[0];
       if (preferred) setAgentKey(preferred.key);
@@ -436,16 +506,19 @@ function DraftChat({
   async function send() {
     const message = input.trim();
     if (!message || !agentKey || sending || uploading) return;
+    const startGen = getDraftNavGen();
     setSending(true);
     try {
       const conversation = await api.createConversation(agentKey, "", llmProfileId);
       await api.sendConversationMessage(conversation.id, message);
-      clearSessionDraft(DRAFT_SCOPE_KEY);
-      setInput("");
-      onStarted(conversation);
+      if (getDraftNavGen() === startGen) {
+        clearSessionDraft(DRAFT_SCOPE_KEY);
+        if (aliveRef.current) setInput("");
+      }
+      onStarted(conversation, startGen);
     } catch (error) {
       toast.error("Send failed: " + (error as Error).message);
-      setSending(false);
+      if (aliveRef.current) setSending(false);
     }
   }
 
@@ -453,17 +526,20 @@ function DraftChat({
   // conversation, uploads, then hands the draft text and attachments to ChatView.
   async function pickFiles(files: File[]) {
     if (files.length === 0 || !agentKey || uploading || sending) return;
+    const startGen = getDraftNavGen();
+    const draftText = input;
     setUploading(true);
     try {
       const conversation = await api.createConversation(agentKey, "", llmProfileId);
       const result = await api.chatUpload("session", `conv-${conversation.id}`, files);
-      const draftText = input;
-      clearSessionDraft(DRAFT_SCOPE_KEY);
-      setInput("");
-      onStarted(conversation, { input: draftText, attachments: result.attachments });
+      if (getDraftNavGen() === startGen) {
+        clearSessionDraft(DRAFT_SCOPE_KEY);
+        if (aliveRef.current) setInput("");
+      }
+      onStarted(conversation, startGen, { input: draftText, attachments: result.attachments });
     } catch (error) {
       toast.error("Upload failed: " + (error as Error).message);
-      setUploading(false);
+      if (aliveRef.current) setUploading(false);
     }
   }
 
@@ -474,14 +550,16 @@ function DraftChat({
       </span>
       <Select value={agentKey} onValueChange={setAgentKey} disabled={agents.length === 0}>
         <SelectTrigger aria-labelledby={agentPickerLabelId} className="min-h-11 w-full sm:min-h-9 sm:w-40">
-          <SelectValue placeholder={agentsLoaded ? "No agents" : "Loading..."} />
+          <SelectValue
+            placeholder={agentsLoaded ? (allChatAgentsDisabled ? "All agents disabled" : "No agents") : "Loading..."}
+          />
         </SelectTrigger>
         <SelectContent>
           <SelectGroup>
             {agents.map((entry) => (
               <SelectItem key={entry.key} value={entry.key}>
                 <span className="flex items-center gap-2">
-                  <Bot className="size-3.5" />
+                  <Bot className="size-3.5" aria-hidden />
                   {entry.name}
                   {!entry.builtin && (
                     <Badge variant="outline" className="px-1 py-0 text-xs">
@@ -497,14 +575,22 @@ function DraftChat({
     </div>
   );
 
+  const agentStatusLabel = agent
+    ? `Agent: ${agent.name}`
+    : !agentsLoaded
+      ? "Loading agents..."
+      : agentsError
+        ? "Could not load agents"
+        : allChatAgentsDisabled
+          ? "All chat agents are disabled"
+          : "No chat agents available";
+
   return (
     <>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 sm:justify-center sm:px-8">
         <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
           <div className="flex flex-col gap-1.5">
-            <p className="text-xs font-medium text-muted-foreground">
-              {agent ? `Agent: ${agent.name}` : agentsLoaded ? "No chat agents available" : "Loading agents..."}
-            </p>
+            <p className="text-xs font-medium text-muted-foreground">{agentStatusLabel}</p>
             <h2 className="text-2xl font-semibold tracking-tight text-foreground">Start a session</h2>
             <p className="text-sm leading-6 text-muted-foreground">
               {agent?.description ||
@@ -512,7 +598,7 @@ function DraftChat({
             </p>
           </div>
 
-          {profilesLoaded && profiles.length === 0 && (
+          {llmState === "unconfigured" && (
             <div
               role="status"
               className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4"
@@ -524,12 +610,54 @@ function DraftChat({
                     Connect an AI model to get started
                   </p>
                   <p className="mt-0.5 text-xs leading-5 text-amber-900 dark:text-amber-200">
-                    Add an API key or sign in with an AI provider so agents can reply in this workspace.
+                    {isAdmin
+                      ? "Add an API key or sign in with an AI provider so agents can reply in this workspace."
+                      : "Ask an administrator to configure an AI provider."}
                   </p>
                 </div>
               </div>
-              <Button asChild size="sm" className="min-h-11 shrink-0 sm:min-h-9">
-                <Link href="/system/llm">Set up AI provider</Link>
+              {isAdmin && (
+                <Button asChild size="sm" className="min-h-11 shrink-0 sm:min-h-9">
+                  <Link href="/system/llm">Set up AI provider</Link>
+                </Button>
+              )}
+            </div>
+          )}
+
+          {llmState === "inactive" && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4"
+            >
+              <div className="flex min-w-0 items-start gap-2.5">
+                <KeyRoundIcon className="mt-0.5 size-4 shrink-0 text-amber-800 dark:text-amber-300" aria-hidden />
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-amber-950 dark:text-amber-100">
+                    No default AI provider is active
+                  </p>
+                  <p className="mt-0.5 text-xs leading-5 text-amber-900 dark:text-amber-200">
+                    {isAdmin
+                      ? "Saved model profiles exist, but none is set as the default. Pick a profile below or activate a default provider."
+                      : "Ask an administrator to configure an AI provider, or choose a saved profile below."}
+                  </p>
+                </div>
+              </div>
+              {isAdmin && (
+                <Button asChild size="sm" className="min-h-11 shrink-0 sm:min-h-9">
+                  <Link href="/system/llm">Manage AI providers</Link>
+                </Button>
+              )}
+            </div>
+          )}
+
+          {llmState === "load_failed" && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-950 dark:text-amber-200"
+            >
+              <span>Could not load AI provider profiles.</span>
+              <Button type="button" variant="outline" size="sm" onClick={onRetryProfiles}>
+                Retry
               </Button>
             </div>
           )}
@@ -546,7 +674,26 @@ function DraftChat({
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {allChatAgentsDisabled && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-950 dark:text-amber-200"
+            >
+              <span>
+                {isAdmin
+                  ? "All chat agents are currently disabled. Enable at least one agent to start a conversation."
+                  : "All chat agents are currently disabled. Ask an administrator to enable an agent."}
+              </span>
+            </div>
+          )}
+
+          {agentsLoaded && !agentsError && !allChatAgentsDisabled && agents.length === 0 && (
+            <div role="status" className="rounded-lg border bg-muted/30 px-4 py-3 text-xs text-muted-foreground">
+              No chat agents are configured in this workspace yet.
+            </div>
+          )}
+
+          <div className={cn("grid grid-cols-1 gap-3", isAdmin ? "sm:grid-cols-3" : "sm:grid-cols-2")}>
             <button
               type="button"
               onClick={focusQuickQuestion}
@@ -576,21 +723,25 @@ function DraftChat({
               </span>
             </button>
 
-            <Link
-              href="/system/llm"
-              className="flex min-h-11 flex-col items-start gap-1.5 rounded-lg border bg-background p-3.5 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <span className="flex items-center gap-2 text-sm font-medium text-foreground">
-                <SlidersHorizontalIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                Configure AI providers
-              </span>
-              <span className="text-xs leading-5 text-muted-foreground">
-                Connect models, OAuth accounts, or update defaults.
-              </span>
-            </Link>
+            {isAdmin && (
+              <Link
+                href="/system/llm"
+                className="flex min-h-11 flex-col items-start gap-1.5 rounded-lg border bg-background p-3.5 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                  <SlidersHorizontalIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                  Configure AI providers
+                </span>
+                <span className="text-xs leading-5 text-muted-foreground">
+                  Connect models, OAuth accounts, or update defaults.
+                </span>
+              </Link>
+            )}
           </div>
         </div>
       </div>
+
+      {scopeApprovalBar}
 
       <Composer
         inputId={composerInputId}
@@ -617,8 +768,7 @@ function ChatView({
   conv,
   agents,
   profiles,
-  initial,
-  onConsumeDraft,
+  scopeApprovalBar,
   onConvUpdated,
   onRename,
   onTogglePinned,
@@ -627,8 +777,7 @@ function ChatView({
   conv: Conversation;
   agents: Agent[];
   profiles: LLMProfile[];
-  initial?: { input?: string; attachments?: ChatAttachment[] };
-  onConsumeDraft: (id: number, remaining?: ChatAttachment[], input?: string) => void;
+  scopeApprovalBar?: React.ReactNode;
   onConvUpdated: () => void;
   onRename: (id: number, title: string) => Promise<void>;
   onTogglePinned: (conversation: Conversation) => Promise<void>;
@@ -638,16 +787,20 @@ function ChatView({
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [running, setRunning] = React.useState(false);
-  const [input, setInput] = React.useState(() => {
-    if (initial?.input !== undefined && initial.input !== "") {
-      setSessionDraft(draftKey, initial.input);
-      return initial.input;
-    }
-    return getSessionDraft(draftKey);
-  });
+  const runningRef = React.useRef(false);
+  runningRef.current = running;
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const [input, setInput] = React.useState(() => getSessionDraft(draftKey));
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
+  const [attachments, setAttachments] = React.useState<ChatAttachment[]>(() => getSessionDraftAttachments(draftKey));
   const [uploading, setUploading] = React.useState(false);
   const [renaming, setRenaming] = React.useState(false);
   const [renameText, setRenameText] = React.useState("");
@@ -798,6 +951,38 @@ function ChatView({
     };
   }, [running, historyLoaded, conv.id, onConvUpdated]);
 
+  // Revalidate message cursor when regaining tab visibility even if running is false,
+  // so replies completed in another tab appear immediately.
+  React.useEffect(() => {
+    if (!historyLoaded) return;
+    let live = true;
+    const handleVisibilityRevalidate = () => {
+      if (document.hidden || runningRef.current) return;
+      void api
+        .conversationMessages(conv.id, cursorRef.current)
+        .then((page) => {
+          if (!live) return;
+          if (page.items.length > 0) {
+            setMessages((previous) => mergeActivities(previous, page.items));
+          }
+          cursorRef.current = Math.max(cursorRef.current, page.cursor);
+          if (page.running) {
+            setRunning(true);
+          } else if (page.items.length > 0) {
+            onConvUpdated();
+          }
+        })
+        .catch(() => {
+          // Keep current view; the user can retry or send normally.
+        });
+    };
+    document.addEventListener("visibilitychange", handleVisibilityRevalidate);
+    return () => {
+      live = false;
+      document.removeEventListener("visibilitychange", handleVisibilityRevalidate);
+    };
+  }, [historyLoaded, conv.id, onConvUpdated]);
+
   const loadFocusPage = React.useCallback(
     (before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE),
     [conv.id],
@@ -916,11 +1101,15 @@ function ChatView({
     setUploading(true);
     try {
       const result = await api.chatUpload("session", `conv-${conv.id}`, files);
-      setAttachments((previous) => [...previous, ...result.attachments]);
+      const merged = [...getSessionDraftAttachments(draftKey), ...result.attachments];
+      setSessionDraftAttachments(draftKey, merged);
+      if (aliveRef.current) {
+        setAttachments(getSessionDraftAttachments(draftKey));
+      }
     } catch (error) {
       toast.error("Upload failed: " + (error as Error).message);
     } finally {
-      setUploading(false);
+      if (aliveRef.current) setUploading(false);
     }
   }
 
@@ -931,28 +1120,29 @@ function ChatView({
     if (
       side.handleCommand(message, () => {
         setInput("");
-        clearSessionDraft(draftKey);
+        setSessionDraft(draftKey, "");
       })
     ) {
       return;
     }
     if (!historyLoaded || (!message && atts.length === 0) || sending || running) return;
     setSending(true);
-    if (initial) onConsumeDraft(conv.id);
     setInput("");
-    clearSessionDraft(draftKey);
     setAttachments([]);
+    clearSessionDraft(draftKey);
     try {
       await api.sendConversationMessage(conv.id, message, atts.length ? atts : undefined);
       // The live loop pulls the persisted turn, avoiding a fetch race.
-      setRunning(true);
+      if (aliveRef.current) setRunning(true);
     } catch (error) {
       toast.error("Send failed: " + (error as Error).message);
-      setInput(message);
-      setSessionDraft(draftKey, message);
-      setAttachments(atts);
+      setSessionDraftState(draftKey, message, atts);
+      if (aliveRef.current) {
+        setInput(message);
+        setAttachments(atts);
+      }
     } finally {
-      setSending(false);
+      if (aliveRef.current) setSending(false);
     }
   }
 
@@ -1123,6 +1313,8 @@ function ChatView({
         </div>
       </ScrollArea>
 
+      {scopeApprovalBar}
+
       <Composer
         value={input}
         onChange={handleInputChange}
@@ -1140,7 +1332,7 @@ function ChatView({
         onRemoveAttachment={(path) => {
           const remaining = attachments.filter((item) => item.path !== path);
           setAttachments(remaining);
-          if (initial) onConsumeDraft(conv.id, remaining, input);
+          setSessionDraftAttachments(draftKey, remaining);
         }}
         uploading={uploading}
       />
@@ -1189,11 +1381,13 @@ function SessionUnavailablePanel({
 
 export default function ChatPage() {
   const router = useRouter();
+  const currentUser = useCurrentUser();
+  const isAdmin = currentUser.role === "admin";
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [agentsLoaded, setAgentsLoaded] = React.useState(false);
   const [agentsError, setAgentsError] = React.useState(false);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
-  const [profilesLoaded, setProfilesLoaded] = React.useState(false);
+  const [profilesStatus, setProfilesStatus] = React.useState<"loading" | "loaded" | "error">("loading");
   const [createTaskOpen, setCreateTaskOpen] = React.useState(false);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
@@ -1202,27 +1396,36 @@ export default function ChatPage() {
   const [convsLoaded, setConvsLoaded] = React.useState(false);
   const [convsLoadError, setConvsLoadError] = React.useState(false);
   const [railRefreshNonce, setRailRefreshNonce] = React.useState(0);
-  const [pendingByConv, setPendingByConv] = React.useState<
-    Record<number, { input?: string; attachments?: ChatAttachment[] }>
-  >({});
+  const [railSessions, setRailSessions] = React.useState<UnifiedSessionItem[]>([]);
+  const [dismissedScopeTaskIds, setDismissedScopeTaskIds] = React.useState<Set<string>>(() =>
+    readDismissedScopeTaskIds(),
+  );
+  const [taskDetailsById, setTaskDetailsById] = React.useState<Record<string, Task | null>>({});
+  const [authorizingTaskId, setAuthorizingTaskId] = React.useState<string | null>(null);
   const conversationListSeq = React.useRef(0);
+  const draftNavGenRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+  const convsRef = React.useRef(convs);
+  convsRef.current = convs;
+  const convsLoadedRef = React.useRef(convsLoaded);
+  convsLoadedRef.current = convsLoaded;
+  const fetchedTaskIdsRef = React.useRef<Set<string>>(new Set());
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      draftNavGenRef.current++;
+    };
+  }, []);
 
   const bumpRail = React.useCallback(() => {
     setRailRefreshNonce((value) => value + 1);
   }, []);
 
-  const consumeDraft = React.useCallback((id: number, remaining?: ChatAttachment[], input?: string) => {
-    setPendingByConv((previous) => {
-      if (!previous[id]) return previous;
-      const next = { ...previous };
-      if (remaining?.length) next[id] = { attachments: remaining, input };
-      else delete next[id];
-      return next;
-    });
-  }, []);
-
   const syncConversationUrl = React.useCallback((id: number | null, mode: "push" | "replace" = "push") => {
     if (typeof window === "undefined") return;
+    if (!window.location.pathname.startsWith("/chat")) return;
     const url = new URL(window.location.href);
     url.searchParams.delete("approval");
     if (id !== null) url.searchParams.set("c", String(id));
@@ -1233,19 +1436,81 @@ export default function ChatPage() {
 
   const isDesktopRail = useMediaQuery("(min-width: 1024px)");
 
+  const reloadAgents = React.useCallback(() => {
+    api
+      .agents()
+      .then((list) => {
+        if (!mountedRef.current) return;
+        setAgents(list);
+        setAgentsLoaded(true);
+        setAgentsError(false);
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        setAgentsLoaded(true);
+        setAgentsError(true);
+      });
+  }, []);
+
+  const reloadProfiles = React.useCallback(() => {
+    setProfilesStatus("loading");
+    api
+      .llmProfiles()
+      .then((list) => {
+        if (!mountedRef.current) return;
+        setProfiles(list);
+        setProfilesStatus("loaded");
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        setProfilesStatus("error");
+      });
+  }, []);
+
+  const reloadConvs = React.useCallback(async () => {
+    const seq = ++conversationListSeq.current;
+    try {
+      const items = await api.conversations();
+      if (seq === conversationListSeq.current && mountedRef.current) {
+        setConvs((previous) => reconcileConversations(previous, items));
+        setConvsLoaded(true);
+        setConvsLoadError(false);
+      }
+    } catch {
+      if (seq === conversationListSeq.current && mountedRef.current) setConvsLoadError(true);
+    }
+  }, []);
+
+  const refreshSessionsOnce = React.useCallback(() => {
+    void api
+      .sessions()
+      .then((response) => {
+        if (!mountedRef.current) return;
+        setRailSessions(Array.isArray(response?.sessions) ? response.sessions : []);
+      })
+      .catch(() => {
+        // SessionRail owns error reporting for the unified list.
+      });
+  }, []);
+
   const selectConversation = React.useCallback(
     (id: number | null) => {
+      draftNavGenRef.current++;
       setInvalidRequested(false);
       setSelectedId(id);
       syncConversationUrl(id, "push");
+      if (id !== null && convsLoadedRef.current && !convsRef.current.some((item) => item.id === id)) {
+        void reloadConvs();
+      }
     },
-    [syncConversationUrl],
+    [reloadConvs, syncConversationUrl],
   );
 
   const handleSelectConversationId = React.useCallback(
     (rawId: string) => {
       const parsed = Number(rawId);
       if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        draftNavGenRef.current++;
         setSelectedId(null);
         setInvalidRequested(true);
         return;
@@ -1259,54 +1524,43 @@ export default function ChatPage() {
     selectConversation(null);
   }, [selectConversation]);
 
-  const reloadAgents = React.useCallback(() => {
-    api
-      .agents()
-      .then((list) => {
-        setAgents(list);
-        setAgentsLoaded(true);
-        setAgentsError(false);
-      })
-      .catch(() => {
-        setAgentsLoaded(true);
-        setAgentsError(true);
-      });
-  }, []);
-
-  const reloadConvs = React.useCallback(async () => {
-    const seq = ++conversationListSeq.current;
-    try {
-      const items = await api.conversations();
-      if (seq === conversationListSeq.current) {
-        setConvs((previous) => reconcileConversations(previous, items));
-        setConvsLoaded(true);
-        setConvsLoadError(false);
-      }
-    } catch {
-      if (seq === conversationListSeq.current) setConvsLoadError(true);
-    }
+  const handleRailNavigate = React.useCallback(() => {
+    draftNavGenRef.current++;
   }, []);
 
   const handleConvUpdated = React.useCallback(() => {
     void reloadConvs();
     bumpRail();
-  }, [reloadConvs, bumpRail]);
+    if (!isDesktopRail) refreshSessionsOnce();
+  }, [reloadConvs, bumpRail, isDesktopRail, refreshSessionsOnce]);
+
+  const handleSessionMutated = React.useCallback(
+    (event: SessionMutationEvent) => {
+      if (event.kind !== "conversation") return;
+      const numericId = Number(event.id);
+      if (event.action === "deleted" && selectedId === numericId) {
+        draftNavGenRef.current++;
+        setSelectedId(null);
+        syncConversationUrl(null, "replace");
+      }
+      void reloadConvs();
+    },
+    [reloadConvs, selectedId, syncConversationUrl],
+  );
 
   React.useEffect(() => {
     reloadAgents();
-    api
-      .llmProfiles()
-      .then((list) => {
-        setProfiles(list);
-        setProfilesLoaded(true);
-      })
-      .catch(() => {
-        /* conversations still work without profile labels */
-      });
-  }, [reloadAgents]);
+    reloadProfiles();
+  }, [reloadAgents, reloadProfiles]);
+
+  // On narrow viewports where desktop SessionRail is unmounted, fetch sessions once
+  // so inline scope approval cards for newly created tasks still appear.
+  React.useEffect(() => {
+    if (!isDesktopRail) refreshSessionsOnce();
+  }, [isDesktopRail, refreshSessionsOnce]);
 
   // SessionRail already polls /api/sessions for live list updates; refresh the
-  // conversation snapshot on mount, tab visibility return, and selection/mutations.
+  // conversation snapshot on mount, tab visibility return, and explicit mutations.
   React.useEffect(() => {
     void reloadConvs();
     const handleVisibilityChange = () => {
@@ -1320,11 +1574,8 @@ export default function ChatPage() {
   }, [reloadConvs]);
 
   React.useEffect(() => {
-    if (selectedId !== null) void reloadConvs();
-  }, [selectedId, reloadConvs]);
-
-  React.useEffect(() => {
     const syncFromLocation = () => {
+      draftNavGenRef.current++;
       const { id, invalid } = parseRequestedConversationId(window.location.search);
       setSelectedId(id);
       setInvalidRequested(invalid);
@@ -1340,12 +1591,162 @@ export default function ChatPage() {
     [convs, selectedId],
   );
 
-  // Only custom agents and conversational built-ins belong in chat; the
-  // orchestration built-ins are task-specific.
-  const chatAgents = React.useMemo(
+  // Only enabled custom agents and enabled conversational built-ins belong in chat.
+  const allChatAgents = React.useMemo(
     () => agents.filter((agent) => !agent.builtin || agent.role === "assistant"),
     [agents],
   );
+  const chatAgents = React.useMemo(() => allChatAgents.filter((agent) => agent.enabled !== false), [allChatAgents]);
+  const allChatAgentsDisabled = agentsLoaded && !agentsError && allChatAgents.length > 0 && chatAgents.length === 0;
+
+  const llmState: LLMState = React.useMemo(() => {
+    if (profilesStatus === "loading") return "loading";
+    if (profilesStatus === "error") return "load_failed";
+    if (profiles.length === 0) return "unconfigured";
+    if (!profiles.some((profile) => profile.is_default)) return "inactive";
+    return "ready";
+  }, [profiles, profilesStatus]);
+
+  // Detect the most recently created task needing authorized scope so operators can
+  // approve and start it inline without leaving chat.
+  const pendingScopeTask = React.useMemo(() => {
+    const cutoffMs = Date.now() - RECENT_SCOPE_WINDOW_MS;
+    const candidates = railSessions.filter((item) => {
+      if (item.kind !== "task" || item.archived || item.authorized_scope_configured !== false) return false;
+      if (TERMINAL_TASK_STATUSES.has(item.status)) return false;
+      if (dismissedScopeTaskIds.has(item.id)) return false;
+      const createdMs = Date.parse(item.created_at);
+      return Number.isFinite(createdMs) ? createdMs >= cutoffMs : true;
+    });
+    if (candidates.length === 0) return null;
+    candidates.sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at));
+    return candidates[0];
+  }, [railSessions, dismissedScopeTaskIds]);
+
+  React.useEffect(() => {
+    if (!pendingScopeTask) return;
+    const taskId = pendingScopeTask.id;
+    if (fetchedTaskIdsRef.current.has(taskId)) return;
+    fetchedTaskIdsRef.current.add(taskId);
+    void api
+      .task(taskId)
+      .then((detail) => {
+        if (!mountedRef.current) return;
+        setTaskDetailsById((current) => ({ ...current, [taskId]: detail }));
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        setTaskDetailsById((current) => ({ ...current, [taskId]: null }));
+      });
+  }, [pendingScopeTask]);
+
+  const dismissScopeTask = React.useCallback((taskId: string) => {
+    setDismissedScopeTaskIds((current) => {
+      if (current.has(taskId)) return current;
+      const next = new Set(current);
+      next.add(taskId);
+      writeDismissedScopeTaskIds(next);
+      return next;
+    });
+  }, []);
+
+  const pendingScopeSuggestion = React.useMemo(() => {
+    if (!pendingScopeTask) return null;
+    const detail = taskDetailsById[pendingScopeTask.id];
+    const sourceText = detail
+      ? `${detail.name ?? ""} ${detail.description ?? ""} ${detail.goal ?? ""}`
+      : pendingScopeTask.title;
+    return suggestScopeRulesFromText(sourceText);
+  }, [pendingScopeTask, taskDetailsById]);
+
+  const authorizeAndOpenPendingTask = React.useCallback(async () => {
+    if (!pendingScopeTask || !pendingScopeSuggestion?.source || authorizingTaskId) return;
+    const taskId = pendingScopeTask.id;
+    setAuthorizingTaskId(taskId);
+    try {
+      const current = await api.taskAuthorizedScope(taskId);
+      const saved = await api.putTaskAuthorizedScope(taskId, pendingScopeSuggestion.source, current.digest, true);
+      dismissScopeTask(taskId);
+      setRailSessions((items) =>
+        items.map((item) =>
+          item.kind === "task" && item.id === taskId ? { ...item, authorized_scope_configured: true } : item,
+        ),
+      );
+      bumpRail();
+      toast.success(
+        saved.resumed
+          ? `Authorized ${pendingScopeSuggestion.primaryLabel} and started task`
+          : `Authorized ${pendingScopeSuggestion.primaryLabel}`,
+      );
+      draftNavGenRef.current++;
+      router.push(`/function/tasks/detail?id=${encodeURIComponent(taskId)}`);
+    } catch (error) {
+      toast.error(
+        `Could not authorize scope: ${error instanceof Error && error.message ? error.message : "please retry"}`,
+      );
+    } finally {
+      if (mountedRef.current) setAuthorizingTaskId(null);
+    }
+  }, [authorizingTaskId, bumpRail, dismissScopeTask, pendingScopeSuggestion, pendingScopeTask, router]);
+
+  const scopeApprovalBar = pendingScopeTask ? (
+    <div
+      role="status"
+      aria-label="Pending task scope approval"
+      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-950 dark:text-amber-200"
+    >
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+        <ShieldAlertIcon className="size-4 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden />
+        <span className="min-w-0 truncate">
+          <strong className="font-medium">{pendingScopeTask.title}</strong> needs authorized scope
+        </span>
+        {pendingScopeSuggestion && pendingScopeSuggestion.rules.length > 0 && (
+          <code className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-xs text-foreground">
+            {pendingScopeSuggestion.rules[0]}
+            {pendingScopeSuggestion.rules.length > 1 ? ` (+${pendingScopeSuggestion.rules.length - 1})` : ""}
+          </code>
+        )}
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        {pendingScopeSuggestion && pendingScopeSuggestion.rules.length > 0 && (
+          <Button
+            type="button"
+            size="sm"
+            className="min-h-11 shrink-0 px-2.5 text-xs sm:min-h-7"
+            disabled={authorizingTaskId === pendingScopeTask.id}
+            onClick={() => void authorizeAndOpenPendingTask()}
+          >
+            {authorizingTaskId === pendingScopeTask.id && <Spinner data-icon="inline-start" />}
+            Authorize &amp; open task
+          </Button>
+        )}
+        <Button
+          asChild
+          type="button"
+          size="sm"
+          variant="outline"
+          className="min-h-11 shrink-0 border-amber-500/40 bg-background px-2.5 text-xs text-foreground hover:bg-accent sm:min-h-7"
+        >
+          <Link
+            href={`/function/tasks/detail?id=${encodeURIComponent(pendingScopeTask.id)}&tab=overview`}
+            onClick={handleRailNavigate}
+          >
+            Edit rules
+          </Link>
+        </Button>
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          className="size-9 shrink-0 sm:size-7"
+          aria-label={`Dismiss scope approval for ${pendingScopeTask.title}`}
+          onClick={() => dismissScopeTask(pendingScopeTask.id)}
+        >
+          <XIcon className="size-3.5" aria-hidden />
+        </Button>
+      </div>
+    </div>
+  ) : null;
 
   const removeConversation = React.useCallback(
     async (id: number) => {
@@ -1354,6 +1755,7 @@ export default function ChatPage() {
         clearSessionDraft(`conv:${id}`);
         setSelectedId((current) => {
           if (current === id) {
+            draftNavGenRef.current++;
             syncConversationUrl(null, "replace");
             return null;
           }
@@ -1406,10 +1808,13 @@ export default function ChatPage() {
   }, [convsLoaded, reloadConvs, bumpRail]);
 
   const handleBackToSessions = React.useCallback(() => {
+    draftNavGenRef.current++;
     setInvalidRequested(false);
     setSelectedId(null);
     syncConversationUrl(null, "replace");
   }, [syncConversationUrl]);
+
+  const getDraftNavGen = React.useCallback(() => draftNavGenRef.current, []);
 
   let stage: React.ReactNode;
   if (!locationReady) {
@@ -1425,8 +1830,7 @@ export default function ChatPage() {
         conv={selected}
         agents={agents}
         profiles={profiles}
-        initial={pendingByConv[selected.id]}
-        onConsumeDraft={consumeDraft}
+        scopeApprovalBar={scopeApprovalBar}
         onConvUpdated={handleConvUpdated}
         onRename={commitRename}
         onTogglePinned={togglePinned}
@@ -1462,25 +1866,35 @@ export default function ChatPage() {
         agents={chatAgents}
         agentsLoaded={agentsLoaded}
         agentsError={agentsError}
+        allChatAgentsDisabled={allChatAgentsDisabled}
         onRetryAgents={reloadAgents}
         profiles={profiles}
-        profilesLoaded={profilesLoaded}
+        llmState={llmState}
+        onRetryProfiles={reloadProfiles}
+        isAdmin={isAdmin}
+        scopeApprovalBar={scopeApprovalBar}
+        getDraftNavGen={getDraftNavGen}
         onOpenNewTask={() => setCreateTaskOpen(true)}
-        onStarted={(conversation, pending) => {
-          // Insert immediately so this render resolves ChatView; the reload
-          // afterwards reconciles the server title and ordering.
-          if (pending) setPendingByConv((previous) => ({ ...previous, [conversation.id]: pending }));
+        onStarted={(conversation, startGen, pending) => {
+          if (pending) {
+            setSessionDraftState(`conv:${conversation.id}`, pending.input ?? "", pending.attachments ?? []);
+          }
+          if (!mountedRef.current) return;
+          // Insert immediately so this render resolves ChatView; one reload reconciles
+          // server-generated title and ordering without duplicate selection fetches.
           setConvs((previous) => {
             if (previous.some((item) => item.id === conversation.id)) return previous;
             const firstUnpinned = previous.findIndex((item) => !conversationIsPinned(item));
             const insertAt = firstUnpinned < 0 ? previous.length : firstUnpinned;
             return [...previous.slice(0, insertAt), conversation, ...previous.slice(insertAt)];
           });
+          void reloadConvs();
+          bumpRail();
+          if (draftNavGenRef.current !== startGen) return;
+          if (typeof window !== "undefined" && !window.location.pathname.startsWith("/chat")) return;
           setInvalidRequested(false);
           setSelectedId(conversation.id);
           syncConversationUrl(conversation.id, "push");
-          void reloadConvs();
-          bumpRail();
         }}
       />
     );
@@ -1497,6 +1911,9 @@ export default function ChatPage() {
           activeKey={activeKey}
           onSelectConversation={handleSelectConversationId}
           onNewSession={handleNewSession}
+          onNavigate={handleRailNavigate}
+          onSessionsChange={setRailSessions}
+          onSessionMutated={handleSessionMutated}
           refreshNonce={railRefreshNonce}
           triggerLabel="Sessions"
         />
@@ -1509,6 +1926,9 @@ export default function ChatPage() {
               activeKey={activeKey}
               onSelectConversation={handleSelectConversationId}
               onNewSession={handleNewSession}
+              onNavigate={handleRailNavigate}
+              onSessionsChange={setRailSessions}
+              onSessionMutated={handleSessionMutated}
               refreshNonce={railRefreshNonce}
               className="h-full w-full"
             />
@@ -1520,18 +1940,21 @@ export default function ChatPage() {
         </div>
       </div>
 
-      <CreateTaskSheet
-        open={createTaskOpen}
-        onOpenChange={setCreateTaskOpen}
-        onCreated={(id) => {
-          bumpRail();
-          if (id) {
-            router.push(`/function/tasks/detail?id=${encodeURIComponent(id)}`);
-          } else {
-            router.push("/function/tasks");
-          }
-        }}
-      />
+      {createTaskOpen && (
+        <CreateTaskSheet
+          open={createTaskOpen}
+          onOpenChange={setCreateTaskOpen}
+          onCreated={(id) => {
+            bumpRail();
+            draftNavGenRef.current++;
+            if (id) {
+              router.push(`/function/tasks/detail?id=${encodeURIComponent(id)}`);
+            } else {
+              router.push("/function/tasks");
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

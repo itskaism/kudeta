@@ -11,6 +11,11 @@ import { SessionRail, SessionRailSheet } from "./session-rail";
 
 const sessionsMock = vi.hoisted(() => vi.fn<() => Promise<UnifiedSessionsResponse>>());
 const createTaskMock = vi.hoisted(() => vi.fn());
+const renameConversationMock = vi.hoisted(() => vi.fn());
+const pinConversationMock = vi.hoisted(() => vi.fn());
+const deleteConversationMock = vi.hoisted(() => vi.fn());
+const controlTaskMock = vi.hoisted(() => vi.fn());
+const archiveTaskMock = vi.hoisted(() => vi.fn());
 const pushMock = vi.hoisted(() => vi.fn());
 
 vi.mock("next/navigation", () => ({
@@ -23,6 +28,11 @@ vi.mock("@/lib/api", () => ({
   api: {
     sessions: sessionsMock,
     createTask: createTaskMock,
+    renameConversation: renameConversationMock,
+    pinConversation: pinConversationMock,
+    deleteConversation: deleteConversationMock,
+    controlTask: controlTaskMock,
+    archiveTask: archiveTaskMock,
     llmProfiles: async () => [],
     companies: async () => [],
     taskTemplates: async () => [],
@@ -55,6 +65,11 @@ function makeSession(
 beforeEach(() => {
   sessionsMock.mockReset();
   createTaskMock.mockReset().mockResolvedValue({ id: "task-55" });
+  renameConversationMock.mockReset().mockResolvedValue({});
+  pinConversationMock.mockReset().mockResolvedValue({});
+  deleteConversationMock.mockReset().mockResolvedValue({ deleted: 42 });
+  controlTaskMock.mockReset().mockResolvedValue({ id: "t-101", paused: true, queued: false, status: "paused" });
+  archiveTaskMock.mockReset().mockResolvedValue({ id: 1 });
   pushMock.mockReset();
   vi.stubGlobal(
     "ResizeObserver",
@@ -133,7 +148,7 @@ describe("SessionRail", () => {
     expect(onNewSession).toHaveBeenCalledTimes(1);
 
     expect(screen.getByRole("button", { name: "New task" })).toBeVisible();
-    expect(screen.getByRole("link", { name: "All records" })).toHaveAttribute("href", "/function/tasks");
+    expect(screen.getByRole("link", { name: "All tasks" })).toHaveAttribute("href", "/function/tasks");
 
     fireEvent.click(screen.getByRole("button", { name: "New task" }));
     fireEvent.change(await screen.findByLabelText("Target and scope"), {
@@ -173,6 +188,57 @@ describe("SessionRail", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
     expect(screen.getByText("Staging recon")).toBeVisible();
     expect(screen.getByText("JWT expiry notes")).toBeVisible();
+  });
+
+  it("filters sessions with All, Tasks, and Chats pills and exposes contextual row actions", async () => {
+    sessionsMock.mockResolvedValue({
+      sessions: [
+        makeSession({ kind: "task", id: "900", title: "Staging recon", status: "paused" }),
+        makeSession({ kind: "conversation", id: "7", title: "JWT expiry notes", pinned: false }),
+      ],
+    });
+
+    render(<SessionRail />);
+    await screen.findByText("Staging recon");
+
+    const tasksFilter = screen.getByRole("button", { name: "Tasks" });
+    const chatsFilter = screen.getByRole("button", { name: "Chats" });
+    const allFilter = screen.getByRole("button", { name: "All" });
+
+    fireEvent.click(tasksFilter);
+    expect(tasksFilter).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Staging recon")).toBeVisible();
+    expect(screen.queryByText("JWT expiry notes")).not.toBeInTheDocument();
+
+    fireEvent.click(chatsFilter);
+    expect(chatsFilter).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("JWT expiry notes")).toBeVisible();
+    expect(screen.queryByText("Staging recon")).not.toBeInTheDocument();
+
+    fireEvent.click(allFilter);
+    expect(screen.getByText("Staging recon")).toBeVisible();
+    expect(screen.getByText("JWT expiry notes")).toBeVisible();
+
+    // Open contextual menu on conversation row and trigger Pin.
+    const convMenuTrigger = screen.getByRole("button", { name: "Actions for conversation #7" });
+    fireEvent.pointerDown(convMenuTrigger);
+    fireEvent.click(convMenuTrigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin" }));
+    await waitFor(() => expect(pinConversationMock).toHaveBeenCalledWith(7, true));
+
+    // Open contextual menu on paused task row and trigger Resume.
+    const taskMenuTrigger = screen.getByRole("button", { name: "Actions for task #900" });
+    fireEvent.pointerDown(taskMenuTrigger);
+    fireEvent.click(taskMenuTrigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Resume" }));
+    await waitFor(() => expect(controlTaskMock).toHaveBeenCalledWith("900", "resume"));
+
+    // Open contextual menu on paused task row and trigger Archive -> Confirm archive.
+    fireEvent.pointerDown(taskMenuTrigger);
+    fireEvent.click(taskMenuTrigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Archive" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm archive" }));
+    await waitFor(() => expect(archiveTaskMock).toHaveBeenCalledWith("900"));
   });
 
   it("renders an explicit error with Retry instead of faking an empty list on initial failure", async () => {

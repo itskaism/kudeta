@@ -45,7 +45,14 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
-import { clearSessionDraft, getSessionDraft, setSessionDraft } from "@/lib/session-drafts";
+import {
+  clearSessionDraft,
+  getSessionDraft,
+  getSessionDraftAttachments,
+  setSessionDraft,
+  setSessionDraftAttachments,
+  setSessionDraftState,
+} from "@/lib/session-drafts";
 import { isBtwCommand } from "@/lib/side-questions";
 import type {
   Activity,
@@ -158,6 +165,7 @@ export interface SessionsTabProps {
   taskPaused?: boolean;
   selectedSessionId?: string;
   onSelectedSessionChange?: (sessionId: string) => void;
+  onCurrentMainSegChange?: (seg: number) => void;
   sharedRoster?: RuntimeRoster | null;
   sharedRosterLoading?: boolean;
   sharedRosterError?: string;
@@ -169,11 +177,22 @@ export function SessionsTab({
   taskPaused = false,
   selectedSessionId: controlledSessionId,
   onSelectedSessionChange,
+  onCurrentMainSegChange,
   sharedRoster,
   sharedRosterLoading,
   sharedRosterError,
   onRefreshSharedRoster,
 }: SessionsTabProps) {
+  const {
+    pending: pendingIntercepts,
+    questions: liveQuestions,
+    refreshQuestions,
+    pollInterval,
+    sseConnected,
+    reportSseConnection,
+    retry: refreshLiveTask,
+  } = useLiveTask();
+  const slowPollInterval = sseConnected ? 30_000 : 15_000;
   const approvalFocus = useApprovalFocus({ taskId });
   const [internalSessionId, setInternalSessionId] = React.useState(MAIN_ID);
   const selectedSessionId = controlledSessionId ?? internalSessionId;
@@ -186,6 +205,8 @@ export function SessionsTab({
   );
   const setActiveIdRef = React.useRef(setActiveId);
   setActiveIdRef.current = setActiveId;
+  const onCurrentMainSegChangeRef = React.useRef(onCurrentMainSegChange);
+  onCurrentMainSegChangeRef.current = onCurrentMainSegChange;
   const previousControlledSessionRef = React.useRef(controlledSessionId);
   React.useEffect(() => {
     if (controlledSessionId === previousControlledSessionRef.current) return;
@@ -249,7 +270,7 @@ export function SessionsTab({
   });
   const [store, setStore] = React.useState<SessionStore>({});
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
-  const { data: intentAssets = [] } = useResource(taskId, () => api.taskIntentAssets(taskId), 15000);
+  const { data: intentAssets = [] } = useResource(taskId, () => api.taskIntentAssets(taskId), slowPollInterval);
   const [olderIntents, setOlderIntents] = React.useState<TaskNode[]>([]);
   const [firstIntentsHasMore, setFirstIntentsHasMore] = React.useState(false);
   const [olderIntentsHasMore, setOlderIntentsHasMore] = React.useState(false);
@@ -275,7 +296,7 @@ export function SessionsTab({
     loading: polledRosterLoading,
     error: polledRosterFailure,
     retry: retryPolledRoster,
-  } = useResource(rosterManaged ? null : taskId, () => api.taskAgents(taskId), 5000);
+  } = useResource(rosterManaged ? null : taskId, () => api.taskAgents(taskId), pollInterval);
   const roster = rosterManaged ? (sharedRoster ?? undefined) : polledRoster;
   const rosterLoading = rosterManaged ? Boolean(sharedRosterLoading) : polledRosterLoading;
   const rosterError = rosterManaged
@@ -288,7 +309,9 @@ export function SessionsTab({
   const [spawnOpen, setSpawnOpen] = React.useState(false);
   const [spawnParentID, setSpawnParentID] = React.useState(0);
   const [createdAgent, setCreatedAgent] = React.useState<RuntimeAgentRosterEntry | null>(null);
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
+  const [attachments, setAttachments] = React.useState<ChatAttachment[]>(() =>
+    getSessionDraftAttachments(draftScopeKey),
+  );
   const [uploading, setUploading] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -300,16 +323,27 @@ export function SessionsTab({
     [draftScopeKey],
   );
 
-  // Isolate drafts per task/agent/chapter and clear pending attachments on switch.
+  // Isolate drafts and pending attachments per task/agent/chapter.
   React.useEffect(() => {
     if (previousDraftScopeRef.current === draftScopeKey) return;
     previousDraftScopeRef.current = draftScopeKey;
     setInput(getSessionDraft(draftScopeKey));
-    setAttachments([]);
+    setAttachments(getSessionDraftAttachments(draftScopeKey));
   }, [draftScopeKey]);
 
   const [sseLive, setSseLive] = React.useState(false);
-  const { data: tokens } = useResource(taskId, () => api.tokenStats(taskId), 15000);
+  const [bootNonce, setBootNonce] = React.useState(0);
+  const bootedTaskRef = React.useRef<string | null>(null);
+  const systemScanAbortRef = React.useRef<AbortController | null>(null);
+  const activeIdRef = React.useRef(activeId);
+  activeIdRef.current = activeId;
+
+  React.useEffect(() => {
+    reportSseConnection("activity", sseLive);
+    return () => reportSseConnection("activity", false);
+  }, [reportSseConnection, sseLive]);
+
+  const { data: tokens } = useResource(taskId, () => api.tokenStats(taskId), slowPollInterval);
   const taskTokens = tokens?.total;
   const sessionTokens = React.useMemo(
     () => Object.fromEntries((tokens?.sessions ?? []).map((item) => [item.session, item])),
@@ -318,9 +352,8 @@ export function SessionsTab({
   const { data: llmResolutions, retry: refreshResolution } = useResource(
     taskId,
     () => api.taskLLMResolution(taskId),
-    15000,
+    slowPollInterval,
   );
-  const { pending: pendingIntercepts } = useLiveTask();
 
   const esRef = React.useRef<EventSource | null>(null);
   const activeKeyRef = React.useRef(mainSessionKey(0));
@@ -348,12 +381,20 @@ export function SessionsTab({
       patchStore(key, (state) => ({ ...state, loading: true, error: undefined }));
 
       if (key === "system") {
+        systemScanAbortRef.current?.abort();
+        const controller = new AbortController();
+        systemScanAbortRef.current = controller;
         void (async () => {
           let since = 0;
           let systemItems: Activity[] = [];
           for (;;) {
-            const page = await api.activity(taskId, { since, limit: SYSTEM_SCAN_PAGE });
-            if (reqTokenRef.current[key] !== token) return;
+            if (controller.signal.aborted) return;
+            const page = await api.activity(taskId, {
+              since,
+              limit: SYSTEM_SCAN_PAGE,
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted || reqTokenRef.current[key] !== token) return;
             systemItems = mergeBySeq(
               systemItems,
               page.items.filter(
@@ -363,6 +404,7 @@ export function SessionsTab({
             if (page.items.length < SYSTEM_SCAN_PAGE || page.cursor <= since) break;
             since = page.cursor;
           }
+          if (controller.signal.aborted || reqTokenRef.current[key] !== token) return;
           patchStore(key, (state) => {
             const items = mergeBySeq(systemItems, state.items);
             return {
@@ -379,14 +421,17 @@ export function SessionsTab({
           });
         })()
           .catch((error) => {
-            if (reqTokenRef.current[key] !== token) return;
+            if (controller.signal.aborted || reqTokenRef.current[key] !== token) return;
             patchStore(key, (state) => ({
               ...state,
               loading: false,
               error: (error as Error).message || "Failed to load",
             }));
           })
-          .finally(() => loadingKeysRef.current.delete(key));
+          .finally(() => {
+            if (systemScanAbortRef.current === controller) systemScanAbortRef.current = null;
+            loadingKeysRef.current.delete(key);
+          });
         return;
       }
 
@@ -460,8 +505,10 @@ export function SessionsTab({
     setUploading(true);
     try {
       const result = await api.chatUpload("task", taskId, Array.from(files));
+      const merged = [...getSessionDraftAttachments(targetScopeKey), ...result.attachments];
+      setSessionDraftAttachments(targetScopeKey, merged);
       if (draftScopeKeyRef.current === targetScopeKey) {
-        setAttachments((current) => [...current, ...result.attachments]);
+        setAttachments(getSessionDraftAttachments(targetScopeKey));
       }
     } catch (error) {
       toast.error(`Upload failed: ${(error as Error).message}`);
@@ -476,11 +523,13 @@ export function SessionsTab({
     setCreatingMain(true);
     try {
       const result = await api.newMainSession(taskId);
+      const nextCurrent = result.current ?? result.seq;
       setMainSegs((current) => [
         { seq: result.seq, created_at: result.created_at },
         ...current.filter((segment) => segment.seq !== result.seq),
       ]);
-      setCurrentSeg(result.current ?? result.seq);
+      setCurrentSeg(nextCurrent);
+      onCurrentMainSegChangeRef.current?.(nextCurrent);
       setStore((current) => ({ ...current, [mainSessionKey(result.seq)]: { ...emptyState(), loaded: true } }));
       setActiveId(mainSessionId(result.seq));
       setListOpen(false);
@@ -541,40 +590,75 @@ export function SessionsTab({
     [controllingIntent, patchIntentState, taskId],
   );
 
+  const chatStatusLoadedRef = React.useRef(false);
   usePoll(
     taskId,
     async (signal) => {
       const request = ++chatStatusRequestRef.current;
       try {
         const { running } = await api.chatStatus(taskId);
-        if (!signal.aborted && chatStatusRequestRef.current === request) setMainChatRunning(running);
+        if (!signal.aborted && chatStatusRequestRef.current === request) {
+          chatStatusLoadedRef.current = true;
+          setMainChatRunning(running);
+        }
         return true;
       } catch {
         return false;
       }
     },
-    5000,
+    pollInterval,
+    chatStatusLoadedRef.current ? pollInterval : 0,
   );
 
-  // Boot: reset per-task state, resolve main segments, load the current page,
-  // then tail ONE task SSE from the snapshot cursor.
+  const retrySession = React.useCallback(
+    (key: string) => {
+      const closedState = typeof EventSource !== "undefined" ? EventSource.CLOSED : 2;
+      const needsBootRevival = !MOCK && (!esRef.current || esRef.current.readyState === closedState);
+      if (needsBootRevival) {
+        patchStore(key, (state) => ({ ...state, loading: true, error: undefined }));
+        setBootNonce((value) => value + 1);
+        if (key !== mainSessionKey(currentSeg)) {
+          loadSession(key);
+        }
+        return;
+      }
+      loadSession(key);
+    },
+    [currentSeg, loadSession, patchStore],
+  );
+
+  // Boot: reset per-task state on taskId change, resolve main segments, load the current page,
+  // then tail ONE task SSE from the snapshot cursor. Incrementing bootNonce revives the full boot.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: bootNonce explicitly retriggers boot recovery.
   React.useEffect(() => {
-    setStore({});
-    setIntents([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
-    setHasLoadedOlderIntentsPage(false);
+    const isTaskChange = bootedTaskRef.current !== taskId;
+    bootedTaskRef.current = taskId;
+    esRef.current?.close();
+    esRef.current = null;
     setSseLive(false);
-    setSpawnOpen(false);
-    setCreatedAgent(null);
-    firstIntentsRef.current = [];
-    setMainChatRunning(null);
-    setActiveIdRef.current(MAIN_ID);
-    setMainSegs([{ seq: 0, created_at: "" }]);
-    setCurrentSeg(0);
-    reqTokenRef.current = {};
-    loadingKeysRef.current = new Set([mainSessionKey(0)]);
+
+    if (isTaskChange) {
+      chatStatusLoadedRef.current = false;
+      intentsLoadedRef.current = false;
+      setStore({});
+      setIntents([]);
+      setOlderIntents([]);
+      setFirstIntentsHasMore(false);
+      setOlderIntentsHasMore(false);
+      setHasLoadedOlderIntentsPage(false);
+      setSpawnOpen(false);
+      setCreatedAgent(null);
+      firstIntentsRef.current = [];
+      setMainChatRunning(null);
+      setActiveIdRef.current(MAIN_ID);
+      setMainSegs([{ seq: 0, created_at: "" }]);
+      setCurrentSeg(0);
+      onCurrentMainSegChangeRef.current?.(0);
+      reqTokenRef.current = {};
+      loadingKeysRef.current = new Set([mainSessionKey(0)]);
+    } else {
+      loadingKeysRef.current.add(mainSessionKey(0));
+    }
     let alive = true;
 
     if (MOCK) {
@@ -621,11 +705,14 @@ export function SessionsTab({
         const segments = sessions.sessions.length ? sessions.sessions : [{ seq: 0, created_at: "" }];
         setMainSegs(segments);
         setCurrentSeg(sessions.current);
+        onCurrentMainSegChangeRef.current?.(sessions.current);
         bootKey = mainSessionKey(sessions.current);
         if (bootKey !== mainSessionKey(0)) loadingKeysRef.current.delete(mainSessionKey(0));
         loadingKeysRef.current.add(bootKey);
-        setActiveIdRef.current(mainSessionId(sessions.current));
-        patchStore(bootKey, (state) => ({ ...state, loading: true }));
+        if (isTaskChange || activeIdRef.current === MAIN_ID) {
+          setActiveIdRef.current(mainSessionId(sessions.current));
+        }
+        patchStore(bootKey, (state) => ({ ...state, loading: true, error: undefined }));
         return api.activityHistory(taskId, bootKey, 0, PAGE);
       })
       .then((result) => {
@@ -641,6 +728,7 @@ export function SessionsTab({
             hasMore: result.hasMore,
             earliestSeq: items.length ? items[0].seq : 0,
             unread: 0,
+            error: undefined,
           };
         });
 
@@ -672,6 +760,11 @@ export function SessionsTab({
               toast.info(activity.summary, { id: `task-${taskId}-llm-${activity.seq}` });
             }
             refreshResolution();
+          }
+          if (activity.tool === "ask_operator") {
+            refreshQuestions();
+          } else if (activity.kind === "intercept_request" || activity.kind === "result") {
+            refreshLiveTask();
           }
 
           const key = sessionKeyOf(activity);
@@ -721,17 +814,21 @@ export function SessionsTab({
 
     return () => {
       alive = false;
+      systemScanAbortRef.current?.abort();
+      systemScanAbortRef.current = null;
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, patchStore, refreshResolution]);
+  }, [taskId, bootNonce, patchStore, refreshResolution, refreshQuestions, refreshLiveTask]);
 
+  const intentsLoadedRef = React.useRef(false);
   usePoll(
     taskId,
     async (signal) => {
       try {
         const result = await api.intentsPage(taskId, 0, 300);
         if (signal.aborted) return false;
+        intentsLoadedRef.current = true;
         const freshIds = new Set(result.items.map((item) => item.id));
         const oldestFreshId = result.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
         const displaced = result.hasMore
@@ -752,7 +849,8 @@ export function SessionsTab({
         return false;
       }
     },
-    5000,
+    pollInterval,
+    intentsLoadedRef.current ? pollInterval : 0,
   );
 
   React.useEffect(() => {
@@ -987,6 +1085,8 @@ export function SessionsTab({
   const active =
     sessions.find((session) => session.id === activeId) ??
     sessions.find((session) => session.intent_id === activeId) ??
+    mainSessions.find((session) => session.seg === currentSeg) ??
+    mainSessions[0] ??
     MAIN_SESSION;
   const activeAgent = active.runtime;
   const activeRuntimeAvailable = active.role === "planner" || active.role === "worker";
@@ -1198,7 +1298,9 @@ export function SessionsTab({
         setMainChatRunning(mode === "llm");
       })
       .catch((error) => {
-        if (text) setSessionDraft(targetScopeKey, text);
+        if (text || currentAttachments.length > 0) {
+          setSessionDraftState(targetScopeKey, text, currentAttachments);
+        }
         if (draftScopeKeyRef.current === targetScopeKey) {
           setInput(text);
           setAttachments(currentAttachments);
@@ -1519,7 +1621,7 @@ export function SessionsTab({
               )}
               {active.live && (
                 <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
-                  <span className="size-1 animate-pulse rounded-full bg-blue-500" />
+                  <span aria-hidden className="size-1.5 rounded-full bg-blue-600 dark:bg-blue-400" />
                   Live
                 </span>
               )}
@@ -1624,7 +1726,7 @@ export function SessionsTab({
                       size="sm"
                       variant="ghost"
                       className="h-6 px-2 text-xs"
-                      onClick={() => loadSession(activeKey)}
+                      onClick={() => retrySession(activeKey)}
                     >
                       Retry
                     </Button>
@@ -1637,6 +1739,8 @@ export function SessionsTab({
                     attachmentScope={{ scope: "task", id: taskId }}
                     chat={isMain}
                     focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+                    operatorQuestions={liveQuestions}
+                    onRefreshOperatorQuestions={refreshQuestions}
                   />
                 ) : (
                   <div className="text-muted-foreground pl-9 text-xs">
@@ -1664,10 +1768,13 @@ export function SessionsTab({
                         <button
                           type="button"
                           className="text-muted-foreground hover:text-foreground ml-0.5"
-                          onClick={() =>
-                            setAttachments((current) => current.filter((entry) => entry.path !== attachment.path))
-                          }
+                          onClick={() => {
+                            const remaining = attachments.filter((entry) => entry.path !== attachment.path);
+                            setAttachments(remaining);
+                            setSessionDraftAttachments(draftScopeKey, remaining);
+                          }}
                           title="Remove"
+                          aria-label={`Remove attachment ${attachment.name}`}
                         >
                           <XIcon className="size-3" />
                         </button>

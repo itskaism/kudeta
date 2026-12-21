@@ -21,6 +21,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import type {
   Activity,
+  RuntimeAgentRosterEntry,
   RuntimeAgentState,
   RuntimeLimits,
   RuntimeMessageState,
@@ -158,6 +159,7 @@ export const roleMeta = {
 export const mainSessionId = (segment: number) => `s-main-${segment}`;
 export const mainSessionKey = (segment: number) => `main:${segment}`;
 export const mainSessionTitle = (segment: number) => `Main Agent · Session #${segment + 1}`;
+export const isMainSessionId = (id: string | undefined) => Boolean(id?.startsWith("s-main-"));
 export const MAIN_ID = mainSessionId(0);
 export const MAIN_SESSION: Session = {
   id: MAIN_ID,
@@ -186,6 +188,15 @@ export const SYSTEM_SESSION: Session = {
   live: false,
   last_activity: "",
 };
+
+export function sessionIdForRuntimeAgent(
+  agent: Pick<RuntimeAgentRosterEntry, "id" | "agent_key">,
+  currentMainSeg = 0,
+): string {
+  if (agent.agent_key === "mainagent") return mainSessionId(currentMainSeg);
+  if (agent.agent_key === "planner") return PLANNER_ID;
+  return `agent-${agent.id}`;
+}
 
 export function keyForSession(session: Session): string {
   if (session.role === "mainagent") return `main:${session.seg ?? 0}`;

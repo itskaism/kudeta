@@ -12,13 +12,12 @@ import {
   Sidebar,
   SidebarContent,
   SidebarFooter,
-  SidebarGroup,
-  SidebarGroupContent,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
+  useSidebar,
 } from "@/components/ui/sidebar";
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
@@ -27,13 +26,13 @@ import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 import { NavMain } from "./nav-main";
 import { NavUser } from "./nav-user";
-import { SearchTrigger } from "./search-dialog";
 import { onSidebarKeyDown } from "./sidebar-keys";
 
 // Variant and collapse mode follow the preference store once its DOM hydration
 // has run; before that the props supplied by the layout are authoritative.
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const currentUser = useCurrentUser();
+  const { setOpenMobile } = useSidebar();
   const groups = useMemo(() => buildLeftSidebarGroups(currentUser.role), [currentUser.role]);
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((state) => ({
@@ -56,7 +55,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
               asChild
               className="group-data-[collapsible=icon]:mx-auto group-data-[collapsible=icon]:justify-center [&_svg]:size-5"
             >
-              <Link prefetch={false} href="/chat" aria-label={APP_CONFIG.name}>
+              <Link prefetch={false} href="/chat" aria-label={APP_CONFIG.name} onClick={() => setOpenMobile(false)}>
                 <KudetaMark className="size-5 shrink-0" />
                 <span className="font-heading font-semibold text-xl tracking-tight group-data-[collapsible=icon]:hidden">
                   {APP_CONFIG.name}
@@ -66,19 +65,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
-      <SidebarContent className="justify-between" onKeyDown={onSidebarKeyDown}>
+      <SidebarContent onKeyDown={onSidebarKeyDown}>
         <NavMain items={groups} userKey={currentUser.username} />
-        <div className="mt-auto border-t pt-1">
-          <SidebarGroup className="pt-0">
-            <SidebarGroupContent>
-              <SidebarMenu>
-                <SidebarMenuItem>
-                  <SearchTrigger sidebar />
-                </SidebarMenuItem>
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        </div>
       </SidebarContent>
       <SidebarFooter className="border-t">
         <NavUser user={currentUser} />

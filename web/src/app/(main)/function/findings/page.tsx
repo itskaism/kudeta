@@ -147,8 +147,26 @@ export default function FindingsPage() {
   React.useEffect(() => {
     let disposed = false;
     let failed = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    const schedule = () => {
+      clearTimer();
+      if (disposed || document.visibilityState === "hidden") return;
+      timer = setTimeout(() => void poll(), 3000);
+    };
+
     async function poll() {
+      clearTimer();
+      if (disposed || inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
       const version = retestVersion.current;
       try {
         const rows = await api.activeFindingRetests();
@@ -159,13 +177,25 @@ export default function FindingsPage() {
         if (!disposed && !failed) toast.error(`Failed to load retest status: ${(cause as Error).message}`);
         failed = true;
       } finally {
-        if (!disposed) timer = setTimeout(() => void poll(), 3000);
+        inFlight = false;
+        if (!disposed) schedule();
       }
     }
-    void poll();
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+        return;
+      }
+      void poll();
+    };
+
+    if (document.visibilityState !== "hidden") void poll();
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       disposed = true;
-      clearTimeout(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
 
