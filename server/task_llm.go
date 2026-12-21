@@ -805,8 +805,58 @@ func injectPendingPostSteer(ctx context.Context, req llm.CompletionRequest) llm.
 	return req
 }
 
+// workerAttrKey records an explicit per-worker attribution label on ctx so
+// taskLLMRuntime and vision metering preserve specific worker identities
+// without overwriting them with generic role names.
+type workerAttrKey struct{}
+
+// workerAttributionLabel formats a worker name for llm_usage.worker. Using the
+// "worker:" prefix separates individual workers (for example "worker:Worker-67"
+// or "worker:sqli-probe") while preventing model-chosen child names from
+// colliding with reserved role labels such as "judge" or "planner".
+func workerAttributionLabel(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "worker" {
+		return "worker"
+	}
+	if strings.HasPrefix(name, "worker:") {
+		return name
+	}
+	return "worker:" + name
+}
+
+func withWorkerAttribution(ctx context.Context, name string) context.Context {
+	label := workerAttributionLabel(name)
+	ctx = llmrec.WithWorker(ctx, label)
+	return context.WithValue(ctx, workerAttrKey{}, label)
+}
+
+func workerAttributionFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	label, _ := ctx.Value(workerAttrKey{}).(string)
+	return strings.TrimSpace(label)
+}
+
+// withUsageWorker ensures worker-lane calls carry a specific worker identifier
+// in llm_usage.worker without disturbing explicit attributions (such as
+// "judge", "retester", or a named runtime worker) or non-worker sessions.
+func (r *taskLLMRuntime) withUsageWorker(ctx context.Context) context.Context {
+	if workerAttributionFrom(ctx) != "" {
+		return ctx
+	}
+	if r.agentKey == "worker" {
+		if ri := agent.RunInfoFrom(ctx); ri.IntentID > 0 {
+			return withWorkerAttribution(ctx, fmt.Sprintf("Worker-%d", ri.IntentID))
+		}
+	}
+	return ctx
+}
+
 func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
+	ctx = r.withUsageWorker(ctx)
 	req = injectPendingPostSteer(ctx, req)
 	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
@@ -815,6 +865,7 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 // failure is safe to replay on the same provider or the next profile.
 func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
+	ctx = r.withUsageWorker(ctx)
 	req = injectPendingPostSteer(ctx, req)
 	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
@@ -1155,10 +1206,40 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	return true
 }
 
+// dropTaskAgents removes a deleted or archived task's cached agent bundle and
+// evicts any in-memory planner todos retained for that task.
+func (s *Server) dropTaskAgents(taskID string, expID int64) {
+	if s == nil {
+		return
+	}
+	s.taskAgentMu.Lock()
+	bundle := s.taskAgents[taskID]
+	delete(s.taskAgents, taskID)
+	s.taskAgentMu.Unlock()
+	if bundle == nil || bundle.pl == nil {
+		return
+	}
+	if numID, err := parseTaskID(taskID); err == nil && numID > 0 {
+		bundle.pl.ClearTaskTodos(numID)
+	}
+	if expID > 0 {
+		bundle.pl.ClearTaskTodos(expID)
+	}
+}
+
 func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
+	dropped := s.taskAgents
 	s.taskAgents = map[string]*taskAgentBundle{}
 	s.taskAgentMu.Unlock()
+	for taskID, bundle := range dropped {
+		if bundle == nil || bundle.pl == nil {
+			continue
+		}
+		if numID, err := parseTaskID(taskID); err == nil && numID > 0 {
+			bundle.pl.ClearTaskTodos(numID)
+		}
+	}
 	ClearEffortProviderCache()
 }
 

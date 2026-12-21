@@ -532,8 +532,8 @@ func findArchiveAssetNaturalID(tx *sql.Tx, row map[string]any) (int64, bool, err
 	case "ip":
 		query, args = `SELECT id FROM assets WHERE type='ip' AND ip=$1`, []any{text("ip")}
 	case "subdomain":
-		query, args = `SELECT id FROM assets WHERE type='subdomain' AND domain=$1 AND COALESCE(record_type,'')=$2`,
-			[]any{text("domain"), text("record_type")}
+		query, args = `SELECT id FROM assets WHERE type='subdomain' AND domain=$1`,
+			[]any{text("domain")}
 	case "app":
 		if bundle := text("bundle_id"); bundle != "" {
 			query, args = `SELECT id FROM assets WHERE type='app' AND bundle_id=$1`, []any{bundle}

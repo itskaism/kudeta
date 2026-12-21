@@ -489,12 +489,12 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}()
 
 	status, reason := "failed", convRetestFailedToStart
+	if thread.AgentKey != "" {
+		// Conversation session ids ("conv-N") do not encode an agent lane, so
+		// bind the agent key explicitly for llm_usage and llm_records.
+		ctx = llmrec.WithWorker(ctx, thread.AgentKey)
+	}
 	if thread.AgentKey == db.FindingRetestAgentKey {
-		// The metering session is the conversation id ("conv-N"), which encodes
-		// neither the task nor a lane. Bind both explicitly: the lane here, the
-		// owning task once the retest row resolves, so every model call lands on
-		// the engagement's ledger instead of an unattributed row.
-		ctx = llmrec.WithWorker(ctx, db.FindingRetestAgentKey)
 		retest, err := s.m.pg.FindingRetestForConversation(context.Background(), thread.ID)
 		if err != nil {
 			log.Printf("[conv %d] load retest: %v", thread.ID, err)
@@ -622,6 +622,15 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	}
 	behavior := s.readTriggerBehavior(agentKey)
 	s.queueMu.Lock()
+	if s.triggerCfg == nil {
+		s.triggerCfg = map[string]triggerBehavior{}
+	}
+	if s.triggerQ == nil {
+		s.triggerQ = map[string][]triggeredRun{}
+	}
+	if s.triggerActive == nil {
+		s.triggerActive = map[string]int{}
+	}
 	s.triggerCfg[agentKey] = behavior
 	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{
 		agentKey: agentKey, title: title, message: message,

@@ -137,6 +137,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		base = actool.DefaultTools()
 	}
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, AgentKey: agentKey})
+	ctx, prov := applyRoleEffort(ctx, c.prov, agentKey, "")
 	base = appendWebSearch(base, ws)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
@@ -164,7 +165,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		}
 	}
 	opts := agentcore.Options{
-		Provider:        c.prov,
+		Provider:        prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           tools,

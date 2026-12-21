@@ -169,9 +169,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 			// the counts plus the post-commit cleanup warning as a 200.
 			s.invalidateScopeCache(deletedExpID)
 			s.engine.StopTask(id)
-			s.taskAgentMu.Lock()
-			delete(s.taskAgents, id)
-			s.taskAgentMu.Unlock()
+			s.dropTaskAgents(id, deletedExpID)
 			deleted = true
 			writeCommittedTaskDelete(w, result, err)
 			return
@@ -184,9 +182,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	// delete barrier is released.
 	s.invalidateScopeCache(deletedExpID)
 	s.engine.StopTask(id)
-	s.taskAgentMu.Lock()
-	delete(s.taskAgents, id)
-	s.taskAgentMu.Unlock()
+	s.dropTaskAgents(id, deletedExpID)
 	deleted = true
 	writeJSON(w, 200, result)
 }

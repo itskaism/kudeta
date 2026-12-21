@@ -39,6 +39,7 @@ func scanMeta(rows *sql.Rows) (ExchangeMeta, error) {
 
 // Search returns paged metadata for a host, newest first.
 func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
+	t.Flush()
 	if size <= 0 || size > 500 {
 		size = 100
 	}
@@ -122,6 +123,7 @@ func statusFilter(token string) (cond string, args []any, ok bool) {
 
 // Page returns one filtered, ordered page plus the total match count.
 func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
+	t.Flush()
 	if size <= 0 || size > 500 {
 		size = 100
 	}
@@ -202,6 +204,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 // Get rebuilds both raw sides of an exchange, falling back to the legacy tree
 // for rows recorded before bodies moved into SQLite.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
+	t.Flush()
 	var reqHead, respHead string
 	var reqBody, respBody []byte
 	var reqBlob, respBlob sql.NullString
@@ -249,6 +252,7 @@ type HostCount struct {
 
 // Hosts lists distinct hosts, most recent activity first.
 func (t *Traffic) Hosts() ([]HostCount, error) {
+	t.Flush()
 	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
 	if err != nil {
 		return nil, err
@@ -268,6 +272,7 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 
 // Count returns the number of recorded exchanges.
 func (t *Traffic) Count() (int, error) {
+	t.Flush()
 	var n int
 	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
 	return n, err
@@ -276,6 +281,7 @@ func (t *Traffic) Count() (int, error) {
 // query is the agent-facing search: host is required, page size defaults to 3
 // and caps at 10.
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	t.Flush()
 	if limit <= 0 {
 		limit = 3
 	}

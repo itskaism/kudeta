@@ -204,7 +204,7 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 // findingsExport streams the Findings page selection.
 //
 //	scope  = filtered (keep page filters) | all | selected (checked ids)
-//	format = md-single | md-zip | csv | json
+//	format = md-single | md-zip | csv | json | sarif
 //	ids    = comma-separated ids, required for scope=selected
 //	the filter params severity/status/vulnclass/task_id/q/sort apply to scope=filtered
 func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
@@ -299,6 +299,15 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
+	case "sarif":
+		assets := s.resolveFindingAssets(fs)
+		payload, err := report.FindingsSARIFWithAssets(fs, assets, now)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		setDownload("application/sarif+json; charset=utf-8", "findings-"+stamp+".sarif.json")
+		_, _ = w.Write(payload)
 	default:
 		writeErr(w, 400, "bad format: "+format)
 	}

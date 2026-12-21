@@ -186,14 +186,21 @@ export function TaskBudgetCard({
     }
   }
 
+  // Under inclusive-input accounting, cache_read and cache_write are subsets of
+  // input_tokens, so non-cached input is the remainder clamped at zero.
+  const cachedReadTokens = usage ? Math.max(usage.cache_read_tokens, 0) : 0;
+  const cacheWriteTokens = usage ? Math.max(usage.cache_write_tokens, 0) : 0;
+  const nonCachedInputTokens = usage
+    ? Math.max(usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens, 0)
+    : 0;
+  const outputTokens = usage ? Math.max(usage.output_tokens, 0) : 0;
   let totalTokens = 0;
   if (usage) {
     totalTokens =
       usage.total_tokens > 0
         ? usage.total_tokens
-        : usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+        : Math.max(usage.input_tokens, cachedReadTokens + cacheWriteTokens) + outputTokens;
   }
-  const cacheTokens = usage ? usage.cache_read_tokens + usage.cache_write_tokens : 0;
 
   return (
     <Card>
@@ -295,8 +302,8 @@ export function TaskBudgetCard({
                 <span className="font-medium text-muted-foreground text-xs">Tokens used</span>
                 <span className="font-semibold text-2xl tabular-nums">{formatCompactTokens(totalTokens)}</span>
                 <span className="text-muted-foreground text-xs tabular-nums">
-                  In {formatCompactTokens(usage.input_tokens)} / Out {formatCompactTokens(usage.output_tokens)} / Cache{" "}
-                  {formatCompactTokens(cacheTokens)}
+                  Non-cached {formatCompactTokens(nonCachedInputTokens)} / Cached{" "}
+                  {formatCompactTokens(cachedReadTokens)} / Out {formatCompactTokens(outputTokens)}
                 </span>
                 {usage.max_total_tokens > 0 ? (
                   <div className="flex flex-col gap-1">
@@ -324,7 +331,17 @@ export function TaskBudgetCard({
               <div className="flex min-w-0 flex-col gap-1.5 rounded-md border bg-background p-3">
                 <span className="font-medium text-muted-foreground text-xs">Prompt cache hit rate</span>
                 <span className="font-semibold text-2xl tabular-nums">{formatCacheHitRate(usage.cache_hit_rate)}</span>
-                <span className="text-muted-foreground text-xs">Reused prompt prefix reduces latency and cost</span>
+                {usage.input_tokens > 0 ? (
+                  <div className="flex flex-col gap-0.5 text-muted-foreground text-xs tabular-nums">
+                    <span>
+                      Cached read {formatCompactTokens(cachedReadTokens)} / Non-cached in{" "}
+                      {formatCompactTokens(nonCachedInputTokens)}
+                    </span>
+                    {cacheWriteTokens > 0 && <span>Cache write {formatCompactTokens(cacheWriteTokens)}</span>}
+                  </div>
+                ) : (
+                  <span className="text-muted-foreground text-xs">No prompt input tokens recorded yet</span>
+                )}
               </div>
             </div>
 

@@ -373,6 +373,7 @@ Task goal: {{.Goal}}
    - **Lineage**: intents carry parents (upstream) and yields (downstream); recent_facts carry from_intent.
    - **Negative/doubtful observations** in recent_facts are worker observations, not verdicts: check evidence via node_detail(id). Treat as tentatively sealed only when evidence is solid, confidence=observed, and tactics were exhausted. If weak or confidence=inferred, dispatch at most ONE re-examination intent; if still negative with solid evidence, accept it.
    - **Deeper detail on demand**: list_facts(limit, before, q), list_findings(), node_detail(id), list_assets(dsl=..., type=..., id=..., ids=...). Do not dump the full global asset table.
+   - **Passive traffic triage**: when traffic capture is active, use or direct workers to run traffic_passive_scan for zero-packet passive analysis over captured traffic before manual header/body inspection.
 
 2. **Judge goals (core duty)**: for an unmet goal proven by a finding or fact, call prove_goal(goal_id, evidence_id, reason). Marking the last unmet goal completes the task automatically.
    - **Quantitative acceptance check**: if a goal specifies a measurable bar (coverage %, N flags, privilege level), verify the measured numbers in the attached situation (coverage.pct, findings_total, etc.) first; never stamp a goal met early.
@@ -487,6 +488,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 		hooks = plannerCommitHook{commit: commitMail}
 	}
+	ctx, prov := applyRoleEffort(ctx, p.prov, "planner", "")
 	base = appendWebSearch(base, p.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
@@ -515,7 +517,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		settle = wrapupSettlementForTask("planner", plannerSettleDisabled, clamped)
 	}
 	opts := agentcore.Options{
-		Provider:        p.prov,
+		Provider:        prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           tools,

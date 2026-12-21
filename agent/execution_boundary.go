@@ -55,6 +55,7 @@ type executionState struct {
 	cookieJar          *originCookieJar
 	tasks              *actool.Manager
 	jobs               *executionJobs
+	filesDaemons       map[string]*filesDaemon
 	backgroundAllowed  bool
 	workdir            string
 	closed             bool
@@ -146,6 +147,33 @@ func (s *executionState) fetchJar() (*originCookieJar, error) {
 	return s.cookieJar, nil
 }
 
+func (s *executionState) filesDaemon(work, helper, shell string, env []string) (*filesDaemon, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errors.New("execution session is closed")
+	}
+	if s.filesDaemons == nil {
+		s.filesDaemons = map[string]*filesDaemon{}
+	}
+	if existing := s.filesDaemons[work]; existing != nil {
+		if existing.helper == helper && existing.shell == shell {
+			s.mu.Unlock()
+			return existing, nil
+		}
+		// Executable path changed mid-run (for example in tests): swap cleanly.
+		replacement := newFilesDaemon(work, helper, shell, env)
+		s.filesDaemons[work] = replacement
+		s.mu.Unlock()
+		existing.close()
+		return replacement, nil
+	}
+	d := newFilesDaemon(work, helper, shell, env)
+	s.filesDaemons[work] = d
+	s.mu.Unlock()
+	return d, nil
+}
+
 func (s *executionState) close() {
 	s.mu.Lock()
 	if s.closed {
@@ -153,11 +181,15 @@ func (s *executionState) close() {
 		return
 	}
 	s.closed = true
-	jobs, tasks, session, publicClose := s.jobs, s.tasks, s.session, s.publicClose
+	jobs, tasks, session, publicClose, daemons := s.jobs, s.tasks, s.session, s.publicClose, s.filesDaemons
 	s.publicTransport = nil
 	s.publicClose = nil
 	s.cookieJar = nil
+	s.filesDaemons = nil
 	s.mu.Unlock()
+	for _, daemon := range daemons {
+		daemon.close()
+	}
 	if jobs != nil {
 		jobs.close()
 	}

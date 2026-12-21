@@ -29,7 +29,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { api } from "@/lib/api";
+import { api, type FindingExportFormat } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { statusMeta } from "@/lib/status";
 import type { ActiveFindingRetest, Finding, FindingGroup, FindingStats, FindingStatus, Severity } from "@/lib/types";
@@ -247,7 +247,7 @@ export default function FindingsPage() {
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
-  const [exportFormat, setExportFormat] = React.useState<"md-single" | "md-zip" | "csv" | "json">("md-single");
+  const [exportFormat, setExportFormat] = React.useState<FindingExportFormat>("md-single");
   const [exporting, setExporting] = React.useState(false);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
@@ -1068,16 +1068,19 @@ export default function FindingsPage() {
             <div className="flex flex-col gap-2">
               <span className="text-xs text-muted-foreground">Export scope</span>
               <RadioGroup value={exportScope} onValueChange={(value) => setExportScope(value as typeof exportScope)}>
-                <label htmlFor="export-scope-filtered" className="flex items-center gap-2 text-sm">
+                <label htmlFor="export-scope-filtered" className="flex cursor-pointer items-center gap-2 text-sm">
                   <RadioGroupItem id="export-scope-filtered" value="filtered" /> Export the current filter results (
                   {filteredTotal ?? "-"} items)
                 </label>
-                <label htmlFor="export-scope-all" className="flex items-center gap-2 text-sm">
+                <label htmlFor="export-scope-all" className="flex cursor-pointer items-center gap-2 text-sm">
                   <RadioGroupItem id="export-scope-all" value="all" /> Export all
                 </label>
                 <label
                   htmlFor="export-scope-selected"
-                  className={cn("flex items-center gap-2 text-sm", selectedIds.size === 0 && "text-muted-foreground")}
+                  className={cn(
+                    "flex items-center gap-2 text-sm",
+                    selectedIds.size === 0 ? "cursor-not-allowed text-muted-foreground" : "cursor-pointer",
+                  )}
                 >
                   <RadioGroupItem id="export-scope-selected" value="selected" disabled={selectedIds.size === 0} />
                   Export the {selectedIds.size} selected items
@@ -1087,20 +1090,29 @@ export default function FindingsPage() {
 
             <div className="flex flex-col gap-2">
               <span className="text-xs text-muted-foreground">Export format</span>
-              <RadioGroup value={exportFormat} onValueChange={(value) => setExportFormat(value as typeof exportFormat)}>
-                <label htmlFor="export-format-md-single" className="flex items-center gap-2 text-sm">
+              <RadioGroup value={exportFormat} onValueChange={(value) => setExportFormat(value as FindingExportFormat)}>
+                <label htmlFor="export-format-md-single" className="flex cursor-pointer items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-md-single" value="md-single" /> Markdown summary report (a single
                   .md file)
                 </label>
-                <label htmlFor="export-format-md-zip" className="flex items-center gap-2 text-sm">
+                <label htmlFor="export-format-md-zip" className="flex cursor-pointer items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-md-zip" value="md-zip" /> Markdown per finding (one .md per
                   vulnerability, packaged as .zip)
                 </label>
-                <label htmlFor="export-format-csv" className="flex items-center gap-2 text-sm">
+                <label htmlFor="export-format-csv" className="flex cursor-pointer items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-csv" value="csv" /> CSV table (.csv)
                 </label>
-                <label htmlFor="export-format-json" className="flex items-center gap-2 text-sm">
+                <label htmlFor="export-format-json" className="flex cursor-pointer items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-json" value="json" /> JSON (.json)
+                </label>
+                <label htmlFor="export-format-sarif" className="flex cursor-pointer items-start gap-2 text-sm">
+                  <RadioGroupItem id="export-format-sarif" value="sarif" className="mt-0.5" />
+                  <span className="flex flex-col gap-0.5">
+                    <span>SARIF 2.1.0 (.sarif.json)</span>
+                    <span className="text-muted-foreground text-xs">
+                      Static Analysis Results Interchange Format for GitHub Code Scanning and CI pipelines.
+                    </span>
+                  </span>
                 </label>
               </RadioGroup>
             </div>

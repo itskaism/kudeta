@@ -193,6 +193,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
+	m.SetOnTaskDeleted(s.dropTaskAgents)
 	s.engine.SetChatCanceler(s.cancelTaskChat)
 	s.engine.SetTaskEventNotifier(s.notifyTaskEvents)
 	// Warm the stored password; on a blank database seed it from
@@ -297,16 +298,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.toolUsage = newToolUsageSink(ctx, m.pg)
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // expose skills/MCP plus traffic and orchestration tools
 		domainReg := buildDomainReg(m.Assets())
-		wireToolsWithRecorder(m.pg, domainReg, s.toolUsage) // built-in tool table: per-agent filtering, overrides, defaults
-		seedPrompts(m.pg)            // seed default prompt bodies when missing
+		s.seedCatalog(domainReg)     // tool resolver + digest-gated builtin seeding + one-time migrations
 		warnBrokenSkills(s.skillDir) // report skills whose frontmatter did not parse
-		s.seedOrchestrationTools()   // seed cross-task orchestration tools
-		if err := s.seedFindingRetester(); err != nil {
-			log.Printf("[retester] seed: %v", err)
-		}
-		if err := m.pg.SeedBuiltinSkillVisibility(); err != nil {
-			log.Printf("[skills] seed visibility: %v", err)
-		}
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // detect and store a python interpreter when none is set
 		go newScheduler(s).Run(s.ctx) // P3 scheduling for custom agents

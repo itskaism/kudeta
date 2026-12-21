@@ -241,7 +241,8 @@ func workerTrafficBlock(recording bool) string {
 	if !recording {
 		return ""
 	}
-	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob: review responses and find already-visited resources; **check the traffic first, do not curl the same URL twice**. traffic_search **requires a host** and by default returns 3 compact index entries (id/method/url/status/resp_len, no response content), so raise limit when needed; body_contains searches request/response bodies (min 3 chars); use traffic_get(id) for raw content and traffic_blob(hash) for @blob sha256:<hash> bodies."
+	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob: review responses and find already-visited resources; **check the traffic first, do not curl the same URL twice**. traffic_search **requires a host** and by default returns 3 compact index entries (id/method/url/status/resp_len, no response content), so raise limit when needed; body_contains searches request/response bodies (min 3 chars); use traffic_get(id) for raw content and traffic_blob(hash) for @blob sha256:<hash> bodies." +
+		"\n- traffic_passive_scan: run zero-packet passive analysis over captured traffic before burning turns on redundant manual header/body inspection."
 }
 
 // artifactSpec is section [C] for planner and main: artifacts belong in the
@@ -475,13 +476,16 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	base = append(base, defaultToolsExcept(exclude...)...)
 	ri := RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID}
+	explicitEffort := ""
 	if rt != nil && rt.Agent != nil {
 		ri.AgentID, ri.AgentGeneration = rt.Agent.ID, rt.Agent.Generation
 		ri.ToolNames = rt.Agent.ToolNames
+		explicitEffort = rt.Agent.ReasoningEffort
 		ri.ReasoningEffort = rt.Agent.ReasoningEffort
 	}
 
 	ctx = WithRunInfo(ctx, ri)
+	ctx, prov := applyRoleEffort(ctx, w.prov, "worker", explicitEffort)
 	base = appendWebSearch(base, w.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
@@ -561,7 +565,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	opts := agentcore.Options{
-		Provider:        w.prov,
+		Provider:        prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           tools,

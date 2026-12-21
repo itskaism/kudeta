@@ -84,6 +84,7 @@ func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, tot
 // and unlinks run lock-free while honoring blobGCGrace so concurrent spill()
 // writes are never unlinked before commit. Callers must not hold wmu.
 func (t *Traffic) gcBlobs() error {
+	t.Flush()
 	refs, legacy, err := t.snapshotLiveBlobRefs()
 	if err != nil {
 		return err

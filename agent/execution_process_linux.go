@@ -15,6 +15,13 @@ func configureJobProcess(cmd *exec.Cmd) error {
 	return nil
 }
 
+// configureDaemonProcess isolates a long-lived sandbox daemon into its own
+// process group without Pdeathsig, avoiding spurious kills if the spawning Go
+// OS thread exits while stdin EOF and explicit group kill still guarantee cleanup.
+func configureDaemonProcess(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
 func stopJobProcess(process *os.Process) error {
 	if process == nil {
 		return os.ErrProcessDone

@@ -571,19 +571,33 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	// The capture prefix is read before the client is served; a longer body is
-	// streamed on and the stored side is marked truncated.
-	head, _ := io.ReadAll(io.LimitReader(resp.Body, captureLimit+1))
-	respCaptured, respTruncated := capturePrefix(head)
-	// Capture before writing so a client disconnect cannot lose evidence of an
-	// exchange the upstream really served.
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil && resp.ContentLength == -1 && out.Method != http.MethodHead &&
+		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
+		flusher.Flush()
+	}
+
+	// Stream response bytes straight to the client while teeing at most
+	// captureLimit bytes into memory so streaming responses never stall.
+	var capBuf *cappedBuffer
+	var bodySrc io.Reader = resp.Body
+	if g.opts.Observe != nil {
+		capBuf = &cappedBuffer{limit: captureLimit}
+		bodySrc = io.TeeReader(resp.Body, capBuf)
+	}
+	dst := io.Writer(w)
+	if flusher != nil {
+		dst = flushingWriter{w: w, flusher: flusher}
+	}
+	_, copyErr := io.Copy(dst, bodySrc)
+
 	if g.opts.Observe != nil {
 		observe := g.opts.Observe
 		exchange := Exchange{
 			Method: out.Method, URL: u.String(), Status: resp.StatusCode,
 			RequestHeaders: out.Header.Clone(), ResponseHeaders: resp.Header.Clone(),
-			RequestBody: reqCaptured, ResponseBody: respCaptured,
-			RequestTruncated: reqTruncated, ResponseTruncated: respTruncated,
+			RequestBody: reqCaptured, ResponseBody: capBuf.bytes(),
+			RequestTruncated: reqTruncated, ResponseTruncated: capBuf.truncated || copyErr != nil,
 			CapturedAt: started,
 		}
 		func() {
@@ -591,17 +605,50 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 			observe(exchange)
 		}()
 	}
-	if _, err := w.Write(respCaptured); err != nil {
-		return
+}
+
+// cappedBuffer records up to limit bytes and notes if more bytes were written.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-	if respTruncated {
-		// head holds one byte beyond the stored prefix; forward it before the
-		// rest so the client receives the exact wire body.
-		if _, err := w.Write(head[captureLimit:]); err != nil {
-			return
+	rem := c.limit - c.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = c.buf.Write(p)
+		} else {
+			_, _ = c.buf.Write(p[:rem])
+			c.truncated = true
 		}
-		_, _ = io.Copy(w, resp.Body)
+	} else {
+		c.truncated = true
 	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) bytes() []byte {
+	return c.buf.Bytes()
+}
+
+// flushingWriter flushes each forwarded chunk immediately so streaming
+// responses never stall behind ResponseWriter buffering.
+type flushingWriter struct {
+	w       http.ResponseWriter
+	flusher http.Flusher
+}
+
+func (f flushingWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if n > 0 && f.flusher != nil {
+		f.flusher.Flush()
+	}
+	return n, err
 }
 
 // capturePrefix keeps at most captureLimit bytes and reports whether the input

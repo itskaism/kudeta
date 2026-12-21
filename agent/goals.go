@@ -98,6 +98,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	if ts != nil {
 		ctx = transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-goals", ts.ID()))
 	}
+	ctx, prov = applyRoleEffort(ctx, prov, "goals", "")
 	// worker "goals" tags goal provenance; ts/taskID link each goal under the task
 	// root. This is the catalog's real set_goals tool, so web edits apply here too.
 	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals"}

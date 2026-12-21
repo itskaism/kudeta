@@ -28,7 +28,7 @@ func gzipResponseMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Add("Vary", "Accept-Encoding")
+		ensureVaryAcceptEncoding(w.Header())
 		gw := &gzipResponseWriter{ResponseWriter: w}
 		defer gw.Close()
 		next.ServeHTTP(gw, r)
@@ -39,9 +39,27 @@ func isUpgradeRequest(r *http.Request) bool {
 	return r.Header.Get("Upgrade") != ""
 }
 
-// acceptsGzip reports whether an Accept-Encoding header admits gzip with a
-// non-zero quality weight (RFC 9110 section 12.5.3).
-func acceptsGzip(header string) bool {
+func ensureVaryAcceptEncoding(h http.Header) {
+	for _, existing := range h.Values("Vary") {
+		for _, tok := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept-Encoding")
+}
+
+// acceptsEncoding parses RFC 9110 section 12.5.3 Accept-Encoding quality
+// weights for target. When allowWildcard is true, "*" matches unless target was
+// explicitly listed (for example "gzip;q=0, *").
+func acceptsEncoding(header, target string, allowWildcard bool) (bool, float64) {
+	var (
+		exactSet  bool
+		exactQ    float64
+		wildSet   bool
+		wildQ     float64
+	)
 	for _, part := range strings.Split(header, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -49,7 +67,7 @@ func acceptsGzip(header string) bool {
 		}
 		segs := strings.Split(part, ";")
 		coding := strings.ToLower(strings.TrimSpace(segs[0]))
-		if coding != "gzip" && coding != "*" {
+		if coding != target && (!allowWildcard || coding != "*") {
 			continue
 		}
 		q := 1.0
@@ -61,11 +79,44 @@ func acceptsGzip(header string) bool {
 				}
 			}
 		}
-		if q > 0 {
-			return true
+		if coding == target {
+			exactSet = true
+			exactQ = q
+		} else if coding == "*" {
+			wildSet = true
+			wildQ = q
 		}
 	}
-	return false
+	if exactSet {
+		return exactQ > 0, exactQ
+	}
+	if wildSet {
+		return wildQ > 0, wildQ
+	}
+	return false, 0
+}
+
+// acceptsGzip reports whether an Accept-Encoding header admits gzip with a
+// non-zero quality weight (RFC 9110 section 12.5.3).
+func acceptsGzip(header string) bool {
+	ok, _ := acceptsEncoding(header, "gzip", true)
+	return ok
+}
+
+// negotiateStaticEncoding selects the preferred pre-compressed encoding for
+// static assets ("br", "gzip", or "" for identity), preferring Brotli over gzip
+// whenever accepted at equal or higher quality.
+func negotiateStaticEncoding(header string) string {
+	brOK, brQ := acceptsEncoding(header, "br", false)
+	gzOK, gzQ := acceptsEncoding(header, "gzip", true)
+	switch {
+	case brOK && (!gzOK || brQ >= gzQ):
+		return "br"
+	case gzOK:
+		return "gzip"
+	default:
+		return ""
+	}
 }
 
 func isCompressibleContentType(ct string) bool {

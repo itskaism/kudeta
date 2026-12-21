@@ -7,9 +7,13 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -271,5 +275,169 @@ func TestRecordObservedURLTemplateMatchesProxy(t *testing.T) {
 	want := "/api/users/{id}/orders/{uuid}"
 	if tmpl != want {
 		t.Fatalf("url_template=%q, want %q", tmpl, want)
+	}
+}
+
+func TestRecordObservedBatchedConcurrentIngestion(t *testing.T) {
+	tr, _ := openTraffic(t)
+	const total = 100
+	now := time.Now()
+
+	ids := make([]string, total)
+	errs := make([]error, total)
+	var wg sync.WaitGroup
+	for i := range total {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ids[idx], errs[idx] = tr.RecordObserved(ObservedExchange{
+				Method:          "GET",
+				URL:             fmt.Sprintf("https://batch.local/api/items/%d", idx),
+				Status:          200,
+				ResponseHeaders: http.Header{"Content-Type": {"application/json"}},
+				ResponseBody:    fmt.Appendf(nil, `{"item":%d,"tag":"batched_marker_%03d"}`, idx, idx),
+				CapturedAt:      now,
+			}, ExchangeSource{TaskID: 21, CapturedAt: now})
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("RecordObserved[%d] err=%v", i, err)
+		}
+		if ids[i] == "" {
+			t.Fatalf("RecordObserved[%d] returned empty id", i)
+		}
+	}
+
+	// Immediate visibility via Query/Count/Hosts/Get without manual sleeps.
+	count, err := tr.Count()
+	if err != nil || count != total {
+		t.Fatalf("Count()=%d err=%v, want %d", count, err, total)
+	}
+	hosts, err := tr.Hosts()
+	if err != nil || len(hosts) != 1 || hosts[0].Host != "batch.local" || hosts[0].Count != total {
+		t.Fatalf("Hosts()=%+v err=%v", hosts, err)
+	}
+	if _, resp, err := tr.Get(ids[0]); err != nil || !strings.Contains(resp, "batched_marker_000") {
+		t.Fatalf("Get(%s) resp=%q err=%v", ids[0], resp, err)
+	}
+	if rows, err := tr.query("batch.local", "", "batched_marker_099", 0, 10); err != nil || len(rows) != 1 {
+		t.Fatalf("query FTS rows=%d err=%v, want 1", len(rows), err)
+	}
+
+	txs := tr.batchTxCount.Load()
+	if txs == 0 || txs >= total {
+		t.Fatalf("batchTxCount=%d, want 1 <= txs < %d (writes did not coalesce into batched transactions)", txs, total)
+	}
+}
+
+func TestRecordObservedRetestSyncAndTimerFlush(t *testing.T) {
+	tr, _ := openTraffic(t)
+	now := time.Now()
+
+	// RetestID > 0 must commit synchronously before RecordObserved returns.
+	retestID, err := tr.RecordObserved(ObservedExchange{
+		Method: "POST", URL: "https://sync.local/retest", Status: 200,
+		ResponseBody: []byte("retest-sync-body"), CapturedAt: now,
+	}, ExchangeSource{TaskID: 31, RetestID: 77, CapturedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotStatus int
+	// Query raw tr.db directly (bypassing tr.DB()/Flush) to prove synchronous commit.
+	if err := tr.db.QueryRow(`SELECT status FROM exchanges WHERE id=?`, retestID).Scan(&gotStatus); err != nil || gotStatus != 200 {
+		t.Fatalf("retest row not committed synchronously: status=%d err=%v", gotStatus, err)
+	}
+
+	// RetestID == 0 partial batch must flush automatically on the 50ms timer.
+	asyncID, err := tr.RecordObserved(ObservedExchange{
+		Method: "GET", URL: "https://timer.local/auto", Status: 201,
+		ResponseBody: []byte("timer-flush-body"), CapturedAt: now,
+	}, ExchangeSource{TaskID: 31, RetestID: 0, CapturedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		var status int
+		if err := tr.db.QueryRow(`SELECT status FROM exchanges WHERE id=?`, asyncID).Scan(&status); err == nil && status == 201 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("async exchange %s was not flushed by background timer within 1s", asyncID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRecordObservedCloseDrainsAndSpillsOutsideLock(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.blobGCGrace = 0
+	now := time.Now()
+	spilledBody := bytes.Repeat([]byte("SPILL_PAYLOAD_"), maxInlineBody/14+20)
+
+	const total = 40
+	var wg sync.WaitGroup
+	for i := range total {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			body := fmt.Appendf(nil, "small-%d", idx)
+			if idx%10 == 0 {
+				body = spilledBody
+			}
+			if _, err := tr.RecordObserved(ObservedExchange{
+				Method:          "GET",
+				URL:             fmt.Sprintf("https://drain.local/r/%d", idx),
+				Status:          200,
+				ResponseHeaders: http.Header{"Content-Type": {"text/plain"}},
+				ResponseBody:    body,
+				CapturedAt:      now,
+			}, ExchangeSource{TaskID: 44, CapturedAt: now}); err != nil {
+				t.Errorf("RecordObserved[%d] err=%v", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Close immediately without calling Flush; Close must drain all queued items cleanly.
+	if err := tr.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	// Second Close and Flush after Close must remain safe and race-free.
+	tr.Flush()
+	_ = tr.Close()
+
+	// Enqueue after Close fails cleanly instead of panicking on a closed channel.
+	if _, err := tr.RecordObserved(ObservedExchange{
+		Method: "GET", URL: "https://drain.local/after-close", Status: 200, CapturedAt: now,
+	}, ExchangeSource{TaskID: 44, CapturedAt: now}); err == nil {
+		t.Fatal("RecordObserved succeeded after Close")
+	}
+
+	// Reopen index SQLite directly to verify every row and blob_ref committed before Close returned.
+	reopened, err := sql.Open("sqlite", filepath.Join(dir, "_index", "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var rows, blobRefs int
+	if err := reopened.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE host='drain.local'`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.QueryRow(`SELECT COUNT(*) FROM blob_refs`).Scan(&blobRefs); err != nil {
+		t.Fatal(err)
+	}
+	if rows != total {
+		t.Fatalf("committed rows after Close=%d, want %d", rows, total)
+	}
+	if blobRefs != 4 {
+		t.Fatalf("committed blob_refs after Close=%d, want 4", blobRefs)
 	}
 }

@@ -354,16 +354,54 @@ func idSet(ids []int64) map[int64]bool {
 // seedPrompts writes each built-in prompt through the first-insert-only seeder,
 // so the DB stays authoritative while user edits survive restarts.
 func seedPrompts(pg *db.DB) {
+	_ = seedPromptsErr(pg)
+}
+
+func seedPromptsErr(pg *db.DB) error {
+	var firstErr error
 	for key, tmpl := range agent.BuiltinPromptSeeds() {
 		a, err := pg.GetAgentByKey(key)
 		if err != nil || a == nil {
 			log.Printf("[prompts] seed %s skipped: agent not found (%v)", key, err)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		if err := pg.SeedPromptIfEmpty(a.ID, tmpl); err != nil {
 			log.Printf("[prompts] seed %s failed: %v", key, err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
+	return firstErr
+}
+
+// seedBuiltinAndTrafficTools writes built-in and traffic tool defaults once.
+func seedBuiltinAndTrafficTools(pg *db.DB) error {
+	var firstErr error
+	for _, s := range agent.BuiltinToolSeeds() {
+		schema, _ := json.Marshal(s.Schema)
+		agents, _ := json.Marshal(s.Agents)
+		if err := pg.SeedTool(s.Key, s.Desc, schema, agents); err != nil {
+			log.Printf("[tools] seed %s failed: %v", s.Key, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	trafficAgents, _ := json.Marshal([]string{"worker"})
+	for _, t := range traffic.SeedToolMetas() {
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.SeedTool(t.Name(), t.Description(), schema, trafficAgents); err != nil {
+			log.Printf("[tools] seed %s failed: %v", t.Name(), err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // wireTools seeds builtin and traffic tools and installs the resolver using the
@@ -376,23 +414,15 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 // resolver that maps the tools table onto a run using the supplied usage
 // recorder (async batched sink in production, synchronous DB in tests).
 func wireToolsWithRecorder(pg *db.DB, domainReg map[string]actool.CoreTool, recorder toolUsageRecorder) {
+	_ = seedBuiltinAndTrafficTools(pg)
+	installToolResolver(pg, domainReg, recorder)
+}
+
+// installToolResolver installs the runtime agent.ToolResolve callback without
+// running database seed round-trips.
+func installToolResolver(pg *db.DB, domainReg map[string]actool.CoreTool, recorder toolUsageRecorder) {
 	invalidateAssemblyCache()
 	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
-
-	for _, s := range agent.BuiltinToolSeeds() {
-		schema, _ := json.Marshal(s.Schema)
-		agents, _ := json.Marshal(s.Agents)
-		if err := pg.SeedTool(s.Key, s.Desc, schema, agents); err != nil {
-			log.Printf("[tools] seed %s failed: %v", s.Key, err)
-		}
-	}
-	trafficAgents, _ := json.Marshal([]string{"worker"})
-	for _, t := range traffic.SeedToolMetas() {
-		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.SeedTool(t.Name(), t.Description(), schema, trafficAgents); err != nil {
-			log.Printf("[tools] seed %s failed: %v", t.Name(), err)
-		}
-	}
 
 	const bashInteractiveShellNote = "\n\nPrograms that need [interactive input] (msfconsole / interactive ssh login / REPLs like mysql, psql, python / password or yes/no prompts / nc reverse shells) must not use Bash (it has no stdin and would hang); open an interactive session with shell_open instead (and shell_close when done). One-shot, non-interactive commands still use Bash."
 

@@ -5,6 +5,7 @@ package traffic
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"log"
@@ -17,6 +18,30 @@ import (
 	"github.com/itskaism/kudeta/db"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
+
+// pendingExchange holds one pre-spilled exchange ready for SQLite insertion.
+type pendingExchange struct {
+	id          string
+	ts          int64
+	host        string
+	method      string
+	urlTemplate string
+	rawURL      string
+	status      int
+	contentType string
+	reqLen      int
+	respLen     int
+	reqHead     string
+	reqBody     storedBody
+	respHead    string
+	respBody    storedBody
+	meta        *exchangeSource
+}
+
+type batchMsg struct {
+	item  *pendingExchange
+	flush chan struct{}
+}
 
 // storedBody is one body after the storage decision: inline goes into the
 // SQLite column (whole body or preview), hash names the blob when it spilled,
@@ -63,15 +88,39 @@ func (t *Traffic) nextID(now time.Time) string {
 // entry in one transaction. Both capture paths share it so their storage layout
 // cannot diverge.
 func (t *Traffic) insertExchange(id string, ts int64, host, method, urlTemplate, rawURL string, status int, contentType string, reqLen, respLen int, reqHead string, reqBody storedBody, respHead string, respBody storedBody, meta *exchangeSource) error {
+	return t.insertExchanges([]*pendingExchange{{
+		id: id, ts: ts, host: host, method: method, urlTemplate: urlTemplate, rawURL: rawURL,
+		status: status, contentType: contentType, reqLen: reqLen, respLen: respLen,
+		reqHead: reqHead, reqBody: reqBody, respHead: respHead, respBody: respBody, meta: meta,
+	}})
+}
+
+// insertExchanges writes a batch of pre-spilled exchanges inside one SQLite
+// transaction. Callers must hold wmu.
+func (t *Traffic) insertExchanges(items []*pendingExchange) error {
+	if len(items) == 0 {
+		return nil
+	}
 	tx, err := t.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	for _, item := range items {
+		if err := t.insertExchangeTx(tx, item); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("committing: %w", err)
+	}
+	return nil
+}
 
+func (t *Traffic) insertExchangeTx(tx *sql.Tx, item *pendingExchange) error {
 	result, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, ts, host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen)
+		item.id, item.ts, item.host, item.method, item.urlTemplate, item.rawURL, item.status, item.contentType, item.reqLen, item.respLen)
 	if err != nil {
 		return fmt.Errorf("writing index: %w", err)
 	}
@@ -81,34 +130,31 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 	}
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
-		id, reqHead, reqBody.inline, nullIfEmpty(reqBody.hash), respHead, respBody.inline, nullIfEmpty(respBody.hash)); err != nil {
+		item.id, item.reqHead, item.reqBody.inline, nullIfEmpty(item.reqBody.hash), item.respHead, item.respBody.inline, nullIfEmpty(item.respBody.hash)); err != nil {
 		return fmt.Errorf("writing body: %w", err)
 	}
-	if meta != nil {
-		if _, err := tx.Exec(`INSERT INTO exchange_meta(exchange_id,task_id,intent_id,retest_id,captured_at,req_hash,resp_hash,req_len,resp_len,req_truncated,resp_truncated)
+	if item.meta != nil {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_meta(exchange_id,task_id,intent_id,retest_id,captured_at,req_hash,resp_hash,req_len,resp_len,req_truncated,resp_truncated)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			id, meta.TaskID, meta.IntentID, meta.RetestID, meta.CapturedAt.UnixNano(),
-			reqBody.sha, respBody.sha, reqLen, respLen, meta.RequestTruncated, meta.ResponseTruncated); err != nil {
+			item.id, item.meta.TaskID, item.meta.IntentID, item.meta.RetestID, item.meta.CapturedAt.UnixNano(),
+			item.reqBody.sha, item.respBody.sha, item.reqLen, item.respLen, item.meta.RequestTruncated, item.meta.ResponseTruncated); err != nil {
 			return fmt.Errorf("writing capture attribution: %w", err)
 		}
 	}
-	for _, hash := range []string{reqBody.hash, respBody.hash} {
+	for _, hash := range []string{item.reqBody.hash, item.respBody.hash} {
 		if hash == "" {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, id); err != nil {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, item.id); err != nil {
 			return fmt.Errorf("registering blob reference: %w", err)
 		}
 	}
 	if t.fts {
 		// Fed from memory, so a body that spilled is still indexed in full.
-		indexText := strings.Join([]string{rawURL, reqHead, reqBody.index, respHead, respBody.index}, "\n")
+		indexText := strings.Join([]string{item.rawURL, item.reqHead, item.reqBody.index, item.respHead, item.respBody.index}, "\n")
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, indexText); err != nil {
 			return fmt.Errorf("writing full-text index: %w", err)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("committing: %w", err)
 	}
 	return nil
 }

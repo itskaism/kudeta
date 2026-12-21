@@ -108,3 +108,90 @@ describe("TrafficPage polling", () => {
     expect(apiMock.trafficHosts).toHaveBeenCalledTimes(4);
   });
 });
+
+describe("TrafficPage virtualization", () => {
+  function makeExchanges(count: number) {
+    return Array.from({ length: count }, (_, index) => ({
+      id: String(index + 1),
+      ts: "2026-01-01T00:00:00Z",
+      host: "api.example.com",
+      method: "GET",
+      url: `https://api.example.com/item/${index + 1}`,
+      status: 200,
+      content_type: "application/json",
+      resp_len: 256,
+    }));
+  }
+
+  it("renders all rows directly in JSDOM when the scroll viewport has zero measured height", async () => {
+    const exchanges = makeExchanges(80);
+    apiMock.traffic.mockResolvedValue({
+      enabled: true,
+      proxy: "http://127.0.0.1:8080",
+      count: exchanges.length,
+      total: exchanges.length,
+      exchanges,
+    });
+
+    const { container } = render(
+      <TooltipProvider>
+        <TrafficPage />
+      </TooltipProvider>,
+    );
+
+    await advance(0);
+    expect(container.querySelector('tbody[data-virtualized="true"]')).toBeNull();
+    expect(screen.getByRole("button", { name: /exchange #1$/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /exchange #80$/ })).toBeVisible();
+  });
+
+  it("virtualizes 50+ rows inside a sized table viewport while preserving selection and scrolling", async () => {
+    const exchanges = makeExchanges(80);
+    apiMock.traffic.mockResolvedValue({
+      enabled: true,
+      proxy: "http://127.0.0.1:8080",
+      count: exchanges.length,
+      total: exchanges.length,
+      exchanges,
+    });
+
+    const heightSpy = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.getAttribute("data-slot") === "traffic-scroll-viewport" ? 360 : 0;
+    });
+
+    try {
+      const { container } = render(
+        <TooltipProvider>
+          <TrafficPage />
+        </TooltipProvider>,
+      );
+
+      await advance(0);
+
+      const virtualBody = container.querySelector('tbody[data-virtualized="true"]');
+      expect(virtualBody).not.toBeNull();
+
+      const renderedInitially = screen.getAllByRole("button", { name: /exchange #\d+$/ });
+      expect(renderedInitially.length).toBeGreaterThan(0);
+      expect(renderedInitially.length).toBeLessThan(80);
+      expect(screen.getByRole("button", { name: /exchange #1$/ })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /exchange #80$/ })).toBeNull();
+
+      // Row selection continues to work inside virtualized rows.
+      fireEvent.click(screen.getByRole("checkbox", { name: "Select traffic 1" }));
+      expect(screen.getByText("1 flows selected")).toBeVisible();
+
+      // Scrolling down renders tail rows and unmounts early rows.
+      const viewport = container.querySelector('[data-slot="traffic-scroll-viewport"]') as HTMLElement;
+      Object.defineProperty(viewport, "scrollTop", { configurable: true, writable: true, value: 2900 });
+      fireEvent.scroll(viewport);
+
+      expect(screen.getByRole("button", { name: /exchange #80$/ })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /exchange #1$/ })).toBeNull();
+    } finally {
+      heightSpy.mockRestore();
+    }
+  });
+});

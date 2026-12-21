@@ -30,6 +30,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/llmrec"
 )
 
@@ -171,12 +172,53 @@ func (l *RateLimiter) Wait(ctx context.Context) error {
 
 type managedProvider struct {
 	llm.Provider
+	cfg       Config
 	transport *http.Transport
 	limiter   *RateLimiter
+
+	effortMu sync.Mutex
+	byEffort map[string]llm.Provider
 }
 
 func (m *managedProvider) SharedTransport() *http.Transport { return m.transport }
 func (m *managedProvider) SharedRateLimiter() *RateLimiter  { return m.limiter }
+func (m *managedProvider) ConfiguredEffort() string         { return m.cfg.ReasoningEffort }
+
+// ProviderForEffort returns a cached derived provider with the requested
+// reasoning effort while sharing m's transport and rate limiter.
+func (m *managedProvider) ProviderForEffort(effort string) llm.Provider {
+	norm, err := db.NormalizeRuntimeEffort(effort)
+	if err != nil || norm == "" || norm == m.cfg.ReasoningEffort || m.cfg.Model == "" {
+		return m
+	}
+	m.effortMu.Lock()
+	if existing, ok := m.byEffort[norm]; ok {
+		m.effortMu.Unlock()
+		return existing
+	}
+	m.effortMu.Unlock()
+
+	derived := m.cfg
+	derived.ReasoningEffort = norm
+	derived.SharedTransport = m.transport
+	derived.SharedRateLimiter = m.limiter
+	prov, err := derived.NewProvider()
+	if err != nil {
+		return m
+	}
+
+	m.effortMu.Lock()
+	if m.byEffort == nil {
+		m.byEffort = map[string]llm.Provider{}
+	}
+	if existing, ok := m.byEffort[norm]; ok {
+		m.effortMu.Unlock()
+		return existing
+	}
+	m.byEffort[norm] = prov
+	m.effortMu.Unlock()
+	return prov
+}
 
 func (m *managedProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	if m.limiter == nil {
@@ -471,7 +513,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &managedProvider{Provider: prov, transport: tr, limiter: limiter}, nil
+	return &managedProvider{Provider: prov, cfg: c, transport: tr, limiter: limiter}, nil
 }
 
 // nonFailoverStatus names an auth or server failure, which never rotates even

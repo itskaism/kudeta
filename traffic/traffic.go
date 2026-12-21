@@ -125,6 +125,12 @@ const (
 	reclaimMaxSteps = 512
 	// reclaimBudget caps one background reclamation.
 	reclaimBudget = 5 * time.Minute
+	// observedQueueCap bounds queued background observed exchanges.
+	observedQueueCap = 512
+	// observedBatchSize caps exchanges committed in one SQLite transaction.
+	observedBatchSize = 32
+	// observedFlushInterval bounds how long a partial batch waits before commit.
+	observedFlushInterval = 50 * time.Millisecond
 )
 
 // TrafficSearchDescription is persisted into the tool catalog for new and
@@ -166,6 +172,13 @@ type Traffic struct {
 	// blobGCGrace skips recently modified blobs during lock-free GC.
 	blobGCGrace time.Duration
 	now         func() time.Time
+
+	// batchCh queues background observed writes (RetestID == 0) and flush barriers.
+	batchCh      chan batchMsg
+	batchMu      sync.RWMutex
+	batchClosed  bool
+	batchWG      sync.WaitGroup
+	batchTxCount atomic.Int64
 }
 
 // Open prepares the data directory and index, then builds the proxy and its CA
@@ -214,6 +227,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	})
 	proxy.AddAddon(&sink{t: t})
 	t.proxy = proxy
+	t.startBatchWriter()
 	return t, nil
 }
 
@@ -332,9 +346,163 @@ func (t *Traffic) CACertPath() string {
 // Start runs the proxy and blocks; run it in a goroutine.
 func (t *Traffic) Start() error { return t.proxy.Start() }
 
-// Close stops background work and closes the index. Reclamation is signalled
-// first: it holds a minutes-long budget and the next deletion resumes it.
+// Flush waits until all previously queued observed exchanges are committed.
+// Callers must not hold wmu because the background writer acquires it per batch.
+func (t *Traffic) Flush() {
+	if t == nil {
+		return
+	}
+	t.batchMu.RLock()
+	if t.batchCh == nil {
+		t.batchMu.RUnlock()
+		return
+	}
+	if t.batchClosed {
+		t.batchMu.RUnlock()
+		t.batchWG.Wait()
+		return
+	}
+	done := make(chan struct{})
+	t.batchCh <- batchMsg{flush: done}
+	t.batchMu.RUnlock()
+	<-done
+}
+
+func (t *Traffic) startBatchWriter() {
+	t.batchCh = make(chan batchMsg, observedQueueCap)
+	t.batchWG.Add(1)
+	go t.runBatchWriter()
+}
+
+func (t *Traffic) stopBatchWriter() {
+	if t == nil {
+		return
+	}
+	t.batchMu.Lock()
+	if !t.batchClosed && t.batchCh != nil {
+		t.batchClosed = true
+		close(t.batchCh)
+	}
+	t.batchMu.Unlock()
+	t.batchWG.Wait()
+}
+
+func (t *Traffic) enqueueObserved(item *pendingExchange) error {
+	t.batchMu.RLock()
+	if t.batchClosed || t.batchCh == nil {
+		t.batchMu.RUnlock()
+		return fmt.Errorf("traffic recording store is closed")
+	}
+	t.batchCh <- batchMsg{item: item}
+	t.batchMu.RUnlock()
+	return nil
+}
+
+func (t *Traffic) runBatchWriter() {
+	defer t.batchWG.Done()
+
+	batch := make([]*pendingExchange, 0, observedBatchSize)
+	timer := time.NewTimer(observedFlushInterval)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+	timerRunning := false
+
+	startTimer := func() {
+		if !timerRunning {
+			timer.Reset(observedFlushInterval)
+			timerRunning = true
+		}
+	}
+	stopTimer := func() {
+		if timerRunning {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerRunning = false
+		}
+	}
+	flushBatch := func() {
+		stopTimer()
+		if len(batch) == 0 {
+			return
+		}
+		t.commitBatch(batch)
+		clear(batch)
+		batch = batch[:0]
+	}
+
+	for {
+		if len(batch) == 0 {
+			msg, ok := <-t.batchCh
+			if !ok {
+				return
+			}
+			if msg.item != nil {
+				batch = append(batch, msg.item)
+				startTimer()
+			}
+			if msg.flush != nil {
+				flushBatch()
+				close(msg.flush)
+			}
+			continue
+		}
+
+		select {
+		case msg, ok := <-t.batchCh:
+			if !ok {
+				flushBatch()
+				return
+			}
+			if msg.item != nil {
+				batch = append(batch, msg.item)
+				if len(batch) >= observedBatchSize {
+					flushBatch()
+				}
+			}
+			if msg.flush != nil {
+				flushBatch()
+				close(msg.flush)
+			}
+		case <-timer.C:
+			timerRunning = false
+			flushBatch()
+		}
+	}
+}
+
+func (t *Traffic) commitBatch(batch []*pendingExchange) {
+	if len(batch) == 0 {
+		return
+	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	if err := t.insertExchanges(batch); err != nil {
+		log.Printf("[traffic] failed to commit observed batch (%d items): %v", len(batch), err)
+		// Retry individually so one failing row does not discard healthy siblings.
+		for _, item := range batch {
+			if ierr := t.insertExchanges([]*pendingExchange{item}); ierr != nil {
+				log.Printf("[traffic] failed to ingest observed %s: %v", item.rawURL, ierr)
+			} else {
+				t.batchTxCount.Add(1)
+			}
+		}
+		return
+	}
+	t.batchTxCount.Add(1)
+}
+
+// Close drains queued writes, stops background work, and closes the index.
 func (t *Traffic) Close() error {
+	t.stopBatchWriter()
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
@@ -352,8 +520,11 @@ func (t *Traffic) stopping() bool {
 	}
 }
 
-// DB exposes the index for diagnostics and tests.
-func (t *Traffic) DB() *sql.DB { return t.db }
+// DB exposes the index for diagnostics and tests after flushing pending writes.
+func (t *Traffic) DB() *sql.DB {
+	t.Flush()
+	return t.db
+}
 
 // sink records completed exchanges.
 type sink struct {

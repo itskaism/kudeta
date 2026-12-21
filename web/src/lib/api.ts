@@ -130,6 +130,8 @@ import type {
   WorkspaceListing,
 } from "@/lib/types";
 
+export type FindingExportFormat = "md-single" | "md-zip" | "csv" | "json" | "sarif";
+
 function getToken(): string | null {
   return typeof window === "undefined" ? null : localStorage.getItem("kudeta_token");
 }
@@ -681,7 +683,7 @@ export const api = {
     get<FindingAssetTree>(`/exploration/findings/asset-tree?${findingFilterParams(query).toString()}`),
   findingStats: () => get<FindingStats>("/exploration/findings/stats"),
   exportFindings: async (opts: {
-    format: "md-single" | "md-zip" | "csv" | "json";
+    format: FindingExportFormat;
     scope: "filtered" | "all" | "selected";
     filters?: Omit<FindingQuery, "page" | "pageSize">;
     ids?: string[];
@@ -699,7 +701,9 @@ export const api = {
     if (!response.ok) throw new Error(`export: ${response.status}`);
     const blob = await response.blob();
     const disposition = response.headers.get("Content-Disposition") ?? "";
-    const filename = disposition.match(/filename="?([^"]+)"?/)?.[1] ?? "findings-export";
+    const filename =
+      disposition.match(/filename="?([^"]+)"?/)?.[1] ??
+      (opts.format === "sarif" ? "findings-export.sarif.json" : "findings-export");
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;

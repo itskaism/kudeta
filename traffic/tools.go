@@ -121,6 +121,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if args.Length <= 0 || args.Length > maxBlobRead {
 				args.Length = maxBlobRead
 			}
+			t.Flush()
 			data, total, err := t.BlobRange(args.Hash, args.Offset, args.Length)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -136,7 +137,44 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 	})
 
-	return []actool.CoreTool{search, get, blob}
+	passive := actool.Build(actool.Spec{
+		Name:        "traffic_passive_scan",
+		Description: "Run a zero-packet passive security scan over already-captured traffic in the local store (no extra network requests are sent). Detects leaked secrets (redacted), risky CORS with credentials, server stack traces and SQL errors, insecure HTTPS session cookies, exposed .env/.git/config or SourceMap headers, and JWTs in URL query parameters. Results are deduplicated by rule, host, and path template with representative exchange_id for follow-up via traffic_get.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"host":         map[string]any{"type": "string", "description": "Optional host filter (bare host, host:port, or full URL)"},
+				"task_id":      map[string]any{"type": "integer", "description": "Optional task id to restrict scan to exchanges captured under that task"},
+				"min_severity": map[string]any{"type": "string", "enum": []any{"high", "medium", "low", "info"}, "description": "Optional minimum severity filter: high, medium, low, or info (default info)"},
+				"limit":        map[string]any{"type": "integer", "description": "Maximum deduplicated findings to return (default 50, max 200)"},
+			},
+		},
+		ReadOnly:    readOnly,
+		Concurrent:  concurrent,
+		Permissions: allow,
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var args PassiveScanOptions
+			if len(in) > 0 {
+				if err := json.Unmarshal(in, &args); err != nil {
+					return actool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
+				}
+			}
+			findings, err := t.PassiveScan(ctx, args)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if len(findings) == 0 {
+				return actool.Text("No passive security findings detected."), nil
+			}
+			encoded, err := json.Marshal(findings)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return actool.Text(string(encoded)), nil
+		},
+	})
+
+	return []actool.CoreTool{search, get, blob, passive}
 }
 
 // SeedToolMetas builds the tools on a zero receiver for catalog seeding; only the

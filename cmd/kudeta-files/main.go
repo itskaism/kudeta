@@ -7,26 +7,35 @@
 // revalidated here and opened with openat2(RESOLVE_BENEATH); the tools receive
 // /proc/self/fd descriptors, which removes the resolve-then-open symlink race.
 //
-// Protocol: one JSON request on stdin, one JSON response on stdout. Only the
-// seven SDK file operations are accepted.
+// Protocol: one JSON request on stdin, one JSON response on stdout. With
+// --serve, reads newline-delimited JSON requests and flushes one compact JSON
+// response line per request until EOF or signal. Only the seven SDK file
+// operations are accepted.
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/itskaism/kudeta/workspacepath"
 )
+
+// maxRequestBytes bounds one JSON request payload (Write carries whole files).
+const maxRequestBytes = 64 << 20
 
 type request struct {
 	Op        string          `json:"op"`
@@ -68,14 +77,109 @@ var operations = map[string]operation{
 
 func main() {
 	_ = os.Setenv("NORMA_RIPGREP_NO_INSTALL", "1") // the helper has no host network
-	resp := run()
+	for _, arg := range os.Args[1:] {
+		if arg == "--serve" {
+			if err := serveStdio(); err != nil {
+				fmt.Fprintln(os.Stderr, "kudeta-files:", err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
+	resp := handleRequest(readStdin())
 	if err := json.NewEncoder(os.Stdout).Encode(resp); err != nil {
 		fmt.Fprintln(os.Stderr, "kudeta-files:", err)
 		os.Exit(1)
 	}
 }
 
-func run() (resp response) {
+func serveStdio() error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		// Closing stdin unblocks an idle line read so the loop exits cleanly.
+		_ = os.Stdin.Close()
+	}()
+	return serve(ctx, os.Stdin, os.Stdout, maxRequestBytes)
+}
+
+func serve(ctx context.Context, r io.Reader, w io.Writer, maxLine int) error {
+	if maxLine <= 0 {
+		maxLine = maxRequestBytes
+	}
+	br := bufio.NewReaderSize(r, 64<<10)
+	bw := bufio.NewWriterSize(w, 64<<10)
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		line, tooLarge, err := readBoundedLine(br, maxLine)
+		if err != nil && !errors.Is(err, io.EOF) {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if len(bytes.TrimSpace(line)) == 0 && !tooLarge {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+		var resp response
+		if tooLarge {
+			resp = fail("file helper request exceeds %d bytes", maxLine)
+		} else {
+			resp = handleRequest(line)
+		}
+		if writeErr := writeResponseLine(bw, resp); writeErr != nil {
+			return writeErr
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+	}
+}
+
+// readBoundedLine reads one newline-terminated line up to limit bytes. If a
+// line exceeds limit, the excess bytes through the next newline are drained so
+// subsequent NDJSON frames stay aligned.
+func readBoundedLine(br *bufio.Reader, limit int) ([]byte, bool, error) {
+	var buf []byte
+	tooLarge := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if !tooLarge {
+			if len(buf)+len(frag) > limit {
+				tooLarge = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, tooLarge, err
+	}
+}
+
+func writeResponseLine(bw *bufio.Writer, resp response) error {
+	encoded, err := json.Marshal(resp)
+	if err != nil {
+		encoded, _ = json.Marshal(fail("encode file helper response: %v", err))
+	}
+	if _, err := bw.Write(encoded); err != nil {
+		return err
+	}
+	if err := bw.WriteByte('\n'); err != nil {
+		return err
+	}
+	return bw.Flush()
+}
+
+func handleRequest(raw []byte) (resp response) {
 	defer func() {
 		if r := recover(); r != nil {
 			resp = fail("file helper panic: %v", r)
@@ -83,7 +187,7 @@ func run() (resp response) {
 	}()
 
 	var req request
-	if err := json.Unmarshal(readStdin(), &req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil {
 		return fail("invalid file helper request: %v", err)
 	}
 	op, ok := operations[req.Op]
@@ -131,6 +235,15 @@ func run() (resp response) {
 	replaceFD := false
 	if op.kind == openDirectory {
 		if isDir {
+			// Restore CWD on return so directory operations do not drift across
+			// requests in --serve mode or pin a removed subdirectory.
+			origDirFD, fdErr := unix.Open(".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if fdErr == nil {
+				defer func() {
+					_ = unix.Fchdir(origDirFD)
+					_ = unix.Close(origDirFD)
+				}()
+			}
 			// A directory descriptor through /proc/self/fd is a symlink; WalkDir
 			// would not descend. Chdir makes the descriptor the process root.
 			if err := os.Chdir(fdPath); err != nil {
@@ -186,10 +299,7 @@ func run() (resp response) {
 }
 
 func readStdin() []byte {
-	// Write carries whole file bodies; 64 MiB leaves ample room without letting
-	// a corrupt stream grow without bound.
-	const max = 64 << 20
-	data, _ := io.ReadAll(io.LimitReader(os.Stdin, max))
+	data, _ := io.ReadAll(io.LimitReader(os.Stdin, maxRequestBytes))
 	return data
 }
 

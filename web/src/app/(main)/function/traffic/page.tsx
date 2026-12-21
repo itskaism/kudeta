@@ -3,6 +3,7 @@
 
 import * as React from "react";
 
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowDownWideNarrowIcon,
   ArrowUpNarrowWideIcon,
@@ -106,6 +107,148 @@ const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 // Calm idle polling intervals; useResource pauses timers while document.hidden is true.
 const TRAFFIC_POLL_MS = 15_000;
 const HOSTS_POLL_MS = 30_000;
+const TRAFFIC_VIRTUALIZE_THRESHOLD = 50;
+const TRAFFIC_VIRTUAL_ROW_ESTIMATE = 41;
+const TRAFFIC_VIRTUAL_OVERSCAN = 10;
+
+function TrafficExchangeRow({
+  exchange,
+  checked,
+  selected,
+  onToggleFlow,
+  onSelectExchange,
+  rowIndex,
+  dataIndex,
+  measureRef,
+}: {
+  exchange: TrafficExchange;
+  checked: boolean;
+  selected: boolean;
+  onToggleFlow: (id: string, checked: boolean) => void;
+  onSelectExchange: (exchange: TrafficExchange, trigger: HTMLButtonElement) => void;
+  rowIndex?: number;
+  dataIndex?: number;
+  measureRef?: (node: HTMLTableRowElement | null) => void;
+}) {
+  return (
+    <TableRow
+      ref={measureRef}
+      data-index={dataIndex}
+      aria-rowindex={rowIndex}
+      className={cn(selected && "bg-accent hover:bg-accent")}
+    >
+      <TableCell>
+        <Checkbox
+          aria-label={`Select traffic ${exchange.id}`}
+          checked={checked}
+          onCheckedChange={(nextChecked) => onToggleFlow(exchange.id, nextChecked === true)}
+        />
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(exchange.ts)}</TableCell>
+      <TableCell className="font-mono text-xs">{exchange.host}</TableCell>
+      <TableCell>
+        <MethodBadge method={exchange.method} />
+      </TableCell>
+      <TableCell className="max-w-0 min-w-52">
+        <button
+          type="button"
+          className="block max-w-full cursor-pointer truncate rounded font-mono text-xs underline-offset-4 hover:underline focus-visible:ring-2"
+          aria-label={`View ${exchange.method} ${exchange.url} exchange #${exchange.id}`}
+          onClick={(event) => onSelectExchange(exchange, event.currentTarget)}
+        >
+          {exchange.url || exchange.host}
+        </button>
+      </TableCell>
+      <TableCell>
+        <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(exchange.status))}>
+          {exchange.status}
+        </span>
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">{exchange.content_type}</TableCell>
+      <TableCell className="text-right text-xs tabular-nums">{fmtBytes(exchange.resp_len)}</TableCell>
+    </TableRow>
+  );
+}
+
+// Opt out of React Compiler memoization here because useVirtualizer mutates its
+// stable instance across scroll and resize updates.
+function VirtualizedTrafficRows({
+  exchanges,
+  scrollElement,
+  viewportHeight,
+  selectedFlows,
+  selectedId,
+  onToggleFlow,
+  onSelectExchange,
+}: {
+  exchanges: TrafficExchange[];
+  scrollElement: HTMLElement;
+  viewportHeight: number;
+  selectedFlows: Set<string>;
+  selectedId: string | null;
+  onToggleFlow: (id: string, checked: boolean) => void;
+  onSelectExchange: (exchange: TrafficExchange, trigger: HTMLButtonElement) => void;
+}) {
+  "use no memo";
+
+  const virtualizer = useVirtualizer<HTMLElement, HTMLTableRowElement>({
+    count: exchanges.length,
+    getScrollElement: () => scrollElement,
+    estimateSize: () => TRAFFIC_VIRTUAL_ROW_ESTIMATE,
+    getItemKey: (index) => exchanges[index]?.id ?? index,
+    measureElement: (element, entry, instance) => {
+      const boxHeight = entry?.borderBoxSize?.[0]?.blockSize;
+      if (boxHeight && boxHeight > 0) return Math.round(boxHeight);
+      const rectHeight = element.getBoundingClientRect().height;
+      if (rectHeight > 0) return Math.round(rectHeight);
+      if (element.offsetHeight > 0) return element.offsetHeight;
+      const index = instance.indexFromElement(element);
+      const cached = instance.measurementsCache[index]?.size;
+      return cached && cached > 0 ? cached : TRAFFIC_VIRTUAL_ROW_ESTIMATE;
+    },
+    overscan: TRAFFIC_VIRTUAL_OVERSCAN,
+    initialRect: { width: scrollElement.clientWidth, height: viewportHeight },
+    initialOffset: () => scrollElement.scrollTop,
+    useFlushSync: false,
+  });
+
+  const virtualRows = virtualizer.getVirtualItems();
+  const paddingTop = virtualRows.length > 0 ? virtualRows[0].start : 0;
+  const paddingBottom =
+    virtualRows.length > 0 ? Math.max(0, virtualizer.getTotalSize() - virtualRows[virtualRows.length - 1].end) : 0;
+
+  return (
+    <TableBody data-virtualized="true">
+      {paddingTop > 0 ? (
+        <tr className="border-0">
+          <td colSpan={8} className="p-0" style={{ height: `${paddingTop}px` }} />
+        </tr>
+      ) : null}
+      {virtualRows.map((virtualRow) => {
+        const exchange = exchanges[virtualRow.index];
+        if (!exchange) return null;
+        return (
+          <TrafficExchangeRow
+            key={exchange.id}
+            exchange={exchange}
+            checked={selectedFlows.has(exchange.id)}
+            selected={selectedId === exchange.id}
+            onToggleFlow={onToggleFlow}
+            onSelectExchange={onSelectExchange}
+            rowIndex={virtualRow.index + 2}
+            dataIndex={virtualRow.index}
+            measureRef={virtualizer.measureElement}
+          />
+        );
+      })}
+      {paddingBottom > 0 ? (
+        <tr className="border-0">
+          <td colSpan={8} className="p-0" style={{ height: `${paddingBottom}px` }} />
+        </tr>
+      ) : null}
+    </TableBody>
+  );
+}
 
 type DeleteTarget =
   | { mode: "filter"; host: string }
@@ -140,6 +283,11 @@ export default function TrafficPage() {
   const [sort, setSort] = useStoredSortPreference<SortField>("traffic-sort", SORT_FIELDS, "ts", "desc");
 
   const opener = React.useRef<HTMLButtonElement>(null);
+  const tableScrollRef = React.useRef<HTMLDivElement>(null);
+  const [tableScrollContainer, setTableScrollContainer] = React.useState<{
+    element: HTMLElement | null;
+    height: number;
+  }>({ element: null, height: 0 });
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
   const details = useResource(selected ? String(selected.id) : null, () => api.trafficExchange(selected!.id));
   const detail = details.data;
@@ -286,6 +434,52 @@ export default function TrafficPage() {
   const pageCount = Math.max(1, Math.ceil(total / size));
   const rangeStart = total === 0 ? 0 : page * size + 1;
   const rangeEnd = page * size + exchanges.length;
+
+  React.useLayoutEffect(() => {
+    const element = tableScrollRef.current;
+    if (!element) {
+      setTableScrollContainer((prev) =>
+        prev.element === null && prev.height === 0 ? prev : { element: null, height: 0 },
+      );
+      return;
+    }
+    const update = () => {
+      const nextHeight = element.clientHeight;
+      setTableScrollContainer((prev) =>
+        prev.element === element && prev.height === nextHeight ? prev : { element, height: nextHeight },
+      );
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  // Reset the table scroll position when switching pages, page size, or sort order.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: explicit pagination and sort triggers.
+  React.useEffect(() => {
+    if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0;
+  }, [page, size, sort]);
+
+  const toggleFlow = React.useCallback((id: string, checked: boolean) => {
+    setSelectedFlows((previous) => {
+      const next = new Set(previous);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const selectExchange = React.useCallback((exchange: TrafficExchange, trigger: HTMLButtonElement) => {
+    opener.current = trigger;
+    setSelected(exchange);
+  }, []);
+
+  const shouldVirtualize =
+    exchanges.length >= TRAFFIC_VIRTUALIZE_THRESHOLD &&
+    tableScrollContainer.element !== null &&
+    tableScrollContainer.height > 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -611,8 +805,8 @@ export default function TrafficPage() {
 
       <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
-          <div className="min-h-0 flex-1 overflow-auto">
-            <Table aria-label="HTTP traffic">
+          <div ref={tableScrollRef} data-slot="traffic-scroll-viewport" className="min-h-0 flex-1 overflow-auto">
+            <Table aria-label="HTTP traffic" aria-rowcount={shouldVirtualize ? exchanges.length + 1 : undefined}>
               <TableHeader className="sticky top-0 z-10 bg-card">
                 <TableRow>
                   <TableHead className="w-10">
@@ -662,61 +856,37 @@ export default function TrafficPage() {
                   />
                 </TableRow>
               </TableHeader>
-              <TableBody>
-                {exchanges.map((exchange) => (
-                  <TableRow
-                    key={exchange.id}
-                    className={cn(selected?.id === exchange.id && "bg-accent hover:bg-accent")}
-                  >
-                    <TableCell>
-                      <Checkbox
-                        aria-label={`Select traffic ${exchange.id}`}
-                        checked={selectedFlows.has(exchange.id)}
-                        onCheckedChange={(checked) =>
-                          setSelectedFlows((previous) => {
-                            const next = new Set(previous);
-                            if (checked === true) next.add(exchange.id);
-                            else next.delete(exchange.id);
-                            return next;
-                          })
-                        }
-                      />
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(exchange.ts)}</TableCell>
-                    <TableCell className="font-mono text-xs">{exchange.host}</TableCell>
-                    <TableCell>
-                      <MethodBadge method={exchange.method} />
-                    </TableCell>
-                    <TableCell className="max-w-0 min-w-52">
-                      <button
-                        type="button"
-                        className="block max-w-full truncate rounded font-mono text-xs underline-offset-4 hover:underline focus-visible:ring-2"
-                        aria-label={`View ${exchange.method} ${exchange.url} exchange #${exchange.id}`}
-                        onClick={(event) => {
-                          opener.current = event.currentTarget;
-                          setSelected(exchange);
-                        }}
-                      >
-                        {exchange.url || exchange.host}
-                      </button>
-                    </TableCell>
-                    <TableCell>
-                      <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(exchange.status))}>
-                        {exchange.status}
-                      </span>
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{exchange.content_type}</TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">{fmtBytes(exchange.resp_len)}</TableCell>
-                  </TableRow>
-                ))}
-                {traffic && exchanges.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
-                      No matching traffic.
-                    </TableCell>
-                  </TableRow>
-                ) : null}
-              </TableBody>
+              {shouldVirtualize && tableScrollContainer.element ? (
+                <VirtualizedTrafficRows
+                  exchanges={exchanges}
+                  scrollElement={tableScrollContainer.element}
+                  viewportHeight={tableScrollContainer.height}
+                  selectedFlows={selectedFlows}
+                  selectedId={selected?.id ?? null}
+                  onToggleFlow={toggleFlow}
+                  onSelectExchange={selectExchange}
+                />
+              ) : (
+                <TableBody>
+                  {exchanges.map((exchange) => (
+                    <TrafficExchangeRow
+                      key={exchange.id}
+                      exchange={exchange}
+                      checked={selectedFlows.has(exchange.id)}
+                      selected={selected?.id === exchange.id}
+                      onToggleFlow={toggleFlow}
+                      onSelectExchange={selectExchange}
+                    />
+                  ))}
+                  {traffic && exchanges.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
+                        No matching traffic.
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              )}
             </Table>
           </div>
         </Card>

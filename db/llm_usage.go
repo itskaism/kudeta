@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -334,6 +335,160 @@ ORDER BY day`, days)
 		return JudgeUsage{}, err
 	}
 	return u, nil
+}
+
+// NormalizeUsageRole maps a specific llm_usage.worker value (such as
+// "worker:Worker-67", "Worker-12", "main", or "judge") to its canonical role.
+func NormalizeUsageRole(worker string) string {
+	w := strings.TrimSpace(worker)
+	if w == "" {
+		return "(unknown)"
+	}
+	if strings.HasPrefix(w, "worker:") || isLegacyWorkerName(w) {
+		return "worker"
+	}
+	if w == "main" {
+		return "mainagent"
+	}
+	if role, _, ok := strings.Cut(w, ":"); ok && role != "" {
+		return role
+	}
+	return w
+}
+
+func isLegacyWorkerName(s string) bool {
+	if !strings.HasPrefix(s, "Worker-") || len(s) == len("Worker-") {
+		return false
+	}
+	for i := len("Worker-"); i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// RoleUsage aggregates llm_usage spend and latency at the role level so
+// per-worker labels ("worker:Worker-67") roll up cleanly under "worker" while
+// preserving "judge", "planner", "retester", and other roles.
+type RoleUsage struct {
+	Role             string `json:"role"`
+	Calls            int    `json:"calls"`
+	AvgLatencyMs     int    `json:"avg_latency_ms"`
+	InputTokens      int    `json:"input_tokens"`
+	OutputTokens     int    `json:"output_tokens"`
+	CacheReadTokens  int    `json:"cache_read_tokens"`
+	CacheWriteTokens int    `json:"cache_write_tokens"`
+}
+
+// WorkerUsage aggregates llm_usage spend and latency per specific worker
+// identity (for example "worker:Worker-67", "planner", or "judge").
+type WorkerUsage struct {
+	Worker           string `json:"worker"`
+	Role             string `json:"role"`
+	Calls            int    `json:"calls"`
+	AvgLatencyMs     int    `json:"avg_latency_ms"`
+	InputTokens      int    `json:"input_tokens"`
+	OutputTokens     int    `json:"output_tokens"`
+	CacheReadTokens  int    `json:"cache_read_tokens"`
+	CacheWriteTokens int    `json:"cache_write_tokens"`
+}
+
+const sqlNormalizeUsageRole = `
+CASE
+    WHEN COALESCE(NULLIF(btrim(worker), ''), '') = '' THEN '(unknown)'
+    WHEN btrim(worker) LIKE 'worker:%' OR btrim(worker) ~ '^Worker-[0-9]+$' THEN 'worker'
+    WHEN btrim(worker) = 'main' THEN 'mainagent'
+    ELSE split_part(btrim(worker), ':', 1)
+END`
+
+// UsageByRole aggregates llm_usage by canonical role. An empty taskID queries
+// all rows; a non-empty taskID filters to that task.
+func (d *DB) UsageByRole(taskID string) ([]RoleUsage, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	query := `
+SELECT ` + sqlNormalizeUsageRole + ` AS role,
+       COUNT(*),
+       COALESCE(ROUND(AVG(latency_ms))::int, 0),
+       COALESCE(SUM(input_tokens), 0),
+       COALESCE(SUM(output_tokens), 0),
+       COALESCE(SUM(cache_read), 0),
+       COALESCE(SUM(cache_write), 0)
+FROM llm_usage`
+	if taskID != "" {
+		rows, err = d.Query(query+`
+WHERE task_id = $1
+GROUP BY 1
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1`, taskID)
+	} else {
+		rows, err = d.Query(query + `
+GROUP BY 1
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RoleUsage{}
+	for rows.Next() {
+		var r RoleUsage
+		if err := rows.Scan(&r.Role, &r.Calls, &r.AvgLatencyMs,
+			&r.InputTokens, &r.OutputTokens, &r.CacheReadTokens, &r.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UsageByWorker aggregates llm_usage by specific worker label. An empty taskID
+// queries all rows; a non-empty taskID filters to that task.
+func (d *DB) UsageByWorker(taskID string) ([]WorkerUsage, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	query := `
+SELECT COALESCE(NULLIF(btrim(worker), ''), '(unknown)') AS worker,
+       COUNT(*),
+       COALESCE(ROUND(AVG(latency_ms))::int, 0),
+       COALESCE(SUM(input_tokens), 0),
+       COALESCE(SUM(output_tokens), 0),
+       COALESCE(SUM(cache_read), 0),
+       COALESCE(SUM(cache_write), 0)
+FROM llm_usage`
+	if taskID != "" {
+		rows, err = d.Query(query+`
+WHERE task_id = $1
+GROUP BY 1
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1`, taskID)
+	} else {
+		rows, err = d.Query(query + `
+GROUP BY 1
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []WorkerUsage{}
+	for rows.Next() {
+		var w WorkerUsage
+		if err := rows.Scan(&w.Worker, &w.Calls, &w.AvgLatencyMs,
+			&w.InputTokens, &w.OutputTokens, &w.CacheReadTokens, &w.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		if w.Worker == "(unknown)" {
+			w.Role = "(unknown)"
+		} else {
+			w.Role = NormalizeUsageRole(w.Worker)
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
 }
 
 // ParseExpID converts the exploration segment of a session key into an id, or 0

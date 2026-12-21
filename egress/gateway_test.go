@@ -875,3 +875,125 @@ func TestGatewayCloseCleansUpPooledTransports(t *testing.T) {
 		t.Fatalf("transportFor after Close err=%v, want net.ErrClosed", err)
 	}
 }
+
+func TestGatewayStreamsBeforeUpstreamClosesAndObservesCompleteBody(t *testing.T) {
+	t.Run("HTTP streaming delivers first chunk before upstream EOF", func(t *testing.T) {
+		releaseSecond := make(chan struct{})
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = w.Write([]byte("chunk-1\n"))
+			flusher.Flush()
+			select {
+			case <-releaseSecond:
+			case <-time.After(3 * time.Second):
+				t.Error("client never received chunk-1 before upstream EOF")
+				return
+			}
+			_, _ = w.Write([]byte("chunk-2\n"))
+			flusher.Flush()
+		}))
+		defer target.Close()
+
+		observed := make(chan Exchange, 1)
+		_, client := gatewayClient(t, Options{
+			Policy:  testPolicy(t, "allow "+target.URL),
+			Observe: func(e Exchange) { observed <- e },
+		})
+
+		resp, err := client.Get(target.URL + "/stream")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+
+		reader := bufio.NewReader(resp.Body)
+		firstLine, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read first chunk: %v", err)
+		}
+		if firstLine != "chunk-1\n" {
+			t.Fatalf("first chunk=%q, want %q", firstLine, "chunk-1\n")
+		}
+		// Observer must not fire before the streamed body finishes.
+		select {
+		case e := <-observed:
+			t.Fatalf("observer fired prematurely before stream EOF: %+v", e)
+		default:
+		}
+
+		close(releaseSecond)
+		rest, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatalf("read remaining stream: %v", err)
+		}
+		if string(rest) != "chunk-2\n" {
+			t.Fatalf("second chunk=%q, want %q", string(rest), "chunk-2\n")
+		}
+
+		select {
+		case e := <-observed:
+			if e.Status != http.StatusOK || string(e.ResponseBody) != "chunk-1\nchunk-2\n" || e.ResponseTruncated {
+				t.Fatalf("observed=%+v", e)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("observer not called after stream finished")
+		}
+	})
+
+	t.Run("exact captureLimit is not truncated and above captureLimit streams all bytes", func(t *testing.T) {
+		exact := bytes.Repeat([]byte("E"), captureLimit)
+		over := bytes.Repeat([]byte("O"), captureLimit+4096)
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/exact" {
+				_, _ = w.Write(exact)
+				return
+			}
+			_, _ = w.Write(over)
+		}))
+		defer target.Close()
+
+		observed := make(chan Exchange, 2)
+		_, client := gatewayClient(t, Options{
+			Policy:  testPolicy(t, "allow "+target.URL),
+			Observe: func(e Exchange) { observed <- e },
+		})
+
+		respExact, err := client.Get(target.URL + "/exact")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotExact, err := io.ReadAll(respExact.Body)
+		respExact.Body.Close()
+		if err != nil || !bytes.Equal(gotExact, exact) {
+			t.Fatalf("exact body len=%d err=%v", len(gotExact), err)
+		}
+		select {
+		case e := <-observed:
+			if e.ResponseTruncated || len(e.ResponseBody) != captureLimit {
+				t.Fatalf("exact boundary truncated=%v len=%d", e.ResponseTruncated, len(e.ResponseBody))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("observer not called for exact body")
+		}
+
+		respOver, err := client.Get(target.URL + "/over")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotOver, err := io.ReadAll(respOver.Body)
+		respOver.Body.Close()
+		if err != nil || !bytes.Equal(gotOver, over) {
+			t.Fatalf("over body len=%d err=%v", len(gotOver), err)
+		}
+		select {
+		case e := <-observed:
+			if !e.ResponseTruncated || len(e.ResponseBody) != captureLimit {
+				t.Fatalf("over boundary truncated=%v len=%d", e.ResponseTruncated, len(e.ResponseBody))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("observer not called for oversized body")
+		}
+	})
+}

@@ -427,8 +427,10 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (int64, error) {
 	}
 	_, _ = s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: req.TaskID})
 
+	recordType := strings.TrimSpace(req.RecordType)
 	var ipStr string
-	if req.RecordType == "A" || req.RecordType == "AAAA" {
+	if strings.EqualFold(recordType, "A") || strings.EqualFold(recordType, "AAAA") {
+		recordType = strings.ToUpper(recordType)
 		for _, value := range req.RecordValue {
 			for _, part := range strings.Split(value, ",") {
 				candidate := strings.TrimSpace(part)
@@ -458,9 +460,17 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (int64, error) {
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(type, domain, root_domain, record_type, record_value, ip, c_segment, icp, company_id, company_source, task_ids)
-VALUES ('subdomain', $1, $2, $3, $4::text[], $5, $6::cidr, $7, $8, 'scope', $9::bigint[])
-ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDATE SET
-    ip = COALESCE(EXCLUDED.ip, assets.ip),
+VALUES ('subdomain', $1, $2, NULLIF($3, ''), $4::text[], $5, $6::cidr, $7, $8, 'scope', $9::bigint[])
+ON CONFLICT (domain) WHERE type = 'subdomain' DO UPDATE SET
+    root_domain = COALESCE(NULLIF(assets.root_domain, ''), EXCLUDED.root_domain),
+    record_type = CASE
+        WHEN COALESCE(EXCLUDED.record_type, '') = '' THEN assets.record_type
+        WHEN COALESCE(assets.record_type, '') = '' THEN EXCLUDED.record_type
+        WHEN UPPER(assets.record_type) IN ('A', 'AAAA') THEN assets.record_type
+        WHEN UPPER(EXCLUDED.record_type) IN ('A', 'AAAA') THEN EXCLUDED.record_type
+        ELSE assets.record_type
+    END,
+    ip = COALESCE(NULLIF(EXCLUDED.ip, ''), assets.ip),
     c_segment = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     icp = COALESCE(EXCLUDED.icp, assets.icp),
     company_id = CASE
@@ -473,10 +483,10 @@ ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDAT
         ELSE assets.company_source
     END,
     task_ids = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    record_value = (SELECT ARRAY(SELECT DISTINCT unnest(assets.record_value || EXCLUDED.record_value))),
-    extra = assets.extra || EXCLUDED.extra,
+    record_value = (SELECT ARRAY(SELECT DISTINCT unnest(COALESCE(assets.record_value, '{}'::text[]) || COALESCE(EXCLUDED.record_value, '{}'::text[])))),
+    extra = COALESCE(assets.extra, '{}'::jsonb) || COALESCE(EXCLUDED.extra, '{}'::jsonb),
     last_seen = now()
-RETURNING id`, domain, rootDomain, req.RecordType, marshalStringArray(req.RecordValue), ipVal, segment, icpVal, companyID, taskIDsLiteral(req.TaskID)).Scan(&id)
+RETURNING id`, domain, rootDomain, recordType, marshalStringArray(req.RecordValue), ipVal, segment, icpVal, companyID, taskIDsLiteral(req.TaskID)).Scan(&id)
 	return id, err
 }
 

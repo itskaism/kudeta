@@ -25,9 +25,9 @@ vi.mock("sonner", () => ({ toast: mockToast }));
 
 const sampleUsage: TaskBudgetUsage = {
   exploration_id: 42,
-  input_tokens: 120_000,
+  input_tokens: 470_000,
   output_tokens: 30_000,
-  cache_read_tokens: 340_000,
+  cache_read_tokens: 348_000,
   cache_write_tokens: 10_000,
   total_tokens: 500_000,
   spend_usd: 0.42,
@@ -57,11 +57,48 @@ describe("TaskBudgetCard", () => {
 
     expect(await screen.findByText("$0.42")).toBeVisible();
     expect(screen.getByText("500k")).toBeVisible();
+    expect(screen.getByText("Non-cached 112k / Cached 348k / Out 30k")).toBeVisible();
     expect(screen.getByText("74%")).toBeVisible();
-    expect(screen.getByText("Reused prompt prefix reduces latency and cost")).toBeVisible();
+    expect(screen.getByText("Cached read 348k / Non-cached in 112k")).toBeVisible();
+    expect(screen.getByText("Cache write 10k")).toBeVisible();
     expect(screen.getByText(/Limit: \$2\.00/)).toBeVisible();
     expect(screen.getByText(/Limit: 1\.0M/)).toBeVisible();
     expect(screen.queryByText("Budget limit reached, session paused")).toBeNull();
+  });
+
+  it("displays true 92% prompt-cache hit rate and exact non-cached, cached, and output token breakdown", async () => {
+    mockApi.taskBudget.mockResolvedValueOnce({
+      ...sampleUsage,
+      input_tokens: 500_000,
+      cache_read_tokens: 460_000,
+      cache_write_tokens: 10_000,
+      output_tokens: 30_000,
+      total_tokens: 530_000,
+      cache_hit_rate: 0.92,
+    });
+    render(<TaskBudgetCard taskId="42" />);
+
+    expect(await screen.findByText("92%")).toBeVisible();
+    expect(screen.getByText("530k")).toBeVisible();
+    expect(screen.getByText("Non-cached 30k / Cached 460k / Out 30k")).toBeVisible();
+    expect(screen.getByText("Cached read 460k / Non-cached in 30k")).toBeVisible();
+    expect(screen.getByText("Cache write 10k")).toBeVisible();
+  });
+
+  it("clamps non-cached input at zero and shows an honest empty input message before tokens arrive", async () => {
+    mockApi.taskBudget.mockResolvedValueOnce({
+      ...sampleUsage,
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 0,
+      total_tokens: 0,
+      cache_hit_rate: 0,
+    });
+    render(<TaskBudgetCard taskId="42" />);
+
+    expect(await screen.findByText("No prompt input tokens recorded yet")).toBeVisible();
+    expect(screen.getByText("Non-cached 0 / Cached 0 / Out 0")).toBeVisible();
   });
 
   it("shows the exceeded status badge when budget limits are reached", async () => {

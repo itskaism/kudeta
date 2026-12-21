@@ -6,12 +6,15 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +24,7 @@ import (
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/scope"
+	"github.com/itskaism/kudeta/traffic"
 )
 
 // jsonResult serializes a value into a JSON text result.
@@ -133,10 +137,14 @@ func (s *Server) recordVisionUsage(ctx context.Context, res agent.VisionResult) 
 	if u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheReadTokens == 0 && u.CacheWriteTokens == 0 {
 		return
 	}
-	worker := ri.AgentKey
-	if worker == "" {
-		worker = "vision"
+	usageWorker := workerAttributionFrom(ctx)
+	if usageWorker == "" {
+		usageWorker = ri.AgentKey
 	}
+	if usageWorker == "" {
+		usageWorker = "vision"
+	}
+	activityWorker := strings.TrimPrefix(usageWorker, "worker:")
 	if ri.TaskID > 0 {
 		taskIDStr := strconv.FormatInt(ri.TaskID, 10)
 		if t, ok := s.m.Task(taskIDStr); ok && t != nil && t.Store != nil {
@@ -147,7 +155,7 @@ func (s *Server) recordVisionUsage(ctx context.Context, res agent.VisionResult) 
 			}
 			act := db.Activity{
 				NodeID:           nodeID,
-				Worker:           worker,
+				Worker:           activityWorker,
 				Kind:             "usage",
 				Tool:             "inspect_image",
 				Summary:          fmt.Sprintf("vision (%s): %d in / %d out", res.Model, u.InputTokens, u.OutputTokens),
@@ -167,7 +175,7 @@ func (s *Server) recordVisionUsage(ctx context.Context, res agent.VisionResult) 
 			_ = s.m.pg.InsertLLMUsage(&db.LLMUsage{
 				TaskID:        taskIDStr,
 				ExplorationID: ri.ExplorationID,
-				Worker:        worker,
+				Worker:        usageWorker,
 				Model:         res.Model,
 				InputTokens:   u.InputTokens,
 				OutputTokens:  u.OutputTokens,
@@ -790,10 +798,120 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 	return "created"
 }
 
+const catalogSeedDigestSettingKey = "catalog_seed_digest"
+
+// catalogSeedDigest returns a deterministic SHA-256 hex digest over all
+// built-in tool seeds, built-in prompt seeds, built-in agent specs, and
+// built-in skill visibility maps. Any change to a shipped definition shifts the
+// digest and triggers immediate re-seeding on startup.
+func (s *Server) catalogSeedDigest() string {
+	h := sha256.New()
+	fmt.Fprintf(h, "db_builtins:%s\n", db.BuiltinCatalogDigest())
+
+	builtinTools := append([]agent.ToolSeed(nil), agent.BuiltinToolSeeds()...)
+	sort.Slice(builtinTools, func(i, j int) bool { return builtinTools[i].Key < builtinTools[j].Key })
+	for _, seed := range builtinTools {
+		schema, _ := json.Marshal(seed.Schema)
+		agents := append([]string(nil), seed.Agents...)
+		sort.Strings(agents)
+		fmt.Fprintf(h, "builtin_tool:%s\x00%s\x00%s\x00%s\n", seed.Key, seed.Desc, schema, strings.Join(agents, ","))
+	}
+
+	writeCoreTools := func(tag string, list []actool.CoreTool) {
+		sorted := append([]actool.CoreTool(nil), list...)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name() < sorted[j].Name() })
+		for _, tool := range sorted {
+			schema, _ := json.Marshal(tool.InputSchema())
+			fmt.Fprintf(h, "%s:%s\x00%s\x00%s\n", tag, tool.Name(), tool.Description(), schema)
+		}
+	}
+	writeCoreTools("traffic_tool", traffic.SeedToolMetas())
+	writeCoreTools("orch_tool", s.orchestrationTools())
+	writeCoreTools("platform_tool", s.platformTools())
+	writeCoreTools("retest_tool", s.findingRetestTools())
+
+	prompts := agent.BuiltinPromptSeeds()
+	promptKeys := make([]string, 0, len(prompts))
+	for k := range prompts {
+		promptKeys = append(promptKeys, k)
+	}
+	sort.Strings(promptKeys)
+	for _, k := range promptKeys {
+		fmt.Fprintf(h, "prompt:%s\x00%s\n", k, prompts[k])
+	}
+	fmt.Fprintf(h, "prompt:reporter\x00%s\n", agent.ReporterDefaultPrompt)
+	fmt.Fprintf(h, "prompt:retester\x00%s\n", agent.RetesterDefaultPrompt)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// seedCatalog installs the runtime tool resolver, skips redundant idempotent
+// tool/prompt/skill-visibility seed round-trips when catalog_seed_digest already
+// matches and at least one agent exists, and always executes explicit one-time
+// migration flags cleanly. Reports whether full catalog seeding ran.
+func (s *Server) seedCatalog(domainReg map[string]actool.CoreTool) bool {
+	pg := s.m.pg
+	var recorder toolUsageRecorder = pg
+	if s.toolUsage != nil {
+		recorder = s.toolUsage
+	}
+	installToolResolver(pg, domainReg, recorder)
+
+	wantDigest := s.catalogSeedDigest()
+	fastPath := false
+	if stored, ok, err := pg.GetSetting(catalogSeedDigestSettingKey); err == nil && ok && stored == wantDigest {
+		if hasAgents, err := pg.HasAnyAgent(); err == nil && hasAgents {
+			fastPath = true
+		}
+	}
+	if fastPath {
+		s.runOrchestrationMigrations()
+		if err := s.runFindingRetesterMigrations(); err != nil {
+			log.Printf("[retester] migrations: %v", err)
+		}
+		return false
+	}
+
+	seedOK := true
+	if err := seedBuiltinAndTrafficTools(pg); err != nil {
+		seedOK = false
+	}
+	if err := seedPromptsErr(pg); err != nil {
+		seedOK = false
+	}
+	if err := s.seedOrchestrationAndPlatformToolRows(); err != nil {
+		seedOK = false
+	}
+	s.runOrchestrationMigrations()
+	if err := s.seedFindingRetesterTools(); err != nil {
+		log.Printf("[retester] seed tools: %v", err)
+		seedOK = false
+	}
+	if err := s.runFindingRetesterMigrations(); err != nil {
+		log.Printf("[retester] seed: %v", err)
+		seedOK = false
+	}
+	if err := pg.SeedBuiltinSkillVisibility(); err != nil {
+		log.Printf("[skills] seed visibility: %v", err)
+		seedOK = false
+	}
+	if seedOK {
+		if err := pg.SetSetting(catalogSeedDigestSettingKey, wantDigest); err != nil {
+			log.Printf("[catalog] save digest: %v", err)
+		}
+	}
+	return true
+}
+
 // seedOrchestrationTools first-inserts the host tools and runs every binding
 // migration. Rows seeded in old databases are repaired by the flag-guarded
 // helpers below; fresh databases already match the code defaults.
 func (s *Server) seedOrchestrationTools() {
+	_ = s.seedOrchestrationAndPlatformToolRows()
+	s.runOrchestrationMigrations()
+}
+
+func (s *Server) seedOrchestrationAndPlatformToolRows() error {
+	var firstErr error
 	autoBindings, _ := json.Marshal([]string{"auto"})
 	for _, t := range s.orchestrationTools() {
 		schema, _ := json.Marshal(t.InputSchema())
@@ -801,7 +919,9 @@ func (s *Server) seedOrchestrationTools() {
 		if t.Name() == "bind_finding_traffic" {
 			bindings = json.RawMessage(`["reporter"]`)
 		}
-		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
+		if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	for _, t := range s.platformTools() {
 		schema, _ := json.Marshal(t.InputSchema())
@@ -812,8 +932,14 @@ func (s *Server) seedOrchestrationTools() {
 		case "ask_operator":
 			bindings = json.RawMessage(`["planner","mainagent","worker","auto","pentest","reporter","retester"]`)
 		}
-		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
+		if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
+}
+
+func (s *Server) runOrchestrationMigrations() {
 	s.seedOperatorQuestionBindings()
 	s.refreshBuiltinToolSchemas()
 	s.seedAutoDefaultBindings()
@@ -961,6 +1087,31 @@ const reporterToolCallMessage = "A vulnerability was just registered via report_
 const reporterToolCallMessageV1 = "A vulnerability was just registered via report_finding. Take finding_id out of the trigger context" +
 	" (the number in the tool's returned \"finding recorded: <id>\") and the task id, write that vulnerability's detailed report per your duties," +
 	" and finally call update_finding_report(finding_id, report) to save it."
+
+// reporterPostRetestMessage builds the one-shot post-retest prompt sent to the
+// reporter agent so the finding's detailed report reflects the independent
+// verification verdict without re-calling report_finding.
+func reporterPostRetestMessage(finding *db.DBFinding, retest *db.FindingRetest) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Independent retest #%d completed for finding_id=%d (finding_node_id=%d) with verdict=%q and verification_state=%q.\n",
+		retest.ID, finding.ID, *finding.NodeID, retest.Verdict, finding.VerificationState)
+	if title := strings.TrimSpace(finding.Name); title != "" {
+		fmt.Fprintf(&b, "Finding title: %s\n", title)
+	} else if finding.VulnClass != "" {
+		fmt.Fprintf(&b, "Vulnerability class: %s\n", finding.VulnClass)
+	}
+	if summary := strings.TrimSpace(retest.Summary); summary != "" {
+		fmt.Fprintf(&b, "Retest summary: %s\n", trunc(summary, 1000))
+	}
+	b.WriteString("\nRefresh this finding's detailed report to include the independent verification outcome (mention `retest #")
+	b.WriteString(strconv.FormatInt(retest.ID, 10))
+	b.WriteString("` and its verdict). First call get_finding_traffic(finding_id=")
+	b.WriteString(strconv.FormatInt(finding.ID, 10))
+	b.WriteString(") to read the current evidence_version, optionally inspect node details with get_task_node_detail, and then call update_finding_report(finding_id=")
+	b.WriteString(strconv.FormatInt(*finding.NodeID, 10))
+	b.WriteString(", report, evidence_version=the version read). Do not call report_finding or start another retest.")
+	return b.String()
+}
 
 // upgradeReporterTriggerMessage rewrites untouched legacy trigger copy once,
 // leaving user-modified triggers alone.

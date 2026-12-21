@@ -19,6 +19,7 @@ import (
 // are shared between hosts and collected afterwards instead. Returns the rows
 // deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
+	t.Flush()
 	like := "%" + host + "%"
 	t.wmu.Lock()
 	locked := true
@@ -73,6 +74,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // to evidence live elsewhere and are untouched. Returns rows deleted and bytes
 // of index returned.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
+	t.Flush()
 	t.wmu.Lock()
 	locked := true
 	defer func() {
@@ -391,6 +393,7 @@ func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, tas
 }
 
 func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
+	t.Flush()
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
@@ -448,6 +451,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	if t == nil {
 		return nil
 	}
+	t.Flush()
 	t.wmu.Lock()
 	locked := true
 	defer func() {

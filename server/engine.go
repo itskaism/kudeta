@@ -1456,6 +1456,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		emit(activity)
 	}
 	label := fmt.Sprintf("%s · #%d", agentName, intentID)
+	workCtx = withWorkerAttribution(workCtx, agentName)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, intentEmit)
 	workCtx = agent.WithAwaitWake(workCtx, func() { e.spawnAwaitHelperWorker(ctx, t) })
 	defer e.WakeWorkers(t.ID)

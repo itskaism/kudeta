@@ -103,3 +103,83 @@ describe("OAuth account pool and custom tool APIs", () => {
     });
   });
 });
+
+describe("findings export API", () => {
+  it("requests format=sarif with filter params and triggers a .sarif.json download", async () => {
+    const sarifBody = JSON.stringify({ version: "2.1.0", runs: [] });
+    request.mockResolvedValueOnce(
+      new Response(sarifBody, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/sarif+json; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="findings-20261221.sarif.json"',
+        },
+      }),
+    );
+
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:sarif-1");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    const downloads: { href: string; download: string }[] = [];
+    const appendSpy = vi.spyOn(document.body, "appendChild").mockImplementation((node) => {
+      if (node instanceof HTMLAnchorElement) {
+        downloads.push({ href: node.href, download: node.download });
+      }
+      return node;
+    });
+
+    try {
+      await api.exportFindings({
+        format: "sarif",
+        scope: "filtered",
+        filters: { severity: "high", status: "confirmed" },
+      });
+
+      expect(request).toHaveBeenCalledTimes(1);
+      const [url] = request.mock.calls[0];
+      const parsed = new URL(String(url), "http://localhost");
+      expect(parsed.pathname).toBe("/api/exploration/findings/export");
+      expect(parsed.searchParams.get("format")).toBe("sarif");
+      expect(parsed.searchParams.get("scope")).toBe("filtered");
+      expect(parsed.searchParams.get("severity")).toBe("high");
+      expect(parsed.searchParams.get("status")).toBe("confirmed");
+      expect(createUrl).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(downloads).toEqual([{ href: "blob:sarif-1", download: "findings-20261221.sarif.json" }]);
+      expect(revokeUrl).toHaveBeenCalledWith("blob:sarif-1");
+    } finally {
+      appendSpy.mockRestore();
+      clickSpy.mockRestore();
+      createUrl.mockRestore();
+      revokeUrl.mockRestore();
+    }
+  });
+
+  it("uses findings-export.sarif.json fallback filename when Content-Disposition is absent", async () => {
+    request.mockResolvedValueOnce(new Response('{"version":"2.1.0","runs":[]}', { status: 200 }));
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:sarif-2");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    let capturedDownload = "";
+    const appendSpy = vi.spyOn(document.body, "appendChild").mockImplementation((node) => {
+      if (node instanceof HTMLAnchorElement) capturedDownload = node.download;
+      return node;
+    });
+
+    try {
+      await api.exportFindings({ format: "sarif", scope: "selected", ids: ["11", "12"] });
+      const [url] = request.mock.calls[0];
+      const parsed = new URL(String(url), "http://localhost");
+      expect(parsed.searchParams.get("format")).toBe("sarif");
+      expect(parsed.searchParams.get("scope")).toBe("selected");
+      expect(parsed.searchParams.get("ids")).toBe("11,12");
+      expect(capturedDownload).toBe("findings-export.sarif.json");
+      expect(revokeUrl).toHaveBeenCalledWith("blob:sarif-2");
+    } finally {
+      appendSpy.mockRestore();
+      clickSpy.mockRestore();
+      createUrl.mockRestore();
+      revokeUrl.mockRestore();
+    }
+  });
+});

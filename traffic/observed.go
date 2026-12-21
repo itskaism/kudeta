@@ -98,22 +98,45 @@ func (t *Traffic) RecordObserved(e ObservedExchange, src ExchangeSource) (string
 
 	responseBytes := decodeObservedBody(e.ResponseBody, e.ResponseHeaders)
 	requestType := e.RequestHeaders.Get("content-type")
+	// Hashing and atomic blob spills stay outside wmu and the batch transaction.
 	requestBody := t.spill(e.RequestBody, requestType, indexBodyCap("", requestType))
 	responseBody := t.spill(responseBytes, responseType, indexBodyCap(u.Path, responseType))
 
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
-
 	id := t.nextID(capturedAt)
-	err = t.insertExchange(
-		id, capturedAt.Unix(), u.Hostname(), method, urlTemplateOf(u), u.String(),
-		status, responseType, len(e.RequestBody), len(responseBytes),
-		requestHead, requestBody, responseHead, responseBody,
-		&exchangeSource{
+	pending := &pendingExchange{
+		id:          id,
+		ts:          capturedAt.Unix(),
+		host:        u.Hostname(),
+		method:      method,
+		urlTemplate: urlTemplateOf(u),
+		rawURL:      u.String(),
+		status:      status,
+		contentType: responseType,
+		reqLen:      len(e.RequestBody),
+		respLen:     len(responseBytes),
+		reqHead:     requestHead,
+		reqBody:     requestBody,
+		respHead:    responseHead,
+		respBody:    responseBody,
+		meta: &exchangeSource{
 			TaskID: src.TaskID, IntentID: src.IntentID, RetestID: src.RetestID,
 			CapturedAt: capturedAt, RequestTruncated: e.RequestTruncated, ResponseTruncated: e.ResponseTruncated,
 		},
-	)
+	}
+
+	// Retest runs require synchronous visibility; regular captures coalesce into
+	// bounded background SQLite transactions.
+	if src.RetestID == 0 && t.batchCh != nil {
+		if err := t.enqueueObserved(pending); err != nil {
+			log.Printf("[traffic] failed to enqueue observed %s: %v", u.String(), err)
+			return "", err
+		}
+		return id, nil
+	}
+
+	t.wmu.Lock()
+	err = t.insertExchanges([]*pendingExchange{pending})
+	t.wmu.Unlock()
 	if err != nil {
 		log.Printf("[traffic] failed to ingest observed %s: %v", u.String(), err)
 		return "", err
@@ -213,6 +236,7 @@ func (t *Traffic) ObservedExchanges(ctx context.Context, retestID int64, since t
 	if retestID <= 0 {
 		return nil, fmt.Errorf("retest id required")
 	}
+	t.Flush()
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -239,6 +263,7 @@ func (t *Traffic) ObservedExchange(ctx context.Context, retestID int64, id strin
 	if t == nil {
 		return nil, fmt.Errorf("traffic recording store unavailable")
 	}
+	t.Flush()
 	rows, err := t.db.QueryContext(ctx, observedSelect+` WHERE m.retest_id=? AND m.exchange_id=?`, retestID, id)
 	if err != nil {
 		return nil, err

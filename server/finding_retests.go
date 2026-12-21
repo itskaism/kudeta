@@ -478,6 +478,13 @@ func readRetestBody(r io.Reader) (string, bool) {
 // seedFindingRetester creates the editable retester agent exactly once. It is
 // seeded without a discovery trigger; later user edits or deletion survive.
 func (s *Server) seedFindingRetester() error {
+	if err := s.seedFindingRetesterTools(); err != nil {
+		return err
+	}
+	return s.runFindingRetesterMigrations()
+}
+
+func (s *Server) seedFindingRetesterTools() error {
 	for _, tool := range s.findingRetestTools() {
 		schema, _ := json.Marshal(tool.InputSchema())
 		bindings, _ := json.Marshal([]string{db.FindingRetestAgentKey})
@@ -485,10 +492,11 @@ func (s *Server) seedFindingRetester() error {
 			return err
 		}
 	}
-	if err := s.m.pg.AddAgentToToolBinding(db.FindingRetestAgentKey,
-		[]string{"list_retest_traffic", "get_retest_traffic"}); err != nil {
-		return err
-	}
+	return s.m.pg.AddAgentToToolBinding(db.FindingRetestAgentKey,
+		[]string{"list_retest_traffic", "get_retest_traffic"})
+}
+
+func (s *Server) runFindingRetesterMigrations() error {
 	if err := s.syncRetestToolDefinitions(); err != nil {
 		log.Printf("[retest] sync tool definitions: %v", err)
 	}
@@ -573,5 +581,89 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 	retestOwned.Delete(id)
 	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
 		log.Printf("[retest %d] finish: %v", id, err)
+		return
 	}
+	s.maybeRefreshReporterAfterRetest(id)
+}
+
+func retestReporterRefreshKey(retestID int64) string {
+	return fmt.Sprintf("retest_reporter_refresh_%d", retestID)
+}
+
+// maybeRefreshReporterAfterRetest enqueues a single post-retest reporter run
+// when a retest seals with a terminal verdict (reproduced, fixed, or
+// inconclusive), the reporter agent and trigger are enabled, and no refresh for
+// this retest has been queued or already written to the report.
+func (s *Server) maybeRefreshReporterAfterRetest(retestID int64) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || s.ctx == nil || s.ctx.Err() != nil {
+		return false
+	}
+	if s.chatAgentRef() == nil {
+		return false
+	}
+	retest, err := s.m.pg.GetFindingRetest(retestID)
+	if err != nil || retest == nil || retest.Status != "completed" {
+		return false
+	}
+	switch retest.Verdict {
+	case "reproduced", "fixed", "inconclusive":
+	default:
+		return false
+	}
+	finding, err := s.m.pg.GetFinding(retest.FindingID)
+	if err != nil || finding == nil || finding.TaskID == nil || *finding.TaskID <= 0 || finding.NodeID == nil || *finding.NodeID <= 0 {
+		return false
+	}
+	switch finding.VerificationState {
+	case db.VerificationReproduced, db.VerificationFixed, db.VerificationInconclusive:
+	default:
+		return false
+	}
+	reporter, err := s.m.pg.GetAgentByKey("reporter")
+	if err != nil || reporter == nil || !reporter.Enabled {
+		return false
+	}
+	triggers, err := s.m.pg.ListTriggersFor("reporter")
+	if err != nil {
+		return false
+	}
+	hasEnabledTrigger := false
+	for _, tr := range triggers {
+		if tr.Enabled {
+			hasEnabledTrigger = true
+			break
+		}
+	}
+	if !hasEnabledTrigger {
+		return false
+	}
+	retestTag := fmt.Sprintf("retest #%d", retest.ID)
+	if finding.Report != "" && strings.Contains(strings.ToLower(finding.Report), retestTag) {
+		return false
+	}
+	// Atomic one-shot gate prevents duplicate runs and guarantees post-retest
+	// refresh cannot loop across retries or restarts.
+	inserted, err := s.m.pg.InsertSettingIfAbsent(retestReporterRefreshKey(retest.ID), "queued")
+	if err != nil || !inserted {
+		return false
+	}
+
+	taskDesc := finding.TaskDescription
+	taskGoal := ""
+	if live, ok := s.m.Task(strconv.FormatInt(*finding.TaskID, 10)); ok && live != nil {
+		if taskDesc == "" {
+			taskDesc = live.Description
+		}
+		taskGoal = live.Goal
+	} else if row, err := s.m.pg.GetTask(*finding.TaskID); err == nil && row != nil {
+		if taskDesc == "" {
+			taskDesc = row.Description
+		}
+		taskGoal = row.Goal
+	}
+
+	title := fmt.Sprintf("Post-retest report · finding#%d · %s", finding.ID, retest.Verdict)
+	msg := reporterPostRetestMessage(finding, retest)
+	s.StartTriggeredRun("reporter", title, msg, *finding.TaskID, false, taskDesc, taskGoal)
+	return true
 }

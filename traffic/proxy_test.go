@@ -189,10 +189,11 @@ func TestRequestHeaderLinesIncludesHost(t *testing.T) {
 
 func TestSeedToolMetas(t *testing.T) {
 	tools := SeedToolMetas()
-	if len(tools) != 3 {
-		t.Fatalf("tools=%d, want 3", len(tools))
+	wantNames := []string{"traffic_search", "traffic_get", "traffic_blob", "traffic_passive_scan"}
+	if len(tools) != len(wantNames) {
+		t.Fatalf("tools=%d, want %d", len(tools), len(wantNames))
 	}
-	for i, want := range []string{"traffic_search", "traffic_get", "traffic_blob"} {
+	for i, want := range wantNames {
 		if tools[i].Name() != want {
 			t.Fatalf("tool %d = %q, want %q", i, tools[i].Name(), want)
 		}

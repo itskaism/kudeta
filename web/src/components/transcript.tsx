@@ -7,6 +7,7 @@ import * as React from "react";
 import dynamic from "next/dynamic";
 import Image from "next/image";
 
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   CheckIcon,
   ChevronDown,
@@ -876,6 +877,186 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: GetDetail
 }
 
 const MAX_DETAIL_CACHE_ENTRIES = 200;
+const TRANSCRIPT_VIRTUALIZE_THRESHOLD = 60;
+const TRANSCRIPT_VIRTUAL_OVERSCAN = 8;
+
+function estimateGroupSize(group: Group | undefined): number {
+  if (!group) return 48;
+  switch (group.type) {
+    case "round":
+      return 32;
+    case "tool":
+    case "msg":
+      return 36;
+    case "user":
+      return 72;
+    case "answer":
+      return 96;
+    case "intercept":
+      return 112;
+  }
+}
+
+function groupItemKey(group: Group): string {
+  return `${group.type}-${group.key}`;
+}
+
+function TranscriptGroupItem({
+  group,
+  getDetail,
+  showWorker,
+  live,
+  boundary,
+  focusedSeq,
+  attachmentScope,
+  onInspectArtifact,
+}: {
+  group: Group;
+  getDetail: GetDetail;
+  showWorker: boolean;
+  live?: boolean;
+  boundary?: Activity;
+  focusedSeq?: number;
+  attachmentScope?: AttachmentScope;
+  onInspectArtifact?: (artifact: InspectedArtifact) => void;
+}) {
+  if (group.type === "round") {
+    return (
+      <div className="my-2 flex items-center gap-2 font-medium text-xs text-muted-foreground">
+        <span className="h-px flex-1 bg-border" />
+        {group.label}
+        <span className="h-px flex-1 bg-border" />
+      </div>
+    );
+  }
+  if (group.type === "user") {
+    return <UserRow step={group.step} intent={group.intent} getDetail={getDetail} attachmentScope={attachmentScope} />;
+  }
+  if (group.type === "answer") {
+    return <AnswerBlock step={group.step} getDetail={getDetail} />;
+  }
+  if (group.type === "tool") {
+    return (
+      <ToolBlock
+        group={group}
+        getDetail={getDetail}
+        showWorker={showWorker}
+        running={Boolean(live && !group.result && !group.use?.inherited && (!boundary || group.key > boundary.seq))}
+        focused={focusedSeq != null && group.use?.seq === focusedSeq}
+        onInspectArtifact={onInspectArtifact}
+      />
+    );
+  }
+  if (group.type === "intercept") {
+    return <InterceptCard step={group.step} getDetail={getDetail} />;
+  }
+  return <MessageBlock group={group} getDetail={getDetail} showWorker={showWorker} />;
+}
+
+// Opt out of React Compiler memoization here because useVirtualizer returns a
+// stable mutable instance whose getters produce fresh slices on scroll/resize.
+function VirtualizedTranscriptGroups({
+  groups,
+  scrollElement,
+  viewportHeight,
+  scrollMargin,
+  getDetail,
+  showWorker,
+  live,
+  boundary,
+  focusedSeq,
+  attachmentScope,
+  onInspectArtifact,
+}: {
+  groups: Group[];
+  scrollElement: HTMLElement;
+  viewportHeight: number;
+  scrollMargin: number;
+  getDetail: GetDetail;
+  showWorker: boolean;
+  live?: boolean;
+  boundary?: Activity;
+  focusedSeq?: number;
+  attachmentScope?: AttachmentScope;
+  onInspectArtifact?: (artifact: InspectedArtifact) => void;
+}) {
+  "use no memo";
+
+  const virtualizer = useVirtualizer<HTMLElement, HTMLDivElement>({
+    count: groups.length,
+    getScrollElement: () => scrollElement,
+    estimateSize: (index) => estimateGroupSize(groups[index]),
+    getItemKey: (index) => groupItemKey(groups[index]),
+    measureElement: (element, entry, instance) => {
+      const boxHeight = entry?.borderBoxSize?.[0]?.blockSize;
+      if (boxHeight && boxHeight > 0) return Math.round(boxHeight);
+      const rectHeight = element.getBoundingClientRect().height;
+      if (rectHeight > 0) return Math.round(rectHeight);
+      if (element.offsetHeight > 0) return element.offsetHeight;
+      const index = instance.indexFromElement(element);
+      const cached = instance.measurementsCache[index]?.size;
+      return cached && cached > 0 ? cached : instance.options.estimateSize(index);
+    },
+    overscan: TRANSCRIPT_VIRTUAL_OVERSCAN,
+    scrollMargin,
+    initialRect: { width: scrollElement.clientWidth, height: viewportHeight },
+    initialOffset: () => scrollElement.scrollTop,
+    useFlushSync: false,
+  });
+
+  const focusedIndex = React.useMemo(() => {
+    if (focusedSeq == null) return -1;
+    return groups.findIndex((group) => group.type === "tool" && group.use?.seq === focusedSeq);
+  }, [focusedSeq, groups]);
+
+  const scrolledFocusRef = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    if (focusedSeq == null || focusedIndex < 0) {
+      scrolledFocusRef.current = null;
+      return;
+    }
+    if (scrolledFocusRef.current === focusedSeq) return;
+    scrolledFocusRef.current = focusedSeq;
+    virtualizer.scrollToIndex(focusedIndex, { align: "center" });
+  }, [focusedIndex, focusedSeq, virtualizer]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+
+  return (
+    <div data-virtualized="true" className="relative w-full" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+      {virtualItems.map((virtualRow) => {
+        const group = groups[virtualRow.index];
+        if (!group) return null;
+        return (
+          <div
+            key={virtualRow.key}
+            data-index={virtualRow.index}
+            ref={virtualizer.measureElement}
+            className="flex flex-col"
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              transform: `translateY(${virtualRow.start - virtualizer.options.scrollMargin}px)`,
+            }}
+          >
+            <TranscriptGroupItem
+              group={group}
+              getDetail={getDetail}
+              showWorker={showWorker}
+              live={live}
+              boundary={boundary}
+              focusedSeq={focusedSeq}
+              attachmentScope={attachmentScope}
+              onInspectArtifact={onInspectArtifact}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 function ExecView({
   activity,
@@ -884,6 +1065,7 @@ function ExecView({
   live,
   fetchDetail,
   focusedSeq,
+  scrollMargin = 0,
   attachmentScope,
   onInspectArtifact,
 }: {
@@ -893,9 +1075,35 @@ function ExecView({
   live?: boolean;
   fetchDetail?: GetDetail;
   focusedSeq?: number;
+  scrollMargin?: number;
   attachmentScope?: AttachmentScope;
   onInspectArtifact?: (artifact: InspectedArtifact) => void;
 }) {
+  const listRef = React.useRef<HTMLDivElement | null>(null);
+  const [scrollContainer, setScrollContainer] = React.useState<{ element: HTMLElement | null; height: number }>({
+    element: null,
+    height: 0,
+  });
+
+  React.useLayoutEffect(() => {
+    const viewport = (listRef.current?.closest(SCROLL_VIEWPORT) as HTMLElement | null) ?? null;
+    if (!viewport) {
+      setScrollContainer((prev) => (prev.element === null && prev.height === 0 ? prev : { element: null, height: 0 }));
+      return;
+    }
+    const update = () => {
+      const nextHeight = viewport.clientHeight;
+      setScrollContainer((prev) =>
+        prev.element === viewport && prev.height === nextHeight ? prev : { element: viewport, height: nextHeight },
+      );
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, []);
+
   const groups = React.useMemo(() => groupSteps(activity, Boolean(chat)), [activity, chat]);
   const showWorker = activity.some((step) => step.worker !== activity[0].worker);
   const boundary = live
@@ -933,55 +1141,40 @@ function ExecView({
     [cache, fetchDetail, taskId],
   );
 
+  const shouldVirtualize =
+    groups.length >= TRANSCRIPT_VIRTUALIZE_THRESHOLD && scrollContainer.element !== null && scrollContainer.height > 0;
+
   return (
-    <div className="flex flex-col">
-      {groups.map((group) => {
-        if (group.type === "round") {
-          return (
-            <div
-              key={`r${group.key}`}
-              className="my-2 flex items-center gap-2 font-medium text-xs text-muted-foreground"
-            >
-              <span className="h-px flex-1 bg-border" />
-              {group.label}
-              <span className="h-px flex-1 bg-border" />
-            </div>
-          );
-        }
-        if (group.type === "user") {
-          return (
-            <UserRow
-              key={`u${group.key}`}
-              step={group.step}
-              intent={group.intent}
-              getDetail={getDetail}
-              attachmentScope={attachmentScope}
-            />
-          );
-        }
-        if (group.type === "answer") {
-          return <AnswerBlock key={`a${group.key}`} step={group.step} getDetail={getDetail} />;
-        }
-        if (group.type === "tool") {
-          return (
-            <ToolBlock
-              key={`t${group.key}`}
-              group={group}
-              getDetail={getDetail}
-              showWorker={showWorker}
-              running={Boolean(
-                live && !group.result && !group.use?.inherited && (!boundary || group.key > boundary.seq),
-              )}
-              focused={focusedSeq != null && group.use?.seq === focusedSeq}
-              onInspectArtifact={onInspectArtifact}
-            />
-          );
-        }
-        if (group.type === "intercept") {
-          return <InterceptCard key={`ic${group.key}`} step={group.step} getDetail={getDetail} />;
-        }
-        return <MessageBlock key={`m${group.key}`} group={group} getDetail={getDetail} showWorker={showWorker} />;
-      })}
+    <div ref={listRef} className="flex flex-col">
+      {shouldVirtualize && scrollContainer.element ? (
+        <VirtualizedTranscriptGroups
+          groups={groups}
+          scrollElement={scrollContainer.element}
+          viewportHeight={scrollContainer.height}
+          scrollMargin={scrollMargin}
+          getDetail={getDetail}
+          showWorker={showWorker}
+          live={live}
+          boundary={boundary}
+          focusedSeq={focusedSeq}
+          attachmentScope={attachmentScope}
+          onInspectArtifact={onInspectArtifact}
+        />
+      ) : (
+        groups.map((group) => (
+          <TranscriptGroupItem
+            key={groupItemKey(group)}
+            group={group}
+            getDetail={getDetail}
+            showWorker={showWorker}
+            live={live}
+            boundary={boundary}
+            focusedSeq={focusedSeq}
+            attachmentScope={attachmentScope}
+            onInspectArtifact={onInspectArtifact}
+          />
+        ))
+      )}
     </div>
   );
 }
@@ -1045,6 +1238,7 @@ export const Transcript = React.memo(function Transcript({
         live={live}
         fetchDetail={fetchDetail}
         focusedSeq={focusedSeq}
+        scrollMargin={focusPadding}
         attachmentScope={attachmentScope}
         onInspectArtifact={taskId ? setInspectedArtifact : undefined}
       />

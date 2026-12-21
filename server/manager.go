@@ -266,10 +266,11 @@ type Manager struct {
 	// in-memory mirrors. lifecycleMu alone makes snapshots race-free; without this
 	// outer lock an older request could commit first and publish last.
 	taskStateMu sync.Mutex
-	mu          sync.RWMutex
-	tasks       map[string]*Task
-	active      string
-	trafficOn   bool // settings.traffic_capture, off by default
+	mu            sync.RWMutex
+	tasks         map[string]*Task
+	active        string
+	onTaskDeleted func(taskID string, expID int64)
+	trafficOn     bool // settings.traffic_capture, off by default
 	llmRecOn    bool // settings.llm_record, off by default
 	// Web search switch and source (settings.web_search_*, off by default).
 	// brave-free needs braveKey, tavily needs tavilyKey. webSearchProxy is a
@@ -1345,6 +1346,24 @@ func (m *Manager) extractLessons(taskID int64) {
 	}
 }
 
+// SetOnTaskDeleted registers a callback invoked after a task is deleted and
+// forgotten by the manager so server-level caches (such as planner todos) are
+// evicted cleanly.
+func (m *Manager) SetOnTaskDeleted(fn func(taskID string, expID int64)) {
+	m.mu.Lock()
+	m.onTaskDeleted = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyTaskDeleted(taskID string, expID int64) {
+	m.mu.RLock()
+	fn := m.onTaskDeleted
+	m.mu.RUnlock()
+	if fn != nil {
+		fn(taskID, expID)
+	}
+}
+
 // DeleteTask removes a task and, per opts, its global side data. Traffic rows carry
 // no task id, so matching exchanges are resolved from the task's asset hosts.
 // Files are staged before the database work; traffic is staged while PostgreSQL
@@ -1362,6 +1381,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	}
 	if registered == nil {
 		m.forgetTask(id, n)
+		m.notifyTaskDeleted(id, 0)
 		return result, nil
 	}
 
@@ -1417,6 +1437,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		}
 	}
 	m.forgetTask(id, n)
+	m.notifyTaskDeleted(id, registered.ExplorationID)
 	if err := errors.Join(finalizeErrs...); err != nil {
 		return result, &taskDeleteCommittedError{err: err}
 	}

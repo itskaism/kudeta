@@ -363,3 +363,69 @@ describe("shared intersection observer", () => {
     }
   });
 });
+
+describe("transcript list virtualization", () => {
+  function makeLongActivity(count: number): Activity[] {
+    return Array.from({ length: count }, (_, index) => ({
+      seq: index + 1,
+      worker: "main",
+      ts: "2026-01-01T00:00:00Z",
+      kind: "tool_use" as const,
+      tool: "Bash",
+      tool_use_id: `call-${index + 1}`,
+      summary: `Bash step-${index + 1}`,
+    }));
+  }
+
+  it("falls back to direct rendering for 80+ blocks when the scroll viewport has zero measured height", () => {
+    const steps = makeLongActivity(85);
+    const { container } = render(
+      <div data-slot="scroll-area-viewport">
+        <Transcript activity={steps} fetchDetail={async (seq) => `detail-${seq}`} />
+      </div>,
+    );
+
+    expect(container.querySelector('[data-virtualized="true"]')).toBeNull();
+    expect(screen.getAllByRole("button", { name: /Bash step-/ })).toHaveLength(85);
+    expect(screen.getByRole("button", { name: /Bash step-85/ })).toBeVisible();
+  });
+
+  it("virtualizes 80+ blocks inside a sized scroll viewport, updates on scroll, and preserves tool expansion", async () => {
+    const steps = makeLongActivity(90);
+    const load = vi.fn(async (seq: number) => `{"command":"echo step-${seq}"}`);
+    const scrollToSpy = vi.fn();
+
+    const viewport = document.createElement("div");
+    viewport.setAttribute("data-slot", "scroll-area-viewport");
+    Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 360 });
+    Object.defineProperty(viewport, "clientWidth", { configurable: true, value: 800 });
+    viewport.scrollTo = scrollToSpy;
+    document.body.appendChild(viewport);
+
+    try {
+      const { container } = render(<Transcript activity={steps} fetchDetail={load} />, { container: viewport });
+
+      const virtualRoot = container.querySelector('[data-virtualized="true"]');
+      expect(virtualRoot).not.toBeNull();
+
+      const renderedInitially = screen.getAllByRole("button", { name: /Bash step-/ });
+      expect(renderedInitially.length).toBeGreaterThan(0);
+      expect(renderedInitially.length).toBeLessThan(90);
+      expect(screen.getByRole("button", { name: /Bash step-1 / })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Bash step-90 / })).toBeNull();
+
+      // Expanding a virtualized tool row still loads its detail cleanly.
+      fireEvent.click(screen.getByRole("button", { name: /Bash step-1 / }));
+      expect(await screen.findByText(/echo step-1/)).toBeVisible();
+
+      // Scrolling down mounts later rows and unmounts early ones.
+      Object.defineProperty(viewport, "scrollTop", { configurable: true, writable: true, value: 2800 });
+      fireEvent.scroll(viewport);
+
+      expect(await screen.findByRole("button", { name: /Bash step-90 / })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Bash step-1 / })).toBeNull();
+    } finally {
+      viewport.remove();
+    }
+  });
+});

@@ -173,6 +173,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		}
 	}
 	ctx = WithRunInfo(ctx, runInfo)
+	ctx, prov := applyRoleEffort(ctx, m.prov, "mainagent", "")
 	base = appendWebSearch(base, m.webSearch)
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
@@ -190,7 +191,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		defer persistStoreAgentTodos(ts, todoKey, todos, hadInitialTodos)
 	}
 	opts := agentcore.Options{
-		Provider:        m.prov,
+		Provider:        prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           tools,

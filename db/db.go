@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -255,6 +256,9 @@ func Open(dsn string) (*DB, error) {
 		if err := ensureHotIndexes(context.Background(), conn); err != nil {
 			return fmt.Errorf("ensure hot indexes: %w", err)
 		}
+		if err := ensureSubdomainDedup(context.Background(), conn); err != nil {
+			return fmt.Errorf("dedup subdomain assets: %w", err)
+		}
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
@@ -310,6 +314,271 @@ END $$;
 	return err
 }
 
+const subdomainDedupFlag = "assets_dedup_subdomains_v1"
+
+// ensureSubdomainDedup merges legacy duplicate subdomain rows (which differed
+// only by record_type) into one canonical row per normalized domain, repoints
+// foreign-key and JSONB asset references inside one transaction, and installs
+// the domain-only unique index.
+func ensureSubdomainDedup(ctx context.Context, conn *sql.Conn) error {
+	var done string
+	if err := conn.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = $1`, subdomainDedupFlag).Scan(&done); err == nil && done == "done" {
+		return nil
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS uq_av2_subdomain`); err != nil {
+		return fmt.Errorf("drop legacy subdomain index: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE assets
+SET domain = rtrim(lower(btrim(domain)), '.')
+WHERE type = 'subdomain'
+  AND domain IS NOT NULL
+  AND domain <> rtrim(lower(btrim(domain)), '.')`); err != nil {
+		return fmt.Errorf("normalize subdomain domains: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+CREATE TEMP TABLE _sub_dedup_map (
+    dup_id  BIGINT PRIMARY KEY,
+    keep_id BIGINT NOT NULL
+) ON COMMIT DROP`); err != nil {
+		return fmt.Errorf("create dedup temp map: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO _sub_dedup_map(dup_id, keep_id)
+SELECT a.id, g.keep_id
+FROM assets a
+JOIN (
+    SELECT domain, MIN(id) AS keep_id
+    FROM assets
+    WHERE type = 'subdomain' AND domain IS NOT NULL
+    GROUP BY domain
+    HAVING COUNT(*) > 1
+) g ON a.type = 'subdomain' AND a.domain = g.domain
+WHERE a.id <> g.keep_id`); err != nil {
+		return fmt.Errorf("collect duplicate subdomains: %w", err)
+	}
+
+	var dupCount int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM _sub_dedup_map`).Scan(&dupCount); err != nil {
+		return fmt.Errorf("count duplicate subdomains: %w", err)
+	}
+	if dupCount > 0 {
+		// Copy richer task_asset_links before updating task_ids so the sync
+		// trigger does not overwrite explicit provenance with generic defaults.
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO task_asset_links(task_id, asset_id, source, source_summary, source_node_id, created_at, updated_at)
+SELECT DISTINCT ON (l.task_id, m.keep_id)
+       l.task_id, m.keep_id, l.source, l.source_summary, l.source_node_id, l.created_at, l.updated_at
+FROM task_asset_links l
+JOIN _sub_dedup_map m ON m.dup_id = l.asset_id
+ORDER BY l.task_id, m.keep_id,
+         CASE WHEN l.source IN ('system', 'legacy') THEN 1 ELSE 0 END,
+         l.asset_id ASC
+ON CONFLICT (task_id, asset_id) DO UPDATE SET
+    source = CASE
+        WHEN task_asset_links.source IN ('system', 'legacy') AND EXCLUDED.source NOT IN ('system', 'legacy') THEN EXCLUDED.source
+        ELSE task_asset_links.source
+    END,
+    source_summary = CASE
+        WHEN task_asset_links.source IN ('system', 'legacy') AND EXCLUDED.source NOT IN ('system', 'legacy') THEN EXCLUDED.source_summary
+        ELSE task_asset_links.source_summary
+    END,
+    source_node_id = COALESCE(task_asset_links.source_node_id, EXCLUDED.source_node_id)`); err != nil {
+			return fmt.Errorf("merge task_asset_links: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+WITH grp AS (
+    SELECT DISTINCT keep_id FROM _sub_dedup_map
+),
+members AS (
+    SELECT g.keep_id, a.*
+    FROM grp g
+    JOIN assets a ON a.id = g.keep_id
+        OR a.id IN (SELECT m.dup_id FROM _sub_dedup_map m WHERE m.keep_id = g.keep_id)
+),
+merged AS (
+    SELECT
+        g.keep_id,
+        COALESCE((
+            SELECT ARRAY(
+                SELECT DISTINCT tid
+                FROM members m2
+                CROSS JOIN LATERAL unnest(m2.task_ids) AS tid
+                WHERE m2.keep_id = g.keep_id
+                ORDER BY tid
+            )
+        ), '{}'::bigint[]) AS task_ids,
+        (
+            SELECT NULLIF(btrim(m2.record_type), '')
+            FROM members m2
+            WHERE m2.keep_id = g.keep_id AND NULLIF(btrim(m2.record_type), '') IS NOT NULL
+            ORDER BY CASE WHEN UPPER(btrim(m2.record_type)) IN ('A', 'AAAA') THEN 0 ELSE 1 END, m2.id ASC
+            LIMIT 1
+        ) AS record_type,
+        COALESCE((
+            SELECT ARRAY(
+                SELECT DISTINCT val
+                FROM members m2
+                CROSS JOIN LATERAL unnest(COALESCE(m2.record_value, '{}'::text[])) AS val
+                WHERE m2.keep_id = g.keep_id AND val <> ''
+                ORDER BY val
+            )
+        ), '{}'::text[]) AS record_value,
+        (
+            SELECT NULLIF(btrim(m2.ip), '')
+            FROM members m2
+            WHERE m2.keep_id = g.keep_id AND NULLIF(btrim(m2.ip), '') IS NOT NULL
+            ORDER BY CASE WHEN UPPER(COALESCE(btrim(m2.record_type), '')) IN ('A', 'AAAA') THEN 0 ELSE 1 END, m2.id ASC
+            LIMIT 1
+        ) AS ip,
+        (
+            SELECT m2.c_segment
+            FROM members m2
+            WHERE m2.keep_id = g.keep_id AND m2.c_segment IS NOT NULL
+            ORDER BY CASE WHEN UPPER(COALESCE(btrim(m2.record_type), '')) IN ('A', 'AAAA') THEN 0 ELSE 1 END, m2.id ASC
+            LIMIT 1
+        ) AS c_segment,
+        (
+            SELECT NULLIF(btrim(m2.root_domain), '')
+            FROM members m2
+            WHERE m2.keep_id = g.keep_id AND NULLIF(btrim(m2.root_domain), '') IS NOT NULL
+            ORDER BY m2.id ASC
+            LIMIT 1
+        ) AS root_domain,
+        (
+            SELECT NULLIF(btrim(m2.icp), '')
+            FROM members m2
+            WHERE m2.keep_id = g.keep_id AND NULLIF(btrim(m2.icp), '') IS NOT NULL
+            ORDER BY m2.id ASC
+            LIMIT 1
+        ) AS icp,
+        (
+            SELECT m2.company_id
+            FROM members m2
+            WHERE m2.keep_id = g.keep_id AND m2.company_id IS NOT NULL
+            ORDER BY CASE WHEN m2.company_source = 'explicit' THEN 0 ELSE 1 END, m2.id ASC
+            LIMIT 1
+        ) AS company_id,
+        COALESCE((
+            SELECT m2.company_source
+            FROM members m2
+            WHERE m2.keep_id = g.keep_id AND m2.company_id IS NOT NULL
+            ORDER BY CASE WHEN m2.company_source = 'explicit' THEN 0 ELSE 1 END, m2.id ASC
+            LIMIT 1
+        ), 'scope') AS company_source,
+        COALESCE((
+            SELECT jsonb_object_agg(kv.key, kv.value)
+            FROM (
+                SELECT DISTINCT ON (e.key) e.key, e.value
+                FROM members m2
+                CROSS JOIN LATERAL jsonb_each(COALESCE(m2.extra, '{}'::jsonb)) AS e(key, value)
+                WHERE m2.keep_id = g.keep_id
+                ORDER BY e.key, m2.id DESC
+            ) kv
+        ), '{}'::jsonb) AS extra,
+        (
+            SELECT MAX(m2.last_seen) FROM members m2 WHERE m2.keep_id = g.keep_id
+        ) AS last_seen
+    FROM grp g
+)
+UPDATE assets a
+SET task_ids = merged.task_ids,
+    record_type = merged.record_type,
+    record_value = merged.record_value,
+    ip = merged.ip,
+    c_segment = merged.c_segment,
+    root_domain = COALESCE(merged.root_domain, a.root_domain),
+    icp = merged.icp,
+    company_id = merged.company_id,
+    company_source = CASE WHEN merged.company_id IS NOT NULL THEN merged.company_source ELSE a.company_source END,
+    extra = merged.extra,
+    last_seen = COALESCE(merged.last_seen, a.last_seen)
+FROM merged
+WHERE a.id = merged.keep_id`); err != nil {
+			return fmt.Errorf("merge subdomain fields: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO exploration_anchors(node_id, asset_id)
+SELECT ea.node_id, m.keep_id
+FROM exploration_anchors ea
+JOIN _sub_dedup_map m ON m.dup_id = ea.asset_id
+ON CONFLICT (node_id, asset_id) DO NOTHING`); err != nil {
+			return fmt.Errorf("repoint exploration_anchors: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM exploration_anchors ea
+USING _sub_dedup_map m
+WHERE ea.asset_id = m.dup_id`); err != nil {
+			return fmt.Errorf("delete old exploration_anchors: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE findings f
+SET asset_ids = COALESCE((
+    SELECT jsonb_agg(DISTINCT to_jsonb(COALESCE(m.keep_id, (elem.val)::bigint)))
+    FROM jsonb_array_elements_text(f.asset_ids) AS elem(val)
+    LEFT JOIN _sub_dedup_map m ON elem.val ~ '^\d+$' AND m.dup_id = (elem.val)::bigint
+    WHERE elem.val ~ '^\d+$'
+), '[]'::jsonb)
+WHERE jsonb_typeof(f.asset_ids) = 'array'
+  AND EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements_text(f.asset_ids) AS elem(val)
+      JOIN _sub_dedup_map m ON elem.val ~ '^\d+$' AND m.dup_id = (elem.val)::bigint
+  )`); err != nil {
+			return fmt.Errorf("repoint findings asset_ids: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE exploration_nodes n
+SET payload = jsonb_set(
+    n.payload,
+    '{asset_ids}',
+    COALESCE((
+        SELECT jsonb_agg(DISTINCT to_jsonb(COALESCE(m.keep_id, (elem.val)::bigint)))
+        FROM jsonb_array_elements_text(n.payload->'asset_ids') AS elem(val)
+        LEFT JOIN _sub_dedup_map m ON elem.val ~ '^\d+$' AND m.dup_id = (elem.val)::bigint
+        WHERE elem.val ~ '^\d+$'
+    ), '[]'::jsonb)
+)
+WHERE n.payload ? 'asset_ids'
+  AND jsonb_typeof(n.payload->'asset_ids') = 'array'
+  AND EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements_text(n.payload->'asset_ids') AS elem(val)
+      JOIN _sub_dedup_map m ON elem.val ~ '^\d+$' AND m.dup_id = (elem.val)::bigint
+  )`); err != nil {
+			return fmt.Errorf("repoint exploration_nodes asset_ids: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM task_asset_links l
+USING _sub_dedup_map m
+WHERE l.asset_id = m.dup_id`); err != nil {
+			return fmt.Errorf("delete old task_asset_links: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM assets a
+USING _sub_dedup_map m
+WHERE a.id = m.dup_id`); err != nil {
+			return fmt.Errorf("delete duplicate subdomain rows: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_subdomain ON assets(domain) WHERE type = 'subdomain'`); err != nil {
+		return fmt.Errorf("create subdomain unique index: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO settings(key, value) VALUES ($1, 'done') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+		subdomainDedupFlag); err != nil {
+		return fmt.Errorf("record subdomain dedup flag: %w", err)
+	}
+	return tx.Commit()
+}
+
 // builtinAgent is one fixed agent and the prompt variables it accepts.
 type builtinAgent struct {
 	key, name, role, desc string
@@ -359,35 +628,89 @@ var DefaultBuiltinMaxTurns = map[string]int{
 	"pentest":   50,
 }
 
+const dbBuiltinsDigestSettingKey = "db_builtins_digest"
+
+// BuiltinCatalogDigest returns a deterministic SHA-256 hex digest over the
+// built-in agent specs, default turn limits, and built-in skill visibility map.
+func BuiltinCatalogDigest() string {
+	h := sha256.New()
+	for _, a := range builtinAgents {
+		runSecs := "nil"
+		if a.runSeconds != nil {
+			runSecs = strconv.Itoa(*a.runSeconds)
+		}
+		fmt.Fprintf(h, "agent:%s\x00%s\x00%s\x00%s\x00%t\x00%s\x00%d\n",
+			a.key, a.name, a.role, a.desc, a.interactiveShell, runSecs, a.maxTurns)
+		for _, v := range a.vars {
+			fmt.Fprintf(h, "var:%s\x00%s\x00%s\x00%s\x00%s\n", a.key, v.name, v.desc, v.example, v.source)
+		}
+	}
+	turnKeys := make([]string, 0, len(DefaultBuiltinMaxTurns))
+	for k := range DefaultBuiltinMaxTurns {
+		turnKeys = append(turnKeys, k)
+	}
+	sort.Strings(turnKeys)
+	for _, k := range turnKeys {
+		fmt.Fprintf(h, "turns:%s=%d\n", k, DefaultBuiltinMaxTurns[k])
+	}
+	skillKeys := make([]string, 0, len(builtinSkillVisibility))
+	for k := range builtinSkillVisibility {
+		skillKeys = append(skillKeys, k)
+	}
+	sort.Strings(skillKeys)
+	for _, sk := range skillKeys {
+		agents := append([]string(nil), builtinSkillVisibility[sk]...)
+		sort.Strings(agents)
+		fmt.Fprintf(h, "skill:%s=%s\n", sk, strings.Join(agents, ","))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// HasAnyAgent reports whether at least one row exists in the agents table.
+func (d *DB) HasAnyAgent() (bool, error) {
+	var exists bool
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM agents)`).Scan(&exists)
+	return exists, err
+}
+
 // seedBuiltins inserts the agent roster and catalog, then the one-shot default
 // rows. Every statement is idempotent, and user edits are preserved.
 func (d *DB) seedBuiltins() error {
-	for _, a := range builtinAgents {
-		var agentID int64
-		err := d.QueryRow(`
+	wantDigest := BuiltinCatalogDigest()
+	skipCatalog := false
+	if stored, ok, err := d.GetSetting(dbBuiltinsDigestSettingKey); err == nil && ok && stored == wantDigest {
+		if hasAgents, err := d.HasAnyAgent(); err == nil && hasAgents {
+			skipCatalog = true
+		}
+	}
+	if !skipCatalog {
+		for _, a := range builtinAgents {
+			var agentID int64
+			err := d.QueryRow(`
 INSERT INTO agents(key, name, description, role, builtin, enabled, interactive_shell, run_seconds, max_turns)
 VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 1200), $7)
 ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description
 RETURNING id`, a.key, a.name, a.desc, a.role, a.interactiveShell, a.runSeconds, a.maxTurns).Scan(&agentID)
-		if err != nil {
-			return fmt.Errorf("agent %s: %w", a.key, err)
-		}
-		for _, v := range a.vars {
-			if _, err := d.Exec(`
+			if err != nil {
+				return fmt.Errorf("agent %s: %w", a.key, err)
+			}
+			for _, v := range a.vars {
+				if _, err := d.Exec(`
 INSERT INTO agent_prompt_vars(agent_id, var_name, description, example, source)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (agent_id, var_name) DO UPDATE
   SET description = EXCLUDED.description, example = EXCLUDED.example, source = EXCLUDED.source`,
-				agentID, v.name, v.desc, v.example, v.source); err != nil {
-				return fmt.Errorf("agent %s var %s: %w", a.key, v.name, err)
+					agentID, v.name, v.desc, v.example, v.source); err != nil {
+					return fmt.Errorf("agent %s var %s: %w", a.key, v.name, err)
+				}
 			}
 		}
-	}
-	// Retired variable names would otherwise stay in the catalog and be offered
-	// by the UI while no template resolves them. 'Now' also moved to the global
-	// runtime variables and would duplicate that entry.
-	if _, err := d.Exec(`DELETE FROM agent_prompt_vars WHERE var_name IN ('EngagementTitle', 'CoverageGaps', 'Now')`); err != nil {
-		return fmt.Errorf("cleanup renamed vars: %w", err)
+		// Retired variable names would otherwise stay in the catalog and be offered
+		// by the UI while no template resolves them. 'Now' also moved to the global
+		// runtime variables and would duplicate that entry.
+		if _, err := d.Exec(`DELETE FROM agent_prompt_vars WHERE var_name IN ('EngagementTitle', 'CoverageGaps', 'Now')`); err != nil {
+			return fmt.Errorf("cleanup renamed vars: %w", err)
+		}
 	}
 	// Keep the v1 flag recorded for backward compatibility while only enabling
 	// worker by default; v2 turns interactive_shell off for non-worker roles on
@@ -446,8 +769,10 @@ WHERE name = 'nodriver' AND env::text LIKE '%ms-playwright%'`); err != nil {
 	}
 	// The ScopeSentry placeholder is seeded by schema.sql because a raw psql
 	// import must produce it too.
-	if err := d.SeedBuiltinSkillVisibility(); err != nil {
-		return fmt.Errorf("seed skill visibility: %w", err)
+	if !skipCatalog {
+		if err := d.SeedBuiltinSkillVisibility(); err != nil {
+			return fmt.Errorf("seed skill visibility: %w", err)
+		}
 	}
 	if err := d.cleanupRetiredDefaultSkillVisibility(); err != nil {
 		return fmt.Errorf("cleanup default skill visibility: %w", err)
@@ -469,6 +794,11 @@ WHERE name = 'nodriver' AND env::text LIKE '%ms-playwright%'`); err != nil {
 	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
+	}
+	if !skipCatalog {
+		if err := d.SetSetting(dbBuiltinsDigestSettingKey, wantDigest); err != nil {
+			return fmt.Errorf("record db builtins digest: %w", err)
+		}
 	}
 	return nil
 }

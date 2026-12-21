@@ -274,7 +274,7 @@ func (t *ToolSet) spawnAgent() actool.CoreTool {
 			"context_node_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "existing local exploration/fact/finding node ids the child should read; their detail is rendered to the child"},
 			"tool_names":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional executable-tool subset; empty = the worker's full permitted set. Names are intersected after augmentation; runtime mailbox tools always stay."},
 			"max_turns":        intp("optional model turns for the child run, clamped to the engagement cap (12)"),
-			"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "max"}, "description": "optional reasoning effort tier for this child (low for fast recon/enumeration, medium for focused probing, high/max for complex chains); omit to inherit profile default"},
+			"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "max"}, "description": "optional reasoning effort tier for this child (low for fast recon/enumeration, medium for focused probing, high/max for complex chains); defaults to medium when omitted"},
 			"client_id":        str("optional idempotency id; repeated identical calls return the same agent"),
 		}, "name", "brief"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -322,6 +322,9 @@ func (t *ToolSet) spawnAgent() actool.CoreTool {
 			effort, err := db.NormalizeRuntimeEffort(input.Effort)
 			if err != nil {
 				return actool.Errorf(runtimeToolError(err)), nil
+			}
+			if effort == "" {
+				effort = DefaultEffortForRole("worker")
 			}
 			ag, created, err := store.SpawnRuntimeAgent(actor, db.SpawnRuntimeAgentInput{
 				ClientID:        clientID,
