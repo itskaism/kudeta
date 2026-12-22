@@ -38,8 +38,9 @@ type Options struct {
 	Dial          func(context.Context, string, string) (net.Conn, error)
 	Wait          func(context.Context, string) error
 	Roots         *x509.CertPool
-	Observe       func(Exchange)
-	UpstreamProxy string
+	Observe          func(Exchange)
+	ExpandCredential func(host, name string) (string, error)
+	UpstreamProxy    string
 	// DNSCacheTTL overrides the short-TTL host resolution cache. When zero, the
 	// default resolver caches for 10s while custom Lookup hooks bypass caching.
 	// A negative value disables caching explicitly.
@@ -572,6 +573,11 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 	out.Close = false
 	out.Header = r.Header.Clone()
 	stripHopHeaders(out.Header)
+	observedHeaders := out.Header.Clone()
+	if _, err := ExpandHeaderCredentials(u.Hostname(), out.Header, g.opts.ExpandCredential); err != nil {
+		denied(w, http.StatusForbidden, "credential placeholder denied: "+err.Error())
+		return
+	}
 	// The request is read once: upstream and the evidence observer must see the
 	// same bytes. 16 MiB still bounds memory for the whole side.
 	out.Body = http.MaxBytesReader(w, r.Body, 16<<20)
@@ -615,7 +621,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 		observe := g.opts.Observe
 		exchange := Exchange{
 			Method: out.Method, URL: u.String(), Status: resp.StatusCode,
-			RequestHeaders: out.Header.Clone(), ResponseHeaders: resp.Header.Clone(),
+			RequestHeaders: observedHeaders.Clone(), ResponseHeaders: resp.Header.Clone(),
 			RequestBody: reqCaptured, ResponseBody: respBody,
 			RequestTruncated: reqTruncated, ResponseTruncated: respTruncated,
 			CapturedAt: started,

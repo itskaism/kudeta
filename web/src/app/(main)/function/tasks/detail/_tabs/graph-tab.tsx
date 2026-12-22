@@ -35,8 +35,8 @@ export function GraphTab({ taskId }: { taskId: string }) {
   ]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: only render-affecting fields invalidate the canvas.
   const canvas = React.useMemo(
-    () => graph.data && <ExplorationGraph nodes={nodes} edges={edges} className="h-[72vh]" />,
-    [signature, Boolean(graph.data)],
+    () => graph.data && <ExplorationGraph nodes={nodes} edges={edges} taskId={taskId} className="h-[72vh]" />,
+    [signature, Boolean(graph.data), taskId],
   );
 
   return (

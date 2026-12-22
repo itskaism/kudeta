@@ -20,13 +20,14 @@ const ExplorationGraph = dynamic(
 );
 
 // The task's origin-to-finding slice drawn on the same canvas as the full graph.
-export function FindingLineageView({ findingId }: { findingId: string }) {
+export function FindingLineageView({ findingId, taskId }: { findingId: string; taskId?: string }) {
   const graph = useResource(findingId, () => api.findingLineage(findingId));
   if (!graph.data) return <ReadStatus resource={graph} label="finding lineage" />;
   return (
     <ExplorationGraph
       nodes={graph.data.nodes ?? []}
       edges={graph.data.edges ?? []}
+      taskId={taskId}
       className="h-[68vh]"
       emptyHint="No lineage recorded for this finding."
     />

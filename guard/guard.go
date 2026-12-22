@@ -97,6 +97,11 @@ func (g *Guard) Hooks() *hook.Registry { return g.reg }
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	canonical := intercept.CanonicalToolName(ev.ToolName)
 	cmd := commandSurface(ev)
+	if freeze := GlobalToolFreeze(); freeze.Active {
+		reason := "emergency stop active: " + freeze.Reason
+		g.record(canonical, "block", reason, cmd)
+		return hook.Result{Decision: "block", Message: reason}
+	}
 	if res, blocked := g.applyScope(ctx, ev); blocked {
 		return res
 	}

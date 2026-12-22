@@ -434,3 +434,79 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
 }
+
+type localLLMProbe struct {
+	Name    string
+	Format  string
+	BaseURL string
+	Path    string
+}
+
+var defaultLocalLLMProbes = []localLLMProbe{
+	{Name: "Ollama", Format: "ollama", BaseURL: "http://127.0.0.1:11434/v1", Path: "/models"},
+	{Name: "LM Studio", Format: "openai", BaseURL: "http://127.0.0.1:1234/v1", Path: "/models"},
+	{Name: "vLLM", Format: "openai", BaseURL: "http://127.0.0.1:8000/v1", Path: "/models"},
+}
+
+// pgDiscoverLocalLLMs probes well-known loopback local LLM gateways (Ollama,
+// LM Studio, vLLM) with a tight timeout and reports reachable endpoints and
+// discovered model IDs for one-click profile setup.
+func (s *Server) pgDiscoverLocalLLMs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"gateways": discoverLocalLLMs(r.Context(), defaultLocalLLMProbes, nil),
+	})
+}
+
+type discoveredLocalLLM struct {
+	Name    string   `json:"name"`
+	Format  string   `json:"format"`
+	BaseURL string   `json:"base_url"`
+	Models  []string `json:"models"`
+}
+
+func discoverLocalLLMs(ctx context.Context, probes []localLLMProbe, client *http.Client) []discoveredLocalLLM {
+	if client == nil {
+		client = &http.Client{Timeout: 1500 * time.Millisecond}
+	}
+	out := make([]discoveredLocalLLM, 0, len(probes))
+	for _, probe := range probes {
+		pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		req, err := http.NewRequestWithContext(pCtx, http.MethodGet, strings.TrimRight(probe.BaseURL, "/")+probe.Path, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		cancel()
+		if resp.StatusCode != http.StatusOK {
+			continue
+		}
+		var parsed struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			continue
+		}
+		models := make([]string, 0, len(parsed.Data))
+		for _, m := range parsed.Data {
+			if id := strings.TrimSpace(m.ID); id != "" {
+				models = append(models, id)
+			}
+		}
+		out = append(out, discoveredLocalLLM{
+			Name:    probe.Name,
+			Format:  probe.Format,
+			BaseURL: probe.BaseURL,
+			Models:  models,
+		})
+	}
+	return out
+}

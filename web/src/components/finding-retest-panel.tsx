@@ -145,6 +145,12 @@ export function FindingRetestPanel({
                       ? VERDICT_LABEL[item.verdict]
                       : STATUS_LABEL[item.status]}
                   </Badge>
+                  {item.status === "completed" && item.verdict === "reproduced" ? (
+                    <Badge variant="outline">Proof basis</Badge>
+                  ) : null}
+                  {item.status === "completed" && (item.verdict === "fixed" || item.verdict === "inconclusive") ? (
+                    <Badge variant="outline">Counterevidence</Badge>
+                  ) : null}
                   <span className="text-muted-foreground text-xs">
                     #{item.id} · {new Date(item.created_at).toLocaleString("en-US")}
                   </span>

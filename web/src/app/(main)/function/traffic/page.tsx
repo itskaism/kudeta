@@ -9,6 +9,7 @@ import {
   ArrowUpNarrowWideIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   EraserIcon,
   FilterXIcon,
   GitCompareArrowsIcon,
@@ -18,6 +19,7 @@ import {
   SearchIcon,
   SendIcon,
   Trash2Icon,
+  UploadIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -303,6 +305,7 @@ export default function TrafficPage() {
   const [sort, setSort] = useStoredSortPreference<SortField>("traffic-sort", SORT_FIELDS, "ts", "desc");
 
   const opener = React.useRef<HTMLButtonElement>(null);
+  const harInputRef = React.useRef<HTMLInputElement>(null);
   const tableScrollRef = React.useRef<HTMLElement>(null);
   const [tableScrollContainer, setTableScrollContainer] = React.useState<{
     element: HTMLElement | null;
@@ -695,10 +698,77 @@ export default function TrafficPage() {
               Passive findings
             </TabsTrigger>
           </TabsList>
-          <Button type="button" variant="outline" size="sm" className="min-h-11 sm:min-h-9" onClick={openBlankRepeater}>
-            <SendIcon aria-hidden="true" className="size-3.5" />
-            Repeater
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={harInputRef}
+              type="file"
+              accept=".har,application/json"
+              className="hidden"
+              aria-label="Import HAR archive"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (!file) return;
+                void (async () => {
+                  try {
+                    const text = await file.text();
+                    const res = await api.importTrafficHAR(text);
+                    toast.success(
+                      `Imported ${res.imported} HAR entries (${res.skipped} skipped, ${res.failed} failed)`,
+                    );
+                    refreshTraffic();
+                  } catch (cause) {
+                    toast.error(`HAR import failed: ${(cause as Error).message}`);
+                  }
+                })();
+              }}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11 sm:min-h-9"
+              onClick={() => harInputRef.current?.click()}
+            >
+              <UploadIcon aria-hidden="true" className="size-3.5" />
+              Import HAR
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11 sm:min-h-9"
+              onClick={() => {
+                void (async () => {
+                  try {
+                    const blob = await api.exportTrafficHAR({ host: host.trim() || undefined, limit: 500 });
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement("a");
+                    link.href = url;
+                    link.download = "kudeta-traffic.har";
+                    link.click();
+                    URL.revokeObjectURL(url);
+                    toast.success("Exported HAR 1.2 archive");
+                  } catch (cause) {
+                    toast.error(`HAR export failed: ${(cause as Error).message}`);
+                  }
+                })();
+              }}
+            >
+              <DownloadIcon aria-hidden="true" className="size-3.5" />
+              Export HAR
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11 sm:min-h-9"
+              onClick={openBlankRepeater}
+            >
+              <SendIcon aria-hidden="true" className="size-3.5" />
+              Repeater
+            </Button>
+          </div>
         </div>
 
         <TabsContent value="traffic" className="mt-0 flex min-h-0 flex-1 flex-col gap-4">

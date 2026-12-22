@@ -4,6 +4,8 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
   Background,
   BackgroundVariant,
@@ -22,7 +24,17 @@ import {
   useNodesState,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { Bug, Compass, Flag, FlaskConical, Layers, Lightbulb, type LucideIcon, Target } from "lucide-react";
+import {
+  ArrowUpRightIcon,
+  Bug,
+  Compass,
+  Flag,
+  FlaskConical,
+  Layers,
+  Lightbulb,
+  type LucideIcon,
+  Target,
+} from "lucide-react";
 
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
@@ -411,11 +423,13 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
 
 function NodeDetailSheet({
   node,
+  taskId,
   nodesById,
   onSelect,
   onOpenChange,
 }: {
   node: TaskNode | null;
+  taskId?: string;
   nodesById: Map<string, TaskNode>;
   onSelect: (node: TaskNode) => void;
   onOpenChange: (open: boolean) => void;
@@ -487,6 +501,17 @@ function NodeDetailSheet({
                     </DetailRow>
                   ) : null}
                   <DetailRow label="Time">{new Date(node.ts).toLocaleString("en-US")}</DetailRow>
+                  {taskId && (node.type === "intent" || node.type === "fact" || node.type === "finding") ? (
+                    <div className="pt-2">
+                      <Link
+                        href={`/function/tasks/detail?id=${encodeURIComponent(node.inherited && node.source_task_id ? String(node.source_task_id) : taskId)}&tab=overview&node=${encodeURIComponent(node.id)}`}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                      >
+                        View session log
+                        <ArrowUpRightIcon className="size-3" />
+                      </Link>
+                    </div>
+                  ) : null}
                 </section>
 
                 {node.type === "digest" ? (
@@ -570,10 +595,12 @@ function NodeDetailSheet({
 function ExplorationGraphInner({
   nodes,
   edges,
+  taskId,
   emptyHint = "No exploration data",
 }: {
   nodes: TaskNode[];
   edges: Edge[];
+  taskId?: string;
   emptyHint?: string;
 }) {
   const [flowNodes, setFlowNodes, onNodesChange] = useNodesState<FlowNode>([]);
@@ -691,6 +718,7 @@ function ExplorationGraphInner({
       </ReactFlow>
       <NodeDetailSheet
         node={selected}
+        taskId={taskId}
         nodesById={nodesById}
         onSelect={setSelected}
         onOpenChange={(open) => !open && setSelected(null)}
@@ -703,18 +731,20 @@ function ExplorationGraphInner({
 export function ExplorationGraph({
   nodes,
   edges,
+  taskId,
   className,
   emptyHint,
 }: {
   nodes: TaskNode[];
   edges: Edge[];
+  taskId?: string;
   className?: string;
   emptyHint?: string;
 }) {
   return (
     <div className={cn("w-full overflow-hidden rounded-xl", className)}>
       <ReactFlowProvider>
-        <ExplorationGraphInner nodes={nodes} edges={edges} emptyHint={emptyHint} />
+        <ExplorationGraphInner nodes={nodes} edges={edges} taskId={taskId} emptyHint={emptyHint} />
       </ReactFlowProvider>
     </div>
   );

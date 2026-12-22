@@ -930,6 +930,24 @@ export const api = {
     ),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>("/traffic/hosts"),
+  importTrafficHAR: (rawJson: string) =>
+    http<{ imported: number; skipped: number; failed: number }>("/traffic/import/har", {
+      method: "POST",
+      body: rawJson,
+    }),
+  exportTrafficHAR: async (params?: { host?: string; taskId?: string; limit?: number }) => {
+    const query = new URLSearchParams();
+    if (params?.host) query.set("host", params.host);
+    if (params?.taskId) query.set("task_id", params.taskId);
+    if (params?.limit) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    const token = getToken();
+    const res = await fetch(`/api/traffic/export/har${qs ? `?${qs}` : ""}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    return res.blob();
+  },
   trafficPassiveScan: (params?: { host?: string; taskId?: string; minSeverity?: string; limit?: number }) => {
     const query = new URLSearchParams();
     if (params?.host) query.set("host", params.host);

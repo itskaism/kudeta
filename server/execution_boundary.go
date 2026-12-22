@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -339,7 +340,14 @@ func (s *Server) openExecutionBoundary(ctx context.Context, info agent.RunInfo, 
 			}
 		}
 	}
-	gateway, err := egress.New(egress.Options{Policy: policySource, Observe: observe, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+	var expandCred func(host, name string) (string, error)
+	if info.TaskID > 0 && s.m != nil && s.m.pg != nil {
+		taskID := info.TaskID
+		expandCred = func(host, name string) (string, error) {
+			return s.expandTaskCredentialPlaceholder(taskID, host, name)
+		}
+	}
+	gateway, err := egress.New(egress.Options{Policy: policySource, Observe: observe, ExpandCredential: expandCred, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 		// The agent cannot turn engagement scope into control-plane access.
 		if isControlPlaneDestination(address, controlPlanePeers) {
 			return nil, errors.New("control-plane destination is not an executor target")
@@ -603,4 +611,55 @@ func (s *Server) openPublicFetchBoundary(ctx context.Context, info agent.RunInfo
 	}
 	peerIPs := resolveControlPlanePeers(ctx)
 	return newPublicFetchTransport(ctx, proxy, publicFetchLookup, peerIPs, nil, nil)
+}
+
+// expandTaskCredentialPlaceholder resolves {{KUDETA_CRED:<name>}} strictly for
+// outbound requests targeting a host matching the stored credential's bound
+// domain. Accepted keys are "<username>" (unambiguous on host) or
+// "<domain>/<username>". Plaintext is injected only onto the wire request and
+// never recorded into traffic.db or LLM transcripts.
+func (s *Server) expandTaskCredentialPlaceholder(taskID int64, host, name string) (string, error) {
+	if s.m == nil || s.m.pg == nil {
+		return "", errors.New("credential store unavailable")
+	}
+	targetHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if targetHost == "" {
+		return "", errors.New("missing target host for credential expansion")
+	}
+	creds, err := s.m.pg.TaskCredentials(taskID)
+	if err != nil {
+		return "", errors.New("failed to read task credentials")
+	}
+	wantDomain := ""
+	wantUser := strings.TrimSpace(name)
+	if d, u, hasSlash := strings.Cut(wantUser, "/"); hasSlash {
+		wantDomain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		wantUser = strings.TrimSpace(u)
+	}
+	var matched string
+	hits := 0
+	for _, c := range creds {
+		credDomain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(c.Domain)), ".")
+		if credDomain == "" {
+			continue
+		}
+		if targetHost != credDomain && !strings.HasSuffix(targetHost, "."+credDomain) {
+			continue
+		}
+		if wantDomain != "" && credDomain != wantDomain {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(c.Username), wantUser) {
+			continue
+		}
+		matched = c.Password
+		hits++
+	}
+	if hits == 0 {
+		return "", fmt.Errorf("no task credential %q authorized for host %q", name, targetHost)
+	}
+	if hits > 1 {
+		return "", fmt.Errorf("ambiguous credential %q for host %q; use domain/username", name, targetHost)
+	}
+	return matched, nil
 }

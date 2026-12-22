@@ -87,7 +87,7 @@ func (s *Server) authorizeTaskRequest(w http.ResponseWriter, r *http.Request, id
 		return s.injectOwnedQuery(w, r, identity, "task_id")
 	case "/api/chat/upload", "/api/chat/attachment":
 		return s.authorizeChatUpload(w, r, identity)
-	case "/api/traffic/passive":
+	case "/api/traffic/passive", "/api/traffic/export/har":
 		if r.Method != http.MethodGet {
 			return denyAdminOnly(w)
 		}

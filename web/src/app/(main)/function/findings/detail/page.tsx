@@ -353,7 +353,7 @@ function FindingDetailInner() {
         </TabsContent>
 
         <TabsContent value="lineage" className="mt-0">
-          <FindingLineageView findingId={finding.id} />
+          <FindingLineageView findingId={finding.id} taskId={finding.task_id ? String(finding.task_id) : undefined} />
         </TabsContent>
       </div>
     </Tabs>
