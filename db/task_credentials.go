@@ -52,6 +52,10 @@ func (in TaskCredentialInput) normalize() (TaskCredentialInput, error) {
 	return in, nil
 }
 
+func taskCredentialAAD(taskID int64, domain, username string) string {
+	return fmt.Sprintf("task_credentials:password:%d:%s:%s", taskID, domain, username)
+}
+
 // UpsertTaskCredential creates or refreshes the account keyed by task, domain
 // and username. A blank note keeps the stored one.
 func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCredential, error) {
@@ -59,7 +63,8 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 	if err != nil {
 		return TaskCredential{}, err
 	}
-	sealed, err := encryptSecret(in.Password)
+	aad := taskCredentialAAD(taskID, in.Domain, in.Username)
+	sealed, err := encryptSecretAAD(in.Password, aad)
 	if err != nil {
 		return TaskCredential{}, fmt.Errorf("encrypt credential password: %w", err)
 	}
@@ -80,7 +85,7 @@ RETURNING id, task_id, domain, username, password, source, note, created_at, upd
 	if err != nil {
 		return TaskCredential{}, err
 	}
-	plain, err := decryptSecret(credential.Password)
+	plain, err := decryptSecretAAD(credential.Password, taskCredentialAAD(credential.TaskID, credential.Domain, credential.Username))
 	if err != nil {
 		return TaskCredential{}, fmt.Errorf("credential %d password: %w", credential.ID, err)
 	}
@@ -104,7 +109,7 @@ FROM task_credentials WHERE task_id=$1 ORDER BY id`, taskID)
 			&credential.CreatedAt, &credential.UpdatedAt); err != nil {
 			return nil, err
 		}
-		plain, err := decryptSecret(credential.Password)
+		plain, err := decryptSecretAAD(credential.Password, taskCredentialAAD(credential.TaskID, credential.Domain, credential.Username))
 		if err != nil {
 			return nil, fmt.Errorf("credential %d password: %w", credential.ID, err)
 		}

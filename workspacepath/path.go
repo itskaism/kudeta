@@ -92,9 +92,18 @@ func resolveInWorkspace(work, target string) (string, error) {
 
 // resolveExisting resolves symlinks in every component that exists and appends
 // the still-missing tail, so Write can create a new nested file while a
-// symlinked ancestor is still honoured.
+// symlinked ancestor or dangling symlink is still honoured.
 func resolveExisting(path string) (string, error) {
-	cur := path
+	return resolveExistingDepth(path, 0)
+}
+
+const maxSymlinkHops = 40
+
+func resolveExistingDepth(path string, depth int) (string, error) {
+	if depth > maxSymlinkHops {
+		return "", errors.New("too many symbolic link levels")
+	}
+	cur := filepath.Clean(path)
 	var tail []string
 	for {
 		resolved, err := filepath.EvalSymlinks(cur)
@@ -106,6 +115,22 @@ func resolveExisting(path string) (string, error) {
 		}
 		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
 			return "", err
+		}
+		// Detect dangling symlinks: EvalSymlinks reports ErrNotExist when the
+		// symlink itself exists but its target does not. Follow it explicitly so
+		// Write cannot create a file outside the workspace through a dangling link.
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			linkTarget, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				linkTarget = filepath.Join(linkTarget, tail[i])
+			}
+			return resolveExistingDepth(linkTarget, depth+1)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

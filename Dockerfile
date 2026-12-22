@@ -353,6 +353,7 @@ COPY deploy/opsec/opsec-warp /usr/local/opsec/bin/opsec-warp
 COPY deploy/opsec/opsec-oob /usr/local/opsec/bin/opsec-oob
 RUN chmod +x /usr/local/opsec/bin/*
 ENV PATH=/usr/local/opsec/bin:$PATH
+ENV PYTHONSAFEPATH=1
 # Fail closed on public egress until a proxy pool is configured (System settings).
 ENV OPSEC_STRICT=1
 COPY tools/ /app/tools/

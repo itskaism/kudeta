@@ -795,16 +795,17 @@ func TestAssetDSLCompileOperators(t *testing.T) {
 		where string
 		arg   any
 	}{
-		{"domain=foo", "domain ILIKE $1", "%foo%"},
+		{"domain=foo", `domain ILIKE $1 ESCAPE '\'`, "%foo%"},
 		{"domain==foo", "domain = $1", "foo"},
-		{"domain!=foo", "domain NOT ILIKE $1", "%foo%"},
+		{"domain!=foo", `domain NOT ILIKE $1 ESCAPE '\'`, "%foo%"},
 		{"port>8080", "port > $1", 8080},
 		{"status_code<=200", "status_code <= $1", 200},
 		{"task_id=7", "$1 = ANY(task_ids)", int64(7)},
 		{"company_id=9", "company_id = $1", int64(9)},
 		{"technology==nginx", "$1 = ANY(technologies)", "nginx"},
-		{"tech!=nginx", "NOT ($1 = ANY(technologies))", "nginx"},
-		{"technologies=ng", "EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE $1)", "%ng%"},
+		{"tech!=nginx", `NOT EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE $1 ESCAPE '\')`, "%nginx%"},
+		{"technologies=ng", `EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE $1 ESCAPE '\')`, "%ng%"},
+		{"domain=50%_test", `domain ILIKE $1 ESCAPE '\'`, `%50\%\_test%`},
 	}
 	for _, tc := range cases {
 		node, err := ParseDSL(tc.query)
@@ -821,7 +822,7 @@ func TestAssetDSLCompileOperators(t *testing.T) {
 	}
 	node, _ := ParseDSL("domain=foo")
 	where, args, err := buildDSLWhereBase(node, 1)
-	if err != nil || where != "domain ILIKE $2" || args[0] != "%foo%" {
+	if err != nil || where != `domain ILIKE $2 ESCAPE '\'` || args[0] != "%foo%" {
 		t.Fatalf("base => %q %v err=%v", where, args, err)
 	}
 }

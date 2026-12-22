@@ -30,6 +30,7 @@ import (
 const (
 	secretEnvVar     = "KUDETA_SECRET_KEY"
 	secretPrefix     = "enc:v1:"
+	secretPrefixV2   = "enc:v2:"
 	secretKeySize    = 32
 	secretNonceSize  = 12
 	secretKeyMode    = 0o600
@@ -187,11 +188,16 @@ func secretAEAD() (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
+// isEncryptedSecret reports whether stored carries a sealed secret prefix.
+func isEncryptedSecret(stored string) bool {
+	return strings.HasPrefix(stored, secretPrefix) || strings.HasPrefix(stored, secretPrefixV2)
+}
+
 // encryptSecret seals plaintext as enc:v1:<base64(nonce|ciphertext)>. Empty
 // and already-prefixed values pass through, which makes every write path and
 // the backfill naturally idempotent.
 func encryptSecret(plain string) (string, error) {
-	if plain == "" || strings.HasPrefix(plain, secretPrefix) {
+	if plain == "" || isEncryptedSecret(plain) {
 		return plain, nil
 	}
 	aead, err := secretAEAD()
@@ -206,13 +212,60 @@ func encryptSecret(plain string) (string, error) {
 	return secretPrefix + base64.StdEncoding.EncodeToString(sealed), nil
 }
 
-// decryptSecret opens a stored value. A missing prefix is legacy plaintext and
-// passes through; damaged ciphertext is an error.
+// encryptSecretAAD seals plaintext as enc:v2:<base64(nonce|ciphertext)> bound
+// to additional authenticated data (table/column/row identity) so ciphertext
+// cannot be transplanted across rows or tables. Empty or already-v2 values pass
+// through; v1 inputs are decrypted and re-sealed under the requested AAD.
+func encryptSecretAAD(plain, aad string) (string, error) {
+	if plain == "" || strings.HasPrefix(plain, secretPrefixV2) {
+		return plain, nil
+	}
+	if strings.HasPrefix(plain, secretPrefix) {
+		dec, err := decryptSecret(plain)
+		if err != nil {
+			return "", err
+		}
+		plain = dec
+	}
+	aead, err := secretAEAD()
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, secretNonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("secret nonce: %w", err)
+	}
+	var aadBytes []byte
+	if aad != "" {
+		aadBytes = []byte(aad)
+	}
+	sealed := aead.Seal(nonce, nonce, []byte(plain), aadBytes)
+	return secretPrefixV2 + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// decryptSecret opens a stored v1 value. A missing prefix is legacy plaintext
+// and passes through; damaged ciphertext is an error.
 func decryptSecret(stored string) (string, error) {
-	if !strings.HasPrefix(stored, secretPrefix) {
+	return decryptSecretAAD(stored, "")
+}
+
+// decryptSecretAAD opens an enc:v2: value using aad, or falls back to legacy
+// enc:v1: (nil AAD) and legacy plaintext for backward compatibility.
+func decryptSecretAAD(stored, aad string) (string, error) {
+	var encoded string
+	var aadBytes []byte
+	switch {
+	case strings.HasPrefix(stored, secretPrefixV2):
+		encoded = strings.TrimPrefix(stored, secretPrefixV2)
+		if aad != "" {
+			aadBytes = []byte(aad)
+		}
+	case strings.HasPrefix(stored, secretPrefix):
+		encoded = strings.TrimPrefix(stored, secretPrefix)
+	default:
 		return stored, nil
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, secretPrefix))
+	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", errors.New("secret payload is not valid base64")
 	}
@@ -223,7 +276,7 @@ func decryptSecret(stored string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	plain, err := aead.Open(nil, raw[:secretNonceSize], raw[secretNonceSize:], nil)
+	plain, err := aead.Open(nil, raw[:secretNonceSize], raw[secretNonceSize:], aadBytes)
 	if err != nil {
 		return "", errors.New("secret decrypt failed")
 	}
@@ -368,13 +421,13 @@ func (d *DB) backfillSecrets(ctx context.Context, conn secretBackfillConn) error
 	}
 
 	profiles, err := collectSecrets(ctx, conn,
-		`SELECT id, api_key FROM llm_profiles WHERE COALESCE(api_key,'') <> '' AND api_key NOT LIKE $1`,
-		secretPrefix+"%")
+		`SELECT id, api_key FROM llm_profiles WHERE COALESCE(api_key,'') <> '' AND api_key NOT LIKE $1 AND api_key NOT LIKE $2`,
+		secretPrefix+"%", secretPrefixV2+"%")
 	if err != nil {
 		return err
 	}
 	for _, row := range profiles {
-		sealed, err := encryptSecret(row.value)
+		sealed, err := encryptSecretAAD(row.value, llmProfileAPIKeyAAD(row.id))
 		if err != nil {
 			return err
 		}
@@ -384,8 +437,8 @@ func (d *DB) backfillSecrets(ctx context.Context, conn secretBackfillConn) error
 	}
 
 	credentials, err := collectSecrets(ctx, conn,
-		`SELECT id, password FROM task_credentials WHERE COALESCE(password,'') <> '' AND password NOT LIKE $1`,
-		secretPrefix+"%")
+		`SELECT id, password FROM task_credentials WHERE COALESCE(password,'') <> '' AND password NOT LIKE $1 AND password NOT LIKE $2`,
+		secretPrefix+"%", secretPrefixV2+"%")
 	if err != nil {
 		return err
 	}

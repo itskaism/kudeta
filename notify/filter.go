@@ -76,6 +76,16 @@ func (f Filter) Validate() error {
 	if !ValidMinSeverity(f.MinSeverity) {
 		return fmt.Errorf("invalid minimum severity: %q. Choose low / medium / high / critical, or leave it empty for no limit", f.MinSeverity)
 	}
+	for _, id := range f.TaskIDs {
+		if id <= 0 {
+			return fmt.Errorf("invalid task_id filter: %d (must be a positive integer)", id)
+		}
+	}
+	for _, id := range f.AssetIDs {
+		if id <= 0 {
+			return fmt.Errorf("invalid asset_id filter: %d (must be a positive integer)", id)
+		}
+	}
 	return nil
 }
 

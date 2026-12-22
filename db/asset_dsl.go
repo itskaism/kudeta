@@ -286,17 +286,26 @@ func (b *whereBuilder) compile(node *astNode) (string, error) {
 	return "", fmt.Errorf("unknown node kind: %d", node.kind)
 }
 
+// escapeLike escapes SQL LIKE metacharacters (\, %, _) so user keywords match
+// literally when paired with ESCAPE '\'.
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 func (b *whereBuilder) compileLeaf(expr Expr) (string, error) {
 	field := strings.ToLower(expr.Field)
 	if field == "" {
-		pattern := b.placeholder("%" + expr.Value + "%")
+		pattern := b.placeholder("%" + escapeLike(expr.Value) + "%")
 		parts := make([]string, 0, len(fullTextColumns)+2)
 		for _, column := range fullTextColumns {
-			parts = append(parts, column+" ILIKE "+pattern)
+			parts = append(parts, column+` ILIKE `+pattern+` ESCAPE '\'`)
 		}
 		parts = append(parts,
-			"EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE "+pattern+")",
-			"EXISTS (SELECT 1 FROM unnest(bound_domains) t(v) WHERE v ILIKE "+pattern+")",
+			`EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE `+pattern+` ESCAPE '\')`,
+			`EXISTS (SELECT 1 FROM unnest(bound_domains) t(v) WHERE v ILIKE `+pattern+` ESCAPE '\')`,
 		)
 		return "(" + strings.Join(parts, " OR ") + ")", nil
 	}
@@ -335,10 +344,11 @@ func (b *whereBuilder) compileLeaf(expr Expr) (string, error) {
 		case "==":
 			return b.placeholder(expr.Value) + " = ANY(" + column + ")", nil
 		case "!=":
-			return "NOT (" + b.placeholder(expr.Value) + " = ANY(" + column + "))", nil
+			pattern := b.placeholder("%" + escapeLike(expr.Value) + "%")
+			return `NOT EXISTS (SELECT 1 FROM unnest(` + column + `) t(v) WHERE v ILIKE ` + pattern + ` ESCAPE '\')`, nil
 		case "=":
-			pattern := b.placeholder("%" + expr.Value + "%")
-			return "EXISTS (SELECT 1 FROM unnest(" + column + ") t(v) WHERE v ILIKE " + pattern + ")", nil
+			pattern := b.placeholder("%" + escapeLike(expr.Value) + "%")
+			return `EXISTS (SELECT 1 FROM unnest(` + column + `) t(v) WHERE v ILIKE ` + pattern + ` ESCAPE '\')`, nil
 		default:
 			return "", fmt.Errorf("array field %s does not support operator %s", field, expr.Op)
 		}
@@ -346,11 +356,11 @@ func (b *whereBuilder) compileLeaf(expr Expr) (string, error) {
 	if column, ok := stringColumns[field]; ok {
 		switch expr.Op {
 		case "=":
-			return column + " ILIKE " + b.placeholder("%"+expr.Value+"%"), nil
+			return column + ` ILIKE ` + b.placeholder("%"+escapeLike(expr.Value)+"%") + ` ESCAPE '\'`, nil
 		case "==":
 			return column + " = " + b.placeholder(expr.Value), nil
 		case "!=":
-			return column + " NOT ILIKE " + b.placeholder("%"+expr.Value+"%"), nil
+			return column + ` NOT ILIKE ` + b.placeholder("%"+escapeLike(expr.Value)+"%") + ` ESCAPE '\'`, nil
 		default:
 			return "", fmt.Errorf("string field %s does not support operator %s", field, expr.Op)
 		}

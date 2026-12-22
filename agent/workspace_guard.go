@@ -95,19 +95,18 @@ func fenceWorkspaceInput(tool string, in json.RawMessage, tc *actool.ToolContext
 		}
 	}
 
-	var raw string
-	if v, ok := fields[arg.key]; ok {
-		_ = json.Unmarshal(v, &raw)
+	raw, err := extractCanonicalStringField(fields, arg.key, arg.required)
+	if err != nil {
+		return nil, fmt.Errorf("workspace fence: %s: %v", tool, err)
 	}
-	raw = strings.TrimSpace(raw)
 
 	// Glob takes a pattern as its primary argument. An absolute pattern carries
 	// its own search root; split the non-meta prefix off so the walk starts there
 	// and the containment check sees the real directory.
 	if arg.glob {
-		var pattern string
-		if v, ok := fields["pattern"]; ok {
-			_ = json.Unmarshal(v, &pattern)
+		pattern, perr := extractCanonicalStringField(fields, "pattern", false)
+		if perr != nil {
+			return nil, fmt.Errorf("workspace fence: %s: %v", tool, perr)
 		}
 		if filepath.IsAbs(pattern) {
 			root, rest := splitAbsGlob(pattern)
@@ -131,6 +130,43 @@ func fenceWorkspaceInput(tool string, in json.RawMessage, tc *actool.ToolContext
 	}
 	fields[arg.key], _ = json.Marshal(target)
 	return json.Marshal(fields)
+}
+
+// extractCanonicalStringField looks up key case-insensitively so Go's
+// case-insensitive struct unmarshaling cannot be abused via "File_Path"/"PATH".
+// Duplicate case variants or non-string values fail closed, and any matched
+// non-canonical key is removed so the caller rewrites only the canonical key.
+func extractCanonicalStringField(fields map[string]json.RawMessage, canonical string, required bool) (string, error) {
+	var matchedKey string
+	var matchedVal json.RawMessage
+	for k, v := range fields {
+		if !strings.EqualFold(k, canonical) {
+			continue
+		}
+		if matchedKey != "" {
+			return "", fmt.Errorf("duplicate %s argument (%q and %q)", canonical, matchedKey, k)
+		}
+		matchedKey = k
+		matchedVal = v
+	}
+	if matchedKey == "" {
+		return "", nil
+	}
+	if matchedKey != canonical {
+		delete(fields, matchedKey)
+	}
+	trimmed := strings.TrimSpace(string(matchedVal))
+	if trimmed == "" || trimmed == "null" {
+		if required {
+			return "", fmt.Errorf("%s must be a non-empty string", canonical)
+		}
+		return "", nil
+	}
+	var out string
+	if err := json.Unmarshal(matchedVal, &out); err != nil {
+		return "", fmt.Errorf("%s must be a string", canonical)
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // splitAbsGlob separates an absolute glob into its deepest non-meta directory

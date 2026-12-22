@@ -79,6 +79,7 @@ func run() int {
 	if err != nil {
 		log.Fatalf("open stores: %v", err)
 	}
+	server.ScrubStartupSecretEnv()
 	defer mgr.Close()
 
 	skills := config.SkillDir()

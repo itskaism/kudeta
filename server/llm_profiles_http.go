@@ -246,24 +246,55 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	// Key precedence: the form value, then the stored profile key or shared OAuth pool.
 	apiKey := strings.TrimSpace(req.APIKey)
 	var oauthPool *llmauth.CredentialPool
+	var storedProfile *db.LLMProfile
+	var storedBaseURL, storedProxy string
+	usedStoredSecret := false
 	if apiKey == "" && req.ProfileID != nil && *req.ProfileID > 0 && s.m != nil && s.m.pg != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+			storedProfile = p
+			storedBaseURL = p.BaseURL
+			storedProxy = p.Proxy
+			if strings.TrimSpace(req.Provider) == "" {
+				req.Provider = p.Format
+			}
+			if strings.TrimSpace(req.BaseURL) == "" {
+				req.BaseURL = p.BaseURL
+			}
+			if strings.TrimSpace(req.Proxy) == "" {
+				req.Proxy = p.Proxy
+			}
 			apiKey = p.APIKey
+			if apiKey != "" {
+				usedStoredSecret = true
+			}
 		}
 		if apiKey == "" {
 			if pool, err := s.oauthPoolForProfile(r.Context(), s.m.pg, *req.ProfileID); err == nil && pool != nil {
 				oauthPool = pool
-				if sel, err := pool.Select(r.Context(), ""); err == nil && sel.Credentials.APIEndpoint != "" && strings.TrimSpace(req.BaseURL) == "" {
-					req.BaseURL = sel.Credentials.APIEndpoint
+				usedStoredSecret = true
+				if sel, err := pool.Select(r.Context(), ""); err == nil && sel.Credentials.APIEndpoint != "" {
+					if strings.TrimSpace(storedBaseURL) == "" {
+						storedBaseURL = sel.Credentials.APIEndpoint
+					}
+					if strings.TrimSpace(req.BaseURL) == "" {
+						req.BaseURL = sel.Credentials.APIEndpoint
+					}
 				}
 			}
 		}
 	}
+	_ = storedProfile
 	provider := strings.TrimSpace(req.Provider)
 	// Ollama and OAuth-linked profiles serve the list without a static key.
 	if apiKey == "" && oauthPool == nil && provider != "ollama" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": errMgmtNoAPIKey})
 		return
+	}
+	if usedStoredSecret {
+		if err := validateStoredLLMDestination(storedBaseURL, storedProxy, req.BaseURL, req.Proxy, provider); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
@@ -345,6 +376,11 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		rt = oauthPool.WrapTransport(transport)
 	}
 	client := &http.Client{Transport: rt, Timeout: 30 * time.Second}
+	if usedStoredSecret {
+		if expectedOrigin, err := canonicalLLMOrigin(storedBaseURL, provider); err == nil {
+			client.CheckRedirect = sameOriginRedirectPolicy(expectedOrigin)
+		}
+	}
 
 	// First non-empty list wins.
 	var lastErr string

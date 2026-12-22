@@ -29,6 +29,10 @@ type LLMOAuthAccount struct {
 	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
+func llmOAuthAAD(table, col string, profileID int64) string {
+	return fmt.Sprintf("%s:%s:%d", table, col, profileID)
+}
+
 // UpsertLLMOAuthAccount encrypts token material with AES-256-GCM and upserts
 // the OAuth account row bound to acc.ProfileID.
 func (d *DB) UpsertLLMOAuthAccount(ctx context.Context, acc LLMOAuthAccount) error {
@@ -38,15 +42,15 @@ func (d *DB) UpsertLLMOAuthAccount(ctx context.Context, acc LLMOAuthAccount) err
 	if strings.TrimSpace(acc.ProviderID) == "" {
 		return errors.New("provider_id is required")
 	}
-	encAccess, err := encryptSecret(strings.TrimSpace(acc.AccessToken))
+	encAccess, err := encryptSecretAAD(strings.TrimSpace(acc.AccessToken), llmOAuthAAD("llm_oauth_accounts", "access_token", acc.ProfileID))
 	if err != nil {
 		return fmt.Errorf("encrypt oauth access token: %w", err)
 	}
-	encRefresh, err := encryptSecret(strings.TrimSpace(acc.RefreshToken))
+	encRefresh, err := encryptSecretAAD(strings.TrimSpace(acc.RefreshToken), llmOAuthAAD("llm_oauth_accounts", "refresh_token", acc.ProfileID))
 	if err != nil {
 		return fmt.Errorf("encrypt oauth refresh token: %w", err)
 	}
-	encExtra, err := encryptSecret(strings.TrimSpace(acc.ExtraJSON))
+	encExtra, err := encryptSecretAAD(strings.TrimSpace(acc.ExtraJSON), llmOAuthAAD("llm_oauth_accounts", "extra_json", acc.ProfileID))
 	if err != nil {
 		return fmt.Errorf("encrypt oauth extra metadata: %w", err)
 	}
@@ -107,13 +111,13 @@ WHERE profile_id=$1`, profileID).Scan(
 		t := exp.Time.UTC()
 		acc.ExpiresAt = &t
 	}
-	if acc.AccessToken, err = decryptSecret(encAccess); err != nil {
+	if acc.AccessToken, err = decryptSecretAAD(encAccess, llmOAuthAAD("llm_oauth_accounts", "access_token", profileID)); err != nil {
 		return nil, fmt.Errorf("profile %d oauth access token: %w", profileID, err)
 	}
-	if acc.RefreshToken, err = decryptSecret(encRefresh); err != nil {
+	if acc.RefreshToken, err = decryptSecretAAD(encRefresh, llmOAuthAAD("llm_oauth_accounts", "refresh_token", profileID)); err != nil {
 		return nil, fmt.Errorf("profile %d oauth refresh token: %w", profileID, err)
 	}
-	if acc.ExtraJSON, err = decryptSecret(encExtra); err != nil {
+	if acc.ExtraJSON, err = decryptSecretAAD(encExtra, llmOAuthAAD("llm_oauth_accounts", "extra_json", profileID)); err != nil {
 		return nil, fmt.Errorf("profile %d oauth extra metadata: %w", profileID, err)
 	}
 	return &acc, nil
@@ -166,15 +170,15 @@ func (d *DB) AddLLMOAuthPoolAccount(ctx context.Context, acc LLMOAuthPoolAccount
 	if strings.TrimSpace(acc.ProviderID) == "" {
 		return 0, errors.New("provider_id is required")
 	}
-	encAccess, err := encryptSecret(strings.TrimSpace(acc.AccessToken))
+	encAccess, err := encryptSecretAAD(strings.TrimSpace(acc.AccessToken), llmOAuthAAD("llm_oauth_pool_accounts", "access_token", acc.ProfileID))
 	if err != nil {
 		return 0, fmt.Errorf("encrypt oauth pool access token: %w", err)
 	}
-	encRefresh, err := encryptSecret(strings.TrimSpace(acc.RefreshToken))
+	encRefresh, err := encryptSecretAAD(strings.TrimSpace(acc.RefreshToken), llmOAuthAAD("llm_oauth_pool_accounts", "refresh_token", acc.ProfileID))
 	if err != nil {
 		return 0, fmt.Errorf("encrypt oauth pool refresh token: %w", err)
 	}
-	encExtra, err := encryptSecret(strings.TrimSpace(acc.ExtraJSON))
+	encExtra, err := encryptSecretAAD(strings.TrimSpace(acc.ExtraJSON), llmOAuthAAD("llm_oauth_pool_accounts", "extra_json", acc.ProfileID))
 	if err != nil {
 		return 0, fmt.Errorf("encrypt oauth pool extra metadata: %w", err)
 	}
@@ -207,15 +211,15 @@ func (d *DB) UpdateLLMOAuthPoolAccount(ctx context.Context, acc LLMOAuthPoolAcco
 	if acc.ID <= 0 || acc.ProfileID <= 0 {
 		return errors.New("pool account id and profile_id are required")
 	}
-	encAccess, err := encryptSecret(strings.TrimSpace(acc.AccessToken))
+	encAccess, err := encryptSecretAAD(strings.TrimSpace(acc.AccessToken), llmOAuthAAD("llm_oauth_pool_accounts", "access_token", acc.ProfileID))
 	if err != nil {
 		return fmt.Errorf("encrypt oauth pool access token: %w", err)
 	}
-	encRefresh, err := encryptSecret(strings.TrimSpace(acc.RefreshToken))
+	encRefresh, err := encryptSecretAAD(strings.TrimSpace(acc.RefreshToken), llmOAuthAAD("llm_oauth_pool_accounts", "refresh_token", acc.ProfileID))
 	if err != nil {
 		return fmt.Errorf("encrypt oauth pool refresh token: %w", err)
 	}
-	encExtra, err := encryptSecret(strings.TrimSpace(acc.ExtraJSON))
+	encExtra, err := encryptSecretAAD(strings.TrimSpace(acc.ExtraJSON), llmOAuthAAD("llm_oauth_pool_accounts", "extra_json", acc.ProfileID))
 	if err != nil {
 		return fmt.Errorf("encrypt oauth pool extra metadata: %w", err)
 	}
@@ -323,13 +327,13 @@ func scanLLMOAuthPoolAccount(sc interface{ Scan(...any) error }) (LLMOAuthPoolAc
 		t := cd.Time.UTC()
 		acc.CooldownUntil = &t
 	}
-	if acc.AccessToken, err = decryptSecret(encAccess); err != nil {
+	if acc.AccessToken, err = decryptSecretAAD(encAccess, llmOAuthAAD("llm_oauth_pool_accounts", "access_token", acc.ProfileID)); err != nil {
 		return LLMOAuthPoolAccount{}, fmt.Errorf("pool account %d oauth access token: %w", acc.ID, err)
 	}
-	if acc.RefreshToken, err = decryptSecret(encRefresh); err != nil {
+	if acc.RefreshToken, err = decryptSecretAAD(encRefresh, llmOAuthAAD("llm_oauth_pool_accounts", "refresh_token", acc.ProfileID)); err != nil {
 		return LLMOAuthPoolAccount{}, fmt.Errorf("pool account %d oauth refresh token: %w", acc.ID, err)
 	}
-	if acc.ExtraJSON, err = decryptSecret(encExtra); err != nil {
+	if acc.ExtraJSON, err = decryptSecretAAD(encExtra, llmOAuthAAD("llm_oauth_pool_accounts", "extra_json", acc.ProfileID)); err != nil {
 		return LLMOAuthPoolAccount{}, fmt.Errorf("pool account %d oauth extra metadata: %w", acc.ID, err)
 	}
 	return acc, nil

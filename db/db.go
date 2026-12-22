@@ -197,12 +197,16 @@ func ensureDatabase(dsn string) error {
 	if err := admin.Ping(); err != nil {
 		return nil
 	}
+	adminCtx, adminCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer adminCancel()
 	var exists bool
-	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, name).Scan(&exists)
+	if err := admin.QueryRowContext(adminCtx, `SELECT true FROM pg_database WHERE datname=$1`, name).Scan(&exists); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check database %q: %w", name, err)
+	}
 	if exists {
 		return nil
 	}
-	if _, err := admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
+	if _, err := admin.ExecContext(adminCtx, `CREATE DATABASE "`+name+`"`); err != nil {
 		return fmt.Errorf("create database %q: %w", name, err)
 	}
 	return nil
@@ -228,7 +232,10 @@ func Open(dsn string) (*DB, error) {
 	sqlDB.SetMaxIdleConns(idleCap)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
-	if err := sqlDB.Ping(); err != nil {
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	err = sqlDB.PingContext(pingCtx)
+	pingCancel()
+	if err != nil {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}

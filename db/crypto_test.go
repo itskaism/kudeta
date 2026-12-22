@@ -216,7 +216,7 @@ VALUES('crypto-backfill-channel','slack','{"webhook":"https://example.com/legacy
 		t.Fatal(err)
 	}
 	for name, value := range map[string]string{"profile": firstProfile, "credential": firstCredential, "channel": firstChannel} {
-		if !strings.Contains(value, secretPrefix) {
+		if !strings.Contains(value, secretPrefix) && !strings.Contains(value, secretPrefixV2) {
 			t.Fatalf("%s was not encrypted: %q", name, value)
 		}
 	}
@@ -248,7 +248,7 @@ func TestProfileSecretRoundtrip(t *testing.T) {
 	if err := d.QueryRow(`SELECT api_key FROM llm_profiles WHERE id=$1`, id).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(raw, secretPrefix) || strings.Contains(raw, "1234") {
+	if !isEncryptedSecret(raw) || strings.Contains(raw, "1234") {
 		t.Fatalf("raw profile key not encrypted: %q", raw)
 	}
 	list, err := d.ListProfiles()
@@ -305,7 +305,7 @@ func TestCredentialSecretRoundtrip(t *testing.T) {
 	if err := d.QueryRow(`SELECT password FROM task_credentials WHERE id=$1`, credential.ID).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(raw, secretPrefix) {
+	if !isEncryptedSecret(raw) {
 		t.Fatalf("raw credential password not encrypted: %q", raw)
 	}
 	list, err := d.TaskCredentials(taskID)

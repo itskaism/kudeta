@@ -250,6 +250,19 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
+	// When the read hit maxBody, prefer the declared Content-Length (or count
+	// bounded overflow bytes for chunked responses) so pages >1 MiB are not all
+	// recorded as exactly 1 MiB.
+	if bodyLen == maxBody {
+		if resp.ContentLength > bodyLen {
+			bodyLen = resp.ContentLength
+		} else if resp.ContentLength < 0 {
+			const maxCountDrain = 16 << 20
+			if extra, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, maxCountDrain)); extra > 0 {
+				bodyLen += extra
+			}
+		}
+	}
 	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL:           rawURL,
 		StatusCode:    &statusCode,

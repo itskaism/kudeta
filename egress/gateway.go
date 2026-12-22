@@ -447,8 +447,11 @@ var internalIPPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
 	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001::/32"), // Teredo IPv6 transition tunnels
+	netip.MustParsePrefix("2002::/16"), // 6to4 IPv6 transition tunnels (e.g. 2002:a9fe:a9fe::)
 }
 
 // isInternalIP reports whether ip falls in loopback, private, link-local,

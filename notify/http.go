@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -52,6 +53,19 @@ func allowLocalTargets() bool {
 // blocking them makes the feature unusable in real deployments. The tradeoff
 // is deliberate: block what is truly sensitive without breaking normal
 // setups.
+var (
+	notifyBlockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),       // "this" network (routes to loopback on Linux)
+		netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Alibaba Cloud IMDS (100.100.100.200)
+		netip.MustParsePrefix("fd00:ec2::254/128"), // AWS EC2 IPv6 IMDS
+	}
+	notifyNAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	notifyNAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
+	notifySIITPrefix     = netip.MustParsePrefix("::ffff:0:0:0/96")
+	notify6to4Prefix     = netip.MustParsePrefix("2002::/16")
+	notifyTeredoPrefix   = netip.MustParsePrefix("2001::/32")
+)
+
 func isBlockedDialIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -61,8 +75,39 @@ func isBlockedDialIP(ip net.IP) bool {
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4
 	}
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, prefix := range notifyBlockedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	if addr.Is6() {
+		b := addr.As16()
+		switch {
+		case notifyNAT64WellKnown.Contains(addr), notifySIITPrefix.Contains(addr):
+			// Embedded IPv4 in the trailing 4 bytes.
+			return isBlockedDialIP(net.IP(b[12:16]))
+		case notifyNAT64Local.Contains(addr):
+			// Local-use NAT64 carries translated destinations; refuse unconditionally.
+			return true
+		case notify6to4Prefix.Contains(addr):
+			// RFC 3056 6to4 embeds IPv4 in bytes 2..5 (e.g. 2002:a9fe:a9fe:: -> 169.254.169.254).
+			return isBlockedDialIP(net.IP(b[2:6]))
+		case notifyTeredoPrefix.Contains(addr):
+			// RFC 4380 Teredo stores obfuscated IPv4 in bytes 12..15 XORed with 0xff.
+			v4 := net.IP{b[12] ^ 0xff, b[13] ^ 0xff, b[14] ^ 0xff, b[15] ^ 0xff}
+			return isBlockedDialIP(v4)
+		}
+	}
+	return false
 }
 
 // blockInternalDial is the http.Transport dial Control hook and checks the

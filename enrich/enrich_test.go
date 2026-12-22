@@ -337,7 +337,7 @@ func TestHTTPProbeRecordsService(t *testing.T) {
 }
 
 func TestHTTPBodyIsCapped(t *testing.T) {
-	payload := strings.Repeat("x", maxBody+512)
+	payload := strings.Repeat("x", maxBody+512) + "<title>beyond-cap</title>"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(payload))
 	}))
@@ -350,8 +350,14 @@ func TestHTTPBodyIsCapped(t *testing.T) {
 	if len(st.services) != 1 {
 		t.Fatalf("service upserts = %d, want 1", len(st.services))
 	}
-	if cl := st.services[0].ContentLength; cl == nil || *cl != maxBody {
-		t.Fatalf("content length = %v, want %d (capped)", cl, maxBody)
+	// Body parsing stays capped at maxBody (title past 1 MiB is ignored), while
+	// ContentLength records the true response length rather than a fake 1 MiB cap.
+	if st.services[0].PageTitle != "" {
+		t.Fatalf("page title = %q, want empty (title past maxBody must not be buffered)", st.services[0].PageTitle)
+	}
+	wantLen := int64(len(payload))
+	if cl := st.services[0].ContentLength; cl == nil || *cl != wantLen {
+		t.Fatalf("content length = %v, want %d", cl, wantLen)
 	}
 }
 

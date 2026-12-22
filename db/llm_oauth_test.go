@@ -45,7 +45,7 @@ func TestLLMOAuthAccountEncryptedAtRestAndProfileJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	for label, raw := range map[string]string{"access": rawAccess, "refresh": rawRefresh, "extra": rawExtra} {
-		if !strings.HasPrefix(raw, secretPrefix) {
+		if !isEncryptedSecret(raw) {
 			t.Fatalf("raw %s column is not encrypted: %q", label, raw)
 		}
 		if strings.Contains(raw, "secret-value") || strings.Contains(raw, "team-1") {
@@ -160,7 +160,7 @@ func TestLLMOAuthPoolAccountsEncryptedCRUD(t *testing.T) {
 		t.Fatal(err)
 	}
 	for label, raw := range map[string]string{"access": rawAccess, "refresh": rawRefresh, "extra": rawExtra} {
-		if !strings.HasPrefix(raw, secretPrefix) {
+		if !isEncryptedSecret(raw) {
 			t.Fatalf("raw pool %s column is not encrypted: %q", label, raw)
 		}
 		if strings.Contains(raw, "pool-access") || strings.Contains(raw, "pool-refresh") || strings.Contains(raw, "max") {

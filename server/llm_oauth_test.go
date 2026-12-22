@@ -962,6 +962,12 @@ func TestOAuthPoolSecondaryRefreshClearCooldownPersistAndListModels(t *testing.T
 	}))
 	defer modelsSrv.Close()
 
+	// Pin the test profile's BaseURL to modelsSrv so stored-credential origin
+	// pinning admits the local test server.
+	if _, err := m.pg.Exec(`UPDATE llm_profiles SET base_url=$1 WHERE id=$2`, modelsSrv.URL, profID); err != nil {
+		t.Fatalf("pin profile base_url: %v", err)
+	}
+
 	listReq := httptest.NewRequest(http.MethodPost, "/api/llm/models",
 		strings.NewReader(fmt.Sprintf(`{"provider":"anthropic","base_url":%q,"profile_id":%d}`, modelsSrv.URL, profID)))
 	listRec := httptest.NewRecorder()

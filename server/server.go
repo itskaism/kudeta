@@ -1638,8 +1638,18 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		cfg.SessionHeaderKey = strings.TrimSpace(stored.SessionHeaderKey)
 	}
 	// Stored OAuth-linked profiles use their managed token injector when no manual key was pasted.
+	usedStoredSecret := false
+	var pinnedBaseURL, pinnedProxy string
 	if stored != nil && cfg.APIKey == "" {
 		s.attachProfileOAuth(r.Context(), stored.ID, &cfg)
+		if cfg.TransportWrapper != nil || cfg.AuthInjector != nil {
+			usedStoredSecret = true
+			pinnedBaseURL = stored.BaseURL
+			if strings.TrimSpace(pinnedBaseURL) == "" {
+				pinnedBaseURL = cfg.BaseURL
+			}
+			pinnedProxy = stored.Proxy
+		}
 	}
 	// Keyless formats and OAuth-linked profiles skip static API key resolution.
 	if cfg.NeedsAPIKey() {
@@ -1649,14 +1659,30 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			// Trim as ConfigFrom does: a key stored with whitespace works at
 			// runtime (which re-trims) but would be sent raw and fail auth here.
 			cfg.APIKey = strings.TrimSpace(stored.APIKey)
+			if cfg.APIKey != "" {
+				usedStoredSecret = true
+				pinnedBaseURL = stored.BaseURL
+				pinnedProxy = stored.Proxy
+			}
 		}
 		if cfg.APIKey == "" {
 			s.cfgMu.Lock()
 			cfg.APIKey = s.llmCfg.APIKey
+			if cfg.APIKey != "" {
+				usedStoredSecret = true
+				pinnedBaseURL = s.llmCfg.BaseURL
+				pinnedProxy = s.llmCfg.Proxy
+			}
 			s.cfgMu.Unlock()
 		}
 		if cfg.APIKey == "" {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": "No API Key was provided"})
+			return
+		}
+	}
+	if usedStoredSecret {
+		if err := validateStoredLLMDestination(pinnedBaseURL, pinnedProxy, req.BaseURL, req.Proxy, req.Provider); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 	}
