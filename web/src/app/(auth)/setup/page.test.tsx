@@ -190,7 +190,7 @@ describe("initialization failures", () => {
     fireEvent.click(fields.submit);
     expect(await screen.findByRole("alert")).toHaveTextContent("The setup token is incorrect");
     const token = screen.getByLabelText("Setup token");
-    expect(token).toHaveFocus();
+    await waitFor(() => expect(token).toHaveFocus());
     expect(token).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByLabelText("New password")).toHaveValue("password");
     expectNoSession();
@@ -216,7 +216,7 @@ describe("initialization failures", () => {
     reply({ error: message }, status);
     fireEvent.click(fields.submit);
     expect(await screen.findByRole("alert")).toHaveTextContent(message);
-    if (status === 400) expect(fields.password).toHaveFocus();
+    if (status === 400) await waitFor(() => expect(fields.password).toHaveFocus());
     expect(fields.submit).toBeEnabled();
     expect(request).toHaveBeenCalledTimes(2);
     expectNoSession();
