@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # opsec-preflight — gate an engagement on the egress actually being stealthy.
 # Fails closed: no pool, dead proxies, or an incoherent fingerprint block the start.
 set -u

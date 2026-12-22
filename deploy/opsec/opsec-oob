@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # opsec-oob — managed interactsh listener for blind callbacks (SSRF, XXE, RCE,
 # blind SQLi, log4shell). One listener per engagement, artifacts under .opsec/oob.
 # Usage: opsec-oob start | url | poll | stop

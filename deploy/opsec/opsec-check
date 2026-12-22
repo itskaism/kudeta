@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # opsec-check — prove the proxy pool actually works and does not leak the box IP.
 # Usage: opsec-check [https://ip-endpoint]   (default https://ifconfig.me)
 set -u

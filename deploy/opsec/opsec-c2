@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # opsec-c2 — tiny listener/session ledger for the two shipped tunnels.
 #
 # Not a C2 framework: it starts the operator side, records what is listening under

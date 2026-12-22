@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # opsec-curl — drop-in curl with a sticky, per-host browser identity and egress
 # discipline. Installed as `curl` ahead of the real binary on PATH.
 #
