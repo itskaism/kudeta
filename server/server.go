@@ -42,9 +42,10 @@ var BuildVersion = "dev"
 // Server owns the engine, the per-task queues and every cache behind the JSON
 // API that the shadcn/ui frontend talks to.
 type Server struct {
-	m      *Manager
-	engine *Engine
-	ctx    context.Context
+	m         *Manager
+	engine    *Engine
+	ctx       context.Context
+	startedAt time.Time
 
 	skillDir string // directory holding skill subdirectories
 	jwtKey   []byte // HS256 secret, loaded from or generated into keyDir
@@ -188,7 +189,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, startedAt: time.Now(), skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -201,6 +202,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Warm the stored password; on a blank database seed it from
 	// KUDETA_ADMIN_PASSWORD or mint the first-run setup token.
 	s.bootstrapAuth()
+	s.restoreEmergencyStop()
 	agent.OpsecEnabled = s.m.OpsecEnabled
 	if s.m.OpsecEnabled() {
 		s.startStealth()
@@ -974,6 +976,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/system/emergency-stop", s.getEmergencyStop)
 	mux.HandleFunc("POST /api/system/emergency-stop", s.activateEmergencyStop)
 	mux.HandleFunc("POST /api/system/emergency-resume", s.resumeEmergencyStop)
+	mux.HandleFunc("GET /api/system/audit-events", s.listAuditEvents)
+	mux.HandleFunc("GET /api/system/metrics", s.getSystemMetrics)
+	mux.HandleFunc("GET /api/system/config-snapshot", s.exportConfigSnapshot)
+	mux.HandleFunc("POST /api/system/config-snapshot", s.importConfigSnapshot)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // aggregate call counts per tool
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -1745,6 +1751,9 @@ type taskCredentialReq struct {
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfEmergencyStopped(w) {
+		return
+	}
 	var req createTaskReq
 	if err := decodeBody(w, r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -2067,6 +2076,9 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfEmergencyStopped(w) {
+		return
+	}
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
@@ -2191,6 +2203,21 @@ func (s *Server) cancelTaskChat(taskID string, cause error) bool {
 	}
 	s.chatMu.Unlock()
 	return cancel != nil
+}
+
+func (s *Server) cancelAllChats(cause error) int {
+	s.chatMu.Lock()
+	cancels := make([]context.CancelCauseFunc, 0, len(s.chatCancel))
+	for _, fn := range s.chatCancel {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+	}
+	s.chatMu.Unlock()
+	for _, fn := range cancels {
+		fn(cause)
+	}
+	return len(cancels)
 }
 
 func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {

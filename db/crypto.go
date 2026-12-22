@@ -34,8 +34,9 @@ const (
 	secretKeySize    = 32
 	secretNonceSize  = 12
 	secretKeyMode    = 0o600
-	secretDirMode    = 0o700
-	secretBackfillID = "secrets_backfill_v1"
+	secretDirMode     = 0o700
+	secretBackfillID  = "secrets_backfill_v1"
+	secretUpgradeV2ID = "secrets_aad_upgrade_v2"
 )
 
 var (
@@ -436,14 +437,35 @@ func (d *DB) backfillSecrets(ctx context.Context, conn secretBackfillConn) error
 		}
 	}
 
-	credentials, err := collectSecrets(ctx, conn,
-		`SELECT id, password FROM task_credentials WHERE COALESCE(password,'') <> '' AND password NOT LIKE $1 AND password NOT LIKE $2`,
+	credRows, err := conn.QueryContext(ctx,
+		`SELECT id, task_id, domain, username, password FROM task_credentials WHERE COALESCE(password,'') <> '' AND password NOT LIKE $1 AND password NOT LIKE $2`,
 		secretPrefix+"%", secretPrefixV2+"%")
 	if err != nil {
 		return err
 	}
+	type credSecretRow struct {
+		id       int64
+		taskID   int64
+		domain   string
+		username string
+		value    string
+	}
+	var credentials []credSecretRow
+	for credRows.Next() {
+		var row credSecretRow
+		if err := credRows.Scan(&row.id, &row.taskID, &row.domain, &row.username, &row.value); err != nil {
+			credRows.Close()
+			return err
+		}
+		credentials = append(credentials, row)
+	}
+	if err := credRows.Err(); err != nil {
+		credRows.Close()
+		return err
+	}
+	credRows.Close()
 	for _, row := range credentials {
-		sealed, err := encryptSecret(row.value)
+		sealed, err := encryptSecretAAD(row.value, taskCredentialAAD(row.taskID, row.domain, row.username))
 		if err != nil {
 			return err
 		}
@@ -473,5 +495,135 @@ func (d *DB) backfillSecrets(ctx context.Context, conn secretBackfillConn) error
 
 	_, err = conn.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES($1,'done')
 ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, secretBackfillID)
+	return err
+}
+
+// upgradeSecretsToV2AAD upgrades legacy enc:v1: rows (unauthenticated AAD) to
+// row-bound enc:v2: ciphertext once on startup so existing deployments receive
+// ciphertext-transplant protection without requiring manual re-saves.
+func (d *DB) upgradeSecretsToV2AAD(ctx context.Context, conn secretBackfillConn) error {
+	var flag string
+	rows, err := conn.QueryContext(ctx, `SELECT value FROM settings WHERE key=$1`, secretUpgradeV2ID)
+	if err != nil {
+		return err
+	}
+	if rows.Next() {
+		if err := rows.Scan(&flag); err != nil {
+			rows.Close()
+			return err
+		}
+	}
+	rows.Close()
+	if flag == "done" {
+		return nil
+	}
+
+	// 1. llm_profiles.api_key
+	profiles, err := collectSecrets(ctx, conn,
+		`SELECT id, api_key FROM llm_profiles WHERE api_key LIKE $1`, secretPrefix+"%")
+	if err != nil {
+		return err
+	}
+	for _, row := range profiles {
+		plain, err := decryptSecret(row.value)
+		if err != nil {
+			return fmt.Errorf("upgrade llm_profiles %d: %w", row.id, err)
+		}
+		sealed, err := encryptSecretAAD(plain, llmProfileAPIKeyAAD(row.id))
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE llm_profiles SET api_key=$2 WHERE id=$1`, row.id, sealed); err != nil {
+			return err
+		}
+	}
+
+	// 2. task_credentials.password
+	credRows, err := conn.QueryContext(ctx,
+		`SELECT id, task_id, domain, username, password FROM task_credentials WHERE password LIKE $1`, secretPrefix+"%")
+	if err != nil {
+		return err
+	}
+	type credUpgradeRow struct {
+		id       int64
+		taskID   int64
+		domain   string
+		username string
+		value    string
+	}
+	var creds []credUpgradeRow
+	for credRows.Next() {
+		var r credUpgradeRow
+		if err := credRows.Scan(&r.id, &r.taskID, &r.domain, &r.username, &r.value); err != nil {
+			credRows.Close()
+			return err
+		}
+		creds = append(creds, r)
+	}
+	if err := credRows.Err(); err != nil {
+		credRows.Close()
+		return err
+	}
+	credRows.Close()
+	for _, r := range creds {
+		plain, err := decryptSecret(r.value)
+		if err != nil {
+			return fmt.Errorf("upgrade task_credentials %d: %w", r.id, err)
+		}
+		sealed, err := encryptSecretAAD(plain, taskCredentialAAD(r.taskID, r.domain, r.username))
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE task_credentials SET password=$2 WHERE id=$1`, r.id, sealed); err != nil {
+			return err
+		}
+	}
+
+	// 3. llm_oauth_accounts and llm_oauth_pool_accounts token columns
+	for _, table := range []string{"llm_oauth_accounts", "llm_oauth_pool_accounts"} {
+		for _, col := range []string{"access_token", "refresh_token", "extra_json"} {
+			q := fmt.Sprintf(`SELECT id, profile_id, %s FROM %s WHERE %s LIKE $1`, col, table, col)
+			oauthRows, err := conn.QueryContext(ctx, q, secretPrefix+"%")
+			if err != nil {
+				return err
+			}
+			type oauthUpgradeRow struct {
+				id        int64
+				profileID int64
+				value     string
+			}
+			var items []oauthUpgradeRow
+			for oauthRows.Next() {
+				var r oauthUpgradeRow
+				if err := oauthRows.Scan(&r.id, &r.profileID, &r.value); err != nil {
+					oauthRows.Close()
+					return err
+				}
+				items = append(items, r)
+			}
+			if err := oauthRows.Err(); err != nil {
+				oauthRows.Close()
+				return err
+			}
+			oauthRows.Close()
+			upd := fmt.Sprintf(`UPDATE %s SET %s=$2 WHERE id=$1`, table, col)
+			for _, r := range items {
+				plain, err := decryptSecret(r.value)
+				if err != nil {
+					return fmt.Errorf("upgrade %s.%s %d: %w", table, col, r.id, err)
+				}
+				sealed, err := encryptSecretAAD(plain, llmOAuthAAD(table, col, r.profileID))
+				if err != nil {
+					return err
+				}
+				if _, err := conn.ExecContext(ctx, upd, r.id, sealed); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	_, err = conn.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES($1,'done')
+ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, secretUpgradeV2ID)
 	return err
 }

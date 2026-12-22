@@ -432,6 +432,11 @@ function ProfileSheet({
   const [keyHint, setKeyHint] = React.useState("");
   const [rps, setRps] = React.useState("0");
   const [rpm, setRpm] = React.useState("0");
+  const [maxConcurrency, setMaxConcurrency] = React.useState("0");
+  const [detectingLocal, setDetectingLocal] = React.useState(false);
+  const [localGateways, setLocalGateways] = React.useState<
+    Array<{ name: string; format: string; base_url: string; models: string[] }>
+  >([]);
   const [contextWindow, setContextWindow] = React.useState("0");
   const [thinkingType, setThinkingType] = React.useState(NONE);
   const [effort, setEffort] = React.useState(NONE);
@@ -459,6 +464,8 @@ function ProfileSheet({
     setProxy(profile?.proxy ?? "");
     setRps(String(profile?.rate_per_second ?? 0));
     setRpm(String(profile?.rate_per_minute ?? 0));
+    setMaxConcurrency(String(profile?.max_concurrency ?? 0));
+    setLocalGateways([]);
     setContextWindow(String(profile?.context_window_k ?? 0));
     setThinkingType(fromStore(profile?.thinking_type));
     setEffort(fromStore(profile?.reasoning_effort));
@@ -529,6 +536,24 @@ function ProfileSheet({
     }
   }
 
+  async function detectLocalGateways() {
+    if (detectingLocal) return;
+    setDetectingLocal(true);
+    try {
+      const found = await api.discoverLocalLLMs();
+      setLocalGateways(found);
+      if (found.length === 0) {
+        toast.info("No reachable local LLM gateways detected on standard localhost ports");
+      } else {
+        toast.success(`Detected ${found.length} local LLM gateway${found.length === 1 ? "" : "s"}`);
+      }
+    } catch (error) {
+      toast.error(`Local scan failed: ${(error as Error).message}`);
+    } finally {
+      setDetectingLocal(false);
+    }
+  }
+
   async function save() {
     if (!name.trim() || !model.trim()) {
       toast.error("Please fill in a name and a model");
@@ -547,6 +572,7 @@ function ProfileSheet({
         api_key: apiKey,
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
+        max_concurrency: Math.max(0, Math.floor(Number(maxConcurrency) || 0)),
         context_window_k: Number(contextWindow) || 0,
         thinking_type: toStore(thinkingType),
         reasoning_effort: toStore(effort),
@@ -622,7 +648,19 @@ function ProfileSheet({
               />
             </div>
             <div className="grid gap-2">
-              <Label>Format</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label>Format</Label>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="h-6 px-2 text-xs"
+                  disabled={detectingLocal}
+                  onClick={() => void detectLocalGateways()}
+                >
+                  {detectingLocal ? "Scanning..." : "Detect local"}
+                </Button>
+              </div>
               <Select value={format} onValueChange={(value) => setFormat(value as ProfileFormat)}>
                 <SelectTrigger>
                   <SelectValue placeholder="Select a format" />
@@ -636,6 +674,41 @@ function ProfileSheet({
               </Select>
             </div>
           </div>
+
+          {localGateways.length > 0 && (
+            <div className="bg-muted/30 flex flex-col gap-2 rounded-md border p-2.5 text-xs">
+              <span className="font-medium text-foreground">Detected local gateways (click to fill):</span>
+              <div className="flex flex-wrap gap-1.5">
+                {localGateways.map((gw) => (
+                  <Button
+                    key={`${gw.name}-${gw.base_url}`}
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-auto py-1 text-left font-mono text-[11px]"
+                    onClick={() => {
+                      if (!name.trim()) setName(gw.name);
+                      if (
+                        gw.format === "ollama" ||
+                        gw.format === "openai" ||
+                        gw.format === "anthropic" ||
+                        gw.format === "openai-responses"
+                      ) {
+                        setFormat(gw.format);
+                      }
+                      setBaseUrl(gw.base_url);
+                      if (gw.models.length > 0) {
+                        setModel(gw.models[0]);
+                        setModels(gw.models);
+                      }
+                    }}
+                  >
+                    {gw.name} ({gw.models.length} models)
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="grid gap-2">
             <Label htmlFor="p-model">Model</Label>
@@ -745,7 +818,7 @@ function ProfileSheet({
             />
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="grid gap-2">
               <Label htmlFor="p-rps">Rate limit per second</Label>
               <Input id="p-rps" type="number" min={0} value={rps} onChange={(event) => setRps(event.target.value)} />
@@ -753,6 +826,17 @@ function ProfileSheet({
             <div className="grid gap-2">
               <Label htmlFor="p-rpm">Rate limit per minute</Label>
               <Input id="p-rpm" type="number" min={0} value={rpm} onChange={(event) => setRpm(event.target.value)} />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="p-max-conc">Max concurrency</Label>
+              <Input
+                id="p-max-conc"
+                type="number"
+                min={0}
+                value={maxConcurrency}
+                onChange={(event) => setMaxConcurrency(event.target.value)}
+                placeholder="0"
+              />
             </div>
             <div className="grid gap-2">
               <Label htmlFor="p-cw">Context window (K)</Label>
@@ -768,8 +852,9 @@ function ProfileSheet({
             </div>
           </div>
           <p className="text-muted-foreground -mt-2 text-xs">
-            Rate limits of 0 mean unlimited, shared across all agents. The context window is in K (thousand tokens); 0 =
-            the 200K default, capped at 1000 (i.e. 1M). Setting it too high keeps compression from ever triggering.
+            Rate limits and max concurrency of 0 mean unlimited, shared across all agents. The context window is in K
+            (thousand tokens); 0 = the 200K default, capped at 1000 (i.e. 1M). Setting it too high keeps compression
+            from ever triggering.
           </p>
 
           <div className="grid gap-3 rounded-lg border p-3">
@@ -1805,6 +1890,7 @@ export default function LLMPage() {
                             {profile.api_key_hint && <span>{profile.api_key_hint}</span>}
                             <span>
                               {profile.rate_per_second}/s · {profile.rate_per_minute}/min
+                              {(profile.max_concurrency ?? 0) > 0 ? ` · ${profile.max_concurrency} conc` : ""}
                             </span>
                             {profile.proxy && <span className="truncate">Proxy {profile.proxy}</span>}
                             {profile.reasoning_effort && (

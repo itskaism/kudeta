@@ -104,3 +104,16 @@ func acquireBrowserSlot(ctx context.Context, agentKey string) (func(), error) {
 		return nil, ctx.Err()
 	}
 }
+
+// BrowserSlotStats returns a point-in-time snapshot of worker and reserved
+// browser-MCP slot utilization for operational metrics.
+func BrowserSlotStats() (workerInUse, workerCap, reservedInUse, reservedCap int) {
+	defaultBrowserSlots.mu.Lock()
+	defaultBrowserSlots.ensureLocked()
+	workerInUse = len(defaultBrowserSlots.workerSem)
+	workerCap = defaultBrowserSlots.workerCap
+	reservedInUse = len(defaultBrowserSlots.reservedSem)
+	reservedCap = defaultBrowserSlots.reservedCap
+	defaultBrowserSlots.mu.Unlock()
+	return workerInUse, workerCap, reservedInUse, reservedCap
+}

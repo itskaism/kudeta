@@ -119,6 +119,8 @@ type Gateway struct {
 	dnsMu      sync.Mutex
 	dnsEntries map[string]*list.Element
 	dnsOrder   *list.List
+
+	loop *gatewayLoopPreemptor
 }
 
 func New(opts Options) (*Gateway, error) {
@@ -184,7 +186,16 @@ func New(opts Options) (*Gateway, error) {
 		certOrder:   list.New(),
 		dnsEntries:  make(map[string]*list.Element),
 		dnsOrder:    list.New(),
+		loop:        newGatewayLoopPreemptor(time.Now),
 	}, nil
+}
+
+// SetLoopPreemptThreshold overrides the stagnant HTTP loop preemption
+// threshold for this gateway instance (<= 0 disables preemption).
+func (g *Gateway) SetLoopPreemptThreshold(n int) {
+	if g != nil && g.loop != nil {
+		g.loop.setThreshold(n)
+	}
 }
 
 func (g *Gateway) RootPEM() []byte { return append([]byte(nil), g.root...) }
@@ -568,6 +579,14 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 		denied(w, status, err.Error())
 		return
 	}
+	if reason := g.loop.check(r.Method, &u); reason != "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Kudeta-Loop-Preempted", "1")
+		w.Header().Set("Retry-After", "10")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, reason)
+		return
+	}
 	out := r.Clone(r.Context())
 	out.URL, out.RequestURI, out.Host = &u, "", u.Host
 	out.Close = false
@@ -608,6 +627,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 		return
 	}
 	defer resp.Body.Close()
+	g.loop.observe(out.Method, &u, resp.StatusCode)
 	stripHopHeaders(resp.Header)
 	for k, vs := range resp.Header {
 		for _, v := range vs {

@@ -25,6 +25,7 @@ import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
 
+import { AuditSnapshotCard } from "./_components/audit-snapshot-card";
 import { OpsecCard } from "./_components/opsec-card";
 import { TwoFactorCard } from "./_components/two-factor-card";
 import { UpdateCard } from "./_components/update-card";
@@ -1041,6 +1042,8 @@ export default function SystemSettingsPage() {
                 </div>
               </CardContent>
             </Card>
+
+            <AuditSnapshotCard />
           </>
         )}
 

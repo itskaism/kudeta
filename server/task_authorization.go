@@ -72,6 +72,8 @@ func (s *Server) authorizeTaskRequest(w http.ResponseWriter, r *http.Request, id
 	switch path {
 	case "/api/health", "/api/tasks", "/api/sessions":
 		return true
+	case "/api/system/emergency-stop":
+		return r.Method == http.MethodGet || denyAdminOnly(w)
 
 	case "/api/tasks/category/batch", "/api/tasks/control/batch", "/api/tasks/archive/batch":
 		return s.authorizeTaskIDsBody(w, r, identity, "task_ids")
@@ -97,6 +99,11 @@ func (s *Server) authorizeTaskRequest(w http.ResponseWriter, r *http.Request, id
 			return denyAdminOnly(w)
 		}
 		return s.authorizeTrafficReplay(w, r, identity)
+	case "/api/traffic/diff-identity":
+		if r.Method != http.MethodPost {
+			return denyAdminOnly(w)
+		}
+		return s.authorizeTrafficDiffIdentity(w, r, identity)
 	}
 	if id, ok := pathSegment(path, "/api/tasks/"); ok {
 		return s.authorizeTaskID(w, identity, id)
@@ -273,6 +280,67 @@ func (s *Server) authorizeTrafficReplay(w http.ResponseWriter, r *http.Request, 
 		return false
 	}
 	return s.authorizeTaskID(w, identity, taskID)
+}
+
+// authorizeTrafficDiffIdentity ensures a non-admin operator can compare two
+// exchanges only when BOTH captures belong to hosts of tasks that operator owns.
+func (s *Server) authorizeTrafficDiffIdentity(w http.ResponseWriter, r *http.Request, identity *authIdentity) bool {
+	raw, ok := readReplayBody(r, taskBodyLimit)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return false
+	}
+	var body struct {
+		ExchangeIDA string `json:"exchange_id_a"`
+		ExchangeIDB string `json:"exchange_id_b"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return false
+	}
+	idA := strings.TrimSpace(body.ExchangeIDA)
+	idB := strings.TrimSpace(body.ExchangeIDB)
+	if idA == "" || idB == "" {
+		writeErr(w, http.StatusBadRequest, "exchange_id_a and exchange_id_b are required")
+		return false
+	}
+	if s.m == nil || s.m.Traffic() == nil || s.m.assets == nil {
+		writeErr(w, http.StatusServiceUnavailable, "traffic authorization store unavailable")
+		return false
+	}
+	hostA, err := s.m.Traffic().HostOf(idA)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "exchange_id_a not found")
+		return false
+	}
+	hostB, err := s.m.Traffic().HostOf(idB)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "exchange_id_b not found")
+		return false
+	}
+	allowed := make(map[string]struct{})
+	for _, t := range s.m.List() {
+		if !s.operatorOwns(identity, t) {
+			continue
+		}
+		tid, perr := strconv.ParseInt(t.ID, 10, 64)
+		if perr != nil || tid <= 0 {
+			continue
+		}
+		hosts, herr := s.taskHostsForExport(tid)
+		if herr != nil {
+			continue
+		}
+		for h := range hosts {
+			allowed[h] = struct{}{}
+		}
+	}
+	_, okA := allowed[strings.ToLower(strings.TrimSpace(hostA))]
+	_, okB := allowed[strings.ToLower(strings.TrimSpace(hostB))]
+	if !okA || !okB {
+		return denyAdminOnly(w)
+	}
+	return true
 }
 
 // authorizeTaskIDsBody checks every task id in one batch body before anything

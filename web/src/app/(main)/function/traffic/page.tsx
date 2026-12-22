@@ -53,7 +53,7 @@ import type { TrafficExchange, TrafficPassiveFinding } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ReadStatus, useResource } from "../tasks/detail/resource";
-import { CompareDialog } from "./_components/compare-dialog";
+import { CompareDialog, type CompareIdentityDiff } from "./_components/compare-dialog";
 import {
   type ComparableHttpResponse,
   fmtBytes,
@@ -264,6 +264,7 @@ interface CompareState {
   open: boolean;
   left: ComparableHttpResponse | null;
   right: ComparableHttpResponse | null;
+  identityDiff?: CompareIdentityDiff | null;
   loading: boolean;
   error: string | null;
   pair?: [TrafficExchange, TrafficExchange];
@@ -592,9 +593,12 @@ export default function TrafficPage() {
       pair: [leftEx, rightEx],
     });
     try {
-      const [leftDetail, rightDetail] = await Promise.all([
+      const [leftDetail, rightDetail, identityDiff] = await Promise.all([
         api.trafficExchange(leftEx.id),
         api.trafficExchange(rightEx.id),
+        typeof api.diffIdentityTraffic === "function"
+          ? api.diffIdentityTraffic(leftEx.id, rightEx.id).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (compareRequestId.current !== requestId) return;
       setCompareState({
@@ -611,6 +615,7 @@ export default function TrafficPage() {
           status: rightEx.status,
           bytes: rightEx.resp_len,
         }),
+        identityDiff,
         loading: false,
         error: null,
         pair: [leftEx, rightEx],
@@ -738,17 +743,22 @@ export default function TrafficPage() {
               variant="outline"
               size="sm"
               className="min-h-11 sm:min-h-9"
+              title="Export HAR 1.2 archive (auth and cookie headers redacted)"
               onClick={() => {
                 void (async () => {
                   try {
-                    const blob = await api.exportTrafficHAR({ host: host.trim() || undefined, limit: 500 });
+                    const blob = await api.exportTrafficHAR({
+                      host: host.trim() || undefined,
+                      limit: 500,
+                      redact: true,
+                    });
                     const url = URL.createObjectURL(blob);
                     const link = document.createElement("a");
                     link.href = url;
                     link.download = "kudeta-traffic.har";
                     link.click();
                     URL.revokeObjectURL(url);
-                    toast.success("Exported HAR 1.2 archive");
+                    toast.success("Exported HAR 1.2 archive (auth headers redacted)");
                   } catch (cause) {
                     toast.error(`HAR export failed: ${(cause as Error).message}`);
                   }
@@ -1352,6 +1362,7 @@ export default function TrafficPage() {
         onOpenChange={(open) => setCompareState((current) => ({ ...current, open }))}
         left={compareState.left}
         right={compareState.right}
+        identityDiff={compareState.identityDiff}
         loading={compareState.loading}
         error={compareState.error}
         onRetry={

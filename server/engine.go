@@ -1736,7 +1736,7 @@ func taskExecutionPaused(cause error) bool {
 	}
 	switch abort.Code {
 	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
-		"queued_for_admission", "llm_unavailable_queued", "task_deleted", "budget_exceeded":
+		"queued_for_admission", "llm_unavailable_queued", "task_deleted", "budget_exceeded", "emergency_stop":
 		return true
 	default:
 		return false

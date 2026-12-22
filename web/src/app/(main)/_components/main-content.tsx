@@ -11,6 +11,7 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { normalizePathname } from "@/navigation/sidebar/sidebar-items";
 
+import { EmergencyStopBanner, EmergencyStopHeaderButton, useEmergencyStop } from "./emergency-stop-control";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog, SearchTrigger } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
@@ -23,10 +24,22 @@ function isTaskDetail(pathname: string) {
 
 export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  return <SearchDialog>{isTaskDetail(pathname) ? children : <MainChrome>{children}</MainChrome>}</SearchDialog>;
+  const emergency = useEmergencyStop();
+  return (
+    <SearchDialog>
+      {isTaskDetail(pathname) ? (
+        <>
+          <EmergencyStopBanner state={emergency.state} busy={emergency.busy} onResume={() => void emergency.resume()} />
+          {children}
+        </>
+      ) : (
+        <MainChrome emergency={emergency}>{children}</MainChrome>
+      )}
+    </SearchDialog>
+  );
 }
 
-function MainChrome({ children }: { children: ReactNode }) {
+function MainChrome({ children, emergency }: { children: ReactNode; emergency: ReturnType<typeof useEmergencyStop> }) {
   const [version, setVersion] = useState("");
 
   useEffect(() => {
@@ -62,11 +75,18 @@ function MainChrome({ children }: { children: ReactNode }) {
                 Version {version}
               </span>
             )}
+            <EmergencyStopHeaderButton
+              state={emergency.state}
+              busy={emergency.busy}
+              onActivate={emergency.activate}
+              onResume={emergency.resume}
+            />
             <LayoutControls />
             <ThemeSwitcher />
           </div>
         </div>
       </header>
+      <EmergencyStopBanner state={emergency.state} busy={emergency.busy} onResume={() => void emergency.resume()} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
         {children}
       </div>

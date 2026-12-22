@@ -394,6 +394,9 @@ func (s *Server) pgStopConversation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfEmergencyStopped(w) {
+		return
+	}
 	pg, thread, ok := s.convByID(w, r)
 	if !ok {
 		return

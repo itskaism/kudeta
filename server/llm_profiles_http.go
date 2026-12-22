@@ -147,6 +147,11 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	// Invalidation also dropped the active profile's shared provider entry; after
 	// the task sync, reapply so the wake-up sees the post-delete chain.
 	s.reapplyActiveProfile()
+	actor := "admin"
+	if op := operatorFrom(r); op != nil && strings.TrimSpace(op.Operator.Username) != "" {
+		actor = op.Operator.Username
+	}
+	s.recordAudit(r.Context(), actor, "llm_profile.deleted", "llm_profile", strconv.FormatInt(id, 10), nil)
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
@@ -189,6 +194,11 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	s.invalidateProfileAgents() // an active change can alter pinned-task fallbacks
 	s.reapplyActiveProfile()    // move the running engine onto the new profile
+	actor := "admin"
+	if op := operatorFrom(r); op != nil && strings.TrimSpace(op.Operator.Username) != "" {
+		actor = op.Operator.Username
+	}
+	s.recordAudit(r.Context(), actor, "llm_profile.activated", "llm_profile", strconv.FormatInt(body.ID, 10), nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

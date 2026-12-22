@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/itskaism/kudeta/agent"
+	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/guard"
 	"github.com/itskaism/kudeta/traffic"
 )
@@ -106,6 +108,16 @@ func TestHARImportAndExportRoundTrip(t *testing.T) {
 	}
 	if doc.Log.Entries[0].Response.Content.Text != `{"ok":true}` {
 		t.Fatalf("base64 response body was not decoded cleanly: %q", doc.Log.Entries[0].Response.Content.Text)
+	}
+
+	// Export with ?redact=1 masks sensitive Authorization header values.
+	recRedacted := httptest.NewRecorder()
+	s.exportTrafficHAR(recRedacted, httptest.NewRequest(http.MethodGet, "/api/traffic/export/har?host=app.example.test&redact=1", nil))
+	if recRedacted.Code != http.StatusOK {
+		t.Fatalf("redacted export status=%d body=%s", recRedacted.Code, recRedacted.Body.String())
+	}
+	if strings.Contains(recRedacted.Body.String(), "tok123") || !strings.Contains(recRedacted.Body.String(), "[REDACTED]") {
+		t.Fatalf("expected Authorization header to be redacted in HAR export: %s", recRedacted.Body.String())
 	}
 }
 
@@ -205,5 +217,138 @@ func TestDiscoverLocalLLMsFindsReachableGateway(t *testing.T) {
 	}, srv.Client())
 	if len(found) != 1 || found[0].Name != "MockOllama" || len(found[0].Models) != 2 {
 		t.Fatalf("unexpected discovered local gateways: %+v", found)
+	}
+}
+
+func TestEmergencyStopPauseCauseAdmissionGateAndMetrics(t *testing.T) {
+	t.Cleanup(func() { guard.SetGlobalToolFreeze(false, "test cleanup", "test") })
+
+	if !taskExecutionPaused(agent.Causef("emergency_stop", "halted", "drill")) {
+		t.Fatal("taskExecutionPaused must recognize emergency_stop abort cause")
+	}
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+
+	// Activate emergency stop and verify createTask is rejected with 423 Locked.
+	recStop := httptest.NewRecorder()
+	s.activateEmergencyStop(recStop, httptest.NewRequest(http.MethodPost, "/api/system/emergency-stop", strings.NewReader(`{"reason":"containment"}`)))
+	if recStop.Code != http.StatusOK {
+		t.Fatalf("activate status=%d body=%s", recStop.Code, recStop.Body.String())
+	}
+
+	recCreate := httptest.NewRecorder()
+	s.createTask(recCreate, httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"description":"blocked task"}`)))
+	if recCreate.Code != http.StatusLocked {
+		t.Fatalf("createTask during emergency stop = %d, want 423", recCreate.Code)
+	}
+
+	// Metrics endpoint must report emergency stop active = 1 in Prometheus format.
+	recMetrics := httptest.NewRecorder()
+	s.getSystemMetrics(recMetrics, httptest.NewRequest(http.MethodGet, "/api/system/metrics", nil))
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("metrics status=%d", recMetrics.Code)
+	}
+	if !strings.Contains(recMetrics.Body.String(), "kudeta_emergency_stop_active 1") {
+		t.Fatalf("metrics missing emergency stop gauge: %s", recMetrics.Body.String())
+	}
+
+	// Persistence reload test when PG is available.
+	if m.pg != nil {
+		guard.SetGlobalToolFreeze(false, "simulate restart", "test")
+		s.restoreEmergencyStop()
+		if !guard.GlobalToolFreeze().Active {
+			t.Fatal("restoreEmergencyStop did not reload persisted active freeze")
+		}
+		// Verify audit events recorded the emergency stop activation.
+		recAudit := httptest.NewRecorder()
+		s.listAuditEvents(recAudit, httptest.NewRequest(http.MethodGet, "/api/system/audit-events?action=emergency_stop", nil))
+		if recAudit.Code != http.StatusOK || !strings.Contains(recAudit.Body.String(), "emergency_stop.activated") {
+			t.Fatalf("audit events missing emergency_stop.activated: code=%d body=%s", recAudit.Code, recAudit.Body.String())
+		}
+		// Config snapshot export & import round-trip.
+		recSnap := httptest.NewRecorder()
+		s.exportConfigSnapshot(recSnap, httptest.NewRequest(http.MethodGet, "/api/system/config-snapshot", nil))
+		if recSnap.Code != http.StatusOK || !strings.Contains(recSnap.Body.String(), `"version":"1"`) {
+			t.Fatalf("config snapshot export failed: code=%d body=%s", recSnap.Code, recSnap.Body.String())
+		}
+		recImp := httptest.NewRecorder()
+		s.importConfigSnapshot(recImp, httptest.NewRequest(http.MethodPost, "/api/system/config-snapshot", bytes.NewReader(recSnap.Body.Bytes())))
+		if recImp.Code != http.StatusOK {
+			t.Fatalf("config snapshot import failed: code=%d body=%s", recImp.Code, recImp.Body.String())
+		}
+	}
+
+	// Lift emergency stop cleanly.
+	recLift := httptest.NewRecorder()
+	s.resumeEmergencyStop(recLift, httptest.NewRequest(http.MethodPost, "/api/system/emergency-resume", strings.NewReader(`{"reason":"all clear"}`)))
+	if recLift.Code != http.StatusOK || guard.GlobalToolFreeze().Active {
+		t.Fatalf("resume failed: code=%d active=%v", recLift.Code, guard.GlobalToolFreeze().Active)
+	}
+}
+
+func TestOperatorAuthorizedDiffIdentityOnlyForOwnedTaskHosts(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	if m.pg == nil || m.assets == nil {
+		t.Skip("postgres required")
+	}
+	tr, err := traffic.Open(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tr.Close() })
+	m.traffic = tr
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+
+	ownedTask, err := m.CreateTask("alice-task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownedTask.CreatedBy = "alice"
+	var ownedTID int64
+	_ = m.pg.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1`, ownedTask.ExpID).Scan(&ownedTID)
+	if _, err := m.assets.UpsertRootDomain(db.UpsertRootDomainReq{Domain: "owned.example.test", TaskID: ownedTID}); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = tr.RecordExternal(traffic.ExternalExchange{Method: "GET", URL: "https://owned.example.test/a", Status: 200, ResponseBody: `{"ok":1}`})
+	_ = tr.RecordExternal(traffic.ExternalExchange{Method: "GET", URL: "https://owned.example.test/b", Status: 200, ResponseBody: `{"ok":2}`})
+	_ = tr.RecordExternal(traffic.ExternalExchange{Method: "GET", URL: "https://foreign.example.test/c", Status: 200, ResponseBody: `{"secret":3}`})
+
+	ownedMetas, _ := tr.Search("owned.example.test", 0, 10)
+	foreignMetas, _ := tr.Search("foreign.example.test", 0, 10)
+	if len(ownedMetas) != 2 || len(foreignMetas) != 1 {
+		t.Fatalf("unexpected captured traffic counts: owned=%d foreign=%d", len(ownedMetas), len(foreignMetas))
+	}
+
+	alice := &authIdentity{Operator: db.Operator{Username: "alice", Role: db.RoleOperator}}
+
+	// Owned pair is allowed.
+	okBody, _ := json.Marshal(map[string]string{"exchange_id_a": ownedMetas[0].ID, "exchange_id_b": ownedMetas[1].ID})
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/traffic/diff-identity", bytes.NewReader(okBody))
+	if !s.authorizeTaskRequest(recOK, reqOK, alice) {
+		t.Fatalf("expected owned diff-identity pair to be authorized, got code=%d body=%s", recOK.Code, recOK.Body.String())
+	}
+
+	// Pair containing a foreign host must fail closed with 403.
+	badBody, _ := json.Marshal(map[string]string{"exchange_id_a": ownedMetas[0].ID, "exchange_id_b": foreignMetas[0].ID})
+	recBad := httptest.NewRecorder()
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/traffic/diff-identity", bytes.NewReader(badBody))
+	if s.authorizeTaskRequest(recBad, reqBad, alice) || recBad.Code != http.StatusForbidden {
+		t.Fatalf("expected foreign diff-identity pair to be denied 403, got code=%d", recBad.Code)
 	}
 }

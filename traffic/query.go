@@ -244,6 +244,17 @@ func assembleRaw(head string, body []byte, blob sql.NullString, total int) strin
 	return b.String()
 }
 
+// HostOf returns the recorded host for one exchange ID, used by task-scoped
+// authorization checks without loading full request/response bodies.
+func (t *Traffic) HostOf(id string) (string, error) {
+	t.Flush()
+	var host string
+	if err := t.db.QueryRow(`SELECT host FROM exchanges WHERE id=?`, id).Scan(&host); err != nil {
+		return "", err
+	}
+	return host, nil
+}
+
 // HostCount is one recorded host and its exchange count.
 type HostCount struct {
 	Host  string `json:"host"`

@@ -26,11 +26,23 @@ import {
   statusTone,
 } from "./http-utils";
 
+export interface CompareIdentityDiff {
+  exchange_a: { id: string; method: string; url: string; status: number; resp_len: number; auth_headers: string[] };
+  exchange_b: { id: string; method: string; url: string; status: number; resp_len: number; auth_headers: string[] };
+  status_same: boolean;
+  body_exact_same: boolean;
+  body_len_delta: number;
+  similarity: number;
+  json_keys: { compared: boolean; shared?: string[]; only_a?: string[]; only_b?: string[] };
+  verdict: string;
+}
+
 export interface CompareDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   left: ComparableHttpResponse | null;
   right: ComparableHttpResponse | null;
+  identityDiff?: CompareIdentityDiff | null;
   loading?: boolean;
   error?: string | null;
   onRetry?: () => void;
@@ -65,6 +77,7 @@ export function CompareDialog({
   onOpenChange,
   left,
   right,
+  identityDiff = null,
   loading = false,
   error = null,
   onRetry,
@@ -181,6 +194,58 @@ export function CompareDialog({
                 ) : null}
               </div>
             </div>
+
+            {identityDiff ? (
+              <section
+                aria-label="Identity differential summary"
+                className="flex flex-col gap-2 rounded-md border bg-muted/20 p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-foreground">Identity differential</span>
+                    <Badge variant="outline" className="font-mono text-[11px]">
+                      {identityDiff.verdict.replaceAll("_", " ")}
+                    </Badge>
+                    <span className="font-mono text-muted-foreground tabular-nums">
+                      Similarity {Math.round(identityDiff.similarity * 100)}%
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                    <span>
+                      Auth A:{" "}
+                      <strong className="font-mono text-foreground">
+                        {identityDiff.exchange_a.auth_headers?.length
+                          ? identityDiff.exchange_a.auth_headers.join(", ")
+                          : "none"}
+                      </strong>
+                    </span>
+                    <span>
+                      Auth B:{" "}
+                      <strong className="font-mono text-foreground">
+                        {identityDiff.exchange_b.auth_headers?.length
+                          ? identityDiff.exchange_b.auth_headers.join(", ")
+                          : "none"}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+                {identityDiff.json_keys?.compared ? (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-muted-foreground">
+                    <span>shared keys: {identityDiff.json_keys.shared?.length ?? 0}</span>
+                    {identityDiff.json_keys.only_a?.length ? (
+                      <span className="text-red-700 dark:text-red-300">
+                        only A: {identityDiff.json_keys.only_a.join(", ")}
+                      </span>
+                    ) : null}
+                    {identityDiff.json_keys.only_b?.length ? (
+                      <span className="text-emerald-800 dark:text-emerald-300">
+                        only B: {identityDiff.json_keys.only_b.join(", ")}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
 
             <section aria-label="Changed headers" className="flex flex-col gap-2">
               <h3 className="font-semibold text-foreground text-xs">

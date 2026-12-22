@@ -935,11 +935,12 @@ export const api = {
       method: "POST",
       body: rawJson,
     }),
-  exportTrafficHAR: async (params?: { host?: string; taskId?: string; limit?: number }) => {
+  exportTrafficHAR: async (params?: { host?: string; taskId?: string; limit?: number; redact?: boolean }) => {
     const query = new URLSearchParams();
     if (params?.host) query.set("host", params.host);
     if (params?.taskId) query.set("task_id", params.taskId);
     if (params?.limit) query.set("limit", String(params.limit));
+    if (params?.redact !== false) query.set("redact", "1");
     const qs = query.toString();
     const token = getToken();
     const res = await fetch(`/api/traffic/export/har${qs ? `?${qs}` : ""}`, {
@@ -948,6 +949,62 @@ export const api = {
     if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
     return res.blob();
   },
+  diffIdentityTraffic: (exchangeIdA: string, exchangeIdB: string) =>
+    post<{
+      exchange_a: { id: string; method: string; url: string; status: number; resp_len: number; auth_headers: string[] };
+      exchange_b: { id: string; method: string; url: string; status: number; resp_len: number; auth_headers: string[] };
+      status_same: boolean;
+      body_exact_same: boolean;
+      body_len_delta: number;
+      similarity: number;
+      json_keys: { compared: boolean; shared?: string[]; only_a?: string[]; only_b?: string[] };
+      verdict: string;
+    }>("/traffic/diff-identity", { exchange_id_a: exchangeIdA, exchange_id_b: exchangeIdB }),
+  emergencyStopStatus: () =>
+    get<{ active: boolean; reason?: string; updated_by?: string; updated_at?: string }>("/system/emergency-stop"),
+  activateEmergencyStop: (reason: string) =>
+    post<{
+      freeze: { active: boolean; reason?: string; updated_by?: string; updated_at?: string };
+      paused_tasks: number;
+      cancelled_chats: number;
+    }>("/system/emergency-stop", { reason }),
+  resumeEmergencyStop: (reason = "") =>
+    post<{ freeze: { active: boolean; reason?: string; updated_by?: string; updated_at?: string } }>(
+      "/system/emergency-resume",
+      { reason },
+    ),
+  auditEvents: (params?: { action?: string; limit?: number; offset?: number }) => {
+    const query = new URLSearchParams();
+    if (params?.action) query.set("action", params.action);
+    if (params?.limit) query.set("limit", String(params.limit));
+    if (params?.offset) query.set("offset", String(params.offset));
+    const qs = query.toString();
+    return get<{
+      items: Array<{
+        id: number;
+        created_at: string;
+        actor: string;
+        action: string;
+        resource_type?: string;
+        resource_id?: string;
+        detail?: Record<string, unknown>;
+      }>;
+      total: number;
+    }>(`/system/audit-events${qs ? `?${qs}` : ""}`);
+  },
+  exportConfigSnapshot: async () => {
+    const token = getToken();
+    const res = await fetch("/api/system/config-snapshot", {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    return res.blob();
+  },
+  importConfigSnapshot: (rawJson: string) =>
+    http<{ applied_settings: number; skipped_settings: number; created_categories: number }>(
+      "/system/config-snapshot",
+      { method: "POST", body: rawJson },
+    ),
   trafficPassiveScan: (params?: { host?: string; taskId?: string; minSeverity?: string; limit?: number }) => {
     const query = new URLSearchParams();
     if (params?.host) query.set("host", params.host);
@@ -1140,6 +1197,7 @@ export const api = {
     api_key?: string;
     rate_per_second?: number;
     rate_per_minute?: number;
+    max_concurrency?: number;
     context_window_k?: number;
     thinking_type?: string;
     reasoning_effort?: string;
@@ -1165,6 +1223,10 @@ export const api = {
       proxy,
       profile_id,
     }),
+  discoverLocalLLMs: () =>
+    get<{ gateways: Array<{ name: string; format: string; base_url: string; models: string[] }> }>(
+      "/llm/discover-local",
+    ).then((response) => arr(response.gateways)),
   llmProviders: () =>
     get<{ providers: LLMProviderCatalogEntry[] }>("/llm/providers").then((response) => arr(response.providers)),
   startLLMOAuth: (input: LLMOAuthStartRequest) => post<LLMOAuthStartResponse>("/llm/oauth/start", input),

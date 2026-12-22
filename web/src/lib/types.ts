@@ -1110,6 +1110,7 @@ export interface LLMProfile {
   api_key_hint?: string;
   rate_per_second: number;
   rate_per_minute: number;
+  max_concurrency?: number;
   context_window_k?: number;
   thinking_type?: string;
   reasoning_effort?: string;

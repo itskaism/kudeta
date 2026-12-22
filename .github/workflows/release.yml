@@ -69,6 +69,7 @@ jobs:
           dist/kudeta-linux-amd64/kudeta -h
           test -x dist/kudeta-linux-amd64/kudeta-egress-relay
           test -x dist/kudeta-linux-amd64/kudeta-files
+          test -x dist/kudeta-linux-amd64/kudeta-mcp-server
       - uses: actions/upload-artifact@v7
         with:
           name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -82,6 +83,7 @@ jobs:
             dist/kudeta-linux-${{ matrix.goarch }}/kudeta
             dist/kudeta-linux-${{ matrix.goarch }}/kudeta-egress-relay
             dist/kudeta-linux-${{ matrix.goarch }}/kudeta-files
+            dist/kudeta-linux-${{ matrix.goarch }}/kudeta-mcp-server
 
   # Collect all zips → create the GitHub Release
   release:

@@ -167,6 +167,15 @@ func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		imported++
 	}
 
+	actor := "admin"
+	if id := operatorFrom(r); id != nil && strings.TrimSpace(id.Operator.Username) != "" {
+		actor = id.Operator.Username
+	}
+	s.recordAudit(r.Context(), actor, "traffic.har_imported", "traffic", "", map[string]any{
+		"imported": imported,
+		"skipped":  skipped,
+		"failed":   failed,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"imported": imported,
 		"skipped":  skipped,
@@ -185,6 +194,7 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	hostFilter := strings.TrimSpace(q.Get("host"))
+	redactSecrets := q.Get("redact") == "1" || strings.EqualFold(strings.TrimSpace(q.Get("redact")), "true")
 	limit := atoiDefault(q.Get("limit"), 200)
 	if limit < 1 {
 		limit = 1
@@ -274,6 +284,10 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		}
 		reqHdrs := parseRawHeadersForHAR(detail.ReqHead)
 		respHdrs := parseRawHeadersForHAR(detail.RespHead)
+		if redactSecrets {
+			reqHdrs = redactHARHeaders(reqHdrs)
+			respHdrs = redactHARHeaders(respHdrs)
+		}
 
 		reqBody := detail.ReqBody
 		respBody := detail.RespBody
@@ -324,7 +338,40 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	actor := "admin"
+	if id := operatorFrom(r); id != nil && strings.TrimSpace(id.Operator.Username) != "" {
+		actor = id.Operator.Username
+	}
+	s.recordAudit(r.Context(), actor, "traffic.har_exported", "traffic", strings.TrimSpace(q.Get("task_id")), map[string]any{
+		"entries": len(entries),
+		"host":    hostFilter,
+		"redact":  redactSecrets,
+	})
 	writeHARDocument(w, entries)
+}
+
+func isSensitiveHARHeader(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	switch low {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token":
+		return true
+	}
+	return strings.Contains(low, "token") || strings.Contains(low, "secret") || strings.Contains(low, "api-key") || strings.Contains(low, "apikey")
+}
+
+func redactHARHeaders(in []harHeader) []harHeader {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]harHeader, len(in))
+	for i, h := range in {
+		if isSensitiveHARHeader(h.Name) {
+			out[i] = harHeader{Name: h.Name, Value: "[REDACTED]"}
+		} else {
+			out[i] = h
+		}
+	}
+	return out
 }
 
 func (s *Server) taskHostsForExport(taskID int64) (map[string]struct{}, error) {

@@ -3,7 +3,7 @@
 
 import * as React from "react";
 
-import { CopyIcon, EyeIcon, EyeOffIcon, PlusIcon, TrashIcon } from "lucide-react";
+import { CopyIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, TrashIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -29,6 +29,7 @@ function CredentialRow({
   onRemove: () => void;
 }) {
   const hiddenPassword = "•".repeat(Math.min(credential.password.length, 12));
+  const placeholderToken = `{{KUDETA_CRED:${credential.domain}/${credential.username}}}`;
   return (
     <div className="flex flex-wrap items-center gap-2 py-2.5">
       <code className="text-sm font-medium">{credential.domain}</code>
@@ -50,6 +51,20 @@ function CredentialRow({
               onClick={onToggle}
             >
               {revealed ? <EyeOffIcon /> : <EyeIcon />}
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-7"
+              aria-label="Copy egress placeholder"
+              title={`Copy egress placeholder ${placeholderToken}`}
+              onClick={() =>
+                navigator.clipboard?.writeText(placeholderToken).catch(() => {
+                  /* Clipboard access may be denied. */
+                })
+              }
+            >
+              <KeyRoundIcon />
             </Button>
             <Button
               size="icon"
@@ -164,7 +179,8 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
         <CardTitle>Test accounts</CardTitle>
         <CardDescription>
           Test accounts for this task. Entries with an empty password mean the agent registers that account and records
-          it. Agent-recorded accounts appear here automatically.
+          it. Use <code className="text-xs">{`{{KUDETA_CRED:domain/username}}`}</code> in HTTP headers to inject
+          passwords only at the egress boundary without recording secrets in transcripts or traffic logs.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">

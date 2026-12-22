@@ -173,8 +173,14 @@ package_binary() {
   rm -rf "$package_root" "$archive"
   mkdir -p "$package_root"
   cp "$binary" "$package_root/"
+  bin_dir="$(dirname "$binary")"
+  mcp_bin="kudeta-mcp-server"
+  [ "$goos" = "windows" ] && mcp_bin="kudeta-mcp-server.exe"
+  if [ -f "${bin_dir}/${mcp_bin}" ]; then
+    cp "${bin_dir}/${mcp_bin}" "$package_root/"
+    [ "$goos" != "windows" ] && chmod +x "${package_root}/${mcp_bin}"
+  fi
   if [ "$goos" = "linux" ]; then
-    bin_dir="$(dirname "$binary")"
     for helper in kudeta-egress-relay kudeta-files; do
       if [ -f "${bin_dir}/${helper}" ]; then
         cp "${bin_dir}/${helper}" "$package_root/"
@@ -237,8 +243,24 @@ build_target() {
   compress_binary "$output" "$goos"
   if command -v file >/dev/null 2>&1; then file "$output"; fi
 
+  out_dir="$(dirname "$output")"
+  mcp_name="kudeta-mcp-server"
+  [ "$goos" = "windows" ] && mcp_name="kudeta-mcp-server.exe"
+  mcp_out="${out_dir}/${mcp_name}"
+  info "Compiling helper kudeta-mcp-server for ${goos}/${goarch}"
+  GOSUMDB="$KUDETA_GOSUMDB" \
+  CGO_ENABLED=0 \
+  GOOS="$goos" \
+  GOARCH="$goarch" \
+  go build \
+    -trimpath \
+    -ldflags "-s -w -buildid=" \
+    -o "$mcp_out" \
+    ./cmd/kudeta-mcp-server
+  compress_binary "$mcp_out" "$goos"
+  if command -v file >/dev/null 2>&1; then file "$mcp_out"; fi
+
   if [ "$goos" = "linux" ]; then
-    out_dir="$(dirname "$output")"
     for helper in kudeta-egress-relay kudeta-files; do
       helper_out="${out_dir}/${helper}"
       info "Compiling helper ${helper} for ${goos}/${goarch}"

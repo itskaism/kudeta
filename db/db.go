@@ -267,6 +267,9 @@ func Open(dsn string) (*DB, error) {
 		if err := d.backfillSecrets(context.Background(), conn); err != nil {
 			return fmt.Errorf("backfill secrets: %w", err)
 		}
+		if err := d.upgradeSecretsToV2AAD(context.Background(), conn); err != nil {
+			return fmt.Errorf("upgrade secrets to v2 AAD: %w", err)
+		}
 		if err := ensureHotIndexes(context.Background(), conn); err != nil {
 			return fmt.Errorf("ensure hot indexes: %w", err)
 		}

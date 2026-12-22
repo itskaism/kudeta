@@ -12,6 +12,7 @@ import (
 
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/guard"
 )
 
 const maxBatchControlIDs = 100
@@ -143,6 +144,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		go s.reconcileConcurrency()
 
 	case "resume":
+		if st := guard.GlobalToolFreeze(); st.Active {
+			return result, fmt.Errorf("emergency stop is active; lift it before resuming tasks")
+		}
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return result, err

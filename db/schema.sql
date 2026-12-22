@@ -1648,6 +1648,21 @@ CREATE TABLE IF NOT EXISTS task_budgets (
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- AA. Durable administrative and security audit trail ----------------------
+CREATE TABLE IF NOT EXISTS audit_events (
+    id            BIGSERIAL PRIMARY KEY,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor         TEXT NOT NULL DEFAULT '',
+    action        TEXT NOT NULL,
+    resource_type TEXT NOT NULL DEFAULT '',
+    resource_id   TEXT NOT NULL DEFAULT '',
+    detail        JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_created_at
+    ON audit_events(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_action
+    ON audit_events(action, created_at DESC);
+
 -- Hot indexes for late-migrated ledger tables when already present on upgrade.
 DO $$
 BEGIN

@@ -32,9 +32,11 @@ COPY egress/ ./egress/
 COPY workspacepath/ ./workspacepath/
 COPY cmd/kudeta-egress-relay/ ./cmd/kudeta-egress-relay/
 COPY cmd/kudeta-files/ ./cmd/kudeta-files/
+COPY cmd/kudeta-mcp-server/ ./cmd/kudeta-mcp-server/
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /kudeta-egress-relay ./cmd/kudeta-egress-relay
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /kudeta-files ./cmd/kudeta-files
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /kudeta-mcp-server ./cmd/kudeta-mcp-server
 
 # python:3.12-slim-bookworm
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
@@ -360,6 +362,7 @@ COPY tools/ /app/tools/
 COPY --from=sliver /sliver-client /usr/local/bin/sliver-client
 COPY --from=executor-relay /kudeta-egress-relay /usr/local/bin/kudeta-egress-relay
 COPY --from=executor-relay /kudeta-files /usr/local/bin/kudeta-files
+COPY --from=executor-relay /kudeta-mcp-server /usr/local/bin/kudeta-mcp-server
 COPY deploy/c2/sliver.sh deploy/c2/mythic.sh /usr/local/bin/
 COPY skills/ /app/skills/
 # arsenal: fixed, JSON-emitting tool chains with profiles + rate limiting + an
