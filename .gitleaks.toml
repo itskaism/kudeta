@@ -32,6 +32,7 @@ regexes = [
   '''^AKIA1234567890ABCDEF$''',
   '''^tok_fixture$''',
   '''^tvly-abcdef123456$''',
+  '''^sk-ant-secret123$''',
   '''^-----BEGIN (?:RSA )?PRIVATE KEY-----\\nfixture\\n-----END (?:RSA )?PRIVATE KEY----''',
 ]
 
