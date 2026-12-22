@@ -79,8 +79,14 @@ services:
   oob:
     image: kudeta:local
     profiles: ["oob"]
-    entrypoint: ["/usr/local/bin/interactsh-server"]
-    command: ["-domain", "${OOB_DOMAIN:-oob.localhost}", "-auth", "${OOB_TOKEN:?set OOB_TOKEN in .env}", "-listen", "0.0.0.0:8443", "-json"]
+    environment:
+      OOB_DOMAIN: ${OOB_DOMAIN:-oob.localhost}
+      OOB_TOKEN: ${OOB_TOKEN:-}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - 'test -n "$$OOB_TOKEN" || { echo "OOB_TOKEN must be set in .env before starting the oob profile" >&2; exit 2; }; exec /usr/local/bin/interactsh-server -domain "$$OOB_DOMAIN" -auth "$$OOB_TOKEN" -listen 0.0.0.0:8443 -json'
     restart: unless-stopped
     ports:
       - "${OOB_DNS_PORT:-53}:53/udp"
