@@ -244,7 +244,7 @@ describe("Role model routing matrix", () => {
     render(<LLMPage />);
 
     expect(await screen.findByText("Role model routing")).toBeVisible();
-    expect(screen.getByText("compactor")).toBeVisible();
+    expect(await screen.findByText("compactor")).toBeVisible();
     expect(screen.getByText("reporter")).toBeVisible();
     expect(screen.getByText("retester")).toBeVisible();
     expect(screen.getByText("pentest")).toBeVisible();
