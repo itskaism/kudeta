@@ -34,7 +34,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -45,6 +45,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type {
+  Agent,
   LLMOAuthPoolAccountStatus,
   LLMPoolMember,
   LLMPoolStatus,
@@ -94,6 +95,42 @@ const EFFORT_LEVELS = [
   { value: "xhigh", label: "xhigh" },
   { value: "max", label: "max" },
 ];
+
+const ROLE_PROFILE_DEFAULT = "__default__";
+
+const CANONICAL_ROLE_ORDER = [
+  "planner",
+  "worker",
+  "mainagent",
+  "goals",
+  "retester",
+  "reporter",
+  "compactor",
+  "auto",
+  "pentest",
+] as const;
+
+const DEFAULT_ROLE_EFFORT: Record<string, "high" | "medium" | "low"> = {
+  planner: "high",
+  worker: "high",
+  retester: "high",
+  pentest: "high",
+  mainagent: "medium",
+  auto: "medium",
+  goals: "low",
+  reporter: "low",
+  compactor: "low",
+};
+
+function roleEffortBadgeClass(effort: "high" | "medium" | "low"): string {
+  if (effort === "high") {
+    return "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:border-amber-400/40 dark:bg-amber-950/50 dark:text-amber-300";
+  }
+  if (effort === "medium") {
+    return "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:border-blue-400/40 dark:bg-blue-950/50 dark:text-blue-300";
+  }
+  return "border-border bg-muted text-muted-foreground";
+}
 
 function cooldownText(seconds: number) {
   if (seconds <= 0) return "";
@@ -1201,6 +1238,138 @@ function ProfileAccounts({
   );
 }
 
+type RoleRoutingState = "loading" | "ready" | "unavailable" | "unsupported";
+
+function RoleRoutingCard({
+  agents,
+  state,
+  profiles,
+  savingKeys,
+  onAssign,
+  onRetry,
+}: {
+  agents: Agent[];
+  state: RoleRoutingState;
+  profiles: LLMProfile[];
+  savingKeys: ReadonlySet<string>;
+  onAssign: (agent: Agent, llmProfileId: number | null) => void;
+  onRetry: () => void;
+}) {
+  const orderedRoles = React.useMemo(() => {
+    const rank = new Map<string, number>(CANONICAL_ROLE_ORDER.map((key, index) => [key, index]));
+    return agents
+      .filter((agent) => agent.builtin)
+      .sort((left, right) => {
+        const leftRank = rank.get(left.key) ?? Number.MAX_SAFE_INTEGER;
+        const rightRank = rank.get(right.key) ?? Number.MAX_SAFE_INTEGER;
+        if (leftRank !== rightRank) return leftRank - rightRank;
+        return left.key.localeCompare(right.key);
+      });
+  }, [agents]);
+
+  if (state === "unsupported") return null;
+
+  return (
+    <Card className="shadow-none">
+      <CardHeader>
+        <CardTitle className="text-base">Role model routing</CardTitle>
+        <CardDescription>
+          Bind any built-in role to a dedicated LLM profile, or leave it on Default / Task chain to inherit the active
+          profile and task failover chain.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {state === "unavailable" ? (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Could not load built-in agent roles.</span>
+            <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+              Retry
+            </Button>
+          </div>
+        ) : state === "loading" ? (
+          <p role="status" className="text-muted-foreground text-sm">
+            Loading built-in roles...
+          </p>
+        ) : orderedRoles.length === 0 ? (
+          <p className="text-muted-foreground text-sm">No built-in agent roles available.</p>
+        ) : (
+          <ul className="divide-y rounded-md border">
+            {orderedRoles.map((agent) => {
+              const effort = DEFAULT_ROLE_EFFORT[agent.key];
+              const isSaving = savingKeys.has(agent.key);
+              const selectedValue =
+                agent.llm_profile_id != null && agent.llm_profile_id > 0
+                  ? String(agent.llm_profile_id)
+                  : ROLE_PROFILE_DEFAULT;
+              const hasOrphanBinding =
+                selectedValue !== ROLE_PROFILE_DEFAULT && !profiles.some((profile) => profile.id === selectedValue);
+
+              return (
+                <li
+                  key={agent.key}
+                  className="flex flex-col gap-2.5 px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">{agent.name}</span>
+                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                      {agent.key}
+                    </code>
+                    {effort && (
+                      <Badge
+                        variant="outline"
+                        aria-label={`Default reasoning effort: ${effort}`}
+                        title="Default reasoning effort"
+                        className={roleEffortBadgeClass(effort)}
+                      >
+                        {effort}
+                      </Badge>
+                    )}
+                  </div>
+
+                  <div className="flex min-w-0 items-center gap-2 sm:shrink-0">
+                    {isSaving && (
+                      <Loader2Icon
+                        aria-label={`Saving model profile for ${agent.name}`}
+                        className="text-muted-foreground size-4 shrink-0 motion-safe:animate-spin"
+                      />
+                    )}
+                    <Select
+                      value={selectedValue}
+                      disabled={isSaving}
+                      onValueChange={(value) => {
+                        const nextId = value === ROLE_PROFILE_DEFAULT ? null : Number(value);
+                        onAssign(agent, nextId);
+                      }}
+                    >
+                      <SelectTrigger
+                        aria-label={`Model profile for ${agent.name} (${agent.key})`}
+                        className="min-h-11 w-full sm:min-h-9 sm:w-64"
+                      >
+                        <SelectValue placeholder="Default / Task chain" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={ROLE_PROFILE_DEFAULT}>Default / Task chain</SelectItem>
+                        {profiles.map((profile) => (
+                          <SelectItem key={profile.id} value={profile.id}>
+                            {profile.name} ({profile.model})
+                          </SelectItem>
+                        ))}
+                        {hasOrphanBinding && (
+                          <SelectItem value={selectedValue}>Profile #{agent.llm_profile_id}</SelectItem>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function LLMPage() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
@@ -1216,6 +1385,12 @@ export default function LLMPage() {
   const [profileQuery, setProfileQuery] = React.useState("");
   const [deleting, setDeleting] = React.useState<LLMProfile | null>(null);
   const [removing, setRemoving] = React.useState(false);
+  const [agents, setAgents] = React.useState<Agent[]>([]);
+  const [agentsState, setAgentsState] = React.useState<RoleRoutingState>("loading");
+  const [savingRoleKeys, setSavingRoleKeys] = React.useState<Set<string>>(() => new Set());
+  const savingRoleKeysRef = React.useRef<Set<string>>(new Set());
+  const agentsRequest = React.useRef(0);
+  const hasLoadedAgents = React.useRef(false);
 
   const openEditor = React.useCallback((profile: LLMProfile | null, preset: LLMProviderCatalogEntry | null = null) => {
     setEditing(profile);
@@ -1260,11 +1435,32 @@ export default function LLMPage() {
       if (id === profilesRequest.current && !hasLoadedProfiles.current) setProfilesState("unavailable");
     }
   }, []);
+  const loadAgents = React.useCallback(async (silent = false) => {
+    if (typeof api.agents !== "function") {
+      setAgentsState("unsupported");
+      return;
+    }
+    const id = ++agentsRequest.current;
+    if (!silent || !hasLoadedAgents.current) setAgentsState("loading");
+    try {
+      const result = await Promise.resolve(api.agents());
+      if (id !== agentsRequest.current) return;
+      if (!Array.isArray(result)) {
+        if (!hasLoadedAgents.current) setAgentsState("unsupported");
+        return;
+      }
+      hasLoadedAgents.current = true;
+      setAgents(result);
+      setAgentsState("ready");
+    } catch {
+      if (id === agentsRequest.current && !hasLoadedAgents.current) setAgentsState("unavailable");
+    }
+  }, []);
   const load = React.useCallback(
     async (silent = false) => {
-      await Promise.all([loadProfiles(silent), loadPool(silent)]);
+      await Promise.all([loadProfiles(silent), loadPool(silent), loadAgents(silent)]);
     },
-    [loadProfiles, loadPool],
+    [loadAgents, loadProfiles, loadPool],
   );
 
   React.useEffect(() => {
@@ -1349,6 +1545,33 @@ export default function LLMPage() {
     }
   }
 
+  async function assignRoleProfile(agent: Agent, llmProfileId: number | null) {
+    if (typeof api.saveAgentConfig !== "function") return;
+    if (savingRoleKeysRef.current.has(agent.key)) return;
+    const currentId = agent.llm_profile_id != null && agent.llm_profile_id > 0 ? agent.llm_profile_id : null;
+    if (currentId === llmProfileId) return;
+
+    savingRoleKeysRef.current.add(agent.key);
+    setSavingRoleKeys(new Set(savingRoleKeysRef.current));
+    try {
+      await api.saveAgentConfig(agent.key, { llm_profile_id: llmProfileId });
+      setAgents((current) =>
+        current.map((row) => (row.key === agent.key ? { ...row, llm_profile_id: llmProfileId } : row)),
+      );
+      if (llmProfileId === null) {
+        toast.success(`${agent.name} set to Default / Task chain`);
+      } else {
+        const matched = profiles.find((profile) => Number(profile.id) === llmProfileId);
+        toast.success(`${agent.name} routed to ${matched?.name ?? `profile #${llmProfileId}`}`);
+      }
+    } catch (error) {
+      toast.error(`Failed to update ${agent.name}: ${(error as Error).message}`);
+    } finally {
+      savingRoleKeysRef.current.delete(agent.key);
+      setSavingRoleKeys(new Set(savingRoleKeysRef.current));
+    }
+  }
+
   const poolOn = poolState === "ready" && pool?.enabled;
   const firstProfile = profilesState === "ready" && profiles.length === 0;
 
@@ -1408,7 +1631,7 @@ export default function LLMPage() {
           <TabsTrigger value="retry">Retry &amp; backoff</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="profiles" className="mt-4">
+        <TabsContent value="profiles" className="mt-4 flex flex-col gap-6">
           {profilesState === "unavailable" ? (
             <div role="alert" className="flex flex-wrap items-center gap-2 p-3 text-sm">
               Could not load model profiles.{" "}
@@ -1626,6 +1849,15 @@ export default function LLMPage() {
               )}
             </div>
           )}
+
+          <RoleRoutingCard
+            agents={agents}
+            state={agentsState}
+            profiles={profiles}
+            savingKeys={savingRoleKeys}
+            onAssign={(agent, llmProfileId) => void assignRoleProfile(agent, llmProfileId)}
+            onRetry={() => void loadAgents(false)}
+          />
         </TabsContent>
 
         <TabsContent value="retry" className="mt-4">

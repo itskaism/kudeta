@@ -63,6 +63,75 @@ func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"hosts": hosts})
 }
 
+// getTrafficPassive runs a zero-packet passive security scan over captured
+// exchanges filtered by host, task_id, min_severity, and limit.
+func (s *Server) getTrafficPassive(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":  false,
+			"count":    0,
+			"findings": []traffic.PassiveFinding{},
+		})
+		return
+	}
+	q := r.URL.Query()
+	host := strings.TrimSpace(q.Get("host"))
+
+	var taskID int64
+	if rawTask := strings.TrimSpace(q.Get("task_id")); rawTask != "" {
+		n, err := strconv.ParseInt(rawTask, 10, 64)
+		if err != nil || n <= 0 {
+			writeErr(w, http.StatusBadRequest, "bad task_id")
+			return
+		}
+		taskID = n
+	}
+
+	minSev := strings.ToLower(strings.TrimSpace(q.Get("min_severity")))
+	switch minSev {
+	case "", "high", "medium", "low", "info":
+	default:
+		writeErr(w, http.StatusBadRequest, "invalid min_severity: expected high, medium, low, or info")
+		return
+	}
+
+	limit := 50
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil {
+			limit = n
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	} else if limit > 200 {
+		limit = 200
+	}
+
+	findings, err := tr.PassiveScan(r.Context(), traffic.PassiveScanOptions{
+		Host:        host,
+		TaskID:      taskID,
+		MinSeverity: minSev,
+		Limit:       limit,
+	})
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "invalid ") {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if findings == nil {
+		findings = []traffic.PassiveFinding{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":  true,
+		"count":    len(findings),
+		"findings": findings,
+	})
+}
+
 // deleteTraffic removes every host containing the query substring — the page
 // filter is substring-based, so what was filtered is what goes: index rows and
 // each host's tree, then a blob GC for unreferenced bodies. Empty host → 400.

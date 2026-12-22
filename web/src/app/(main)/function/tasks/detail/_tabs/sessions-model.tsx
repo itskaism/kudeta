@@ -89,18 +89,78 @@ export function sessionKeyOf(activity: Activity): string {
   return "unknown";
 }
 
+// Return the earliest persisted sequence number, skipping ephemeral progress entries.
+export function firstDurableSeq(items: Activity[]): number {
+  for (const item of items) {
+    if (item.kind !== "progress" && item.seq > 0) return item.seq;
+  }
+  return 0;
+}
+
+function trimWithProgress(items: Activity[], keep: number): { items: Activity[]; trimmed: boolean } {
+  if (items.length <= keep) return { items, trimmed: false };
+  const durable: Activity[] = [];
+  const progress: Activity[] = [];
+  for (const item of items) {
+    if (item.kind === "progress") progress.push(item);
+    else durable.push(item);
+  }
+  const keepDurable = Math.max(0, keep - progress.length);
+  if (durable.length <= keepDurable) return { items, trimmed: false };
+  const sliced = durable.slice(durable.length - keepDurable);
+  return { items: progress.length ? sliced.concat(progress) : sliced, trimmed: true };
+}
+
 // Deduplicate and order by seq. Every source (history, compensation, live tail)
 // passes through here so a late history page cannot clobber live records.
+// Ephemeral progress entries (seq === 0) are keyed by tool_use_id, kept at the tail
+// behind durable records, and evicted once a matching tool_result arrives.
 export function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
   if (!incoming.length) return current;
-  const last = current.at(-1)?.seq ?? -Infinity;
-  if (incoming[0].seq > last && incoming.every((item, index) => index === 0 || item.seq > incoming[index - 1].seq)) {
-    return current.concat(incoming);
+
+  const currentHasProgress = current.some((item) => item.kind === "progress");
+  const incomingHasProgress = incoming.some((item) => item.kind === "progress");
+
+  if (!currentHasProgress && !incomingHasProgress) {
+    const last = current.at(-1)?.seq ?? -Infinity;
+    if (incoming[0].seq > last && incoming.every((item, index) => index === 0 || item.seq > incoming[index - 1].seq)) {
+      return current.concat(incoming);
+    }
+    const bySeq = new Map<number, Activity>();
+    for (const activity of current) bySeq.set(activity.seq, activity);
+    for (const activity of incoming) bySeq.set(activity.seq, activity);
+    return [...bySeq.values()].sort((left, right) => left.seq - right.seq);
   }
+
   const bySeq = new Map<number, Activity>();
-  for (const activity of current) bySeq.set(activity.seq, activity);
-  for (const activity of incoming) bySeq.set(activity.seq, activity);
-  return [...bySeq.values()].sort((left, right) => left.seq - right.seq);
+  const progressByToolID = new Map<string, Activity>();
+  const completedToolIDs = new Set<string>();
+
+  const ingest = (list: Activity[]) => {
+    for (const activity of list) {
+      if (activity.kind === "progress") {
+        if (activity.tool_use_id) {
+          progressByToolID.set(activity.tool_use_id, activity);
+        }
+        continue;
+      }
+      bySeq.set(activity.seq, activity);
+      if (activity.kind === "tool_result" && activity.tool_use_id) {
+        completedToolIDs.add(activity.tool_use_id);
+      }
+    }
+  };
+
+  ingest(current);
+  ingest(incoming);
+
+  for (const toolID of completedToolIDs) {
+    progressByToolID.delete(toolID);
+  }
+
+  const durable = [...bySeq.values()].sort((left, right) => left.seq - right.seq);
+  if (progressByToolID.size === 0) return durable;
+  return durable.concat([...progressByToolID.values()]);
 }
 
 // Apply a coalesced SSE batch in one store update. Returns the previous store
@@ -123,13 +183,25 @@ export function applyActivityBatch(
   let next = current;
   for (const [key, incoming] of grouped) {
     const state = next[key] ?? emptyState();
-    const lastSeq = state.items.at(-1)?.seq ?? 0;
+    let lastDurableSeq = 0;
+    for (let index = state.items.length - 1; index >= 0; index--) {
+      if (state.items[index].kind !== "progress") {
+        lastDurableSeq = state.items[index].seq;
+        break;
+      }
+    }
     const existingSeqs =
-      lastSeq > 0 && incoming.some((item) => item.seq <= lastSeq) ? new Set(state.items.map((item) => item.seq)) : null;
+      lastDurableSeq > 0 && incoming.some((item) => item.kind !== "progress" && item.seq <= lastDurableSeq)
+        ? new Set(state.items.filter((item) => item.kind !== "progress").map((item) => item.seq))
+        : null;
 
     const seenBatch = new Set<number>();
     const fresh: Activity[] = [];
     for (const item of incoming) {
+      if (item.kind === "progress") {
+        if (item.tool_use_id) fresh.push(item);
+        continue;
+      }
       if (seenBatch.has(item.seq) || existingSeqs?.has(item.seq)) continue;
       seenBatch.add(item.seq);
       fresh.push(item);
@@ -137,9 +209,16 @@ export function applyActivityBatch(
     if (!fresh.length) continue;
 
     if (key !== activeKey) {
-      const visible = fresh.filter((item) => item.kind !== "usage");
+      const visible = fresh.filter((item) => item.kind !== "usage" && item.kind !== "progress");
       // Usage ticks do not render rows or change unread/status metadata on background sessions.
-      if (!visible.length) continue;
+      if (!visible.length) {
+        const progressOnly = fresh.filter((item) => item.kind === "progress");
+        if (!state.loaded || !progressOnly.length) continue;
+        const items = mergeBySeq(state.items, progressOnly);
+        if (next === current) next = { ...current };
+        next[key] = { ...state, items };
+        continue;
+      }
 
       const lastTs = visible[visible.length - 1].ts;
       if (!state.loaded && !state.loading) {
@@ -152,29 +231,29 @@ export function applyActivityBatch(
         continue;
       }
 
-      let items = mergeBySeq(state.items, fresh);
-      let hasMore = state.hasMore;
-      let earliestSeq = state.earliestSeq;
-      if (items.length > MAX_KEEP) {
-        items = items.slice(items.length - MAX_KEEP);
-        hasMore = true;
-        earliestSeq = items[0].seq;
-      }
+      const merged = mergeBySeq(state.items, fresh);
+      const { items, trimmed } = trimWithProgress(merged, MAX_KEEP);
+      const hasMore = trimmed || state.hasMore;
+      const earliestSeq = trimmed ? firstDurableSeq(items) : state.earliestSeq || firstDurableSeq(items);
       if (next === current) next = { ...current };
       next[key] = { ...state, items, lastTs, unread: state.unread + visible.length, hasMore, earliestSeq };
       continue;
     }
 
-    let items = mergeBySeq(state.items, fresh);
+    const merged = mergeBySeq(state.items, fresh);
+    let items = merged;
     let hasMore = state.hasMore;
-    let earliestSeq = state.earliestSeq;
+    let earliestSeq = state.earliestSeq || firstDurableSeq(items);
     if (atBottom && items.length > MAX_KEEP) {
-      items = items.slice(items.length - MAX_KEEP);
-      hasMore = true;
-      earliestSeq = items[0].seq;
+      const result = trimWithProgress(items, MAX_KEEP);
+      items = result.items;
+      hasMore = result.trimmed || hasMore;
+      earliestSeq = firstDurableSeq(items);
     }
+    const lastDurable = fresh.findLast((item) => item.kind !== "progress");
+    const lastTs = lastDurable?.ts || fresh[fresh.length - 1].ts || state.lastTs;
     if (next === current) next = { ...current };
-    next[key] = { ...state, items, lastTs: fresh[fresh.length - 1].ts, unread: 0, hasMore, earliestSeq };
+    next[key] = { ...state, items, lastTs, unread: 0, hasMore, earliestSeq };
   }
 
   return next;

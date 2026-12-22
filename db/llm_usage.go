@@ -3,11 +3,15 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // LLMUsage is one always-on metering row for an LLM completion call. It stores
@@ -489,6 +493,55 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, 1`)
 		out = append(out, w)
 	}
 	return out, rows.Err()
+}
+
+// TaskLLMTelemetry holds the newest metered LLM call snapshot for one task,
+// used to estimate live context window fill and prompt-cache warmth.
+type TaskLLMTelemetry struct {
+	LastInputTokens int       `json:"last_input_tokens"`
+	LastCacheRead   int       `json:"last_cache_read"`
+	LastCacheWrite  int       `json:"last_cache_write"`
+	LastModel       string    `json:"last_model"`
+	LastProfileName string    `json:"last_profile_name"`
+	LastLLMAt       time.Time `json:"last_llm_at"`
+}
+
+// LatestTaskLLMTelemetry returns the most recent llm_usage row for taskID, or
+// (nil, nil) when no metered call has been recorded yet.
+func (d *DB) LatestTaskLLMTelemetry(ctx context.Context, taskID string) (*TaskLLMTelemetry, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var tel TaskLLMTelemetry
+	err := d.QueryRowContext(ctx, `
+SELECT input_tokens, cache_read, cache_write,
+       COALESCE(model, ''), COALESCE(profile_name, ''), ts
+FROM llm_usage
+WHERE task_id = $1
+ORDER BY ts DESC, id DESC
+LIMIT 1`, taskID).Scan(
+		&tel.LastInputTokens,
+		&tel.LastCacheRead,
+		&tel.LastCacheWrite,
+		&tel.LastModel,
+		&tel.LastProfileName,
+		&tel.LastLLMAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &tel, nil
 }
 
 // ParseExpID converts the exploration segment of a session key into an id, or 0

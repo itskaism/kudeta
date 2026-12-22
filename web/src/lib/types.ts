@@ -588,6 +588,7 @@ export const FINDING_UNASSIGNED_ASSET = "__none__";
 export type ActivityKind =
   | "tool_use"
   | "tool_result"
+  | "progress"
   | "text"
   | "thinking"
   | "result"
@@ -1811,4 +1812,75 @@ export interface OperatorQuestion {
   answered_at: string | null;
   delivered_at: string | null;
   has_image: boolean;
+}
+
+export interface TrafficPassiveFinding {
+  rule_id: string;
+  severity: "high" | "medium" | "low" | "info" | string;
+  title: string;
+  host: string;
+  path_template: string;
+  exchange_id: string;
+  sample_url: string;
+  evidence: string;
+  count: number;
+}
+
+export interface TrafficPassiveResp {
+  enabled: boolean;
+  count: number;
+  findings: TrafficPassiveFinding[];
+}
+
+export interface TrafficReplayRequest {
+  task_id: string;
+  method: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string;
+  record?: boolean;
+}
+
+export interface TrafficReplayResponse {
+  status: number;
+  status_text: string;
+  headers: Record<string, string[]>;
+  body: string;
+  body_truncated?: boolean;
+  duration_ms: number;
+  bytes: number;
+  exchange_id?: string;
+}
+
+export interface TaskRoleUsage {
+  role: string;
+  calls: number;
+  avg_latency_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface TaskWorkerUsage {
+  worker: string;
+  role: string;
+  calls: number;
+  avg_latency_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface TaskUsageBreakdown {
+  task_id: string;
+  by_worker: TaskWorkerUsage[];
+  by_role: TaskRoleUsage[];
+  context_window_tokens: number;
+  last_input_tokens: number;
+  context_fill_pct: number;
+  last_llm_at?: string;
+  cache_ttl_seconds: number;
+  cache_warm_remaining_seconds: number;
 }

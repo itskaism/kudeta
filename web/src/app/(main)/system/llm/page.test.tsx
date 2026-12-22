@@ -5,19 +5,27 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { LLMOAuthPoolAccountStatus, LLMProfile } from "@/lib/types";
+import type { Agent, LLMOAuthPoolAccountStatus, LLMProfile } from "@/lib/types";
 
 import LLMPage from "./page";
 
-const { llmProfiles, llmPool, llmOAuthAccounts, llmOAuthAccountRefresh, llmOAuthAccountClearCooldown } = vi.hoisted(
-  () => ({
-    llmProfiles: vi.fn(),
-    llmPool: vi.fn(),
-    llmOAuthAccounts: vi.fn(),
-    llmOAuthAccountRefresh: vi.fn(),
-    llmOAuthAccountClearCooldown: vi.fn(),
-  }),
-);
+const {
+  llmProfiles,
+  llmPool,
+  llmOAuthAccounts,
+  llmOAuthAccountRefresh,
+  llmOAuthAccountClearCooldown,
+  agents,
+  saveAgentConfig,
+} = vi.hoisted(() => ({
+  llmProfiles: vi.fn(),
+  llmPool: vi.fn(),
+  llmOAuthAccounts: vi.fn(),
+  llmOAuthAccountRefresh: vi.fn(),
+  llmOAuthAccountClearCooldown: vi.fn(),
+  agents: vi.fn(),
+  saveAgentConfig: vi.fn(),
+}));
 
 vi.mock("@/lib/api", () => ({
   api: {
@@ -26,6 +34,8 @@ vi.mock("@/lib/api", () => ({
     llmOAuthAccounts,
     llmOAuthAccountRefresh,
     llmOAuthAccountClearCooldown,
+    agents,
+    saveAgentConfig,
   },
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -133,5 +143,107 @@ describe("OAuth pool per-account actions", () => {
     expect(llmOAuthAccountClearCooldown).toHaveBeenCalledWith("7", "pool:2");
     expect(toast.success).toHaveBeenCalledWith("Cleared cooldown for backup@example.com");
     expect(screen.queryByRole("button", { name: "Clear cooldown for backup@example.com" })).toBeNull();
+  });
+});
+
+describe("Role model routing matrix", () => {
+  it("renders built-in roles in canonical order including compactor and persists profile changes via saveAgentConfig", async () => {
+    if (!Element.prototype.hasPointerCapture) {
+      Element.prototype.hasPointerCapture = () => false;
+    }
+    if (!Element.prototype.releasePointerCapture) {
+      Element.prototype.releasePointerCapture = () => undefined;
+    }
+    if (!Element.prototype.scrollIntoView) {
+      Element.prototype.scrollIntoView = () => undefined;
+    }
+
+    const fastProfile: LLMProfile = {
+      id: "9",
+      name: "Haiku Fast",
+      format: "anthropic",
+      model: "claude-haiku-4-5",
+      rate_per_second: 10,
+      rate_per_minute: 120,
+      is_default: false,
+      api_key_hint: "sk-ant-...99",
+    };
+
+    const sampleAgents: Agent[] = [
+      {
+        id: "a-compactor",
+        key: "compactor",
+        name: "Context Compactor",
+        role: "compactor",
+        builtin: true,
+        enabled: true,
+        llm_profile_id: null,
+      },
+      {
+        id: "a-planner",
+        key: "planner",
+        name: "Coordinator",
+        role: "planner",
+        builtin: true,
+        enabled: true,
+        llm_profile_id: 7,
+      },
+      {
+        id: "a-worker",
+        key: "worker",
+        name: "Worker",
+        role: "worker",
+        builtin: true,
+        enabled: true,
+        llm_profile_id: null,
+      },
+      {
+        id: "a-custom",
+        key: "custom_recon",
+        name: "Custom Recon",
+        role: "custom",
+        builtin: false,
+        enabled: true,
+        llm_profile_id: null,
+      },
+    ];
+
+    const saveDeferred = Promise.withResolvers<{ ok: boolean }>();
+    llmProfiles.mockResolvedValueOnce([oauthProfile, fastProfile]);
+    llmPool.mockResolvedValueOnce({ enabled: false, bind_fallback: false, chain: [] });
+    agents.mockResolvedValueOnce(sampleAgents);
+    saveAgentConfig.mockReturnValueOnce(saveDeferred.promise);
+
+    render(<LLMPage />);
+
+    expect(await screen.findByText("Role model routing")).toBeVisible();
+    expect(screen.getByText("compactor")).toBeVisible();
+    expect(screen.getByText("planner")).toBeVisible();
+    expect(screen.getByText("worker")).toBeVisible();
+    expect(screen.queryByText("custom_recon")).toBeNull();
+
+    // Canonical order places planner before worker before compactor.
+    const roleCodes = screen.getAllByText(/^(planner|worker|compactor)$/).map((element) => element.textContent);
+    expect(roleCodes).toEqual(["planner", "worker", "compactor"]);
+
+    const compactorTrigger = screen.getByRole("combobox", {
+      name: "Model profile for Context Compactor (compactor)",
+    });
+    expect(compactorTrigger).toHaveTextContent("Default / Task chain");
+
+    fireEvent.keyDown(compactorTrigger, { key: "ArrowDown" });
+    const fastOption = await screen.findByRole("option", { name: "Haiku Fast (claude-haiku-4-5)" });
+    fireEvent.click(fastOption);
+
+    expect(saveAgentConfig).toHaveBeenCalledWith("compactor", { llm_profile_id: 9 });
+    expect(compactorTrigger).toBeDisabled();
+
+    await act(async () => {
+      saveDeferred.resolve({ ok: true });
+    });
+
+    expect(compactorTrigger).toBeEnabled();
+    expect(compactorTrigger).toHaveTextContent("Haiku Fast (claude-haiku-4-5)");
+    expect(toast.success).toHaveBeenCalledWith("Context Compactor routed to Haiku Fast");
   });
 });

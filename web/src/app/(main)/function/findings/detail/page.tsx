@@ -26,6 +26,7 @@ import { statusMeta } from "@/lib/status";
 import type { FindingStatus, Severity } from "@/lib/types";
 
 import { ReadStatus, useResource } from "../../tasks/detail/resource";
+import { Cvss4Calculator } from "./_components/cvss4-calculator";
 import { FindingLineageView } from "./lineage";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
@@ -193,105 +194,121 @@ function FindingDetailInner() {
               </Card>
             </div>
 
-            <Card className="h-fit lg:sticky lg:top-24">
-              <CardHeader>
-                <CardTitle className="text-sm">Status</CardTitle>
-              </CardHeader>
-              <CardContent className="divide-y">
-                <FieldRow label="Vulnerability ID">
-                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                    #{finding.id}
-                  </code>
-                </FieldRow>
+            <div className="flex h-fit flex-col gap-4 lg:sticky lg:top-24">
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-sm">Status</CardTitle>
+                </CardHeader>
+                <CardContent className="divide-y">
+                  <FieldRow label="Vulnerability ID">
+                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                      #{finding.id}
+                    </code>
+                  </FieldRow>
 
-                <FieldRow label="Severity">
-                  {finding.inherited ? (
-                    <StatusBadge domain="severity" value={finding.severity} dot />
-                  ) : (
-                    <Select value={finding.severity} onValueChange={(value) => changeSeverity(value as Severity)}>
-                      <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
-                        <StatusBadge domain="severity" value={finding.severity} dot />
-                      </SelectTrigger>
-                      <SelectContent position="popper" align="end">
-                        <SelectGroup>
-                          {SEVERITIES.map((value) => (
-                            <SelectItem key={value} value={value}>
-                              {statusMeta("severity", value).label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  )}
-                </FieldRow>
-
-                <FieldRow label="Triage status">
-                  {finding.inherited ? (
-                    <StatusBadge domain="finding" value={finding.status} dot />
-                  ) : (
-                    <Select value={finding.status} onValueChange={(value) => changeStatus(value as FindingStatus)}>
-                      <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
-                        <StatusBadge domain="finding" value={finding.status} dot />
-                      </SelectTrigger>
-                      <SelectContent position="popper" align="end">
-                        <SelectGroup>
-                          {STATUSES.map((value) => (
-                            <SelectItem key={value} value={value}>
-                              {statusMeta("finding", value).label}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  )}
-                </FieldRow>
-
-                <FieldRow label="Vulnerability type">
-                  {finding.vulnclass ? (
-                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{finding.vulnclass}</code>
-                  ) : (
-                    <span className="text-muted-foreground">-</span>
-                  )}
-                </FieldRow>
-
-                <FieldRow label="Assets">
-                  {finding.assets && finding.assets.length > 0 ? (
-                    <div className="flex flex-wrap justify-end gap-1">
-                      {finding.assets.map((asset) => (
-                        <code
-                          key={asset.id}
-                          className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
-                          title={`${asset.type} · ${asset.label}`}
+                  <FieldRow label="Severity">
+                    {finding.inherited ? (
+                      <StatusBadge domain="severity" value={finding.severity} dot />
+                    ) : (
+                      <Select value={finding.severity} onValueChange={(value) => changeSeverity(value as Severity)}>
+                        <SelectTrigger
+                          size="sm"
+                          className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0"
                         >
-                          {asset.label}
-                        </code>
-                      ))}
-                    </div>
-                  ) : (
-                    <span className="text-muted-foreground">-</span>
-                  )}
-                </FieldRow>
+                          <StatusBadge domain="severity" value={finding.severity} dot />
+                        </SelectTrigger>
+                        <SelectContent position="popper" align="end">
+                          <SelectGroup>
+                            {SEVERITIES.map((value) => (
+                              <SelectItem key={value} value={value}>
+                                {statusMeta("severity", value).label}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    )}
+                  </FieldRow>
 
-                <FieldRow label="Task">
-                  {finding.task_id ? (
-                    <Link
-                      href={`/function/tasks/detail?id=${finding.task_id}`}
-                      className="inline-flex max-w-[16rem] items-center gap-1 text-primary hover:underline"
-                      title={finding.task_description}
-                    >
-                      <span className="truncate">{finding.task_description || `#${finding.task_id}`}</span>
-                      <ArrowUpRightIcon className="size-3 shrink-0" />
-                    </Link>
-                  ) : (
-                    <span className="text-muted-foreground">(task deleted)</span>
-                  )}
-                </FieldRow>
+                  <FieldRow label="Triage status">
+                    {finding.inherited ? (
+                      <StatusBadge domain="finding" value={finding.status} dot />
+                    ) : (
+                      <Select value={finding.status} onValueChange={(value) => changeStatus(value as FindingStatus)}>
+                        <SelectTrigger
+                          size="sm"
+                          className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0"
+                        >
+                          <StatusBadge domain="finding" value={finding.status} dot />
+                        </SelectTrigger>
+                        <SelectContent position="popper" align="end">
+                          <SelectGroup>
+                            {STATUSES.map((value) => (
+                              <SelectItem key={value} value={value}>
+                                {statusMeta("finding", value).label}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    )}
+                  </FieldRow>
 
-                <FieldRow label="Found at">
-                  <span className="tabular-nums">{new Date(finding.ts).toLocaleString("en-US")}</span>
-                </FieldRow>
-              </CardContent>
-            </Card>
+                  <FieldRow label="Vulnerability type">
+                    {finding.vulnclass ? (
+                      <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{finding.vulnclass}</code>
+                    ) : (
+                      <span className="text-muted-foreground">-</span>
+                    )}
+                  </FieldRow>
+
+                  <FieldRow label="Assets">
+                    {finding.assets && finding.assets.length > 0 ? (
+                      <div className="flex flex-wrap justify-end gap-1">
+                        {finding.assets.map((asset) => (
+                          <code
+                            key={asset.id}
+                            className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+                            title={`${asset.type} · ${asset.label}`}
+                          >
+                            {asset.label}
+                          </code>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">-</span>
+                    )}
+                  </FieldRow>
+
+                  <FieldRow label="Task">
+                    {finding.task_id ? (
+                      <Link
+                        href={`/function/tasks/detail?id=${finding.task_id}`}
+                        className="inline-flex max-w-[16rem] items-center gap-1 text-primary hover:underline"
+                        title={finding.task_description}
+                      >
+                        <span className="truncate">{finding.task_description || `#${finding.task_id}`}</span>
+                        <ArrowUpRightIcon className="size-3 shrink-0" />
+                      </Link>
+                    ) : (
+                      <span className="text-muted-foreground">(task deleted)</span>
+                    )}
+                  </FieldRow>
+
+                  <FieldRow label="Found at">
+                    <span className="tabular-nums">{new Date(finding.ts).toLocaleString("en-US")}</span>
+                  </FieldRow>
+                </CardContent>
+              </Card>
+
+              <Cvss4Calculator
+                key={finding.id}
+                currentSeverity={finding.severity}
+                sourceTexts={[finding.report, finding.evidence, finding.summary]}
+                readOnly={Boolean(finding.inherited)}
+                onApplySeverity={changeSeverity}
+              />
+            </div>
           </div>
         </TabsContent>
 

@@ -113,6 +113,7 @@ import type {
   TaskRuntimeTimelineResponse,
   TaskScopeRow,
   TaskTemplate,
+  TaskUsageBreakdown,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -121,6 +122,9 @@ import type {
   TrafficEvidenceRef,
   TrafficEvidenceRole,
   TrafficHost,
+  TrafficPassiveResp,
+  TrafficReplayRequest,
+  TrafficReplayResponse,
   TrafficResp,
   UnifiedSessionItem,
   UnifiedSessionsResponse,
@@ -130,7 +134,7 @@ import type {
   WorkspaceListing,
 } from "@/lib/types";
 
-export type FindingExportFormat = "md-single" | "md-zip" | "csv" | "json" | "sarif";
+export type FindingExportFormat = "md-single" | "md-zip" | "csv" | "json" | "sarif" | "html";
 
 function getToken(): string | null {
   return typeof window === "undefined" ? null : localStorage.getItem("kudeta_token");
@@ -703,7 +707,11 @@ export const api = {
     const disposition = response.headers.get("Content-Disposition") ?? "";
     const filename =
       disposition.match(/filename="?([^"]+)"?/)?.[1] ??
-      (opts.format === "sarif" ? "findings-export.sarif.json" : "findings-export");
+      (opts.format === "sarif"
+        ? "findings-export.sarif.json"
+        : opts.format === "html"
+          ? "findings-export.html"
+          : "findings-export");
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -914,6 +922,20 @@ export const api = {
     ),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>("/traffic/hosts"),
+  trafficPassiveScan: (params?: { host?: string; taskId?: string; minSeverity?: string; limit?: number }) => {
+    const query = new URLSearchParams();
+    if (params?.host) query.set("host", params.host);
+    if (params?.taskId) query.set("task_id", params.taskId);
+    if (params?.minSeverity && params.minSeverity !== "all") query.set("min_severity", params.minSeverity);
+    if (params?.limit) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return get<TrafficPassiveResp>(`/traffic/passive${qs ? `?${qs}` : ""}`).then((response) => ({
+      enabled: !!response.enabled,
+      count: response.count ?? 0,
+      findings: arr(response.findings),
+    }));
+  },
+  trafficReplay: (input: TrafficReplayRequest) => post<TrafficReplayResponse>("/traffic/replay", input),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
   trafficDeleteHosts: (hosts: string[]) => del<{ deleted: number }>("/traffic/hosts", { hosts }),
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>("/traffic/all"),
@@ -1146,6 +1168,12 @@ export const api = {
   taskBudget: (taskId: string) => get<TaskBudgetUsage>(`/tasks/${encodeURIComponent(taskId)}/budget`),
   updateTaskBudget: (taskId: string, input: TaskBudgetUpdateInput) =>
     put<TaskBudgetUsage>(`/tasks/${encodeURIComponent(taskId)}/budget`, input),
+  taskUsageBreakdown: (taskId: string) =>
+    get<TaskUsageBreakdown>(`/tasks/${encodeURIComponent(taskId)}/usage-breakdown`).then((response) => ({
+      ...response,
+      by_worker: arr(response.by_worker),
+      by_role: arr(response.by_role),
+    })),
   readTaskArtifact: (taskId: string, name: string, offset = 0, limit = 16384, signal?: AbortSignal) =>
     http<SpilledArtifactSlice>(
       `/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(name)}?offset=${Math.max(0, Math.floor(offset))}&limit=${Math.max(1024, Math.min(65536, Math.floor(limit)))}`,

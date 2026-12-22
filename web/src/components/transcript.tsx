@@ -141,7 +141,7 @@ type Group =
   | { type: "user"; key: number; step: Activity; intent?: boolean }
   | { type: "answer"; key: number; step: Activity }
   | { type: "round"; key: number; label: string }
-  | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity }
+  | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity; progress?: string }
   | { type: "msg"; key: number; worker: string; steps: Activity[] }
   | { type: "intercept"; key: number; step: Activity };
 
@@ -153,6 +153,16 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
 
   for (const step of steps) {
     if (step.kind === "usage") continue;
+    if (step.kind === "progress") {
+      if (step.tool_use_id) {
+        const group = toolsByID.get(step.tool_use_id);
+        if (group && !group.result) {
+          const text = step.detail ? step.detail : step.summary;
+          if (text) group.progress = text;
+        }
+      }
+      continue;
+    }
     if (step.kind === "round") {
       groups.push({ type: "round", key: step.seq, label: step.summary || "New round" });
       continue;
@@ -178,8 +188,12 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
     }
     if (step.kind === "tool_result") {
       const group = step.tool_use_id ? toolsByID.get(step.tool_use_id) : undefined;
-      if (group && !group.result) group.result = step;
-      else groups.push({ type: "tool", key: step.seq, worker: step.worker, result: step });
+      if (group && !group.result) {
+        group.result = step;
+        group.progress = undefined;
+      } else {
+        groups.push({ type: "tool", key: step.seq, worker: step.worker, result: step });
+      }
       continue;
     }
     const last = groups.at(-1);
@@ -617,6 +631,20 @@ function ToolBlock({
           )}
         </pre>
       )}
+      {!result && group.progress && (
+        <section
+          aria-label={`Live output for ${toolName}`}
+          className="mt-1 mb-1.5 ml-7 overflow-hidden rounded-md border bg-muted/40"
+        >
+          <div className="flex items-center gap-1.5 border-b bg-muted/60 px-2 py-1 text-xs font-medium text-muted-foreground">
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-sky-600 dark:bg-sky-400" />
+            Live output
+          </div>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all p-2 font-mono text-xs leading-relaxed text-foreground">
+            {group.progress}
+          </pre>
+        </section>
+      )}
     </section>
   );
 }
@@ -891,6 +919,7 @@ function estimateGroupSize(group: Group | undefined): number {
     case "round":
       return 32;
     case "tool":
+      return group.progress && !group.result ? 140 : 36;
     case "msg":
       return 36;
     case "user":

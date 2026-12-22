@@ -78,7 +78,7 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-describe("FindingsPage SARIF export", () => {
+describe("FindingsPage exports", () => {
   it("offers SARIF 2.1.0 in the export dialog and calls api.exportFindings with format=sarif", async () => {
     render(
       <NextIntlClientProvider locale="en" messages={messages} timeZone="UTC">
@@ -105,6 +105,36 @@ describe("FindingsPage SARIF export", () => {
     await waitFor(() => {
       expect(api.exportFindings).toHaveBeenCalledWith({
         format: "sarif",
+        scope: "filtered",
+        filters: expect.objectContaining({ severity: "all", status: "all", vulnclass: "all", task: "all", query: "" }),
+        ids: [],
+      });
+    });
+    expect(toast.success).toHaveBeenCalledWith("Export download started");
+  });
+
+  it("offers HTML Executive Report in the export dialog and calls api.exportFindings with format=html", async () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={messages} timeZone="UTC">
+        <FindingsPage />
+      </NextIntlClientProvider>,
+    );
+
+    await screen.findByRole("link", { name: "SQL injection in login" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    expect(await screen.findByText("Export findings")).toBeVisible();
+
+    const htmlRadio = screen.getByRole("radio", { name: /HTML Executive Report \(\.html\)/ });
+    fireEvent.click(htmlRadio);
+    expect(htmlRadio).toBeChecked();
+
+    const dialogExportButtons = screen.getAllByRole("button", { name: "Export" });
+    fireEvent.click(dialogExportButtons[dialogExportButtons.length - 1]);
+
+    await waitFor(() => {
+      expect(api.exportFindings).toHaveBeenCalledWith({
+        format: "html",
         scope: "filtered",
         filters: expect.objectContaining({ severity: "all", status: "all", vulnclass: "all", task: "all", query: "" }),
         ids: [],

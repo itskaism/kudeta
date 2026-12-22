@@ -9,9 +9,15 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
+)
+
+const (
+	defaultContextWindowTokens = 200_000
+	promptCacheTTLSeconds      = 300
 )
 
 var abortBudgetExceeded = agent.Causef(
@@ -25,6 +31,145 @@ var abortBudgetExceeded = agent.Causef(
 func (s *Server) registerBudgetRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}/budget", s.getTaskBudget)
 	mux.HandleFunc("PUT /api/tasks/{id}/budget", s.updateTaskBudget)
+	mux.HandleFunc("GET /api/tasks/{id}/usage-breakdown", s.getTaskUsageBreakdown)
+}
+
+type taskUsageBreakdownResponse struct {
+	TaskID                    string           `json:"task_id"`
+	ByWorker                  []db.WorkerUsage `json:"by_worker"`
+	ByRole                    []db.RoleUsage   `json:"by_role"`
+	ContextWindowTokens       int              `json:"context_window_tokens"`
+	LastInputTokens           int              `json:"last_input_tokens"`
+	ContextFillPct            float64          `json:"context_fill_pct"`
+	LastLLMAt                 string           `json:"last_llm_at"`
+	CacheTTLSeconds           int              `json:"cache_ttl_seconds"`
+	CacheWarmRemainingSeconds int              `json:"cache_warm_remaining_seconds"`
+}
+
+func (s *Server) taskContextWindowTokens(t *Task) int {
+	if s != nil && t != nil && s.m != nil && s.m.pg != nil {
+		state := t.llmStateSnapshot()
+		var profID int64
+		switch {
+		case state.ActiveID != nil && *state.ActiveID > 0:
+			profID = *state.ActiveID
+		case state.ProfileID != nil && *state.ProfileID > 0:
+			profID = *state.ProfileID
+		case len(state.ProfileIDs) > 0 && state.ProfileIDs[0] > 0:
+			profID = state.ProfileIDs[0]
+		}
+		if profID > 0 {
+			if cfg, _ := s.loadProfileConfig(profID); cfg.ContextWindowK > 0 {
+				return cfg.ContextWindowK * 1000
+			}
+		}
+	}
+	if s != nil {
+		s.cfgMu.Lock()
+		k := s.llmCfg.ContextWindowK
+		s.cfgMu.Unlock()
+		if k > 0 {
+			return k * 1000
+		}
+		if s.m != nil && s.m.pg != nil {
+			if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil && active.ContextWindowK > 0 {
+				return active.ContextWindowK * 1000
+			}
+		}
+	}
+	return defaultContextWindowTokens
+}
+
+func buildTaskUsageBreakdown(
+	taskID string,
+	byWorker []db.WorkerUsage,
+	byRole []db.RoleUsage,
+	tel *db.TaskLLMTelemetry,
+	contextWindowTokens int,
+	now time.Time,
+) taskUsageBreakdownResponse {
+	if byWorker == nil {
+		byWorker = []db.WorkerUsage{}
+	}
+	if byRole == nil {
+		byRole = []db.RoleUsage{}
+	}
+	if contextWindowTokens <= 0 {
+		contextWindowTokens = defaultContextWindowTokens
+	}
+	resp := taskUsageBreakdownResponse{
+		TaskID:              taskID,
+		ByWorker:            byWorker,
+		ByRole:              byRole,
+		ContextWindowTokens: contextWindowTokens,
+		CacheTTLSeconds:     promptCacheTTLSeconds,
+	}
+	if tel == nil {
+		return resp
+	}
+	resp.LastInputTokens = tel.LastInputTokens
+	if tel.LastInputTokens > 0 {
+		pct := math.Round(float64(tel.LastInputTokens)/float64(contextWindowTokens)*1000) / 10
+		if pct < 0 {
+			pct = 0
+		} else if pct > 100 {
+			pct = 100
+		}
+		resp.ContextFillPct = pct
+	}
+	if !tel.LastLLMAt.IsZero() {
+		resp.LastLLMAt = tel.LastLLMAt.UTC().Format(time.RFC3339)
+		if tel.LastCacheRead > 0 || tel.LastCacheWrite > 0 || tel.LastInputTokens > 0 {
+			ttl := time.Duration(promptCacheTTLSeconds) * time.Second
+			elapsed := now.Sub(tel.LastLLMAt)
+			if elapsed < ttl {
+				rem := int((ttl - elapsed) / time.Second)
+				if rem < 0 {
+					rem = 0
+				} else if rem > promptCacheTTLSeconds {
+					rem = promptCacheTTLSeconds
+				}
+				resp.CacheWarmRemainingSeconds = rem
+			}
+		}
+	}
+	return resp
+}
+
+func (s *Server) getTaskUsageBreakdown(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	byWorker, err := pg.UsageByWorker(t.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	byRole, err := pg.UsageByRole(t.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	tel, err := pg.LatestTaskLLMTelemetry(r.Context(), t.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp := buildTaskUsageBreakdown(
+		t.ID,
+		byWorker,
+		byRole,
+		tel,
+		s.taskContextWindowTokens(t),
+		time.Now(),
+	)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) getTaskBudget(w http.ResponseWriter, r *http.Request) {

@@ -54,12 +54,13 @@ type executionJobs struct {
 }
 
 type executionJob struct {
-	mu         sync.Mutex
-	record     db.ExecutionJob
-	cancel     context.CancelCauseFunc
-	done       chan struct{}
-	inspected  bool
-	persistErr error
+	mu           sync.Mutex
+	record       db.ExecutionJob
+	cancel       context.CancelCauseFunc
+	done         chan struct{}
+	inspected    bool
+	persistErr   error
+	stopProgress func()
 }
 
 func (j *executionJob) snapshot() (db.ExecutionJob, error) {
@@ -115,20 +116,190 @@ func jobOwner(info RunInfo) (int64, int64, error) {
 	return info.TaskID, 0, nil
 }
 
+const (
+	progressTailMaxBytes = 4096
+	progressEmitInterval = 300 * time.Millisecond
+)
+
+type jobProgressPayload struct {
+	KudetaProgress int    `json:"kudeta_progress"`
+	ToolUseID      string `json:"tool_use_id"`
+	Bytes          int64  `json:"bytes"`
+	Tail           string `json:"tail"`
+}
+
+type progressSnapshot struct {
+	emit      func(actool.ProgressInfo)
+	toolUseID string
+	bytes     int64
+	tail      []byte
+}
+
 type boundedJobOutput struct {
-	mu     sync.Mutex
-	file   *os.File
-	digest hash.Hash
-	bytes  int64
-	err    error
-	cancel context.CancelCauseFunc
+	mu            sync.Mutex
+	file          *os.File
+	digest        hash.Hash
+	bytes         int64
+	err           error
+	cancel        context.CancelCauseFunc
+	emit          func(actool.ProgressInfo)
+	toolUseID     string
+	nowFn         func() time.Time
+	emitInterval  time.Duration
+	tail          []byte
+	lastEmitAt    time.Time
+	lastEmitBytes int64
+	emitClosed    bool
+}
+
+func newBoundedJobOutput(file *os.File, digest hash.Hash, cancel context.CancelCauseFunc, toolUseID string, emit func(actool.ProgressInfo)) *boundedJobOutput {
+	return &boundedJobOutput{
+		file:         file,
+		digest:       digest,
+		cancel:       cancel,
+		toolUseID:    toolUseID,
+		emit:         emit,
+		emitInterval: progressEmitInterval,
+	}
+}
+
+func (w *boundedJobOutput) now() time.Time {
+	if w.nowFn != nil {
+		return w.nowFn()
+	}
+	return time.Now()
+}
+
+func (w *boundedJobOutput) interval() time.Duration {
+	if w.emitInterval > 0 {
+		return w.emitInterval
+	}
+	return progressEmitInterval
+}
+
+func (w *boundedJobOutput) appendTailLocked(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	if len(chunk) >= progressTailMaxBytes {
+		w.tail = append(w.tail[:0], chunk[len(chunk)-progressTailMaxBytes:]...)
+		return
+	}
+	total := len(w.tail) + len(chunk)
+	if total > progressTailMaxBytes {
+		drop := total - progressTailMaxBytes
+		copy(w.tail, w.tail[drop:])
+		w.tail = w.tail[:len(w.tail)-drop]
+	}
+	w.tail = append(w.tail, chunk...)
+}
+
+func (w *boundedJobOutput) takeProgressSnapshotLocked(force, closeAfter bool) (progressSnapshot, bool) {
+	if w.emit == nil || w.emitClosed {
+		return progressSnapshot{}, false
+	}
+	if w.bytes <= w.lastEmitBytes {
+		if closeAfter {
+			w.emitClosed = true
+			w.emit = nil
+			w.tail = nil
+		}
+		return progressSnapshot{}, false
+	}
+	now := w.now()
+	if !force && !w.lastEmitAt.IsZero() && now.Sub(w.lastEmitAt) < w.interval() {
+		return progressSnapshot{}, false
+	}
+	tailCopy := append([]byte(nil), w.tail...)
+	snap := progressSnapshot{
+		emit:      w.emit,
+		toolUseID: w.toolUseID,
+		bytes:     w.bytes,
+		tail:      tailCopy,
+	}
+	w.lastEmitAt = now
+	w.lastEmitBytes = w.bytes
+	if closeAfter {
+		w.emitClosed = true
+		w.emit = nil
+		w.tail = nil
+	}
+	return snap, true
+}
+
+func safeProgressTail(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	// Drop up to 3 leading UTF-8 continuation bytes left over from rolling truncation.
+	start := 0
+	for start < len(raw) && start < 4 && !utf8.RuneStart(raw[start]) {
+		start++
+	}
+	b := trimIncompleteUTF8End(raw[start:])
+	if len(b) == 0 {
+		return ""
+	}
+	s := string(b)
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	return scrubRunSecrets(s)
+}
+
+func emitJobProgress(snap progressSnapshot) {
+	if snap.emit == nil {
+		return
+	}
+	payload := jobProgressPayload{
+		KudetaProgress: 1,
+		ToolUseID:      snap.toolUseID,
+		Bytes:          snap.bytes,
+		Tail:           safeProgressTail(snap.tail),
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	snap.emit(actool.ProgressInfo{Message: string(encoded)})
+}
+
+// flushProgress emits any buffered tail bytes that were throttled during Write.
+func (w *boundedJobOutput) flushProgress() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	snap, ok := w.takeProgressSnapshotLocked(true, false)
+	w.mu.Unlock()
+	if ok {
+		emitJobProgress(snap)
+	}
+}
+
+// closeProgress flushes any unemitted bytes and detaches the progress emitter.
+func (w *boundedJobOutput) closeProgress() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	snap, ok := w.takeProgressSnapshotLocked(true, true)
+	w.mu.Unlock()
+	if ok {
+		emitJobProgress(snap)
+	}
 }
 
 func (w *boundedJobOutput) Write(p []byte) (int, error) {
+	var (
+		snap   progressSnapshot
+		doEmit bool
+	)
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.err != nil {
-		return 0, w.err
+		err := w.err
+		w.mu.Unlock()
+		return 0, err
 	}
 	overflow := int64(len(p)) > executionOutputLimit-w.bytes
 	if overflow {
@@ -137,12 +308,21 @@ func (w *boundedJobOutput) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
 	w.bytes += int64(n)
 	_, _ = w.digest.Write(p[:n])
+	if n > 0 && w.emit != nil && !w.emitClosed {
+		w.appendTailLocked(p[:n])
+		snap, doEmit = w.takeProgressSnapshotLocked(false, false)
+	}
 	if err == nil && overflow {
 		err = errOutputLimit
 	}
 	if err != nil {
 		w.err = err
 		w.cancel(err)
+	}
+	w.mu.Unlock()
+
+	if doEmit {
+		emitJobProgress(snap)
 	}
 	return n, err
 }
@@ -202,10 +382,18 @@ func (g *executionJobs) start(ctx context.Context, input commandJobInput, monito
 	if err != nil {
 		return nil, err
 	}
+	var toolUseID string
+	var tcEnv []string
+	var emitFn func(actool.ProgressInfo)
+	if tc != nil {
+		toolUseID = tc.ToolUseID
+		tcEnv = tc.Env
+		emitFn = tc.Emit
+	}
 	record := db.ExecutionJob{
 		TaskID: taskID, ConversationID: convID, RunID: g.info.RunID, AgentKey: g.info.AgentKey,
 		IntentID: g.info.IntentID, RuntimeAgentID: g.info.AgentID, AgentGeneration: g.info.AgentGeneration,
-		ToolUseID: tc.ToolUseID, WorkingDir: g.workdir, WorkspaceKey: g.info.WorkspaceKey(),
+		ToolUseID: toolUseID, WorkingDir: g.workdir, WorkspaceKey: g.info.WorkspaceKey(),
 		Command: input.Command, Description: input.Description, Kind: "command", Status: "running",
 	}
 	minimizeJobPreview(&record)
@@ -241,10 +429,10 @@ func (g *executionJobs) start(ctx context.Context, input commandJobInput, monito
 	if deadline, ok := jobCtx.Deadline(); ok {
 		record.Deadline = &deadline
 	}
-	job := &executionJob{record: record, cancel: cancel, done: make(chan struct{})}
+	writer := newBoundedJobOutput(output, sha256.New(), cancel, toolUseID, emitFn)
+	job := &executionJob{record: record, cancel: cancel, done: make(chan struct{}), stopProgress: writer.closeProgress}
 	g.jobs[id] = job
 	g.mu.Unlock()
-	writer := &boundedJobOutput{file: output, digest: sha256.New(), cancel: cancel}
 	persistCtx, persistCancel := context.WithTimeout(jobCtx, 5*time.Second)
 	stopCancel := context.AfterFunc(ctx, persistCancel)
 	err = g.store.CreateExecutionJob(persistCtx, &record)
@@ -263,14 +451,14 @@ func (g *executionJobs) start(ctx context.Context, input commandJobInput, monito
 	cmd := exec.CommandContext(jobCtx, "/usr/local/opsec/bin/bash", "-c", input.Command)
 	cmd.Dir = g.workdir
 	// The sandbox wrapper receives only its channel and public execution settings.
-	cmd.Env = make([]string, 0, len(tc.Env)+10)
+	cmd.Env = make([]string, 0, len(tcEnv)+10)
 	cmd.Env = append(cmd.Env, "PATH="+os.Getenv("PATH"), "LANG=C.UTF-8", "TERM=dumb", "PAGER=cat", "GIT_PAGER=cat")
 	for _, key := range []string{"LC_ALL", "TZ", "OPSEC", "OPSEC_JITTER_MS", "OPSEC_PAUSE_PCT"} {
 		if value, ok := os.LookupEnv(key); ok {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
 	}
-	cmd.Env = append(cmd.Env, tc.Env...)
+	cmd.Env = append(cmd.Env, tcEnv...)
 	cmd.Stdout, cmd.Stderr = writer, writer
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error { return stopJobProcess(cmd.Process) }
@@ -313,6 +501,7 @@ func (g *executionJobs) start(ctx context.Context, input commandJobInput, monito
 }
 
 func (g *executionJobs) finish(job *executionJob, output *boundedJobOutput, state *os.ProcessState, processErr error, reason string) {
+	output.flushProgress()
 	if err := output.file.Close(); err != nil && output.err == nil {
 		output.err = err
 		reason = "output_error"
@@ -782,6 +971,9 @@ func (g *executionJobs) command(ctx context.Context, in json.RawMessage, monitor
 	job, err := g.start(ctx, input, monitor, tc)
 	if err != nil {
 		return actool.Errorf("KUDETA platform control: " + err.Error()), nil
+	}
+	if job.stopProgress != nil {
+		defer job.stopProgress()
 	}
 	if !monitor && !input.Background {
 		wait := 30 * time.Second

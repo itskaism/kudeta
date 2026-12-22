@@ -259,6 +259,9 @@ func Open(dsn string) (*DB, error) {
 		if err := ensureSubdomainDedup(context.Background(), conn); err != nil {
 			return fmt.Errorf("dedup subdomain assets: %w", err)
 		}
+		if err := ensureAgentRolesConstraint(context.Background(), conn); err != nil {
+			return fmt.Errorf("ensure agent roles constraint: %w", err)
+		}
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
@@ -614,6 +617,28 @@ var builtinAgents = []builtinAgent{
 	{"auto", "Auto", "assistant", "Platform operations assistant: manages tasks (create/view/pause/hint) and assets with tools, and can create/modify skills, custom tools, and MCP.", nil, false, nil, 15},
 	// pentest is the solo agent; the interactive shell is its creation default.
 	{"pentest", "Penetration Testing", "assistant", "Solo pentest agent: single-handedly walks the full chain from recon → attack surface → deep exploitation → verification → wrap-up, with its own planning, execution, and adversarial verification.", nil, true, new(0), 50},
+	{"compactor", "Compactor", "compactor", "Summarizes cold exploration branches and long transcripts into compact digests.", nil, false, nil, 0},
+}
+
+// ensureAgentRolesConstraint widens agents_role_ck to include the compactor
+// role so both fresh and upgraded databases accept the built-in compactor row.
+func ensureAgentRolesConstraint(ctx context.Context, conn *sql.Conn) error {
+	const flag = "agents_role_ck_compactor_v1"
+	var done string
+	if err := conn.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = $1`, flag).Scan(&done); err == nil && done == "done" {
+		return nil
+	}
+	const stmts = `
+ALTER TABLE agents DROP CONSTRAINT IF EXISTS agents_role_ck;
+ALTER TABLE agents ADD CONSTRAINT agents_role_ck CHECK (role IN ('goals','main','planner','worker','assistant','compactor'));
+`
+	if _, err := conn.ExecContext(ctx, stmts); err != nil {
+		return err
+	}
+	_, err := conn.ExecContext(ctx,
+		`INSERT INTO settings(key, value) VALUES ($1, 'done') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+		flag)
+	return err
 }
 
 // DefaultBuiltinMaxTurns maps each built-in role to its default turn cap when

@@ -901,8 +901,18 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 func (e *Engine) Broadcaster() *Broadcaster { return e.bc }
 
 // emitActivity stores one activity and publishes it from the same point, so
-// the transcript and the live stream cannot diverge.
+// the transcript and the live stream cannot diverge. Ephemeral progress chunks
+// bypass PostgreSQL persistence and stream directly to live subscribers.
 func (e *Engine) emitActivity(t *Task, activity db.Activity) db.Activity {
+	if activity.Kind == "progress" {
+		activity.ID = 0
+		if activity.CreatedAt.IsZero() {
+			activity.CreatedAt = time.Now()
+		}
+		e.bc.Publish(t.ID, activity)
+		e.touch(t.ID)
+		return activity
+	}
 	id, err := e.appendActivity(t, activity)
 	if err != nil {
 		dropped := e.bumpDrop(t.ID)

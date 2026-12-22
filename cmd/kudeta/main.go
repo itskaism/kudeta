@@ -36,6 +36,9 @@ func printBanner(addr string) {
 func main() { os.Exit(run()) }
 
 func run() int {
+	if len(os.Args) > 1 && os.Args[1] == "scan" {
+		return runScan(os.Args[2:])
+	}
 	addr := flag.String("addr", ":8787", "HTTP listen address")
 	dataDir := flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory")
 	proxy := flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty disables)")

@@ -41,13 +41,14 @@ import (
 // twice. Non-streaming calls are atomic and may always be replayed.
 
 type taskAgentBundle struct {
-	runtime        *taskLLMRuntime
-	plannerRuntime *taskLLMRuntime
-	workerRuntime  *taskLLMRuntime
-	mainRuntime    *taskLLMRuntime
-	pl             *agent.Planner
-	wk             *agent.Worker
-	main           *agent.MainAgent
+	runtime          *taskLLMRuntime
+	plannerRuntime   *taskLLMRuntime
+	workerRuntime    *taskLLMRuntime
+	mainRuntime      *taskLLMRuntime
+	compactorRuntime *taskLLMRuntime
+	pl               *agent.Planner
+	wk               *agent.Worker
+	main             *agent.MainAgent
 }
 
 type llmAuditProfile struct {
@@ -1409,6 +1410,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
 	workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
 	mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
+	compactorRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "compactor"}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, workerRuntime.CompactionWindow(), s.agentMaxTurns("worker"))
@@ -1435,9 +1437,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner)
 	pl.SetNotify(t.Notify)
-	// Cold-node compaction runs on the planner runtime and uses Complete for a
-	// single-shot body, so it follows the same routed model as the agent.
-	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
+	// Cold-node compaction runs on the dedicated compactor runtime so operators
+	// can bind a separate profile to the compactor role while falling back to
+	// the task chain and global profile when unbound.
+	pl.SetCompactor(agent.NewCompactor(compactorRuntime, "task-router"))
 
 	// RSI shadow mode: select lessons for this task; shadow only logs.
 	s.wireTaskLessons(t, wk, pl)
@@ -1454,7 +1457,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+		mainRuntime: mainRuntime, compactorRuntime: compactorRuntime, pl: pl, wk: wk, main: main,
 	}
 	if s.taskAgents == nil {
 		s.taskAgents = map[string]*taskAgentBundle{}

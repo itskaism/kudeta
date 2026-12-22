@@ -509,3 +509,56 @@ describe("transcript list virtualization", () => {
     }
   });
 });
+
+describe("live tool progress streaming", () => {
+  it("renders live stdout tail for an in-flight tool_use, updates on new progress, ignores orphans, and hides once tool_result arrives", async () => {
+    const progressFirst: Activity = {
+      seq: 0,
+      worker: "main",
+      ts: "2026-01-01T00:00:01Z",
+      kind: "progress",
+      tool: "Bash",
+      tool_use_id: "call-1",
+      summary: "scanning ports",
+      detail: "PORT   STATE SERVICE\n80/tcp open  http",
+    };
+    const orphanProgress: Activity = {
+      seq: 0,
+      worker: "main",
+      ts: "2026-01-01T00:00:01Z",
+      kind: "progress",
+      tool: "Bash",
+      tool_use_id: "unknown-call",
+      summary: "orphan line",
+      detail: "should never appear",
+    };
+    const progressUpdated: Activity = {
+      ...progressFirst,
+      detail: "PORT    STATE SERVICE\n80/tcp  open  http\n443/tcp open  https",
+    };
+
+    const load = vi.fn(async (seq: number) =>
+      seq === call.seq ? '{"command":"nmap target"}' : "final durable output",
+    );
+    const { rerender } = render(
+      <Transcript activity={[call, progressFirst, orphanProgress]} fetchDetail={load} live />,
+    );
+
+    const liveRegion = screen.getByRole("region", { name: "Live output for Bash" });
+    expect(liveRegion).toBeVisible();
+    expect(liveRegion).toHaveTextContent("Live output");
+    expect(liveRegion).toHaveTextContent("80/tcp open http");
+    expect(screen.queryByText("should never appear")).toBeNull();
+    expect(screen.queryByText("orphan line")).toBeNull();
+
+    rerender(<Transcript activity={[call, progressUpdated]} fetchDetail={load} live />);
+    expect(screen.getByRole("region", { name: "Live output for Bash" })).toHaveTextContent("443/tcp open https");
+
+    rerender(<Transcript activity={[call, progressUpdated, result]} fetchDetail={load} live />);
+    expect(screen.queryByRole("region", { name: "Live output for Bash" })).toBeNull();
+    expect(screen.queryByText("Live output")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Bash pwd Result received/ }));
+    expect(await screen.findByText(/final durable output/)).toBeVisible();
+  });
+});

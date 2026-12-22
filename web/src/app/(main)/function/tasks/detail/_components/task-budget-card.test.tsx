@@ -2,10 +2,10 @@
 
 import "@testing-library/jest-dom/vitest";
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { TaskBudgetUsage } from "@/lib/types";
+import type { TaskBudgetUsage, TaskUsageBreakdown } from "@/lib/types";
 
 import { TaskBudgetCard } from "./task-budget-card";
 
@@ -13,6 +13,7 @@ const mockApi = vi.hoisted(() => ({
   taskBudget: vi.fn<(taskId: string) => Promise<TaskBudgetUsage>>(),
   updateTaskBudget:
     vi.fn<(taskId: string, input: { max_cost_usd?: number; max_total_tokens?: number }) => Promise<TaskBudgetUsage>>(),
+  taskUsageBreakdown: vi.fn<(taskId: string) => Promise<TaskUsageBreakdown>>(),
 }));
 
 const mockToast = vi.hoisted(() => ({
@@ -44,11 +45,15 @@ const sampleUsage: TaskBudgetUsage = {
 beforeEach(() => {
   mockApi.taskBudget.mockReset();
   mockApi.updateTaskBudget.mockReset();
+  mockApi.taskUsageBreakdown.mockReset();
   mockToast.success.mockReset();
   mockToast.error.mockReset();
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("TaskBudgetCard", () => {
   it("renders estimated spend, compact token usage, cache hit rate, and limit progress bars", async () => {
@@ -174,5 +179,116 @@ describe("TaskBudgetCard", () => {
     expect(await screen.findByText("$0.42")).toBeVisible();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(mockApi.taskBudget).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders context window gauge, ticking warm cache pill, and collapsible role and worker breakdown", async () => {
+    vi.useFakeTimers();
+    const breakdown: TaskUsageBreakdown = {
+      task_id: "42",
+      context_window_tokens: 200_000,
+      last_input_tokens: 144_000,
+      context_fill_pct: 72,
+      last_llm_at: "2026-12-22T02:00:00Z",
+      cache_ttl_seconds: 300,
+      cache_warm_remaining_seconds: 125,
+      by_role: [
+        {
+          role: "planner",
+          calls: 4,
+          avg_latency_ms: 1250,
+          input_tokens: 120_000,
+          output_tokens: 8_000,
+          cache_read_tokens: 90_000,
+          cache_write_tokens: 4_000,
+        },
+        {
+          role: "worker",
+          calls: 12,
+          avg_latency_ms: 840,
+          input_tokens: 350_000,
+          output_tokens: 22_000,
+          cache_read_tokens: 258_000,
+          cache_write_tokens: 6_000,
+        },
+      ],
+      by_worker: [
+        {
+          worker: "worker#1",
+          role: "worker",
+          calls: 7,
+          avg_latency_ms: 780,
+          input_tokens: 200_000,
+          output_tokens: 12_000,
+          cache_read_tokens: 150_000,
+          cache_write_tokens: 3_000,
+        },
+      ],
+    };
+
+    mockApi.taskBudget.mockResolvedValueOnce(sampleUsage);
+    mockApi.taskUsageBreakdown.mockResolvedValueOnce(breakdown);
+
+    render(<TaskBudgetCard taskId="42" active={false} />);
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Context window")).toBeVisible();
+    expect(screen.getByText("144k / 200k (72%)")).toBeVisible();
+    const contextBar = screen.getByRole("progressbar", { name: "Context window fill" });
+    expect(contextBar).toHaveAttribute("aria-valuenow", "72");
+    expect(contextBar.className).toContain("bg-amber-500");
+    expect(screen.getByText("Cache warm (~2m 5s)")).toBeVisible();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(screen.getByText("Cache warm (~2m 0s)")).toBeVisible();
+
+    const toggle = screen.getByRole("button", { name: /Usage by role & worker/i });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    expect(screen.getByText("By role")).toBeVisible();
+    expect(screen.getByText("planner")).toBeVisible();
+    expect(screen.getByText("1,250 ms")).toBeVisible();
+    expect(screen.getByText("By worker")).toBeVisible();
+    expect(screen.getByText("worker#1")).toBeVisible();
+    expect(screen.getByText("780 ms")).toBeVisible();
+  });
+
+  it("shows destructive context accent at 85%+ fill and cold cache pill when TTL has expired", async () => {
+    mockApi.taskBudget.mockResolvedValueOnce(sampleUsage);
+    mockApi.taskUsageBreakdown.mockResolvedValueOnce({
+      task_id: "42",
+      context_window_tokens: 200_000,
+      last_input_tokens: 176_000,
+      context_fill_pct: 88,
+      last_llm_at: "2026-12-22T01:00:00Z",
+      cache_ttl_seconds: 300,
+      cache_warm_remaining_seconds: 0,
+      by_role: [],
+      by_worker: [],
+    });
+
+    render(<TaskBudgetCard taskId="42" active={false} />);
+
+    expect(await screen.findByText("176k / 200k (88%)")).toBeVisible();
+    const contextBar = screen.getByRole("progressbar", { name: "Context window fill" });
+    expect(contextBar.className).toContain("bg-destructive");
+    expect(screen.getByText("Cache cold")).toBeVisible();
+  });
+
+  it("swallows breakdown fetch errors softly without disrupting core budget telemetry", async () => {
+    mockApi.taskBudget.mockResolvedValueOnce(sampleUsage);
+    mockApi.taskUsageBreakdown.mockRejectedValueOnce(new Error("breakdown endpoint offline"));
+
+    render(<TaskBudgetCard taskId="42" active={false} />);
+
+    expect(await screen.findByText("$0.42")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Context window")).toBeNull();
   });
 });

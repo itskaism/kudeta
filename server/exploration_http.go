@@ -582,20 +582,22 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// source of truth). The broadcaster buffers meanwhile; the skip below drops
 	// anything the replay already covered.
 	const replayBatch = 500
-	for {
-		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
-		if err != nil {
-			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
-			return
-		}
-		for _, a := range items {
-			sendSSE(a)
-		}
-		if cursor > since {
-			since = cursor
-		}
-		if len(items) < replayBatch {
-			break
+	if t.Store != nil {
+		for {
+			items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
+			if err != nil {
+				log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
+				return
+			}
+			for _, a := range items {
+				sendSSE(a)
+			}
+			if cursor > since {
+				since = cursor
+			}
+			if len(items) < replayBatch {
+				break
+			}
 		}
 	}
 	flusher.Flush()
@@ -612,6 +614,19 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			a := ev.Activity
+			if a.Kind == "progress" {
+				if intentPtr != nil && (a.NodeID == nil || *a.NodeID != *intentPtr) {
+					continue // scoped session: only this intent's steps
+				}
+				if len(ev.SSEFrame) > 0 {
+					_, _ = w.Write(ev.SSEFrame)
+				} else {
+					b, _ := json.Marshal(activityDTO(a))
+					fmt.Fprintf(w, "data: %s\n\n", b)
+				}
+				flusher.Flush()
+				continue
+			}
 			if a.ID <= since {
 				continue // already replayed
 			}

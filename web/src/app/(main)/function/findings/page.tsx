@@ -1114,6 +1114,15 @@ export default function FindingsPage() {
                     </span>
                   </span>
                 </label>
+                <label htmlFor="export-format-html" className="flex cursor-pointer items-start gap-2 text-sm">
+                  <RadioGroupItem id="export-format-html" value="html" className="mt-0.5" />
+                  <span className="flex flex-col gap-0.5">
+                    <span>HTML Executive Report (.html)</span>
+                    <span className="text-muted-foreground text-xs">
+                      Self-contained executive summary and technical report ready to open or print as PDF.
+                    </span>
+                  </span>
+                </label>
               </RadioGroup>
             </div>
           </div>

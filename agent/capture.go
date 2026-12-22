@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -44,7 +45,8 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			emit(r)
 		}
 	}
-	toolNames := map[string]string{} // tool_use id → name, to label its result
+	toolNames := map[string]string{} // tool_use id -> name, to label its result
+	var activeTools []string         // active tool_use ids in launch order
 
 	var pending strings.Builder
 	var pendingKind string
@@ -93,6 +95,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			}
 			flush()
 			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
+			activeTools = append(activeTools, ev.ToolUse.ID)
 			in := string(ev.ToolUse.Input)
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			trace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
@@ -104,10 +107,25 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			}
 			flush()
 			out := blocksText(ev.ToolResult.Content)
+			activeTools = removeActiveTool(activeTools, ev.ToolResult.ToolUseID)
 			lastTool.done(ev.ToolResult.ToolUseID)
 			trace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
 			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
 				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
+		case harness.KindProgress:
+			tuid, tail := decodeProgressEvent(ev.Text, activeTools)
+			if tail == "" {
+				continue
+			}
+			if emit != nil {
+				emit(db.Activity{
+					Kind:      "progress",
+					Tool:      toolNames[tuid],
+					ToolUseID: tuid,
+					Summary:   firstLine(tail, 200),
+					Detail:    tail,
+				})
+			}
 		case harness.KindText:
 			addDelta("text", ev.Text)
 		case harness.KindThinking:
@@ -154,6 +172,36 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 	}
 	flush() // safety for a stream that ended without a result event
 	return finalText, reason, runErr
+}
+
+// removeActiveTool drops the matching tool_use id from the active stack.
+func removeActiveTool(active []string, id string) []string {
+	for i := len(active) - 1; i >= 0; i-- {
+		if active[i] == id {
+			return append(active[:i], active[i+1:]...)
+		}
+	}
+	return active
+}
+
+// decodeProgressEvent unwraps a kudeta_progress JSON envelope when present,
+// otherwise falling back to ev.Text and the most recent active tool_use id.
+func decodeProgressEvent(text string, activeTools []string) (toolUseID, tail string) {
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "{") {
+		var payload jobProgressPayload
+		if json.Unmarshal([]byte(trimmed), &payload) == nil && payload.KudetaProgress > 0 {
+			toolUseID = payload.ToolUseID
+			if toolUseID == "" && len(activeTools) > 0 {
+				toolUseID = activeTools[len(activeTools)-1]
+			}
+			return toolUseID, payload.Tail
+		}
+	}
+	if len(activeTools) > 0 {
+		toolUseID = activeTools[len(activeTools)-1]
+	}
+	return toolUseID, text
 }
 
 // activityWithUsage copies the four token pointers onto a record when usage is

@@ -111,7 +111,12 @@ func (b *Broadcaster) Publish(task string, a db.Activity) {
 		return
 	}
 	encoded, _ := json.Marshal(activityDTO(a))
-	frame := fmt.Appendf(nil, "id: %d\ndata: %s\n\n", a.ID, encoded)
+	var frame []byte
+	if a.Kind == "progress" || a.ID == 0 {
+		frame = fmt.Appendf(nil, "data: %s\n\n", encoded)
+	} else {
+		frame = fmt.Appendf(nil, "id: %d\ndata: %s\n\n", a.ID, encoded)
+	}
 	ev := BroadcastEvent{Activity: a, SSEFrame: frame}
 	for ch := range sseSet {
 		select {

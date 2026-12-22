@@ -78,6 +78,7 @@ import {
   applyActivityBatch,
   DEFAULT_RUNTIME_LIMITS,
   emptyState,
+  firstDurableSeq,
   fmtBytes,
   fmtDuration,
   intentToSession,
@@ -445,7 +446,7 @@ export function SessionsTab({
               loaded: true,
               loading: false,
               hasMore: false,
-              earliestSeq: items.length ? items[0].seq : 0,
+              earliestSeq: firstDurableSeq(items),
               unread: 0,
               lastTs: items.length ? items[items.length - 1].ts : state.lastTs,
               error: undefined,
@@ -479,7 +480,7 @@ export function SessionsTab({
               loaded: true,
               loading: false,
               hasMore: result.hasMore,
-              earliestSeq: items.length ? items[0].seq : 0,
+              earliestSeq: firstDurableSeq(items),
               unread: 0,
               error: undefined,
             };
@@ -516,7 +517,7 @@ export function SessionsTab({
               items,
               loadingMore: false,
               hasMore: result.hasMore,
-              earliestSeq: items.length ? items[0].seq : current.earliestSeq,
+              earliestSeq: firstDurableSeq(items) || current.earliestSeq,
             };
           });
           requestAnimationFrame(() => {
@@ -877,9 +878,9 @@ export function SessionsTab({
           }
           for (const key of Object.keys(buckets)) {
             const state = buckets[key];
-            state.items.sort((left, right) => left.seq - right.seq);
+            state.items = mergeBySeq([], state.items);
             state.loaded = true;
-            state.earliestSeq = state.items.length ? state.items[0].seq : 0;
+            state.earliestSeq = firstDurableSeq(state.items);
             state.lastTs = state.items.length ? state.items[state.items.length - 1].ts : "";
           }
           buckets[mainSessionKey(0)] ??= { ...emptyState(), loaded: true };
@@ -933,7 +934,7 @@ export function SessionsTab({
             loaded: true,
             loading: false,
             hasMore: result.hasMore,
-            earliestSeq: items.length ? items[0].seq : 0,
+            earliestSeq: firstDurableSeq(items),
             unread: 0,
             error: undefined,
           };
@@ -954,6 +955,19 @@ export function SessionsTab({
           try {
             activity = JSON.parse(event.data) as Activity;
           } catch {
+            return;
+          }
+          // Ephemeral progress frames arrive with seq === 0 (no DB row); never drop
+          // them against streamCursor and never advance streamCursor on seq === 0.
+          if (activity?.kind === "progress") {
+            if (Number.isSafeInteger(activity.seq) && activity.seq > streamCursor) {
+              if (event.lastEventId && event.lastEventId !== String(activity.seq)) return;
+              streamCursor = activity.seq;
+            }
+            if (activity.tool_use_id) {
+              pendingBatch.push(activity);
+              scheduleFlush();
+            }
             return;
           }
           // The task stream sends increasing IDs, even for sessions whose rows we don't retain.
@@ -1284,7 +1298,7 @@ export function SessionsTab({
       if (!focusKey) return;
       patchStore(focusKey, (state) => {
         const items = mergeBySeq(page.items, state.items);
-        return { ...state, items, hasMore: page.hasMore, earliestSeq: items[0]?.seq ?? state.earliestSeq };
+        return { ...state, items, hasMore: page.hasMore, earliestSeq: firstDurableSeq(items) || state.earliestSeq };
       });
     },
     [focusKey, patchStore],

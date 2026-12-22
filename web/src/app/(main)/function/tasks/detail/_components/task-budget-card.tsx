@@ -3,16 +3,17 @@
 
 import * as React from "react";
 
-import { AlertTriangleIcon, CoinsIcon, SlidersHorizontalIcon } from "lucide-react";
+import { AlertTriangleIcon, ChevronDownIcon, ChevronRightIcon, CoinsIcon, SlidersHorizontalIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
-import type { TaskBudgetUsage } from "@/lib/types";
+import type { TaskBudgetUsage, TaskUsageBreakdown } from "@/lib/types";
 
 import { usePoll } from "../resource";
 
@@ -53,6 +54,34 @@ function usagePercent(used: number, limit: number): number {
   return Math.min(100, Math.round((used / limit) * 100));
 }
 
+function formatWarmTtl(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(clamped / 60);
+  const remainder = clamped % 60;
+  return `~${minutes}m ${remainder}s`;
+}
+
+function formatLatencyMs(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0 ms";
+  return `${Math.round(value).toLocaleString("en-US")} ms`;
+}
+
+function contextFillStyle(pct: number): { indicator?: string; text: string } {
+  if (pct >= 85) {
+    return {
+      indicator: "[&_[data-slot=progress-indicator]]:bg-destructive",
+      text: "font-medium text-red-700 dark:text-red-300",
+    };
+  }
+  if (pct >= 70) {
+    return {
+      indicator: "[&_[data-slot=progress-indicator]]:bg-amber-500",
+      text: "font-medium text-amber-800 dark:text-amber-300",
+    };
+  }
+  return { text: "text-muted-foreground" };
+}
+
 export function TaskBudgetCard({
   taskId,
   active = true,
@@ -72,8 +101,13 @@ export function TaskBudgetCard({
   const [maxTokensInput, setMaxTokensInput] = React.useState("0");
   const [formError, setFormError] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
+  const [breakdown, setBreakdown] = React.useState<TaskUsageBreakdown | null>(null);
+  const [breakdownFetchedAt, setBreakdownFetchedAt] = React.useState(0);
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const [breakdownOpen, setBreakdownOpen] = React.useState(false);
 
   const requestSeqRef = React.useRef(0);
+  const breakdownSeqRef = React.useRef(0);
   const hasLoadedRef = React.useRef(Boolean(liveUsage));
   const costInputId = React.useId();
   const tokensInputId = React.useId();
@@ -86,10 +120,32 @@ export function TaskBudgetCard({
     setError(null);
   }, [liveUsage]);
 
+  const fetchBreakdown = React.useCallback(
+    async (signal?: AbortSignal): Promise<boolean> => {
+      if (typeof api.taskUsageBreakdown !== "function") return false;
+      const seq = ++breakdownSeqRef.current;
+      try {
+        const next = await Promise.resolve(api.taskUsageBreakdown(taskId));
+        if (signal?.aborted || seq !== breakdownSeqRef.current) return false;
+        if (!next || typeof next !== "object") return false;
+        const fetchedAt = Date.now();
+        setBreakdown(next);
+        setBreakdownFetchedAt(fetchedAt);
+        setNowMs(fetchedAt);
+        return true;
+      } catch {
+        // Usage breakdown is supplemental telemetry; keep core budget state working.
+        return false;
+      }
+    },
+    [taskId],
+  );
+
   const fetchBudget = React.useCallback(
     async (signal?: AbortSignal): Promise<boolean> => {
       const seq = ++requestSeqRef.current;
       if (!hasLoadedRef.current) setLoading(true);
+      void fetchBreakdown(signal);
       try {
         const next = await api.taskBudget(taskId);
         if (signal?.aborted || seq !== requestSeqRef.current) return false;
@@ -108,25 +164,44 @@ export function TaskBudgetCard({
         }
       }
     },
-    [taskId],
+    [fetchBreakdown, taskId],
   );
 
-  // Reset local editor state when switching tasks.
+  // Reset local editor and telemetry state when switching tasks.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset only on taskId change.
   React.useEffect(() => {
     requestSeqRef.current += 1;
+    breakdownSeqRef.current += 1;
     hasLoadedRef.current = Boolean(liveUsage);
     setUsage(liveUsage ?? null);
     setLoading(!liveUsage);
     setError(null);
     setEditing(false);
     setFormError(null);
+    setBreakdown(null);
+    setBreakdownFetchedAt(0);
+    setBreakdownOpen(false);
   }, [taskId]);
 
   // Poll while the task is active unless a live SSE stream is actively pushing budget updates.
   const pollKey = liveStreaming ? null : taskId;
   const pollInterval = active ? BUDGET_POLL_MS : 0;
   const retryPoll = usePoll(pollKey, fetchBudget, pollInterval);
+  // Keep supplemental usage breakdown refreshed when core budget updates arrive via SSE.
+  usePoll(liveStreaming ? taskId : null, fetchBreakdown, pollInterval);
+
+  const initialWarmSeconds = Math.max(0, Math.floor(breakdown?.cache_warm_remaining_seconds ?? 0));
+  const elapsedSeconds = breakdownFetchedAt > 0 ? Math.max(0, Math.floor((nowMs - breakdownFetchedAt) / 1000)) : 0;
+  const warmRemainingSeconds = Math.max(0, initialWarmSeconds - elapsedSeconds);
+  const cacheWarmActive = warmRemainingSeconds > 0;
+
+  React.useEffect(() => {
+    if (!cacheWarmActive) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cacheWarmActive]);
 
   const loadBudget = React.useCallback(() => {
     if (pollKey) {
@@ -201,6 +276,16 @@ export function TaskBudgetCard({
         ? usage.total_tokens
         : Math.max(usage.input_tokens, cachedReadTokens + cacheWriteTokens) + outputTokens;
   }
+
+  const rawContextFillPct = breakdown
+    ? Number.isFinite(breakdown.context_fill_pct) && breakdown.context_fill_pct >= 0
+      ? breakdown.context_fill_pct
+      : usagePercent(breakdown.last_input_tokens, breakdown.context_window_tokens)
+    : 0;
+  const contextFillPct = Math.min(100, Math.round(rawContextFillPct));
+  const contextStyle = contextFillStyle(rawContextFillPct);
+  const roleRows = breakdown?.by_role ?? [];
+  const workerRows = breakdown?.by_worker ?? [];
 
   return (
     <Card>
@@ -344,6 +429,155 @@ export function TaskBudgetCard({
                 )}
               </div>
             </div>
+
+            {breakdown && (
+              <div className="flex flex-col gap-3 rounded-md border bg-background p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="font-medium text-muted-foreground text-xs">Context window</span>
+                    {breakdown.context_window_tokens > 0 ? (
+                      <span className={`text-xs tabular-nums ${contextStyle.text}`}>
+                        {formatCompactTokens(breakdown.last_input_tokens)} /{" "}
+                        {formatCompactTokens(breakdown.context_window_tokens)} ({contextFillPct}%)
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground text-xs">Not configured</span>
+                    )}
+                  </div>
+                  {warmRemainingSeconds > 0 ? (
+                    <Badge
+                      variant="outline"
+                      className="border-emerald-500/40 bg-emerald-500/10 text-emerald-800 tabular-nums dark:border-emerald-400/40 dark:bg-emerald-950/50 dark:text-emerald-300"
+                    >
+                      Cache warm ({formatWarmTtl(warmRemainingSeconds)})
+                    </Badge>
+                  ) : breakdown.last_llm_at ? (
+                    <Badge variant="outline" className="border-border bg-muted text-muted-foreground">
+                      Cache cold
+                    </Badge>
+                  ) : null}
+                </div>
+
+                {breakdown.context_window_tokens > 0 && (
+                  <Progress
+                    value={contextFillPct}
+                    aria-valuenow={contextFillPct}
+                    aria-label="Context window fill"
+                    className={contextStyle.indicator}
+                  />
+                )}
+
+                <Collapsible open={breakdownOpen} onOpenChange={setBreakdownOpen} className="border-t pt-2">
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex min-h-11 w-full items-center justify-between gap-2 rounded-md px-1 text-left text-xs font-medium text-foreground transition-colors hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring sm:min-h-8"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        {breakdownOpen ? (
+                          <ChevronDownIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronRightIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                        )}
+                        Usage by role &amp; worker
+                      </span>
+                      <span className="font-normal text-muted-foreground tabular-nums">
+                        {roleRows.length} roles · {workerRows.length} workers
+                      </span>
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="flex flex-col gap-3 pt-2">
+                    {roleRows.length === 0 && workerRows.length === 0 ? (
+                      <p className="text-muted-foreground text-xs">No role or worker LLM calls recorded yet.</p>
+                    ) : (
+                      <>
+                        {roleRows.length > 0 && (
+                          <div className="flex flex-col gap-1.5">
+                            <span className="font-medium text-muted-foreground text-xs">By role</span>
+                            <div className="overflow-x-auto rounded-md border">
+                              <table className="w-full border-collapse text-xs">
+                                <thead>
+                                  <tr className="border-b bg-muted/40 text-left text-muted-foreground">
+                                    <th className="px-2.5 py-1.5 font-medium">Role</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Calls</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Avg latency</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Input</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Cached read</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Output</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y">
+                                  {roleRows.map((row) => (
+                                    <tr key={row.role}>
+                                      <td className="px-2.5 py-1.5 font-medium">{row.role}</td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">{row.calls}</td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">
+                                        {formatLatencyMs(row.avg_latency_ms)}
+                                      </td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">
+                                        {formatCompactTokens(row.input_tokens)}
+                                      </td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">
+                                        {formatCompactTokens(row.cache_read_tokens)}
+                                      </td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">
+                                        {formatCompactTokens(row.output_tokens)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+
+                        {workerRows.length > 0 && (
+                          <div className="flex flex-col gap-1.5">
+                            <span className="font-medium text-muted-foreground text-xs">By worker</span>
+                            <div className="overflow-x-auto rounded-md border">
+                              <table className="w-full border-collapse text-xs">
+                                <thead>
+                                  <tr className="border-b bg-muted/40 text-left text-muted-foreground">
+                                    <th className="px-2.5 py-1.5 font-medium">Worker</th>
+                                    <th className="px-2.5 py-1.5 font-medium">Role</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Calls</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Avg latency</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Input</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Cached read</th>
+                                    <th className="px-2.5 py-1.5 text-right font-medium">Output</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y">
+                                  {workerRows.map((row) => (
+                                    <tr key={`${row.worker}-${row.role}`}>
+                                      <td className="px-2.5 py-1.5 font-mono">{row.worker}</td>
+                                      <td className="px-2.5 py-1.5 text-muted-foreground">{row.role}</td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">{row.calls}</td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">
+                                        {formatLatencyMs(row.avg_latency_ms)}
+                                      </td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">
+                                        {formatCompactTokens(row.input_tokens)}
+                                      </td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">
+                                        {formatCompactTokens(row.cache_read_tokens)}
+                                      </td>
+                                      <td className="px-2.5 py-1.5 text-right tabular-nums">
+                                        {formatCompactTokens(row.output_tokens)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </CollapsibleContent>
+                </Collapsible>
+              </div>
+            )}
 
             {editing && (
               <form
