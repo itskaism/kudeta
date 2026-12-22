@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 
 // pendingExchange holds one pre-spilled exchange ready for SQLite insertion.
 type pendingExchange struct {
+	seq         uint64
 	id          string
 	ts          int64
 	host        string
@@ -36,11 +38,6 @@ type pendingExchange struct {
 	respHead    string
 	respBody    storedBody
 	meta        *exchangeSource
-}
-
-type batchMsg struct {
-	item  *pendingExchange
-	flush chan struct{}
 }
 
 // storedBody is one body after the storage decision: inline goes into the
@@ -76,6 +73,78 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	); err != nil {
 		log.Printf("[traffic] failed to record %s: %v", url, err)
 	}
+}
+
+// RecordObservedSync stores one gateway exchange synchronously under wmu and
+// returns its exchange id only after the SQLite transaction commits.
+func (t *Traffic) RecordObservedSync(e ObservedExchange, src ExchangeSource) (string, error) {
+	if t == nil || t.db == nil {
+		return "", fmt.Errorf("traffic recording store unavailable")
+	}
+	u, err := url.Parse(e.URL)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid observed url %q", e.URL)
+	}
+	method := strings.ToUpper(strings.TrimSpace(e.Method))
+	if method == "" {
+		return "", fmt.Errorf("empty method for %q", e.URL)
+	}
+	if src.TaskID <= 0 {
+		return "", fmt.Errorf("observed exchange requires a task id")
+	}
+	status := e.Status
+	if status == 0 {
+		status = 200
+	}
+	responseType := e.ResponseHeaders.Get("content-type")
+	requestHead := fmt.Sprintf("%s %s %s\nHost: %s\n%s", method, u.RequestURI(), "HTTP/1.1", u.Host,
+		headerLines(e.RequestHeaders))
+	responseHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(e.ResponseHeaders))
+
+	capturedAt := e.CapturedAt
+	if capturedAt.IsZero() {
+		capturedAt = time.Now()
+	}
+
+	responseBytes := decodeObservedBody(e.ResponseBody, e.ResponseHeaders)
+	requestType := e.RequestHeaders.Get("content-type")
+	requestBody := t.spill(e.RequestBody, requestType, indexBodyCap("", requestType))
+	responseBody := t.spill(responseBytes, responseType, indexBodyCap(u.Path, responseType))
+
+	id := t.nextID(capturedAt)
+	pending := &pendingExchange{
+		id:          id,
+		ts:          capturedAt.Unix(),
+		host:        u.Hostname(),
+		method:      method,
+		urlTemplate: urlTemplateOf(u),
+		rawURL:      u.String(),
+		status:      status,
+		contentType: responseType,
+		reqLen:      len(e.RequestBody),
+		respLen:     len(responseBytes),
+		reqHead:     requestHead,
+		reqBody:     requestBody,
+		respHead:    responseHead,
+		respBody:    responseBody,
+		meta: &exchangeSource{
+			TaskID: src.TaskID, IntentID: src.IntentID, RetestID: src.RetestID,
+			CapturedAt: capturedAt, RequestTruncated: e.RequestTruncated, ResponseTruncated: e.ResponseTruncated,
+		},
+	}
+
+	t.wmu.Lock()
+	if t.stopping() || t.isBatchClosed() {
+		t.wmu.Unlock()
+		return "", fmt.Errorf("traffic recording store is closed")
+	}
+	err = t.insertExchanges([]*pendingExchange{pending})
+	t.wmu.Unlock()
+	if err != nil {
+		log.Printf("[traffic] failed to ingest observed sync %s: %v", u.String(), err)
+		return "", err
+	}
+	return id, nil
 }
 
 // nextID builds the recording identity: capture second plus a sequence number

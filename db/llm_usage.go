@@ -53,6 +53,7 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_ts    ON llm_usage(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_worker_ts ON llm_usage(worker, ts DESC) WHERE worker = 'judge';
+CREATE INDEX IF NOT EXISTS idx_llm_usage_task_ts_id ON llm_usage(task_id, ts DESC, id DESC);
 `
 
 // EnsureLLMUsageTable creates the ledger table under the schema-migration lock.
@@ -506,8 +507,10 @@ type TaskLLMTelemetry struct {
 	LastLLMAt       time.Time `json:"last_llm_at"`
 }
 
-// LatestTaskLLMTelemetry returns the most recent llm_usage row for taskID, or
-// (nil, nil) when no metered call has been recorded yet.
+// LatestTaskLLMTelemetry returns the most recent successful, non-zero-token
+// llm_usage row for taskID, or (nil, nil) when none exists. Primary agent calls
+// are preferred over utility/retest workers (compactor, judge, vision, retester),
+// falling back to utility/retest rows only when no primary call has been recorded.
 func (d *DB) LatestTaskLLMTelemetry(ctx context.Context, taskID string) (*TaskLLMTelemetry, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
@@ -516,21 +519,42 @@ func (d *DB) LatestTaskLLMTelemetry(ctx context.Context, taskID string) (*TaskLL
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var tel TaskLLMTelemetry
-	err := d.QueryRowContext(ctx, `
+	queryOne := func(q string) (*TaskLLMTelemetry, error) {
+		var tel TaskLLMTelemetry
+		err := d.QueryRowContext(ctx, q, taskID).Scan(
+			&tel.LastInputTokens,
+			&tel.LastCacheRead,
+			&tel.LastCacheWrite,
+			&tel.LastModel,
+			&tel.LastProfileName,
+			&tel.LastLLMAt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return &tel, nil
+	}
+	tel, err := queryOne(`
 SELECT input_tokens, cache_read, cache_write,
        COALESCE(model, ''), COALESCE(profile_name, ''), ts
 FROM llm_usage
 WHERE task_id = $1
+  AND status = 'ok'
+  AND input_tokens > 0
+  AND COALESCE(worker, '') NOT IN ('compactor', 'judge', 'vision', 'retester')
 ORDER BY ts DESC, id DESC
-LIMIT 1`, taskID).Scan(
-		&tel.LastInputTokens,
-		&tel.LastCacheRead,
-		&tel.LastCacheWrite,
-		&tel.LastModel,
-		&tel.LastProfileName,
-		&tel.LastLLMAt,
-	)
+LIMIT 1`)
+	if errors.Is(err, sql.ErrNoRows) {
+		tel, err = queryOne(`
+SELECT input_tokens, cache_read, cache_write,
+       COALESCE(model, ''), COALESCE(profile_name, ''), ts
+FROM llm_usage
+WHERE task_id = $1
+  AND status = 'ok'
+  AND input_tokens > 0
+ORDER BY ts DESC, id DESC
+LIMIT 1`)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -541,7 +565,7 @@ LIMIT 1`, taskID).Scan(
 		}
 		return nil, err
 	}
-	return &tel, nil
+	return tel, nil
 }
 
 // ParseExpID converts the exploration segment of a session key into an id, or 0

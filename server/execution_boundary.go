@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,7 @@ const (
 )
 
 var (
-	boundaryPeerHostnames = []string{"edge", "socks", "postgres", "impersonate"}
+	boundaryPeerHostnames = []string{"edge", "socks", "postgres", "impersonate", "oob"}
 	boundaryPeerLookup    = func(ctx context.Context, host string) ([]net.IP, error) {
 		return net.DefaultResolver.LookupIP(ctx, "ip", host)
 	}
@@ -64,6 +65,7 @@ var controlPlanePeersCache = struct {
 	mu        sync.Mutex
 	peers     map[netip.Addr]struct{}
 	fnPtr     uintptr
+	oobHost   string
 	expiresAt time.Time
 }{}
 
@@ -71,8 +73,47 @@ func invalidateControlPlanePeersCache() {
 	controlPlanePeersCache.mu.Lock()
 	controlPlanePeersCache.peers = nil
 	controlPlanePeersCache.fnPtr = 0
+	controlPlanePeersCache.oobHost = ""
 	controlPlanePeersCache.expiresAt = time.Time{}
 	controlPlanePeersCache.mu.Unlock()
+}
+
+func normalizePeerHostname(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	if strings.Contains(h, "://") {
+		if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
+			h = u.Hostname()
+		}
+	} else if host, _, err := net.SplitHostPort(h); err == nil && host != "" {
+		h = host
+	}
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+}
+
+func controlPlanePeerHostnames() []string {
+	hosts := make([]string, 0, len(boundaryPeerHostnames)+1)
+	seen := make(map[string]struct{}, len(boundaryPeerHostnames)+1)
+	add := func(raw string) {
+		h := normalizePeerHostname(raw)
+		if h == "" {
+			return
+		}
+		if _, dup := seen[h]; dup {
+			return
+		}
+		seen[h] = struct{}{}
+		hosts = append(hosts, h)
+	}
+	for _, h := range boundaryPeerHostnames {
+		add(h)
+	}
+	if envHost := os.Getenv("OOB_HOST"); envHost != "" {
+		add(envHost)
+	}
+	return hosts
 }
 
 func cloneAddrSet(src map[netip.Addr]struct{}) map[netip.Addr]struct{} {
@@ -89,10 +130,14 @@ func cloneAddrSet(src map[netip.Addr]struct{}) map[netip.Addr]struct{} {
 func resolveControlPlanePeers(ctx context.Context) map[netip.Addr]struct{} {
 	lookupFn := boundaryPeerLookup
 	fnPtr := reflect.ValueOf(lookupFn).Pointer()
+	oobHost := normalizePeerHostname(os.Getenv("OOB_HOST"))
 	now := time.Now()
 
 	controlPlanePeersCache.mu.Lock()
-	if controlPlanePeersCache.peers != nil && controlPlanePeersCache.fnPtr == fnPtr && now.Before(controlPlanePeersCache.expiresAt) {
+	if controlPlanePeersCache.peers != nil &&
+		controlPlanePeersCache.fnPtr == fnPtr &&
+		controlPlanePeersCache.oobHost == oobHost &&
+		now.Before(controlPlanePeersCache.expiresAt) {
 		cached := cloneAddrSet(controlPlanePeersCache.peers)
 		controlPlanePeersCache.mu.Unlock()
 		return cached
@@ -107,7 +152,16 @@ func resolveControlPlanePeers(ctx context.Context) map[netip.Addr]struct{} {
 		wg    sync.WaitGroup
 		peers = make(map[netip.Addr]struct{})
 	)
-	for _, host := range boundaryPeerHostnames {
+	for _, host := range controlPlanePeerHostnames() {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
+			if addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+				mu.Lock()
+				peers[addr] = struct{}{}
+				mu.Unlock()
+			}
+			continue
+		}
 		wg.Add(1)
 		go func(h string) {
 			defer wg.Done()
@@ -134,6 +188,7 @@ func resolveControlPlanePeers(ctx context.Context) map[netip.Addr]struct{} {
 	controlPlanePeersCache.mu.Lock()
 	controlPlanePeersCache.peers = cloneAddrSet(peers)
 	controlPlanePeersCache.fnPtr = fnPtr
+	controlPlanePeersCache.oobHost = oobHost
 	controlPlanePeersCache.expiresAt = time.Now().Add(controlPlanePeersCacheTTL)
 	controlPlanePeersCache.mu.Unlock()
 	return peers
@@ -150,7 +205,7 @@ func isStaticControlPlanePort(port string) bool {
 
 func isContainerPeerPort(port string) bool {
 	switch port {
-	case "80", "443", "1080", "5432", "8081", "8787", "8788":
+	case "80", "443", "1080", "5432", "8081", "8443", "8787", "8788":
 		return true
 	default:
 		return false
@@ -159,7 +214,7 @@ func isContainerPeerPort(port string) bool {
 
 func isContainerPeerHostname(host string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	for _, peer := range boundaryPeerHostnames {
+	for _, peer := range controlPlanePeerHostnames() {
 		if h == peer {
 			return true
 		}

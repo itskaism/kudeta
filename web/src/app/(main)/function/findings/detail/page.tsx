@@ -26,7 +26,7 @@ import { statusMeta } from "@/lib/status";
 import type { FindingStatus, Severity } from "@/lib/types";
 
 import { ReadStatus, useResource } from "../../tasks/detail/resource";
-import { Cvss4Calculator } from "./_components/cvss4-calculator";
+import { Cvss4Calculator, type FindingScoringUpdate } from "./_components/cvss4-calculator";
 import { FindingLineageView } from "./lineage";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
@@ -88,6 +88,21 @@ function FindingDetailInner() {
       } catch (cause) {
         setFinding((current) => (current ? { ...current, status: previous } : current));
         toast.error("Update failed: " + (cause as Error).message);
+      }
+    },
+    [finding, id, setFinding],
+  );
+
+  const saveScoring = React.useCallback(
+    async (scoring: FindingScoringUpdate) => {
+      if (!finding || finding.inherited) return;
+      try {
+        const updated = await api.updateFinding(id, scoring);
+        setFinding(updated);
+        toast.success("CVSS score and CWE saved");
+      } catch (cause) {
+        toast.error(`Save failed: ${(cause as Error).message}`);
+        throw cause;
       }
     },
     [finding, id, setFinding],
@@ -262,6 +277,27 @@ function FindingDetailInner() {
                     )}
                   </FieldRow>
 
+                  {finding.cvss_score != null || finding.cwe_id?.trim() ? (
+                    <FieldRow label="Scoring">
+                      <div className="flex flex-wrap justify-end gap-1.5">
+                        {finding.cvss_score != null ? (
+                          <Badge
+                            variant="outline"
+                            className="font-mono text-xs tabular-nums"
+                            title={finding.cvss_vector || undefined}
+                          >
+                            CVSS {finding.cvss_score.toFixed(1)}
+                          </Badge>
+                        ) : null}
+                        {finding.cwe_id?.trim() ? (
+                          <Badge variant="outline" className="font-mono text-xs">
+                            {finding.cwe_id.trim()}
+                          </Badge>
+                        ) : null}
+                      </div>
+                    </FieldRow>
+                  ) : null}
+
                   <FieldRow label="Assets">
                     {finding.assets && finding.assets.length > 0 ? (
                       <div className="flex flex-wrap justify-end gap-1">
@@ -304,9 +340,13 @@ function FindingDetailInner() {
               <Cvss4Calculator
                 key={finding.id}
                 currentSeverity={finding.severity}
+                cvssVector={finding.cvss_vector}
+                cvssScore={finding.cvss_score}
+                cweId={finding.cwe_id}
                 sourceTexts={[finding.report, finding.evidence, finding.summary]}
                 readOnly={Boolean(finding.inherited)}
                 onApplySeverity={changeSeverity}
+                onSaveScoring={saveScoring}
               />
             </div>
           </div>

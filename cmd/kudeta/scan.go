@@ -9,19 +9,35 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
 const (
-	defaultScanURL  = "http://127.0.0.1:8787"
-	defaultScanGoal = "Identify and verify high-impact security vulnerabilities within authorized scope"
+	defaultScanURL       = "http://127.0.0.1:8787"
+	defaultScanGoal      = "Identify and verify high-impact security vulnerabilities within authorized scope"
+	scanFindingsPageSize = 200
+	maxScanResponseBytes = 64 << 20
+)
+
+var (
+	scanWaitTimeoutGrace = 2 * time.Minute
+
+	scanGoalTargetlessRE = regexp.MustCompile(`\[targetless\]`)
+	scanGoalURLRE        = regexp.MustCompile(`(?i)\bhttps?://\S+`)
+	scanGoalDomainRE     = regexp.MustCompile(`(?i)\b[a-z0-9][a-z0-9-]{1,61}\.[a-z]{2,}(:[0-9]+)?(/\S*)?\b`)
+	scanGoalIPv4RE       = regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?\b`)
+	scanGoalLocalhostRE  = regexp.MustCompile(`(?i)\blocalhost:[0-9]+\b`)
+	scanGoalPathRE       = regexp.MustCompile(`(?i)(^|\s)/[a-z0-9_-]+(/[a-z0-9_.-]+)+`)
 )
 
 type scanConfig struct {
@@ -42,16 +58,18 @@ type scanConfig struct {
 }
 
 type scanCreateTaskReq struct {
-	Name           string `json:"name,omitempty"`
-	Description    string `json:"description"`
-	Goal           string `json:"goal"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
+	Name            string `json:"name,omitempty"`
+	Description     string `json:"description"`
+	Goal            string `json:"goal"`
+	AuthorizedScope string `json:"authorized_scope,omitempty"`
+	TimeoutSeconds  int    `json:"timeout_seconds"`
 }
 
-type scanScopePutReq struct {
-	Source     string `json:"source"`
-	Digest     string `json:"digest"`
-	AutoResume bool   `json:"auto_resume"`
+type scanFindingsPage struct {
+	Items    []scanFinding `json:"items"`
+	Total    int           `json:"total"`
+	Page     int           `json:"page"`
+	PageSize int           `json:"page_size"`
 }
 
 type scanTaskFindingCounts struct {
@@ -131,10 +149,11 @@ func runScanWithContext(ctx context.Context, args []string, stdout, stderr io.Wr
 	if taskID == "" {
 		scopeText := normalizeScanScope(cfg.scopeRaw)
 		created, createErr := client.createTask(ctx, scanCreateTaskReq{
-			Name:           cfg.name,
-			Description:    cfg.target,
-			Goal:           buildScanGoal(cfg.goal, cfg.target),
-			TimeoutSeconds: cfg.timeoutMinutes * 60,
+			Name:            cfg.name,
+			Description:     cfg.target,
+			Goal:            buildScanGoal(cfg.goal, cfg.target),
+			AuthorizedScope: scopeText,
+			TimeoutSeconds:  cfg.timeoutMinutes * 60,
 		})
 		if createErr != nil {
 			fmt.Fprintf(stderr, "kudeta scan: create task: %v\n", createErr)
@@ -147,20 +166,23 @@ func runScanWithContext(ctx context.Context, args []string, stdout, stderr io.Wr
 		taskID = created.ID
 		taskStatus = strings.ToLower(strings.TrimSpace(created.Status))
 		fmt.Fprintf(stderr, "[kudeta scan] created task %s (target=%s)\n", taskID, cfg.target)
-
-		if scopeErr := client.setAuthorizedScope(ctx, taskID, scopeText); scopeErr != nil {
-			fmt.Fprintf(stderr, "kudeta scan: set authorized scope: %v\n", scopeErr)
-			return 1
-		}
 	}
 
 	if cfg.wait {
-		finalTask, waitErr := client.waitForTask(ctx, taskID, cfg.pollInterval, stderr)
+		waitTimeout := scanWaitTimeout(cfg.timeoutMinutes)
+		finalTask, waitErr := client.waitForTask(ctx, taskID, cfg.pollInterval, waitTimeout, stderr)
 		if waitErr != nil {
 			fmt.Fprintf(stderr, "kudeta scan: %v\n", waitErr)
 			return 1
 		}
 		taskStatus = strings.ToLower(strings.TrimSpace(finalTask.Status))
+	} else if cfg.taskID != "" {
+		existingTask, getErr := client.getTask(ctx, taskID)
+		if getErr != nil {
+			fmt.Fprintf(stderr, "kudeta scan: get task: %v\n", getErr)
+			return 1
+		}
+		taskStatus = strings.ToLower(strings.TrimSpace(existingTask.Status))
 	}
 
 	findings, err := client.listFindings(ctx, taskID)
@@ -304,10 +326,20 @@ func normalizeScanScope(raw string) string {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 	var lines []string
-	for _, line := range strings.Split(normalized, "\n") {
+	for _, rawLine := range strings.Split(normalized, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if i := strings.Index(line, "#"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+		}
+		if line == "" {
+			continue
+		}
 		for _, part := range strings.Split(line, ",") {
 			item := strings.TrimSpace(part)
-			if item == "" || strings.HasPrefix(item, "#") {
+			if item == "" {
 				continue
 			}
 			fields := strings.Fields(item)
@@ -320,19 +352,75 @@ func normalizeScanScope(raw string) string {
 	return strings.Join(lines, "\n")
 }
 
+func hasGoalGateTarget(text string) bool {
+	return scanGoalURLRE.MatchString(text) ||
+		scanGoalDomainRE.MatchString(text) ||
+		scanGoalIPv4RE.MatchString(text) ||
+		scanGoalLocalhostRE.MatchString(text) ||
+		scanGoalPathRE.MatchString(text)
+}
+
+func formatGoalTarget(target string) string {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return ""
+	}
+	if hasGoalGateTarget(t) {
+		return t
+	}
+	if ip := net.ParseIP(t); ip != nil && strings.Contains(t, ":") {
+		return "http://[" + t + "]"
+	}
+	if strings.Contains(t, "://") {
+		if u, err := url.Parse(t); err == nil && u.Host != "" {
+			return "http://" + u.Host
+		}
+	}
+	token := strings.Fields(t)[0]
+	if ip := net.ParseIP(token); ip != nil && strings.Contains(token, ":") {
+		return "http://[" + token + "]"
+	}
+	if strings.HasPrefix(token, "/") {
+		trimmed := strings.TrimRight(token, "/")
+		if trimmed == "" {
+			return "http://localhost/"
+		}
+		return trimmed + "/."
+	}
+	return "http://" + strings.TrimPrefix(token, "//")
+}
+
 func buildScanGoal(goal, target string) string {
 	g := strings.TrimSpace(goal)
 	if g == "" {
 		g = defaultScanGoal
 	}
-	t := strings.TrimSpace(target)
-	if t != "" && !strings.Contains(g, "[targetless]") && !strings.Contains(strings.ToLower(g), strings.ToLower(t)) {
-		g = g + " against target " + t
+	if scanGoalTargetlessRE.MatchString(g) {
+		return g
 	}
-	if len(g) < 80 && !strings.Contains(g, "[targetless]") {
+	t := strings.TrimSpace(target)
+	if t != "" {
+		embedTarget := formatGoalTarget(t)
+		if !strings.Contains(strings.ToLower(g), strings.ToLower(t)) {
+			g = g + " against target " + embedTarget
+		} else if !hasGoalGateTarget(g) && embedTarget != "" {
+			g = g + " (" + embedTarget + ")"
+		}
+	}
+	if len(g) < 80 {
 		g = g + " with verified evidence and reproducible impact within authorized scope"
 	}
+	if len(g) < 80 {
+		g = g + " across all reachable endpoints"
+	}
 	return g
+}
+
+func scanWaitTimeout(timeoutMinutes int) time.Duration {
+	if timeoutMinutes <= 0 {
+		return 0
+	}
+	return time.Duration(timeoutMinutes)*time.Minute + scanWaitTimeoutGrace
 }
 
 func isTerminalScanStatus(status string) bool {
@@ -348,7 +436,7 @@ func tallyActiveFindings(findings []scanFinding) severityTally {
 	var t severityTally
 	for _, f := range findings {
 		switch strings.ToLower(strings.TrimSpace(f.Status)) {
-		case "false_positive", "duplicate", "ignored":
+		case "false_positive", "duplicate", "ignored", "resolved", "fixed", "risk_accepted":
 			t.Excluded++
 			continue
 		}
@@ -409,9 +497,12 @@ func (c *scanClient) do(ctx context.Context, method, path string, reqBody any) (
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxScanResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(data)) > maxScanResponseBytes {
+		return nil, fmt.Errorf("%s %s response exceeds %d bytes", method, path, maxScanResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(data))
@@ -444,16 +535,6 @@ func (c *scanClient) createTask(ctx context.Context, req scanCreateTaskReq) (sca
 	return out, nil
 }
 
-func (c *scanClient) setAuthorizedScope(ctx context.Context, taskID, scopeText string) error {
-	path := "/api/tasks/" + url.PathEscape(taskID) + "/authorized-scope"
-	_, err := c.do(ctx, http.MethodPut, path, scanScopePutReq{
-		Source:     scopeText,
-		Digest:     "",
-		AutoResume: true,
-	})
-	return err
-}
-
 func (c *scanClient) getTask(ctx context.Context, taskID string) (scanTaskResp, error) {
 	path := "/api/tasks/" + url.PathEscape(taskID)
 	data, err := c.do(ctx, http.MethodGet, path, nil)
@@ -467,20 +548,36 @@ func (c *scanClient) getTask(ctx context.Context, taskID string) (scanTaskResp, 
 	return out, nil
 }
 
-func (c *scanClient) waitForTask(ctx context.Context, taskID string, pollInterval time.Duration, stderr io.Writer) (scanTaskResp, error) {
+func (c *scanClient) waitForTask(ctx context.Context, taskID string, pollInterval, waitTimeout time.Duration, stderr io.Writer) (scanTaskResp, error) {
+	waitCtx := ctx
+	if waitTimeout > 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, waitTimeout)
+		defer cancel()
+	}
+
 	lastLine := ""
 	pollOnce := func() (scanTaskResp, bool, error) {
-		task, err := c.getTask(ctx, taskID)
+		task, err := c.getTask(waitCtx, taskID)
 		if err != nil {
+			if waitTimeout > 0 && ctx.Err() == nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				return scanTaskResp{}, false, fmt.Errorf("timed out after %s waiting for task %s", waitTimeout, taskID)
+			}
+			if ctx.Err() != nil {
+				return scanTaskResp{}, false, fmt.Errorf("interrupted while waiting for task %s: %w", taskID, ctx.Err())
+			}
 			return scanTaskResp{}, false, err
 		}
 		status := strings.ToLower(strings.TrimSpace(task.Status))
 		foundTotal := task.Findings.Critical + task.Findings.High + task.Findings.Medium + task.Findings.Low
 		line := fmt.Sprintf("[kudeta scan] task %s: status=%s in_flight=%d goals=%d/%d findings=%d",
 			taskID, status, task.InFlight, task.GoalsMet, task.GoalsTotal, foundTotal)
-		if line != lastLine || isTerminalScanStatus(status) {
+		if line != lastLine || isTerminalScanStatus(status) || status == "paused" {
 			fmt.Fprintln(stderr, line)
 			lastLine = line
+		}
+		if status == "paused" {
+			return task, false, fmt.Errorf("task %s entered paused state (check authorized scope, budget, or operator controls)", taskID)
 		}
 		return task, isTerminalScanStatus(status), nil
 	}
@@ -494,7 +591,10 @@ func (c *scanClient) waitForTask(ctx context.Context, taskID string, pollInterva
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
+			if waitTimeout > 0 && ctx.Err() == nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				return scanTaskResp{}, fmt.Errorf("timed out after %s waiting for task %s", waitTimeout, taskID)
+			}
 			return scanTaskResp{}, fmt.Errorf("interrupted while waiting for task %s: %w", taskID, ctx.Err())
 		case <-ticker.C:
 			task, done, err = pollOnce()
@@ -506,17 +606,29 @@ func (c *scanClient) waitForTask(ctx context.Context, taskID string, pollInterva
 }
 
 func (c *scanClient) listFindings(ctx context.Context, taskID string) ([]scanFinding, error) {
-	q := url.Values{}
-	q.Set("task", taskID)
-	data, err := c.do(ctx, http.MethodGet, "/api/exploration/findings?"+q.Encode(), nil)
-	if err != nil {
-		return nil, err
+	var all []scanFinding
+	for page := 1; ; page++ {
+		q := url.Values{}
+		q.Set("task_id", taskID)
+		q.Set("page", strconv.Itoa(page))
+		q.Set("limit", strconv.Itoa(scanFindingsPageSize))
+		data, err := c.do(ctx, http.MethodGet, "/api/exploration/findings?"+q.Encode(), nil)
+		if err != nil {
+			return nil, err
+		}
+		var resp scanFindingsPage
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return nil, fmt.Errorf("decode findings page %d: %w", page, err)
+		}
+		if len(resp.Items) == 0 {
+			break
+		}
+		all = append(all, resp.Items...)
+		if len(all) >= resp.Total {
+			break
+		}
 	}
-	var out []scanFinding
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("decode findings: %w", err)
-	}
-	return out, nil
+	return all, nil
 }
 
 func (c *scanClient) downloadExport(ctx context.Context, taskID, format string) ([]byte, error) {
@@ -555,7 +667,7 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpPath, 0644); err != nil {
+	if err := os.Chmod(tmpPath, 0600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, cleanPath); err != nil {

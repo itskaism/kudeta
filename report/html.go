@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"log"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -56,6 +58,9 @@ type htmlFindingView struct {
 	Title                 string
 	SeverityClass         string
 	SeverityLabel         string
+	CVSSScore             string
+	CVSSVector            string
+	CWEID                 string
 	VulnClass             string
 	TriageStatus          string
 	VerificationState     string
@@ -308,6 +313,19 @@ var findingsHTMLTmpl = template.Must(template.New("findings-executive-html").Par
   .badge-low { background: var(--low-bg); color: var(--low-fg); border-color: var(--low-bd); }
   .badge-info { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-bd); }
   .badge-verified { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-bd); }
+  .badge-cvss { background: #f3e8ff; color: #6b21a8; border-color: #c084fc; }
+  .badge-cwe { background: #e0f2fe; color: #075985; border-color: #38bdf8; }
+  .badge-vector {
+    background: var(--surface);
+    color: var(--text);
+    border-color: var(--border-strong);
+    border-radius: 6px;
+    font-weight: 600;
+    text-transform: none;
+    letter-spacing: 0;
+    white-space: normal;
+    word-break: break-all;
+  }
   .finding-body {
     padding: 18px 20px;
   }
@@ -532,6 +550,8 @@ var findingsHTMLTmpl = template.Must(template.New("findings-executive-html").Par
         <div class="finding-title-group">
           <span class="badge badge-{{.SeverityClass}}">{{.SeverityLabel}}</span>
           <h3 class="finding-title">{{.Index}}. {{.Title}}</h3>
+          {{if .CVSSScore}}<span class="badge badge-cvss">CVSS {{.CVSSScore}}</span>{{end}}
+          {{if .CWEID}}<span class="badge badge-cwe">{{.CWEID}}</span>{{end}}
           {{if .VerificationValidated}}<span class="badge badge-verified">Validated</span>{{end}}
         </div>
         <span class="finding-id">Finding #{{.ID}}</span>
@@ -543,6 +563,12 @@ var findingsHTMLTmpl = template.Must(template.New("findings-executive-html").Par
           <div>
             <span class="meta-label">Vulnerability Class</span>
             <span class="meta-val">{{.VulnClass}}</span>
+          </div>
+          {{end}}
+          {{if .CVSSVector}}
+          <div>
+            <span class="meta-label">CVSS Vector</span>
+            <span class="badge badge-vector mono">{{.CVSSVector}}</span>
           </div>
           {{end}}
           <div>
@@ -659,13 +685,7 @@ func FindingsHTML(fs []*db.DBFinding, generatedAt time.Time) []byte {
 // FindingsHTMLWithAssets renders a self-contained HTML5 executive report with
 // resolved anchored asset metadata and print-to-PDF CSS rules.
 func FindingsHTMLWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt time.Time) []byte {
-	filtered := make([]*db.DBFinding, 0, len(fs))
-	for _, f := range fs {
-		if f != nil {
-			filtered = append(filtered, f)
-		}
-	}
-	items := sortForExport(filtered)
+	items := sortForExport(fs)
 	if generatedAt.IsZero() {
 		generatedAt = time.Now().UTC()
 	}
@@ -714,12 +734,20 @@ func FindingsHTMLWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, gene
 			foundAt = f.CreatedAt.Format(timestampLayout)
 		}
 
+		cvssScore := ""
+		if f.CVSSScore != nil && !math.IsNaN(*f.CVSSScore) && !math.IsInf(*f.CVSSScore, 0) && *f.CVSSScore >= 0 && *f.CVSSScore <= 10 {
+			cvssScore = strconv.FormatFloat(*f.CVSSScore, 'f', 1, 64)
+		}
+
 		data.Findings = append(data.Findings, htmlFindingView{
 			Index:                 i + 1,
 			ID:                    f.ID,
 			Title:                 findingTitle(f.Name, f.VulnClass),
 			SeverityClass:         sevClass,
 			SeverityLabel:         sevLabel,
+			CVSSScore:             cvssScore,
+			CVSSVector:            strings.TrimSpace(f.CVSSVector),
+			CWEID:                 strings.TrimSpace(f.CWEID),
 			VulnClass:             strings.TrimSpace(f.VulnClass),
 			TriageStatus:          nz(strings.TrimSpace(f.Status), db.FindingPending),
 			VerificationState:     nz(strings.TrimSpace(f.VerificationState), db.VerificationLegacy),
@@ -740,8 +768,15 @@ func FindingsHTMLWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, gene
 		})
 	}
 
+	return renderFindingsHTML(findingsHTMLTmpl, data)
+}
+
+func renderFindingsHTML(tmpl *template.Template, data htmlReportData) []byte {
 	var buf bytes.Buffer
-	_ = findingsHTMLTmpl.Execute(&buf, data)
+	if err := tmpl.Execute(&buf, data); err != nil {
+		log.Printf("[report] findings html template execute: %v", err)
+		return []byte(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Kudeta Executive Security Report</title></head><body><p>Failed to render executive HTML report.</p></body></html>`)
+	}
 	return buf.Bytes()
 }
 

@@ -2,7 +2,37 @@
 
 package db
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestActivitySessionFilterCondIndexFriendly(t *testing.T) {
+	nodeID := int64(77)
+	seg0 := 0
+	seg2 := 2
+
+	if cond, args := (ActivitySessionFilter{Main: true}).cond(2); cond != " AND worker='mainagent' AND (main_seg IS NULL OR main_seg = 0)" || len(args) != 0 {
+		t.Fatalf("main seg nil: cond=%q args=%v", cond, args)
+	} else if strings.Contains(cond, "COALESCE") {
+		t.Fatalf("main seg 0 must not use COALESCE: %q", cond)
+	}
+	if cond, args := (ActivitySessionFilter{Main: true, MainSeg: &seg0}).cond(2); cond != " AND worker='mainagent' AND (main_seg IS NULL OR main_seg = 0)" || len(args) != 0 {
+		t.Fatalf("main seg 0: cond=%q args=%v", cond, args)
+	}
+	if cond, args := (ActivitySessionFilter{Main: true, MainSeg: &seg2}).cond(2); cond != " AND worker='mainagent' AND main_seg=$2" || len(args) != 1 || args[0] != 2 {
+		t.Fatalf("main seg 2: cond=%q args=%v", cond, args)
+	}
+	if cond, args := (ActivitySessionFilter{NodeID: &nodeID}).cond(2); cond != " AND node_id=$2" || len(args) != 1 || args[0] != nodeID {
+		t.Fatalf("node filter: cond=%q args=%v", cond, args)
+	}
+	if cond, args := (ActivitySessionFilter{Worker: "planner"}).cond(2); cond != " AND worker=$2" || len(args) != 1 || args[0] != "planner" {
+		t.Fatalf("worker filter: cond=%q args=%v", cond, args)
+	}
+	if cond, args := (ActivitySessionFilter{}).cond(2); cond != "" || len(args) != 0 {
+		t.Fatalf("empty filter: cond=%q args=%v", cond, args)
+	}
+}
 
 // TestActivityPageSessions exercises the reverse activity pager: every session
 // selector, the exclusive before cursor, ascending page order, overlap-free

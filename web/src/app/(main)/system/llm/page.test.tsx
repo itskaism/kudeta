@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import "@testing-library/jest-dom/vitest";
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -147,7 +147,7 @@ describe("OAuth pool per-account actions", () => {
 });
 
 describe("Role model routing matrix", () => {
-  it("renders built-in roles in canonical order including compactor and persists profile changes via saveAgentConfig", async () => {
+  it("renders built-in and canonical roles (including non-builtin reporter and retester) with backend effort tiers and persists profile changes", async () => {
     if (!Element.prototype.hasPointerCapture) {
       Element.prototype.hasPointerCapture = () => false;
     }
@@ -175,6 +175,33 @@ describe("Role model routing matrix", () => {
         key: "compactor",
         name: "Context Compactor",
         role: "compactor",
+        builtin: true,
+        enabled: true,
+        llm_profile_id: null,
+      },
+      {
+        id: "a-reporter",
+        key: "reporter",
+        name: "Report Writer",
+        role: "reporter",
+        builtin: false,
+        enabled: true,
+        llm_profile_id: null,
+      },
+      {
+        id: "a-retester",
+        key: "retester",
+        name: "Finding Retester",
+        role: "retester",
+        builtin: false,
+        enabled: true,
+        llm_profile_id: null,
+      },
+      {
+        id: "a-pentest",
+        key: "pentest",
+        name: "Pentest Agent",
+        role: "pentest",
         builtin: true,
         enabled: true,
         llm_profile_id: null,
@@ -218,13 +245,31 @@ describe("Role model routing matrix", () => {
 
     expect(await screen.findByText("Role model routing")).toBeVisible();
     expect(screen.getByText("compactor")).toBeVisible();
+    expect(screen.getByText("reporter")).toBeVisible();
+    expect(screen.getByText("retester")).toBeVisible();
+    expect(screen.getByText("pentest")).toBeVisible();
     expect(screen.getByText("planner")).toBeVisible();
     expect(screen.getByText("worker")).toBeVisible();
     expect(screen.queryByText("custom_recon")).toBeNull();
 
-    // Canonical order places planner before worker before compactor.
-    const roleCodes = screen.getAllByText(/^(planner|worker|compactor)$/).map((element) => element.textContent);
-    expect(roleCodes).toEqual(["planner", "worker", "compactor"]);
+    // Canonical order places planner, worker, retester, reporter, compactor, pentest.
+    const roleCodes = screen
+      .getAllByText(/^(planner|worker|retester|reporter|compactor|pentest)$/)
+      .map((element) => element.textContent);
+    expect(roleCodes).toEqual(["planner", "worker", "retester", "reporter", "compactor", "pentest"]);
+
+    // Verify default reasoning effort badges match backend agent/effort.go.
+    const rowFor = (key: string) => {
+      const row = screen.getByText(key).closest("li");
+      expect(row).not.toBeNull();
+      return row as HTMLElement;
+    };
+    expect(within(rowFor("planner")).getByText("medium")).toBeVisible();
+    expect(within(rowFor("worker")).getByText("medium")).toBeVisible();
+    expect(within(rowFor("retester")).getByText("high")).toBeVisible();
+    expect(within(rowFor("pentest")).getByText("high")).toBeVisible();
+    expect(within(rowFor("reporter")).getByText("low")).toBeVisible();
+    expect(within(rowFor("compactor")).getByText("low")).toBeVisible();
 
     const compactorTrigger = screen.getByRole("combobox", {
       name: "Model profile for Context Compactor (compactor)",

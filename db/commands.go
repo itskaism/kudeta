@@ -53,7 +53,7 @@ func (d *DB) ToolStats(expID *int64, query string) ([]ToolStat, error) {
 SELECT COALESCE(NULLIF(use.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(result.is_error,false)) AS errors
 FROM activity use
-LEFT JOIN activity result ON result.tool_use_id=use.tool_use_id AND result.kind='tool_result'
+LEFT JOIN activity result ON result.exploration_id=use.exploration_id AND result.tool_use_id=use.tool_use_id AND result.kind='tool_result'
 `+where+`
 GROUP BY 1
 ORDER BY total DESC, tool ASC`, args...)
@@ -89,7 +89,7 @@ func (d *DB) ListCommands(expID *int64, query string, page, size int) ([]Command
 SELECT use.id, use.exploration_id, COALESCE(use.worker,''), COALESCE(use.tool,''),
        COALESCE(use.detail,''), COALESCE(result.detail,''), COALESCE(result.is_error,false), use.created_at
 FROM activity use
-LEFT JOIN activity result ON result.tool_use_id=use.tool_use_id AND result.kind='tool_result'
+LEFT JOIN activity result ON result.exploration_id=use.exploration_id AND result.tool_use_id=use.tool_use_id AND result.kind='tool_result'
 ` + where + `
 ORDER BY use.id DESC
 LIMIT $` + fmt.Sprint(index) + ` OFFSET $` + fmt.Sprint(index+1)

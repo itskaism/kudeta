@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -372,9 +374,67 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"nodes": taskNodeDTOs(nodes), "edges": edgeDTOs(edges)})
 }
 
-// patchFinding updates any subset of {status, severity, name, vulnclass} by
-// standalone id. A severity change is mirrored to the source node so the task
-// view stays consistent. The updated DTO is returned.
+var reFindingCWEID = regexp.MustCompile(`(?i)^CWE-(\d{1,6})$`)
+
+// nullableFloat distinguishes an omitted JSON field from explicit null or a number.
+type nullableFloat struct {
+	set   bool
+	null  bool
+	value float64
+}
+
+func (n *nullableFloat) UnmarshalJSON(data []byte) error {
+	n.set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		n.null = true
+		return nil
+	}
+	var v float64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	n.value = v
+	return nil
+}
+
+func validateCVSSVector(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) > 256 || strings.ContainsAny(v, " \t\r\n\x00") {
+		return "", fmt.Errorf("bad cvss_vector: %s", v)
+	}
+	if !strings.HasPrefix(v, "CVSS:4.0/") && !strings.HasPrefix(v, "CVSS:3.") {
+		return "", fmt.Errorf("bad cvss_vector: expected CVSS:4.0/ or CVSS:3. prefix")
+	}
+	return v, nil
+}
+
+func validateCVSSScore(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 10 {
+		return fmt.Errorf("bad cvss_score: must be a finite number in [0, 10]")
+	}
+	return nil
+}
+
+func normalizeCWEID(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	m := reFindingCWEID.FindStringSubmatch(v)
+	if m == nil {
+		return "", fmt.Errorf("bad cwe_id: expected CWE-<digits>")
+	}
+	return "CWE-" + m[1], nil
+}
+
+// patchFinding updates any subset of {status, severity, name, vulnclass,
+// cvss_vector, cvss_score, cwe_id} by standalone id. A severity change is
+// mirrored to the source node so the task view stays consistent. The updated
+// DTO is returned.
 func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	if id <= 0 {
@@ -382,24 +442,73 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Status    *string `json:"status"`
-		Severity  *string `json:"severity"`
-		Name      *string `json:"name"`
-		VulnClass *string `json:"vulnclass"`
+		Status     *string       `json:"status"`
+		Severity   *string       `json:"severity"`
+		Name       *string       `json:"name"`
+		VulnClass  *string       `json:"vulnclass"`
+		CVSSVector *string       `json:"cvss_vector"`
+		CVSSScore  nullableFloat `json:"cvss_score"`
+		CWEID      *string       `json:"cwe_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil {
-		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass")
+	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil &&
+		body.CVSSVector == nil && !body.CVSSScore.set && body.CWEID == nil {
+		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass/cvss_vector/cvss_score/cwe_id")
 		return
 	}
-	if body.Status != nil {
-		if !db.ValidFindingStatus(*body.Status) {
-			writeErr(w, 400, "bad status: "+*body.Status)
+
+	if body.Status != nil && !db.ValidFindingStatus(*body.Status) {
+		writeErr(w, 400, "bad status: "+*body.Status)
+		return
+	}
+	if body.Severity != nil && !db.ValidSeverity(*body.Severity) {
+		writeErr(w, 400, "bad severity: "+*body.Severity)
+		return
+	}
+	var (
+		cvssVector *string
+		cvssScore  *float64
+		clearScore bool
+		cweID      *string
+	)
+	if body.CVSSVector != nil {
+		v, err := validateCVSSVector(*body.CVSSVector)
+		if err != nil {
+			writeErr(w, 400, err.Error())
 			return
 		}
+		cvssVector = &v
+	}
+	if body.CVSSScore.set {
+		if body.CVSSScore.null {
+			clearScore = true
+		} else {
+			if err := validateCVSSScore(body.CVSSScore.value); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			score := body.CVSSScore.value
+			cvssScore = &score
+		}
+	}
+	if body.CWEID != nil {
+		v, err := normalizeCWEID(*body.CWEID)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		cweID = &v
+	}
+
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+
+	if body.Status != nil {
 		// The notifying variant commits the status and the push event together,
 		// leaving no window where the status changed but the event was lost. Event
 		// registration failure does not block the update and is only logged.
@@ -413,14 +522,10 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !notified && from != *body.Status {
-			log.Printf("[notify] status-change event not registered finding=%d %s→%s (status was updated)", id, from, *body.Status)
+			log.Printf("[notify] status-change event not registered finding=%d %s->%s (status was updated)", id, from, *body.Status)
 		}
 	}
 	if body.Severity != nil {
-		if !db.ValidSeverity(*body.Severity) {
-			writeErr(w, 400, "bad severity: "+*body.Severity)
-			return
-		}
 		n, err := s.m.pg.SetFindingSeverity(id, *body.Severity)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -444,6 +549,17 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.VulnClass != nil {
 		n, err := s.m.pg.SetFindingVulnClass(id, strings.TrimSpace(*body.VulnClass))
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if n == 0 {
+			writeErr(w, 404, "finding not found")
+			return
+		}
+	}
+	if cvssVector != nil || clearScore || cvssScore != nil || cweID != nil {
+		n, err := s.m.pg.SetFindingScoring(id, cvssVector, cvssScore, clearScore, cweID)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return

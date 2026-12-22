@@ -170,7 +170,10 @@ func TestApplyRoleEffortPrecedenceUnwrapAndWrapperPreservation(t *testing.T) {
 		t.Fatalf("ReasoningEffortFrom(ctx) = %q, want empty for role default", got)
 	}
 
-	// 2. Operator-configured profile effort behind nested Unwrap() wrappers is respected.
+	// 2. Operator-configured profile effort behind nested Unwrap() wrappers is
+	// detected, while RoleDefaultEffort is still attached as a non-intrusive
+	// fallback so failover successors or rotated pins with unset effort receive
+	// the role default without turning into an explicit override.
 	pinnedInner := &recordingEffortProvider{configuredEffort: "high"}
 	pinnedStack := &testUnwrapProvider{inner: &testUnwrapProvider{inner: &testUnwrapProvider{inner: pinnedInner}}}
 	if !hasConfiguredEffort(pinnedStack) {
@@ -180,8 +183,8 @@ func TestApplyRoleEffortPrecedenceUnwrapAndWrapperPreservation(t *testing.T) {
 	if prov2 != pinnedStack {
 		t.Fatal("outer wrapper was replaced on pinned provider")
 	}
-	if got := RoleDefaultEffortFrom(ctx2); got != "" {
-		t.Fatalf("role default attached despite pinned profile effort: %q", got)
+	if got := RoleDefaultEffortFrom(ctx2); got != "low" {
+		t.Fatalf("RoleDefaultEffortFrom(ctx2) = %q, want low", got)
 	}
 	if got := ReasoningEffortFrom(ctx2); got != "" {
 		t.Fatalf("explicit effort unexpectedly set: %q", got)
@@ -558,6 +561,106 @@ func TestPassiveTrafficGuidanceAndSkillCleanup(t *testing.T) {
 	for _, removed := range []string{"scopesentry", "playwright-cli"} {
 		if _, err := os.Stat(filepath.Join("..", "skills", removed)); !os.IsNotExist(err) {
 			t.Fatalf("overlapping skill skills/%s still exists (err=%v)", removed, err)
+		}
+	}
+}
+
+type failoverMockProvider struct {
+	head      llm.Provider
+	successor llm.Provider
+	useBackup atomic.Bool
+}
+
+func (f *failoverMockProvider) Unwrap() llm.Provider { return f.head }
+
+func (f *failoverMockProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if f.useBackup.Load() {
+		return f.successor.Complete(ctx, req)
+	}
+	return f.head.Complete(ctx, req)
+}
+
+func (f *failoverMockProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	if f.useBackup.Load() {
+		return f.successor.Stream(ctx, req)
+	}
+	return f.head.Stream(ctx, req)
+}
+
+func TestApplyRoleEffortPreservesRoleDefaultOnFailoverSuccessor(t *testing.T) {
+	var mu sync.Mutex
+	var wireEfforts []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		wireEfforts = append(wireEfforts, body["reasoning_effort"])
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
+	}))
+	defer srv.Close()
+
+	head, err := (Config{
+		Format:          llm.FormatOpenAI,
+		BaseURL:         srv.URL,
+		APIKey:          "head-key",
+		Model:           "gpt-head",
+		ReasoningEffort: "high",
+	}).NewProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	successor, err := (Config{
+		Format:  llm.FormatOpenAI,
+		BaseURL: srv.URL,
+		APIKey:  "backup-key",
+		Model:   "gpt-backup",
+	}).NewProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	router := &failoverMockProvider{head: head, successor: successor}
+	if !hasConfiguredEffort(router) {
+		t.Fatal("expected head provider to report configured effort")
+	}
+
+	// Head has explicit "high": role default attaches to ctx, head keeps "high",
+	// and failover successor with unset effort receives role default "medium".
+	ctx, prov := applyRoleEffort(context.Background(), router, "worker", "")
+	if got := RoleDefaultEffortFrom(ctx); got != "medium" {
+		t.Fatalf("RoleDefaultEffortFrom(ctx) = %q, want medium", got)
+	}
+	if _, _, _, err := prov.Complete(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("head")}}); err != nil {
+		t.Fatalf("head complete: %v", err)
+	}
+	router.useBackup.Store(true)
+	if _, _, _, err := prov.Complete(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("successor")}}); err != nil {
+		t.Fatalf("successor complete: %v", err)
+	}
+
+	// Explicit override wins on both head and successor.
+	overrideCtx, overrideProv := applyRoleEffort(context.Background(), router, "worker", "low")
+	if _, _, _, err := overrideProv.Complete(overrideCtx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("override-successor")}}); err != nil {
+		t.Fatalf("override successor complete: %v", err)
+	}
+	router.useBackup.Store(false)
+	if _, _, _, err := overrideProv.Complete(overrideCtx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("override-head")}}); err != nil {
+		t.Fatalf("override head complete: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]any(nil), wireEfforts...)
+	mu.Unlock()
+	want := []any{"high", "medium", "low", "low"}
+	if len(got) != len(want) {
+		t.Fatalf("wire efforts = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("wire effort[%d] = %v, want %v (all=%v)", i, got[i], want[i], got)
 		}
 	}
 }

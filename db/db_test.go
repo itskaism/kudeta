@@ -111,10 +111,20 @@ func TestDBSchemaIsEmbeddedWithFoundationObjects(t *testing.T) {
 		"CREATE TABLE IF NOT EXISTS exploration_nodes",
 		"CREATE TABLE IF NOT EXISTS assets",
 		"CREATE TABLE IF NOT EXISTS task_scopes",
+		"CHECK (role IN ('goals','main','planner','worker','assistant','compactor'))",
+		"CREATE INDEX IF NOT EXISTS idx_act_result_usage_cov ON activity(exploration_id, id)",
+		"CREATE INDEX IF NOT EXISTS idx_server_logs_created_at ON server_logs(created_at)",
+		"ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_vector TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_score DOUBLE PRECISION",
+		"ALTER TABLE findings ADD COLUMN IF NOT EXISTS cwe_id TEXT NOT NULL DEFAULT ''",
+		"idx_llm_usage_task_ts_id",
 	} {
 		if !strings.Contains(schemaSQL, object) {
 			t.Errorf("schema.sql is missing %q", object)
 		}
+	}
+	if strings.Contains(schemaSQL, "DROP INDEX IF EXISTS idx_act_result_usage") {
+		t.Errorf("schema.sql must not unconditionally drop idx_act_result_usage")
 	}
 	if n := strings.Count(schemaSQL, "CREATE TABLE IF NOT EXISTS"); n < 50 {
 		t.Errorf("schema.sql declares only %d tables", n)

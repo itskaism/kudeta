@@ -320,9 +320,8 @@ CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, tool_us
 CREATE INDEX IF NOT EXISTS idx_act_worker ON activity(exploration_id, worker, id);
 CREATE INDEX IF NOT EXISTS idx_act_main_seg ON activity(exploration_id, main_seg, id)
     WHERE worker='mainagent';
-DROP INDEX IF EXISTS idx_act_result_usage;
-CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id, kind)
-    INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+CREATE INDEX IF NOT EXISTS idx_act_result_usage_cov ON activity(exploration_id, id)
+    INCLUDE (kind, node_id, worker, main_seg, tool, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
     WHERE kind IN ('result', 'usage');
 CREATE INDEX IF NOT EXISTS idx_act_kind_created ON activity(created_at DESC)
     INCLUDE (input_tokens, output_tokens, cache_read_tokens)
@@ -706,7 +705,7 @@ CREATE TABLE IF NOT EXISTS agents (
     trigger_max_parallel INTEGER NOT NULL DEFAULT 5,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT agents_role_ck CHECK (role IN ('goals','main','planner','worker','assistant'))
+    CONSTRAINT agents_role_ck CHECK (role IN ('goals','main','planner','worker','assistant','compactor'))
 );
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_run_mode     TEXT    NOT NULL DEFAULT 'serial';
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_merge_mode   TEXT    NOT NULL DEFAULT 'all';
@@ -987,6 +986,9 @@ CREATE TABLE IF NOT EXISTS findings (
     vulnclass   TEXT NOT NULL DEFAULT '',
     name        TEXT NOT NULL DEFAULT '',
     severity    TEXT NOT NULL DEFAULT '',
+    cvss_vector TEXT NOT NULL DEFAULT '',
+    cvss_score  DOUBLE PRECISION,
+    cwe_id      TEXT NOT NULL DEFAULT '',
     summary     TEXT NOT NULL DEFAULT '',
     evidence    TEXT NOT NULL DEFAULT '',
     worker      TEXT NOT NULL DEFAULT '',
@@ -998,6 +1000,9 @@ CREATE TABLE IF NOT EXISTS findings (
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_vector TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_score DOUBLE PRECISION;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cwe_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
@@ -1095,6 +1100,7 @@ CREATE TABLE IF NOT EXISTS server_logs (
     text       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_server_logs_id ON server_logs(id DESC);
+CREATE INDEX IF NOT EXISTS idx_server_logs_created_at ON server_logs(created_at);
 
 CREATE TABLE IF NOT EXISTS side_question_sessions (
     session_key TEXT PRIMARY KEY,
@@ -1646,6 +1652,7 @@ BEGIN
     IF to_regclass('llm_usage') IS NOT NULL THEN
         EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts DESC)';
         EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_worker_ts ON llm_usage(worker, ts DESC) WHERE worker = ''judge''';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_task_ts_id ON llm_usage(task_id, ts DESC, id DESC)';
     END IF;
     IF to_regclass('llm_records') IS NOT NULL AND EXISTS (
         SELECT 1 FROM information_schema.columns

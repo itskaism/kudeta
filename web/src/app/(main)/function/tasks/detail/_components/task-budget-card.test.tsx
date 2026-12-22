@@ -291,4 +291,72 @@ describe("TaskBudgetCard", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByText("Context window")).toBeNull();
   });
+
+  it("refreshes usage breakdown when SSE liveUsage updates on a paused or terminal task", async () => {
+    const initialBreakdown: TaskUsageBreakdown = {
+      task_id: "42",
+      context_window_tokens: 200_000,
+      last_input_tokens: 80_000,
+      context_fill_pct: 40,
+      last_llm_at: "2026-12-22T01:00:00Z",
+      cache_ttl_seconds: 300,
+      cache_warm_remaining_seconds: 0,
+      by_role: [],
+      by_worker: [],
+    };
+    const updatedBreakdown: TaskUsageBreakdown = {
+      task_id: "42",
+      context_window_tokens: 200_000,
+      last_input_tokens: 150_000,
+      context_fill_pct: 75,
+      last_llm_at: "2026-12-22T02:05:00Z",
+      cache_ttl_seconds: 300,
+      cache_warm_remaining_seconds: 280,
+      by_role: [
+        {
+          role: "mainagent",
+          calls: 2,
+          avg_latency_ms: 910,
+          input_tokens: 150_000,
+          output_tokens: 12_000,
+          cache_read_tokens: 110_000,
+          cache_write_tokens: 5_000,
+        },
+      ],
+      by_worker: [],
+    };
+
+    mockApi.taskUsageBreakdown.mockResolvedValueOnce(initialBreakdown).mockResolvedValueOnce(updatedBreakdown);
+
+    const { rerender } = render(<TaskBudgetCard taskId="42" active={false} liveStreaming liveUsage={sampleUsage} />);
+
+    expect(await screen.findByText("80k / 200k (40%)")).toBeVisible();
+    expect(screen.getByText("Cache cold")).toBeVisible();
+    expect(mockApi.taskUsageBreakdown).toHaveBeenCalledTimes(1);
+
+    // Same token and spend values should not trigger a redundant breakdown fetch.
+    rerender(<TaskBudgetCard taskId="42" active={false} liveStreaming liveUsage={{ ...sampleUsage }} />);
+    expect(mockApi.taskUsageBreakdown).toHaveBeenCalledTimes(1);
+
+    // Updated liveUsage from MainAgent chat SSE immediately refreshes breakdown telemetry.
+    rerender(
+      <TaskBudgetCard
+        taskId="42"
+        active={false}
+        liveStreaming
+        liveUsage={{
+          ...sampleUsage,
+          total_tokens: 560_000,
+          spend_usd: 0.51,
+        }}
+      />,
+    );
+
+    expect(await screen.findByText("150k / 200k (75%)")).toBeVisible();
+    expect(screen.getByText(/Cache warm/)).toBeVisible();
+    expect(mockApi.taskUsageBreakdown).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: /Usage by role & worker/i }));
+    expect(screen.getByText("mainagent")).toBeVisible();
+  });
 });

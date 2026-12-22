@@ -4,6 +4,7 @@ package report
 
 import (
 	"encoding/json"
+	"html/template"
 	"strings"
 	"testing"
 	"time"
@@ -199,5 +200,79 @@ func TestFindingsHTMLAssetsVerificationAndTraffic(t *testing.T) {
 	}
 	if strings.Contains(out, "\u2014") {
 		t.Errorf("HTML report contains em dash")
+	}
+}
+
+func TestFindingsHTMLCVSSAndCWEBadgesAndEscaping(t *testing.T) {
+	now := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
+	score := 9.3
+	vector := "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+
+	scored := &db.DBFinding{
+		ID:         501,
+		Severity:   "critical",
+		Name:       "Remote Code Execution",
+		VulnClass:  "Command Injection",
+		CVSSScore:  &score,
+		CVSSVector: vector,
+		CWEID:      "CWE-78",
+		CreatedAt:  now,
+	}
+	xssScored := &db.DBFinding{
+		ID:         502,
+		Severity:   "medium",
+		Name:       "Untrusted Scoring Metadata",
+		CVSSVector: `CVSS:4.0/<script>alert(1)</script>`,
+		CWEID:      `CWE-79"><img src=x onerror=alert(1)>`,
+		CreatedAt:  now.Add(-time.Minute),
+	}
+	plain := &db.DBFinding{
+		ID:        503,
+		Severity:  "low",
+		Name:      "Unscored Finding",
+		CreatedAt: now.Add(-2 * time.Minute),
+	}
+
+	out := string(FindingsHTML([]*db.DBFinding{nil, plain, xssScored, scored, nil}, now))
+
+	for _, want := range []string{
+		"CVSS 9.3",
+		vector,
+		"CWE-78",
+		"badge-cvss",
+		"badge-cwe",
+		"badge-vector",
+		"&lt;script&gt;alert(1)&lt;/script&gt;",
+		"CWE-79&#34;&gt;&lt;img src=x onerror=alert(1)&gt;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("HTML report missing %q", want)
+		}
+	}
+	if strings.Contains(out, "<script>") || strings.Contains(out, "<img src=x") {
+		t.Fatalf("raw XSS payload leaked from CVSSVector or CWEID")
+	}
+	if strings.Count(out, `class="badge badge-cvss"`) != 1 {
+		t.Errorf("expected 1 cvss badge (only scored finding), got %d", strings.Count(out, `class="badge badge-cvss"`))
+	}
+	if strings.Count(out, `class="badge badge-cwe"`) != 2 {
+		t.Errorf("expected 2 cwe badges, got %d", strings.Count(out, `class="badge badge-cwe"`))
+	}
+	if strings.Count(out, `class="badge badge-vector mono"`) != 2 {
+		t.Errorf("expected 2 vector badges, got %d", strings.Count(out, `class="badge badge-vector mono"`))
+	}
+	if strings.Contains(out, "\u2014") {
+		t.Errorf("HTML report contains em dash")
+	}
+}
+
+func TestRenderFindingsHTMLTemplateErrorFallback(t *testing.T) {
+	badTmpl := template.Must(template.New("bad").Parse(`{{.MissingField}}`))
+	out := string(renderFindingsHTML(badTmpl, htmlReportData{}))
+	if !strings.HasPrefix(out, "<!DOCTYPE html>") || !strings.Contains(out, "Failed to render") {
+		t.Fatalf("unexpected fallback HTML on template error: %q", out)
+	}
+	if strings.Contains(out, "\u2014") {
+		t.Fatalf("fallback HTML contains em dash")
 	}
 }

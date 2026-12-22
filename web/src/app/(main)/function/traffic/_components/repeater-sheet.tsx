@@ -62,12 +62,20 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
   const [replayError, setReplayError] = React.useState("");
   const [response, setResponse] = React.useState<TrafficReplayResponse | null>(null);
   const [copiedBody, setCopiedBody] = React.useState(false);
+  const [seedBodyTruncated, setSeedBodyTruncated] = React.useState(false);
+  const requestSeqRef = React.useRef(0);
+  const abortControllerRef = React.useRef<AbortController | null>(null);
 
   const tasksResource = useResource(open ? "repeater-tasks" : null, () => api.tasks());
   const tasks = React.useMemo(() => tasksResource.data?.tasks ?? [], [tasksResource.data]);
   const activeTaskId = tasksResource.data?.active ?? "";
 
   React.useEffect(() => {
+    requestSeqRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setSending(false);
+
     if (!open) return;
     if (seed?.rawRequest || seed?.exchange) {
       const parsed = parseRawHttpRequest(seed.rawRequest ?? "", {
@@ -79,16 +87,26 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
       setUrl(parsed.url);
       setHeadersText(parsed.headersText);
       setBody(parsed.body);
+      setSeedBodyTruncated(parsed.bodyTruncated);
     } else {
       setMethod("GET");
       setUrl(seed?.defaultHost ? `https://${seed.defaultHost}/` : "");
       setHeadersText("");
       setBody("");
+      setSeedBodyTruncated(false);
     }
     setRecord(true);
     setReplayError("");
     setResponse(null);
   }, [open, seed]);
+
+  React.useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   React.useEffect(() => {
     if (!open || tasks.length === 0) return;
@@ -131,6 +149,11 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
       return;
     }
 
+    const seq = ++requestSeqRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setSending(true);
     setReplayError("");
     try {
@@ -143,13 +166,18 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
         ...(body ? { body } : {}),
         record,
       });
+      if (seq !== requestSeqRef.current || controller.signal.aborted) return;
       setResponse(result);
       if (record) onRecorded?.();
     } catch (cause) {
+      if (seq !== requestSeqRef.current || controller.signal.aborted) return;
       const message = cause instanceof Error && cause.message ? cause.message : "Replay request failed";
       setReplayError(message);
     } finally {
-      setSending(false);
+      if (seq === requestSeqRef.current) {
+        abortControllerRef.current = null;
+        setSending(false);
+      }
     }
   }
 
@@ -201,7 +229,7 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
               </label>
               <ReadStatus resource={tasksResource} label="tasks" />
               <Select value={taskId} onValueChange={setTaskId} disabled={tasks.length === 0}>
-                <SelectTrigger id="repeater-task" aria-label="Task" size="sm" className="w-full">
+                <SelectTrigger id="repeater-task" aria-label="Task" size="sm" className="min-h-11 w-full sm:min-h-9">
                   <SelectValue placeholder={tasks.length === 0 ? "No tasks available" : "Select a task..."} />
                 </SelectTrigger>
                 <SelectContent>
@@ -223,7 +251,11 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
               </label>
               <div className="flex items-center gap-2">
                 <Select value={method} onValueChange={setMethod}>
-                  <SelectTrigger aria-label="Repeater HTTP method" size="sm" className="w-28 shrink-0 font-mono">
+                  <SelectTrigger
+                    aria-label="Repeater HTTP method"
+                    size="sm"
+                    className="min-h-11 w-28 shrink-0 font-mono sm:min-h-9"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -240,7 +272,7 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
                   placeholder="https://target.example.com/api/v1/resource"
                   value={url}
                   onChange={(event) => setUrl(event.target.value)}
-                  className="h-8 flex-1 font-mono text-xs"
+                  className="min-h-11 flex-1 font-mono text-xs sm:min-h-9"
                 />
               </div>
             </div>
@@ -265,6 +297,15 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
               <label htmlFor="repeater-body" className="font-medium text-foreground text-xs">
                 Request body
               </label>
+              {seedBodyTruncated ? (
+                <p
+                  role="note"
+                  className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-900 text-xs dark:border-amber-400/40 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  Captured request body was truncated at the storage preview limit and the @blob marker was stripped.
+                  Supply the complete body before sending.
+                </p>
+              ) : null}
               <Textarea
                 id="repeater-body"
                 aria-label="Request body"
@@ -287,7 +328,7 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
                 <Switch id="repeater-record" checked={record} onCheckedChange={setRecord} />
                 Record in traffic log
               </label>
-              <Button type="submit" size="sm" disabled={!canSend}>
+              <Button type="submit" size="sm" className="min-h-11 sm:min-h-9" disabled={!canSend}>
                 {sending ? <Spinner data-icon="inline-start" /> : <SendIcon aria-hidden="true" className="size-3.5" />}
                 {sending ? "Sending..." : "Send"}
               </Button>
@@ -298,7 +339,13 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold text-sm">Response</h2>
               {canCompareWithOriginal ? (
-                <Button type="button" variant="outline" size="xs" onClick={handleCompare}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="min-h-11 sm:min-h-9"
+                  onClick={handleCompare}
+                >
                   <GitCompareArrowsIcon aria-hidden="true" className="size-3.5" />
                   Compare with original
                 </Button>
@@ -368,6 +415,7 @@ export function RepeaterSheet({ open, seed, onOpenChange, onCompareWithOriginal,
                       type="button"
                       variant="ghost"
                       size="xs"
+                      className="min-h-11 sm:min-h-9"
                       disabled={!response.body}
                       onClick={() => void copyResponseBody()}
                     >

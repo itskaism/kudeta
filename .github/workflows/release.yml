@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.26"
+          go-version-file: go.mod
           cache: true
       - uses: actions/download-artifact@v8
         with:
@@ -63,9 +63,12 @@ jobs:
           KUDETA_PACKAGE_DIR: dist
         run: |
           ./build.sh --target "${KUDETA_TARGET_OS}/${KUDETA_TARGET_ARCH}"
-      - name: Smoke test Linux amd64 binary
+      - name: Smoke test Linux amd64 binaries
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
-        run: dist/kudeta-linux-amd64/kudeta -h
+        run: |
+          dist/kudeta-linux-amd64/kudeta -h
+          test -x dist/kudeta-linux-amd64/kudeta-egress-relay
+          test -x dist/kudeta-linux-amd64/kudeta-files
       - uses: actions/upload-artifact@v7
         with:
           name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -75,7 +78,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: bin-linux-${{ matrix.goarch }}
-          path: dist/kudeta-linux-${{ matrix.goarch }}/kudeta
+          path: |
+            dist/kudeta-linux-${{ matrix.goarch }}/kudeta
+            dist/kudeta-linux-${{ matrix.goarch }}/kudeta-egress-relay
+            dist/kudeta-linux-${{ matrix.goarch }}/kudeta-files
 
   # Collect all zips → create the GitHub Release
   release:

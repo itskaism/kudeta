@@ -1039,7 +1039,9 @@ WHERE exploration_id = $1 AND id IN (SELECT id FROM anc) ORDER BY id`, s.expID, 
 	if err != nil {
 		return nil, nil, err
 	}
+	defer nodeRows.Close()
 	nodes, err := scanNodes(nodeRows)
+	_ = nodeRows.Close()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1560,7 +1562,7 @@ func (f ActivitySessionFilter) cond(argStart int) (string, []any) {
 			seg = *f.MainSeg
 		}
 		if seg == 0 {
-			return " AND worker='mainagent' AND COALESCE(main_seg,0)=0", nil
+			return " AND worker='mainagent' AND (main_seg IS NULL OR main_seg = 0)", nil
 		}
 		return fmt.Sprintf(" AND worker='mainagent' AND main_seg=$%d", argStart), []any{seg}
 	case f.Worker != "":
@@ -1579,13 +1581,17 @@ func (s *ExplorationStore) ActivityPage(f ActivitySessionFilter, before int64, l
 	args := []any{s.expID}
 	cond, condArgs := f.cond(len(args) + 1)
 	args = append(args, condArgs...)
-	beforeArg := len(args) + 1
-	args = append(args, before)
+	beforeCond := ""
+	if before > 0 {
+		beforeArg := len(args) + 1
+		args = append(args, before)
+		beforeCond = fmt.Sprintf(" AND id < $%d", beforeArg)
+	}
 	limitArg := len(args) + 1
 	args = append(args, limit+1)
 	rows, err := s.db.Query(fmt.Sprintf(`SELECT `+activityCols+` FROM activity
-WHERE exploration_id=$1%s AND ($%d <= 0 OR id < $%d)
-ORDER BY id DESC LIMIT $%d`, cond, beforeArg, beforeArg, limitArg), args...)
+WHERE exploration_id=$1%s%s
+ORDER BY id DESC LIMIT $%d`, cond, beforeCond, limitArg), args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1617,13 +1623,19 @@ func (s *ExplorationStore) ActivityPageForTerminalIntent(nodeID, before int64, l
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.db.Query(`SELECT `+terminalActivityCols+` FROM activity a
+	args := []any{s.expID, nodeID}
+	beforeCond := ""
+	if before > 0 {
+		args = append(args, before)
+		beforeCond = "\n  AND a.id < $3"
+	}
+	args = append(args, limit+1)
+	rows, err := s.db.Query(fmt.Sprintf(`SELECT `+terminalActivityCols+` FROM activity a
 JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
 WHERE a.exploration_id=$1 AND a.node_id=$2
   AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped')
-  AND a.kind NOT IN ('thinking','usage')
-  AND ($3 <= 0 OR a.id < $3)
-ORDER BY a.id DESC LIMIT $4`, s.expID, nodeID, before, limit+1)
+  AND a.kind NOT IN ('thinking','usage')%s
+ORDER BY a.id DESC LIMIT $%d`, beforeCond, len(args)), args...)
 	if err != nil {
 		return nil, false, err
 	}

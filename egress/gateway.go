@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -440,6 +441,40 @@ func checkPathAmbiguity(u *url.URL) error {
 	return nil
 }
 
+var internalIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+}
+
+// isInternalIP reports whether ip falls in loopback, private, link-local,
+// unspecified, multicast, CGNAT, special-use, or NAT64 ranges that a hostname
+// alone must never authorize.
+func isInternalIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, prefix := range internalIPPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *Gateway) admit(ctx context.Context, u *url.URL) (string, error) {
 	host, port, err := authority(u)
 	if err != nil {
@@ -475,7 +510,7 @@ func (g *Gateway) admit(ctx context.Context, u *url.URL) (string, error) {
 			return "", errors.New("a resolved address is outside authorized scope")
 		}
 		// A hostname alone cannot authorize access to internal/metadata addresses.
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		if isInternalIP(ip) {
 			if !policy.ExplicitIPAllowed(ip.String(), port) {
 				return "", errors.New("internal targets require an explicit IP/CIDR authorization")
 			}

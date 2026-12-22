@@ -320,16 +320,15 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 }
 
 // resolveContextEffort resolves the effective effort override from ctx. An
-// explicit RunInfo.ReasoningEffort always applies; a role-default fallback
-// applies only when the active profile leaves ReasoningEffort unset.
-func resolveContextEffort(ctx context.Context, cfg agent.Config) (effort string, roleDefault bool) {
+// explicit RunInfo.ReasoningEffort always applies; a role-default fallback is
+// returned with roleDefault=true so applyEffortOverrideMode checks each
+// concrete provider or failover-pool member's cfg.ReasoningEffort per call.
+func resolveContextEffort(ctx context.Context, _ agent.Config) (effort string, roleDefault bool) {
 	if eff := strings.TrimSpace(agent.ReasoningEffortFrom(ctx)); eff != "" {
 		return eff, false
 	}
-	if strings.TrimSpace(cfg.ReasoningEffort) == "" {
-		if eff := strings.TrimSpace(agent.RoleDefaultEffortFrom(ctx)); eff != "" {
-			return eff, true
-		}
+	if eff := strings.TrimSpace(agent.RoleDefaultEffortFrom(ctx)); eff != "" {
+		return eff, true
 	}
 	return "", false
 }

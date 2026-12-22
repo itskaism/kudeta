@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -35,25 +36,55 @@ const (
 	maxReplayResponseBodyBytes = 2 << 20 // 2 MiB max response body returned
 	maxReplayMethodLen         = 16
 	replayRequestTimeout       = 30 * time.Second
+	replayObserveWait          = 300 * time.Millisecond
 )
 
 // trafficReplayHooks lets unit tests supply custom scope loaders, DNS lookup,
-// dialers, or TLS roots while still exercising the real egress.New gateway and
-// scope.Policy enforcement path. Nil in production.
+// dialers, TLS roots, or observe timing while still exercising the real
+// egress.New gateway and scope.Policy enforcement path. Nil in production.
 type trafficReplayHooks struct {
-	loadScope func(expID int64) (source, digest string, policy *scope.Policy, err error)
-	dial      func(ctx context.Context, network, address string) (net.Conn, error)
-	lookup    func(ctx context.Context, host string) ([]net.IP, error)
-	roots     *x509.CertPool
+	loadScope    func(expID int64) (source, digest string, policy *scope.Policy, err error)
+	dial         func(ctx context.Context, network, address string) (net.Conn, error)
+	lookup       func(ctx context.Context, host string) ([]net.IP, error)
+	roots        *x509.CertPool
+	observeDelay time.Duration
+	observeWait  time.Duration
+}
+
+// replayHeaderValue accepts either a single JSON string or a JSON array of
+// strings so callers can supply repeated HTTP headers such as Cookie or
+// X-Forwarded-For.
+type replayHeaderValue []string
+
+func (v *replayHeaderValue) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*v = nil
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var single string
+		if err := json.Unmarshal(data, &single); err != nil {
+			return err
+		}
+		*v = replayHeaderValue{single}
+		return nil
+	}
+	var multi []string
+	if err := json.Unmarshal(data, &multi); err != nil {
+		return errors.New("header value must be a string or string array")
+	}
+	*v = replayHeaderValue(multi)
+	return nil
 }
 
 type trafficReplayRequest struct {
-	TaskID  string            `json:"task_id"`
-	Method  string            `json:"method"`
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers"`
-	Body    string            `json:"body"`
-	Record  *bool             `json:"record"`
+	TaskID  string                       `json:"task_id"`
+	Method  string                       `json:"method"`
+	URL     string                       `json:"url"`
+	Headers map[string]replayHeaderValue `json:"headers"`
+	Body    string                       `json:"body"`
+	Record  *bool                        `json:"record"`
 }
 
 func isValidHTTPToken(s string) bool {
@@ -130,6 +161,38 @@ func checkReplayPathAmbiguity(u *url.URL) error {
 	return nil
 }
 
+var replayInternalIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+}
+
+// isInternalIP mirrors egress.isInternalIP for pre-flight replay IP checks.
+func isInternalIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, prefix := range replayInternalIPPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func checkReplayPolicyURL(policy *scope.Policy, u *url.URL, host string, port int) error {
 	if policy == nil || policy.Open() {
 		return errors.New("the operator must save an explicit authorized scope first")
@@ -149,13 +212,26 @@ func checkReplayPolicyURL(policy *scope.Policy, u *url.URL, host string, port in
 		if v, reason := policy.CheckIP(ip.String(), port); v != scope.Allow {
 			return fmt.Errorf("target IP denied by authorized scope: %s", reason)
 		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		if isInternalIP(ip) {
 			if !policy.ExplicitIPAllowed(ip.String(), port) {
 				return errors.New("internal targets require an explicit IP/CIDR authorization")
 			}
 		}
 	}
 	return nil
+}
+
+func isGatewayDenial(resp *http.Response, body []byte, truncated bool) bool {
+	if truncated || resp == nil {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusRequestEntityTooLarge,
+		http.StatusInternalServerError, http.StatusBadGateway:
+	default:
+		return false
+	}
+	return strings.HasPrefix(string(body), "KUDETA egress: ")
 }
 
 func sameReplayHost(headerHost, targetHost string, defaultPort int) bool {
@@ -227,27 +303,35 @@ func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
 		defaultPort = 443
 	}
 	cleanHeaders := make(http.Header, len(req.Headers))
-	for k, v := range req.Headers {
+	for k, vals := range req.Headers {
 		key := strings.TrimSpace(k)
 		if !isValidHTTPToken(key) {
 			writeErr(w, http.StatusBadRequest, "invalid header name: "+k)
 			return
 		}
-		if strings.ContainsAny(v, "\r\n\x00") {
-			writeErr(w, http.StatusBadRequest, "invalid header value for "+key)
-			return
+		for _, v := range vals {
+			if strings.ContainsAny(v, "\r\n\x00") {
+				writeErr(w, http.StatusBadRequest, "invalid header value for "+key)
+				return
+			}
 		}
 		if isHopByHopHeader(key) {
 			continue
 		}
 		if strings.EqualFold(key, "Host") {
-			if !sameReplayHost(v, u.Host, defaultPort) {
+			if len(vals) > 1 {
+				writeErr(w, http.StatusBadRequest, "multiple Host headers are not allowed")
+				return
+			}
+			if len(vals) == 1 && !sameReplayHost(vals[0], u.Host, defaultPort) {
 				writeErr(w, http.StatusBadRequest, "Host header must match target URL authority")
 				return
 			}
 			continue
 		}
-		cleanHeaders.Set(key, v)
+		for _, v := range vals {
+			cleanHeaders.Add(key, v)
+		}
 	}
 
 	t, ok := s.m.Task(taskID)
@@ -324,9 +408,12 @@ func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
 		obsDone    = make(chan struct{})
 	)
 	observe := func(ex egress.Exchange) {
+		if s.replayHooks != nil && s.replayHooks.observeDelay > 0 {
+			time.Sleep(s.replayHooks.observeDelay)
+		}
 		var recordedID string
 		if recordEnabled && tr != nil && taskNum > 0 {
-			id, rerr := tr.RecordObserved(traffic.ObservedExchange{
+			id, rerr := tr.RecordObservedSync(traffic.ObservedExchange{
 				Method:            ex.Method,
 				URL:               ex.URL,
 				Status:            ex.Status,
@@ -483,11 +570,16 @@ func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
 	truncated := len(limited) > maxReplayResponseBodyBytes
 	if truncated {
 		limited = limited[:maxReplayResponseBodyBytes]
-		// Closing resp.Body on a truncated body interrupts gateway io.Copy so
-		// Observe finishes capturing exchange_id before we read it.
+	}
+
+	obsWait := replayObserveWait
+	if s.replayHooks != nil && s.replayHooks.observeWait > 0 {
+		obsWait = s.replayHooks.observeWait
+	}
+	if !controlPlaneBlocked.Load() && !isGatewayDenial(resp, limited, truncated) {
 		select {
 		case <-obsDone:
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(obsWait):
 		}
 	}
 
@@ -503,21 +595,23 @@ func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "control-plane destination is not an allowed replay target")
 			return
 		}
-		msg := strings.TrimSpace(string(limited))
-		if msg == "" {
-			msg = "replay request rejected by egress gateway"
+		if isGatewayDenial(resp, limited, truncated) {
+			msg := strings.TrimSpace(string(limited))
+			if msg == "" {
+				msg = "replay request rejected by egress gateway"
+			}
+			switch resp.StatusCode {
+			case http.StatusBadRequest, http.StatusForbidden, http.StatusRequestEntityTooLarge:
+				writeErr(w, resp.StatusCode, msg)
+			default:
+				writeErr(w, http.StatusBadGateway, msg)
+			}
+			return
 		}
-		switch resp.StatusCode {
-		case http.StatusBadRequest, http.StatusForbidden, http.StatusRequestEntityTooLarge:
-			writeErr(w, resp.StatusCode, msg)
-		default:
-			writeErr(w, http.StatusBadGateway, msg)
-		}
-		return
-	}
-
-	if gotExchangeID != "" && tr != nil {
-		tr.Flush()
+		// Upstream response was successfully read, but Observe did not finish
+		// within obsWait (e.g. >2 MiB body or slow disk). Return 200 with an
+		// empty exchange_id instead of 502 or leaking the response body.
+		gotExchangeID = ""
 	}
 
 	headers := resp.Header

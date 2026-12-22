@@ -391,3 +391,163 @@ func TestServeBinaryExitsCleanlyOnSIGTERM(t *testing.T) {
 		t.Fatal("kudeta-files --serve did not exit promptly on SIGTERM")
 	}
 }
+
+func TestOpenCreateCancelAndFailureCleanup(t *testing.T) {
+	work := t.TempDir()
+
+	t.Run("canceling openCreate before writing bytes unlinks newly created empty file", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		operations["__CancelWriteTest"] = operation{
+			key:  "file_path",
+			kind: openCreate,
+			tool: func() actool.CoreTool {
+				return actool.Build(actool.Spec{
+					Name:        "__CancelWriteTest",
+					Description: "blocks without writing until ctx cancels",
+					Schema:      map[string]any{"type": "object"},
+					Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+						return permission.Allowed()
+					},
+					Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+						started <- struct{}{}
+						<-ctx.Done()
+						return actool.Result{}, ctx.Err()
+					},
+				})
+			},
+		}
+		t.Cleanup(func() { delete(operations, "__CancelWriteTest") })
+
+		target := filepath.Join(work, "nested", "canceled.txt")
+		ctx, cancel := context.WithCancel(context.Background())
+		input, _ := json.Marshal(map[string]any{"file_path": target})
+		rawReq, _ := json.Marshal(request{Op: "__CancelWriteTest", Workdir: work, Input: input})
+
+		respCh := make(chan response, 1)
+		go func() {
+			respCh <- handleRequest(ctx, rawReq)
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight openCreate tool did not start")
+		}
+		// File exists while tool is in-flight; canceling before any bytes are written must unlink it.
+		if _, err := os.Stat(target); err != nil {
+			t.Fatalf("expected newly created file to exist while in-flight: %v", err)
+		}
+		cancel()
+		resp := <-respCh
+		if !resp.Error {
+			t.Fatalf("expected error on cancel, got %+v", resp)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("newly created empty file was not cleaned up after cancel: err=%v", err)
+		}
+	})
+
+	t.Run("failed tool before writing bytes unlinks new file but preserves preexisting empty file", func(t *testing.T) {
+		operations["__FailWriteTest"] = operation{
+			key:  "file_path",
+			kind: openCreate,
+			tool: func() actool.CoreTool {
+				return actool.Build(actool.Spec{
+					Name:        "__FailWriteTest",
+					Description: "returns an error without writing",
+					Schema:      map[string]any{"type": "object"},
+					Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+						return permission.Allowed()
+					},
+					Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+						return actool.Errorf("simulated write validation failure"), nil
+					},
+				})
+			},
+		}
+		t.Cleanup(func() { delete(operations, "__FailWriteTest") })
+
+		// 1. Brand-new file must be unlinked when tool returns IsError with 0 bytes written.
+		newTarget := filepath.Join(work, "failed-new.txt")
+		inNew, _ := json.Marshal(map[string]any{"file_path": newTarget})
+		rawNew, _ := json.Marshal(request{Op: "__FailWriteTest", Workdir: work, Input: inNew})
+		resp := handleRequest(context.Background(), rawNew)
+		if !resp.Error {
+			t.Fatalf("expected tool error, got %+v", resp)
+		}
+		if _, err := os.Stat(newTarget); !os.IsNotExist(err) {
+			t.Fatalf("newly created empty file remained after failed tool: err=%v", err)
+		}
+
+		// 2. Pre-existing empty file must NOT be unlinked when tool fails.
+		existingTarget := filepath.Join(work, "existing-empty.txt")
+		if err := os.WriteFile(existingTarget, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		inExist, _ := json.Marshal(map[string]any{"file_path": existingTarget})
+		rawExist, _ := json.Marshal(request{Op: "__FailWriteTest", Workdir: work, Input: inExist})
+		resp = handleRequest(context.Background(), rawExist)
+		if !resp.Error {
+			t.Fatalf("expected tool error, got %+v", resp)
+		}
+		if _, err := os.Stat(existingTarget); err != nil {
+			t.Fatalf("pre-existing empty file was unexpectedly removed: %v", err)
+		}
+	})
+
+	t.Run("successful empty write keeps 0-byte file", func(t *testing.T) {
+		target := filepath.Join(work, "intentional-empty.txt")
+		in, _ := json.Marshal(map[string]any{"file_path": target, "content": ""})
+		raw, _ := json.Marshal(request{Op: "Write", Workdir: work, Input: in})
+		resp := handleRequest(context.Background(), raw)
+		if resp.Error {
+			t.Fatalf("empty Write failed: %+v", resp)
+		}
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatalf("intentional empty file missing: %v", err)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("intentional empty file size = %d, want 0", info.Size())
+		}
+	})
+
+	t.Run("pre-canceled context does not touch filesystem", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		target := filepath.Join(work, "never-created", "file.txt")
+		in, _ := json.Marshal(map[string]any{"file_path": target, "content": "x"})
+		raw, _ := json.Marshal(request{Op: "Write", Workdir: work, Input: in})
+		resp := handleRequest(ctx, raw)
+		if !resp.Error {
+			t.Fatalf("expected cancel error, got %+v", resp)
+		}
+		if _, err := os.Stat(filepath.Dir(target)); !os.IsNotExist(err) {
+			t.Fatalf("parent dir created despite pre-canceled ctx: err=%v", err)
+		}
+	})
+}
+
+func TestOpenCreateInRootRejectsSymlinkParentEscape(t *testing.T) {
+	work := t.TempDir()
+	outside := t.TempDir()
+
+	escapeDir := filepath.Join(work, "escape-dir")
+	if err := os.Symlink(outside, escapeDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Directly invoke openCreateInRoot (simulating a TOCTOU symlink swap after
+	// ResolveWorkspacePath) and verify os.Root prevents directory creation and
+	// file creation outside the workspace root.
+	f, cleanup, err := openCreateInRoot(work, filepath.Join("escape-dir", "nested", "pwn.txt"))
+	if err == nil {
+		if cleanup != nil {
+			cleanup(false)
+		}
+		_ = f.Close()
+		t.Fatal("openCreateInRoot allowed symlink escape outside workspace")
+	}
+	if _, statErr := os.Stat(filepath.Join(outside, "nested")); !os.IsNotExist(statErr) {
+		t.Fatalf("nested directory was created outside workspace: err=%v", statErr)
+	}
+}

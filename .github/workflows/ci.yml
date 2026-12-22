@@ -58,7 +58,7 @@ jobs:
         # keeps the database state deterministic.
         run: go test -p 1 ./...
       - name: go test -race (concurrent core packages)
-        run: go test -race -p 1 -count=1 ./llmauth ./llmpool ./scope ./egress ./guard ./sidequestion ./agent
+        run: go test -race -p 1 -count=1 ./llmauth ./llmpool ./scope ./egress ./guard ./sidequestion ./agent ./traffic
 
   # Reachable-vulnerability scan against the Go vulnerability database. Fails on a
   # finding so a vulnerable call site cannot ship silently.

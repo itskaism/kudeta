@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"sort"
@@ -129,10 +130,32 @@ func FindingsSARIFWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, now
 		if f == nil {
 			continue
 		}
-		cwe := extractCWE(f.VulnClass, f.Name, f.Summary, f.Report)
-		cwes := extractCWEs(f.VulnClass, f.Name, f.Summary, f.Report)
+		structuredCWE := normalizeCWEID(f.CWEID)
+		cwe := structuredCWE
+		var cwes []string
+		if structuredCWE != "" {
+			cwes = []string{structuredCWE}
+		} else {
+			cwe = extractCWE(f.VulnClass, f.Name, f.Summary, f.Report)
+			cwes = extractCWEs(f.VulnClass, f.Name, f.Summary, f.Report)
+		}
 		owasps := extractOWASPs(f.VulnClass, f.Name, f.Summary, f.Report)
-		cvss, hasCVSS := extractCVSS(f.Summary, f.Report, f.Evidence)
+
+		var (
+			cvss    float64
+			hasCVSS bool
+		)
+		if f.CVSSScore != nil && !math.IsNaN(*f.CVSSScore) && !math.IsInf(*f.CVSSScore, 0) && *f.CVSSScore >= 0 && *f.CVSSScore <= 10 {
+			cvss = *f.CVSSScore
+			hasCVSS = true
+		} else {
+			cvss, hasCVSS = extractCVSS(f.Summary, f.Report, f.Evidence)
+		}
+		cvssVector := strings.TrimSpace(f.CVSSVector)
+		if cvssVector == "" {
+			cvssVector = extractCVSSVector(f.Summary, f.Report, f.Evidence)
+		}
+
 		ruleID := sarifRuleID(f.VulnClass, cwe)
 		level := sarifLevel(f.Severity)
 		title := findingTitle(f.Name, f.VulnClass)
@@ -143,6 +166,15 @@ func FindingsSARIFWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, now
 			ruleProps := map[string]any{
 				"tags":              tags,
 				"security-severity": secSev,
+			}
+			if cwe != "" {
+				ruleProps["cwe_id"] = cwe
+			}
+			if hasCVSS {
+				ruleProps["cvss_score"] = cvss
+			}
+			if cvssVector != "" {
+				ruleProps["cvss_vector"] = cvssVector
 			}
 			ruleIdx[ruleID] = len(rules)
 			rules = append(rules, sarifRule{
@@ -163,6 +195,25 @@ func FindingsSARIFWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, now
 			}
 			curTags, _ := rules[idx].Properties["tags"].([]string)
 			rules[idx].Properties["tags"] = unionStringSlice(curTags, tags)
+			if cwe != "" {
+				if curCWE, _ := rules[idx].Properties["cwe_id"].(string); curCWE == "" {
+					rules[idx].Properties["cwe_id"] = cwe
+				}
+			}
+			if hasCVSS {
+				curScore, hadScore := rules[idx].Properties["cvss_score"].(float64)
+				if !hadScore || cvss > curScore {
+					rules[idx].Properties["cvss_score"] = cvss
+					if cvssVector != "" {
+						rules[idx].Properties["cvss_vector"] = cvssVector
+					}
+				}
+			}
+			if cvssVector != "" {
+				if curVec, _ := rules[idx].Properties["cvss_vector"].(string); curVec == "" {
+					rules[idx].Properties["cvss_vector"] = cvssVector
+				}
+			}
 		}
 
 		uris := sarifLocationsForFinding(f, assets)
@@ -192,9 +243,14 @@ func FindingsSARIFWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, now
 		}
 		if cwe != "" {
 			props["cwe"] = cwe
+			props["cwe_id"] = cwe
 		}
 		if hasCVSS {
 			props["cvss"] = cvss
+			props["cvss_score"] = cvss
+		}
+		if cvssVector != "" {
+			props["cvss_vector"] = cvssVector
 		}
 		if f.VerifiedAt != nil && !f.VerifiedAt.IsZero() {
 			props["verified_at"] = f.VerifiedAt.UTC().Format(time.RFC3339)
@@ -272,6 +328,38 @@ func sarifSecuritySeverity(severity string, cvss float64, hasCVSS bool) string {
 	default:
 		return "1.0"
 	}
+}
+
+func normalizeCWEID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if m := reCWE.FindStringSubmatch(s); len(m) == 2 {
+		return "CWE-" + m[1]
+	}
+	if len(s) <= 5 {
+		allDigits := true
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return "CWE-" + s
+		}
+	}
+	return strings.ToUpper(s)
+}
+
+func extractCVSSVector(fields ...string) string {
+	for _, field := range fields {
+		if m := reCVSSVector.FindString(field); m != "" {
+			return strings.TrimRight(strings.TrimSpace(m), ".,;:!?)}\\]'\"`")
+		}
+	}
+	return ""
 }
 
 func extractCWE(fields ...string) string {

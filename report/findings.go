@@ -16,9 +16,14 @@ import (
 	"github.com/itskaism/kudeta/db"
 )
 
-// sortForExport orders a copy of fs by severity rank, then newest first.
+// sortForExport orders a non-nil copy of fs by severity rank, then newest first.
 func sortForExport(fs []*db.DBFinding) []*db.DBFinding {
-	items := append([]*db.DBFinding(nil), fs...)
+	items := make([]*db.DBFinding, 0, len(fs))
+	for _, f := range fs {
+		if f != nil {
+			items = append(items, f)
+		}
+	}
 	sort.SliceStable(items, func(i, j int) bool {
 		ri, rj := severityOrder(items[i].Severity), severityOrder(items[j].Severity)
 		if ri != rj {

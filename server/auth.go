@@ -499,15 +499,72 @@ func (l *authLimiter) reset(key string) {
 	l.mu.Unlock()
 }
 
-// clientKey is the TCP peer host only: X-Forwarded-For is client-controlled
-// and must not be able to dodge the limiter. clientLogID still surfaces it for
-// an operator behind a reverse proxy.
-func clientKey(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+// authClientIP extracts the rate-limit client key. When r.RemoteAddr is a
+// loopback or private/Docker bridge peer (such as a local Caddy reverse proxy),
+// it inspects X-Forwarded-For and picks the rightmost non-private/non-loopback
+// IP (or the leftmost valid IP if all forwarded hops are private). Otherwise it
+// ignores X-Forwarded-For and returns the direct TCP peer host.
+func authClientIP(r *http.Request) string {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
-	return host
+	host = strings.Trim(host, "[]")
+	peerIP := net.ParseIP(host)
+	if peerIP == nil {
+		return host
+	}
+	if !isTrustedProxyPeer(peerIP) {
+		return peerIP.String()
+	}
+
+	var forwarded []net.IP
+	for _, hdr := range r.Header.Values("X-Forwarded-For") {
+		for part := range strings.SplitSeq(hdr, ",") {
+			if ip := parseForwardedIP(part); ip != nil {
+				forwarded = append(forwarded, ip)
+			}
+		}
+	}
+	if len(forwarded) == 0 {
+		return peerIP.String()
+	}
+	for i := len(forwarded) - 1; i >= 0; i-- {
+		if !isPrivateOrLoopbackIP(forwarded[i]) {
+			return forwarded[i].String()
+		}
+	}
+	return forwarded[0].String()
+}
+
+func isTrustedProxyPeer(ip net.IP) bool {
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+}
+
+func isPrivateOrLoopbackIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func parseForwardedIP(raw string) net.IP {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if ip := net.ParseIP(strings.Trim(s, "[]")); ip != nil {
+		return ip
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		return net.ParseIP(strings.Trim(h, "[]"))
+	}
+	return nil
+}
+
+// clientKey returns the auth rate-limiter key for r via authClientIP.
+func clientKey(r *http.Request) string {
+	return authClientIP(r)
 }
 
 func clientLogID(r *http.Request) string {

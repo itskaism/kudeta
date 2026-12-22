@@ -19,7 +19,9 @@ case "${1:-start}" in
     nohup interactsh-client "${extra[@]}" -json -o "$dir/events.jsonl" -v > "$dir/client.log" 2>&1 &
     echo $! > "$dir/pid"
     for _ in $(seq 1 20); do
-      u=$(grep -oE '[a-z0-9]{20}\.(oast|interactsh)\.[a-z.]+' "$dir/client.log" 2>/dev/null | head -1)
+      u=$(sed -E 's/\x1b\[[0-9;]*m//g' "$dir/client.log" 2>/dev/null \
+        | grep -oE '(^|[[:space:]])[a-z0-9]{20,}(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\.[a-z][a-z0-9-]{1,}([[:space:]]|$)' \
+        | tr -d '[:space:]' | head -1)
       [ -n "$u" ] && { printf '%s\n' "$u" > "$dir/url"; echo "$u"; exit 0; }
       sleep 0.5
     done

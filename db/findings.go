@@ -31,6 +31,9 @@ type DBFinding struct {
 	VulnClass       string
 	Name            string // readable title; display falls back to VulnClass
 	Severity        string
+	CVSSVector      string
+	CVSSScore       *float64
+	CWEID           string
 	Summary         string
 	Evidence        string
 	Worker          string
@@ -106,7 +109,8 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'candidate') RETURNING id`,
 
 // findingSelectCols is the shared projection of every finding list read.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''),
-f.severity, f.summary, f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'),
+f.severity, COALESCE(f.cvss_vector, ''), f.cvss_score, COALESCE(f.cwe_id, ''),
+f.summary, f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'),
 f.created_at, COALESCE(t.description, '') AS task_description, f.evidence_version,
 f.report_evidence_version,
 (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
@@ -124,6 +128,7 @@ func scanFindings(rows interface {
 		var assets string
 		var receipt []byte
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
+			&f.CVSSVector, &f.CVSSScore, &f.CWEID,
 			&f.Summary, &f.Evidence, &f.Worker, &assets, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
 			&f.VerificationState, &receipt, &f.VerificationRetestID, &f.VerifiedAt); err != nil {
@@ -448,13 +453,9 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	var query string
 	var args []any
 	if len(ids) > 0 {
-		placeholders := make([]string, len(ids))
-		for i, id := range ids {
-			placeholders[i] = fmt.Sprintf("$%d", i+1)
-			args = append(args, id)
-		}
 		query = `SELECT ` + cols + ` FROM findings f LEFT JOIN tasks t ON f.task_id=t.id
-WHERE f.id IN (` + strings.Join(placeholders, ",") + `) ` + order
+WHERE f.id = ANY($1::bigint[]) ` + order
+		args = []any{ids}
 	} else {
 		scoped, err := d.applyAssetScope(f)
 		if err != nil {
@@ -475,6 +476,7 @@ WHERE f.id IN (` + strings.Join(placeholders, ",") + `) ` + order
 		var assets string
 		var receipt []byte
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
+			&f.CVSSVector, &f.CVSSScore, &f.CWEID,
 			&f.Summary, &f.Evidence, &f.Worker, &assets, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
 			&f.VerificationState, &receipt, &f.VerificationRetestID, &f.VerifiedAt, &f.Report); err != nil {
@@ -601,7 +603,8 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	var receipt []byte
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report,'')
 FROM findings f LEFT JOIN tasks t ON f.task_id=t.id WHERE f.id=$1`, id).Scan(
-		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity, &f.Summary,
+		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
+		&f.CVSSVector, &f.CVSSScore, &f.CWEID, &f.Summary,
 		&f.Evidence, &f.Worker, &assets, &f.Status, &f.CreatedAt, &f.TaskDescription,
 		&f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
 		&f.VerificationState, &receipt, &f.VerificationRetestID, &f.VerifiedAt, &f.Report)
@@ -698,6 +701,38 @@ func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
 	return d.setFindingCol(id, "vulnclass", "vulnclass", vulnclass)
 }
 
+// SetFindingScoring persists structured CVSS vector/score and CWE ID on one finding.
+func (d *DB) SetFindingScoring(id int64, cvssVector *string, cvssScore *float64, clearScore bool, cweID *string) (int64, error) {
+	var (
+		sets []string
+		args []any
+	)
+	if cvssVector != nil {
+		args = append(args, strings.TrimSpace(*cvssVector))
+		sets = append(sets, fmt.Sprintf("cvss_vector = $%d", len(args)))
+	}
+	if clearScore {
+		sets = append(sets, "cvss_score = NULL")
+	} else if cvssScore != nil {
+		args = append(args, *cvssScore)
+		sets = append(sets, fmt.Sprintf("cvss_score = $%d", len(args)))
+	}
+	if cweID != nil {
+		args = append(args, strings.TrimSpace(*cweID))
+		sets = append(sets, fmt.Sprintf("cwe_id = $%d", len(args)))
+	}
+	if len(sets) == 0 {
+		return 0, nil
+	}
+	args = append(args, id)
+	res, err := d.Exec("UPDATE findings SET "+strings.Join(sets, ", ")+" WHERE id = $"+strconv.Itoa(len(args)), args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // FindingMeta is the standalone-row data grafted onto per-task finding nodes.
 type FindingMeta struct {
 	TrafficCount      int
@@ -705,6 +740,9 @@ type FindingMeta struct {
 	Status            string
 	VerificationState string
 	AssetIDs          []int64
+	CVSSVector        string
+	CVSSScore         *float64
+	CWEID             string
 }
 
 // FindingMetaByNodeID delegates to DB for AssetStore holders.
@@ -719,7 +757,8 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		return out, nil
 	}
 	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), COALESCE(verification_state,'legacy'), asset_ids,
-(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id)
+(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id),
+COALESCE(cvss_vector, ''), cvss_score, COALESCE(cwe_id, '')
 FROM findings WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
@@ -729,7 +768,8 @@ FROM findings WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 		var nodeID int64
 		var meta FindingMeta
 		var assets string
-		if err := rows.Scan(&nodeID, &meta.ID, &meta.Status, &meta.VerificationState, &assets, &meta.TrafficCount); err != nil {
+		if err := rows.Scan(&nodeID, &meta.ID, &meta.Status, &meta.VerificationState, &assets, &meta.TrafficCount,
+			&meta.CVSSVector, &meta.CVSSScore, &meta.CWEID); err != nil {
 			return out, err
 		}
 		_ = json.Unmarshal([]byte(assets), &meta.AssetIDs)

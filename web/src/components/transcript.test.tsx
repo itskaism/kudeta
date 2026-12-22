@@ -551,8 +551,28 @@ describe("live tool progress streaming", () => {
     expect(screen.queryByText("should never appear")).toBeNull();
     expect(screen.queryByText("orphan line")).toBeNull();
 
+    const pre = liveRegion.querySelector("pre");
+    expect(pre).not.toBeNull();
+    let simulatedScrollHeight = 480;
+    Object.defineProperty(pre as HTMLPreElement, "scrollHeight", {
+      configurable: true,
+      get: () => simulatedScrollHeight,
+    });
+    (pre as HTMLPreElement).scrollTop = 0;
+
     rerender(<Transcript activity={[call, progressUpdated]} fetchDetail={load} live />);
     expect(screen.getByRole("region", { name: "Live output for Bash" })).toHaveTextContent("443/tcp open https");
+    expect((pre as HTMLPreElement).scrollTop).toBe(480);
+
+    simulatedScrollHeight = 720;
+    rerender(
+      <Transcript
+        activity={[call, { ...progressUpdated, detail: `${progressUpdated.detail}\n8080/tcp open http-proxy` }]}
+        fetchDetail={load}
+        live
+      />,
+    );
+    expect((pre as HTMLPreElement).scrollTop).toBe(720);
 
     rerender(<Transcript activity={[call, progressUpdated, result]} fetchDetail={load} live />);
     expect(screen.queryByRole("region", { name: "Live output for Bash" })).toBeNull();

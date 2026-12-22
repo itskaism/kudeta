@@ -87,6 +87,16 @@ func (s *Server) authorizeTaskRequest(w http.ResponseWriter, r *http.Request, id
 		return s.injectOwnedQuery(w, r, identity, "task_id")
 	case "/api/chat/upload", "/api/chat/attachment":
 		return s.authorizeChatUpload(w, r, identity)
+	case "/api/traffic/passive":
+		if r.Method != http.MethodGet {
+			return denyAdminOnly(w)
+		}
+		return s.injectOwnedQuery(w, r, identity, "task_id")
+	case "/api/traffic/replay":
+		if r.Method != http.MethodPost {
+			return denyAdminOnly(w)
+		}
+		return s.authorizeTrafficReplay(w, r, identity)
 	}
 	if id, ok := pathSegment(path, "/api/tasks/"); ok {
 		return s.authorizeTaskID(w, identity, id)
@@ -236,6 +246,33 @@ func readReplayBody(r *http.Request, limit int64) ([]byte, bool) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, limit))
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	return raw, err == nil
+}
+
+// authorizeTrafficReplay inspects the replay JSON body's task_id (restoring
+// r.Body for the handler) and enforces ownership via authorizeTaskID.
+func (s *Server) authorizeTrafficReplay(w http.ResponseWriter, r *http.Request, identity *authIdentity) bool {
+	raw, ok := readReplayBody(r, taskBodyLimit)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return false
+	}
+	var body struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		if int64(len(raw)) >= taskBodyLimit {
+			writeErr(w, http.StatusRequestEntityTooLarge, "request payload exceeds maximum allowed size")
+			return false
+		}
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return false
+	}
+	taskID := strings.TrimSpace(body.TaskID)
+	if taskID == "" {
+		writeErr(w, http.StatusBadRequest, "task_id is required")
+		return false
+	}
+	return s.authorizeTaskID(w, identity, taskID)
 }
 
 // authorizeTaskIDsBody checks every task id in one batch body before anything

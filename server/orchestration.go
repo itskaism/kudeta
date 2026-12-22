@@ -803,35 +803,74 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 
 const catalogSeedDigestSettingKey = "catalog_seed_digest"
 
+func defaultTrafficToolAgents(toolName string) []string {
+	if toolName == "traffic_passive_scan" {
+		return []string{"worker", "planner", "pentest"}
+	}
+	return []string{"worker"}
+}
+
+func defaultOrchestrationToolAgents(toolName string) []string {
+	if toolName == "bind_finding_traffic" {
+		return []string{"reporter"}
+	}
+	return []string{"auto"}
+}
+
+func defaultPlatformToolAgents(toolName string) []string {
+	switch toolName {
+	case "mcp_status":
+		return []string{"auto", "worker", "pentest"}
+	case "ask_operator":
+		return []string{"planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"}
+	default:
+		return []string{"auto"}
+	}
+}
+
+func defaultRetestToolAgents(_ string) []string {
+	return []string{db.FindingRetestAgentKey}
+}
+
 // catalogSeedDigest returns a deterministic SHA-256 hex digest over all
-// built-in tool seeds, built-in prompt seeds, built-in agent specs, and
-// built-in skill visibility maps. Any change to a shipped definition shifts the
-// digest and triggers immediate re-seeding on startup.
+// built-in tool seeds, runtime tool seeds, default tool-agent bindings,
+// built-in prompt seeds, built-in agent specs, and built-in skill visibility
+// maps. Any change to a shipped definition shifts the digest and triggers
+// immediate re-seeding on startup.
 func (s *Server) catalogSeedDigest() string {
 	h := sha256.New()
 	fmt.Fprintf(h, "db_builtins:%s\n", db.BuiltinCatalogDigest())
 
-	builtinTools := append([]agent.ToolSeed(nil), agent.BuiltinToolSeeds()...)
-	sort.Slice(builtinTools, func(i, j int) bool { return builtinTools[i].Key < builtinTools[j].Key })
-	for _, seed := range builtinTools {
-		schema, _ := json.Marshal(seed.Schema)
-		agents := append([]string(nil), seed.Agents...)
-		sort.Strings(agents)
-		fmt.Fprintf(h, "builtin_tool:%s\x00%s\x00%s\x00%s\n", seed.Key, seed.Desc, schema, strings.Join(agents, ","))
+	writeToolSeeds := func(tag string, list []agent.ToolSeed) {
+		sorted := append([]agent.ToolSeed(nil), list...)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Key < sorted[j].Key })
+		for _, seed := range sorted {
+			schema, _ := json.Marshal(seed.Schema)
+			agents := append([]string(nil), seed.Agents...)
+			sort.Strings(agents)
+			fmt.Fprintf(h, "%s:%s\x00%s\x00%s\x00%s\n", tag, seed.Key, seed.Desc, schema, strings.Join(agents, ","))
+		}
 	}
+	writeToolSeeds("builtin_tool", agent.BuiltinToolSeeds())
+	writeToolSeeds("runtime_tool", agent.RuntimeBuiltinToolSeeds())
 
-	writeCoreTools := func(tag string, list []actool.CoreTool) {
+	writeCoreTools := func(tag string, list []actool.CoreTool, agentsFor func(string) []string) {
 		sorted := append([]actool.CoreTool(nil), list...)
 		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name() < sorted[j].Name() })
 		for _, tool := range sorted {
 			schema, _ := json.Marshal(tool.InputSchema())
-			fmt.Fprintf(h, "%s:%s\x00%s\x00%s\n", tag, tool.Name(), tool.Description(), schema)
+			var agents []string
+			if agentsFor != nil {
+				agents = append([]string(nil), agentsFor(tool.Name())...)
+				sort.Strings(agents)
+			}
+			fmt.Fprintf(h, "%s:%s\x00%s\x00%s\x00%s\n", tag, tool.Name(), tool.Description(), schema, strings.Join(agents, ","))
 		}
 	}
-	writeCoreTools("traffic_tool", traffic.SeedToolMetas())
-	writeCoreTools("orch_tool", s.orchestrationTools())
-	writeCoreTools("platform_tool", s.platformTools())
-	writeCoreTools("retest_tool", s.findingRetestTools())
+	writeCoreTools("traffic_tool", traffic.SeedToolMetas(), defaultTrafficToolAgents)
+	writeCoreTools("orch_tool", s.orchestrationTools(), defaultOrchestrationToolAgents)
+	writeCoreTools("platform_tool", s.platformTools(), defaultPlatformToolAgents)
+	writeCoreTools("retest_tool", s.findingRetestTools(), defaultRetestToolAgents)
 
 	prompts := agent.BuiltinPromptSeeds()
 	promptKeys := make([]string, 0, len(prompts))
@@ -915,26 +954,16 @@ func (s *Server) seedOrchestrationTools() {
 
 func (s *Server) seedOrchestrationAndPlatformToolRows() error {
 	var firstErr error
-	autoBindings, _ := json.Marshal([]string{"auto"})
 	for _, t := range s.orchestrationTools() {
 		schema, _ := json.Marshal(t.InputSchema())
-		bindings := autoBindings
-		if t.Name() == "bind_finding_traffic" {
-			bindings = json.RawMessage(`["reporter"]`)
-		}
+		bindings, _ := json.Marshal(defaultOrchestrationToolAgents(t.Name()))
 		if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	for _, t := range s.platformTools() {
 		schema, _ := json.Marshal(t.InputSchema())
-		bindings := autoBindings
-		switch t.Name() {
-		case "mcp_status":
-			bindings = json.RawMessage(`["auto","worker","pentest"]`)
-		case "ask_operator":
-			bindings = json.RawMessage(`["planner","mainagent","worker","auto","pentest","reporter","retester"]`)
-		}
+		bindings, _ := json.Marshal(defaultPlatformToolAgents(t.Name()))
 		if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -955,7 +984,7 @@ func (s *Server) runOrchestrationMigrations() {
 	s.seedTrafficPassiveScanBindings()
 	s.seedWorkerWritebackBindings()
 	s.seedMainAgentRuntimeBindings()
-	s.seedAutoReportFindingBinding()
+	s.unbindAutoReportFindingDefault()
 	s.unbindGoalMetDefault()
 	s.unbindStaleBuiltinTools()
 	s.reseedGoalsPrompt()
@@ -1111,27 +1140,41 @@ func defaultPromptForAgent(agentKey string) string {
 // reseedPromptDefault appends the current builtin default as a new version and
 // activates it once, unless the agent is absent, the template empty, or the
 // current version already equals the template. Old versions stay recoverable.
+// The migration flag is persisted only when every DB lookup and write succeeds.
 func (s *Server) reseedPromptDefault(flag, agentKey, label string) {
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+	if v, _, err := s.m.pg.GetSetting(flag); err != nil {
+		log.Printf("[prompts] failed to read reseed flag %s for %s: %v", flag, agentKey, err)
+		return
+	} else if v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
 	a, err := s.m.pg.GetAgentByKey(agentKey)
-	if err != nil || a == nil {
+	if err != nil {
+		log.Printf("[prompts] failed to load agent %s for prompt reseed: %v", agentKey, err)
+		return
+	}
+	if a == nil {
 		return
 	}
 	tmpl := defaultPromptForAgent(agentKey)
 	if tmpl == "" {
 		return
 	}
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[prompts] failed to read current prompt for %s: %v", agentKey, err)
 		return
 	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh %s prompt to the new default: %v", agentKey, err)
-		return
+	if cur != tmpl {
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] failed to refresh %s prompt to the new default: %v", agentKey, err)
+			return
+		}
+		log.Printf("[prompts] %s prompt: appended a new default version (%s, one-time)", agentKey, label)
 	}
-	log.Printf("[prompts] %s prompt: appended a new default version (%s, one-time)", agentKey, label)
+	if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+		log.Printf("[prompts] failed to save reseed flag %s for %s: %v", flag, agentKey, err)
+	}
 }
 
 func (s *Server) reseedGoalsPrompt() {
@@ -1311,13 +1354,16 @@ func (s *Server) seedReporterAgent() {
 	log.Printf("[reporter] seeded the report-writer agent + finding trigger")
 }
 
-func (s *Server) seedAutoReportFindingBinding() {
-	const flag = "auto_report_finding_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+// unbindAutoReportFindingDefault retires the legacy default binding of
+// report_finding on task-less auto once while leaving later manual rebinds
+// intact.
+func (s *Server) unbindAutoReportFindingDefault() {
+	const flag = "auto_report_finding_unbind_v1"
+	if v, _, err := s.m.pg.GetSetting(flag); err != nil || v == "true" {
 		return
 	}
-	if err := s.m.pg.AddAgentToToolBinding("auto", []string{"report_finding"}); err != nil {
-		log.Printf("[auto] report_finding default binding failed: %v", err)
+	if err := s.m.pg.RemoveAgentFromTool("auto", "report_finding"); err != nil {
+		log.Printf("[auto] failed to unbind report_finding: %v", err)
 		return
 	}
 	_ = s.m.pg.SetSetting(flag, "true")

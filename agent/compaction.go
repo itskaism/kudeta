@@ -562,11 +562,17 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 	return out.String()
 }
 
+type compactorVars struct{ DataDir, Now string }
+
+func compactorSystem() string {
+	return renderSystem("compactor", compressionSystemPrompt, compactorVars{Now: nowStr()}) + antiSlopCompactNote()
+}
+
 // compress makes the body call on the agent's model with thinking disabled.
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
 	ctx, prov := applyRoleEffort(ctx, c.prov, "compactor", "")
 	message, _, _, err := prov.Complete(ctx, llm.CompletionRequest{
-		System:    []string{compressionSystemPrompt + antiSlopCompactNote()},
+		System:    []string{compactorSystem()},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
 		MaxTokens: 1500,
 		Thinking:  "disabled",

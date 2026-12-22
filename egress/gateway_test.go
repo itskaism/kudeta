@@ -1220,3 +1220,131 @@ func TestGatewayObserveCompletesBeforeClientEOF(t *testing.T) {
 		})
 	}
 }
+
+func TestIsInternalIPHardenedRanges(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1",
+		"::1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"fc00::1",
+		"169.254.169.254",
+		"fe80::1",
+		"0.0.0.0",
+		"0.1.2.3",
+		"::",
+		"224.0.0.1",
+		"ff02::1",
+		"100.64.0.1",
+		"100.100.100.200",
+		"100.127.255.254",
+		"192.0.0.1",
+		"198.18.0.1",
+		"198.19.255.254",
+		"240.0.0.1",
+		"255.255.255.254",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b:1::1",
+		"::ffff:100.100.100.200",
+		"::ffff:0.1.2.3",
+		"::ffff:198.18.0.1",
+	}
+	for _, raw := range blocked {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			t.Fatalf("failed to parse test IP %q", raw)
+		}
+		if !isInternalIP(ip) {
+			t.Errorf("isInternalIP(%q) = false, want true", raw)
+		}
+	}
+	if !isInternalIP(nil) {
+		t.Errorf("isInternalIP(nil) = false, want true")
+	}
+
+	public := []string{
+		"1.1.1.1",
+		"8.8.8.8",
+		"100.128.0.1",
+		"192.0.2.10",
+		"198.20.0.1",
+		"198.51.100.1",
+		"203.0.113.9",
+		"2606:4700:4700::1111",
+	}
+	for _, raw := range public {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			t.Fatalf("failed to parse public test IP %q", raw)
+		}
+		if isInternalIP(ip) {
+			t.Errorf("isInternalIP(%q) = true, want false", raw)
+		}
+	}
+}
+
+func TestGatewayBlocksCGNATSpecialAndNAT64UnlessExplicitlyAuthorized(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "OK")
+	}))
+	defer target.Close()
+	tu, _ := url.Parse(target.URL)
+	_, port, _ := net.SplitHostPort(tu.Host)
+
+	blockedIPs := []string{
+		"100.100.100.200",
+		"100.64.0.1",
+		"0.1.2.3",
+		"192.0.0.1",
+		"198.18.0.1",
+		"240.0.0.1",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::1",
+	}
+
+	for _, resolved := range blockedIPs {
+		t.Run("hostname_blocked_"+resolved, func(t *testing.T) {
+			var dials atomic.Int32
+			_, client := gatewayClient(t, Options{
+				Policy: testPolicy(t, "allow meta.test:"+port),
+				Lookup: func(context.Context, string) ([]net.IP, error) {
+					return []net.IP{net.ParseIP(resolved)}, nil
+				},
+				Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+					dials.Add(1)
+					return nil, errors.New("should not dial")
+				},
+			})
+			status, _ := response(t, client, http.MethodGet, "http://meta.test:"+port+"/latest/meta-data/")
+			if status != http.StatusForbidden {
+				t.Fatalf("resolved %s status=%d, want 403", resolved, status)
+			}
+			if dials.Load() != 0 {
+				t.Fatalf("resolved %s dialed %d times, want 0", resolved, dials.Load())
+			}
+		})
+	}
+
+	t.Run("explicit_ip_allowed_permits_exact_cgnat_ip", func(t *testing.T) {
+		var dialed atomic.Value
+		_, client := gatewayClient(t, Options{
+			Policy: testPolicy(t, "allow meta.test:"+port+"\nallow 100.100.100.200:"+port),
+			Lookup: func(context.Context, string) ([]net.IP, error) {
+				return []net.IP{net.ParseIP("100.100.100.200")}, nil
+			},
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				dialed.Store(address)
+				return (&net.Dialer{}).DialContext(ctx, network, tu.Host)
+			},
+		})
+		status, body := response(t, client, http.MethodGet, "http://meta.test:"+port+"/ok")
+		if status != http.StatusOK || body != "OK" {
+			t.Fatalf("explicit IP status=%d body=%q, want 200 OK", status, body)
+		}
+		if got, _ := dialed.Load().(string); got != net.JoinHostPort("100.100.100.200", port) {
+			t.Fatalf("dialed=%q, want pinned 100.100.100.200:%s", got, port)
+		}
+	})
+}

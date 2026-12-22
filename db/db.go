@@ -77,12 +77,19 @@ func isPostgresDeadlock(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "40P01"
 }
 
-const schemaDigestSettingKey = "schema_digest"
+const (
+	schemaDigestSettingKey = "schema_digest"
+	operatorSchemaVersion  = "operator_schema_v1"
+)
 
-// schemaDigest returns the SHA-256 hex digest of the embedded schema.sql.
+// schemaDigest returns the SHA-256 hex digest of the embedded schema.sql and
+// companion operator RBAC schema version.
 func schemaDigest() string {
-	sum := sha256.Sum256([]byte(schemaSQL))
-	return hex.EncodeToString(sum[:])
+	h := sha256.New()
+	h.Write([]byte(schemaSQL))
+	h.Write([]byte("\x00"))
+	h.Write([]byte(operatorSchemaVersion))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // schemaAlreadyApplied reports whether settings already records the current
@@ -241,6 +248,9 @@ func Open(dsn string) (*DB, error) {
 			if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
 				return fmt.Errorf("apply schema: %w", err)
 			}
+			if err := ensureOperatorSchema(context.Background(), conn); err != nil {
+				return fmt.Errorf("ensure operator schema: %w", err)
+			}
 			if _, err := conn.ExecContext(context.Background(),
 				`INSERT INTO settings(key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
 				schemaDigestSettingKey, wantDigest); err != nil {
@@ -249,9 +259,6 @@ func Open(dsn string) (*DB, error) {
 		}
 		if err := d.backfillSecrets(context.Background(), conn); err != nil {
 			return fmt.Errorf("backfill secrets: %w", err)
-		}
-		if err := ensureOperatorSchema(context.Background(), conn); err != nil {
-			return fmt.Errorf("ensure operator schema: %w", err)
 		}
 		if err := ensureHotIndexes(context.Background(), conn); err != nil {
 			return fmt.Errorf("ensure hot indexes: %w", err)
@@ -283,11 +290,15 @@ func ensureHotIndexes(ctx context.Context, conn *sql.Conn) error {
 		return nil
 	}
 	const stmts = `
+CREATE INDEX IF NOT EXISTS idx_act_result_usage_cov ON activity(exploration_id, id)
+    INCLUDE (kind, node_id, worker, main_seg, tool, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+    WHERE kind IN ('result', 'usage');
 CREATE INDEX IF NOT EXISTS idx_act_kind_created ON activity(created_at DESC)
     INCLUDE (input_tokens, output_tokens, cache_read_tokens)
     WHERE kind = 'result';
 CREATE INDEX IF NOT EXISTS idx_act_node_id_fk ON activity(node_id) WHERE node_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_findings_node_id_fk ON findings(node_id) WHERE node_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_server_logs_created_at ON server_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_expnodes_exp_kind_id ON exploration_nodes(exploration_id, kind, id DESC);
 CREATE INDEX IF NOT EXISTS idx_expnodes_exp_kind_state ON exploration_nodes(exploration_id, kind, state);
 CREATE INDEX IF NOT EXISTS idx_runtime_messages_unread ON runtime_agent_messages(exploration_id, recipient_id, id) WHERE state <> 'acknowledged';
@@ -299,6 +310,7 @@ BEGIN
     IF to_regclass('llm_usage') IS NOT NULL THEN
         EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts DESC)';
         EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_worker_ts ON llm_usage(worker, ts DESC) WHERE worker = ''judge''';
+        EXECUTE 'CREATE INDEX IF NOT EXISTS idx_llm_usage_task_ts_id ON llm_usage(task_id, ts DESC, id DESC)';
     END IF;
     IF to_regclass('llm_records') IS NOT NULL AND EXISTS (
         SELECT 1 FROM information_schema.columns
@@ -653,10 +665,15 @@ var DefaultBuiltinMaxTurns = map[string]int{
 	"pentest":   50,
 }
 
-const dbBuiltinsDigestSettingKey = "db_builtins_digest"
+const (
+	dbBuiltinsDigestSettingKey = "db_builtins_digest"
+	nodriverMCPArgs            = `["/app/tools/nodriver-mcp/server.py"]`
+	nodriverMCPEnv             = `{"CHROME_PATH":"/opt/kudeta-browser/chrome","KUDETA_DATA_DIR":"/app/data","NODRIVER_PLATFORM":"Win32","NODRIVER_TZ":"Asia/Jakarta","NODRIVER_LOCALE":"id-ID"}`
+)
 
 // BuiltinCatalogDigest returns a deterministic SHA-256 hex digest over the
-// built-in agent specs, default turn limits, and built-in skill visibility map.
+// built-in agent specs, default turn limits, built-in MCP specs, and built-in
+// skill visibility map.
 func BuiltinCatalogDigest() string {
 	h := sha256.New()
 	for _, a := range builtinAgents {
@@ -688,6 +705,8 @@ func BuiltinCatalogDigest() string {
 		sort.Strings(agents)
 		fmt.Fprintf(h, "skill:%s=%s\n", sk, strings.Join(agents, ","))
 	}
+	fmt.Fprintf(h, "mcp:browser\x00%s\x00%s\x00%s\n", defaultBrowserArgs, staleUABrowserArgs, invalidBrowserArgs)
+	fmt.Fprintf(h, "mcp:nodriver\x00%s\x00%s\n", nodriverMCPArgs, nodriverMCPEnv)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -770,31 +789,32 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	if _, err := d.Exec(`DELETE FROM settings WHERE key = 'output_language'`); err != nil {
 		return fmt.Errorf("retire output_language setting: %w", err)
 	}
-	if err := d.seedBrowserMCP(); err != nil {
-		return fmt.Errorf("seed browser mcp: %w", err)
-	}
-	// nodriver reaches gated challenge pages without Playwright's control plane.
-	const nodriverEnv = `{"CHROME_PATH":"/opt/kudeta-browser/chrome","KUDETA_DATA_DIR":"/app/data","NODRIVER_PLATFORM":"Win32","NODRIVER_TZ":"Asia/Jakarta","NODRIVER_LOCALE":"id-ID"}`
-	if _, err := d.Exec(`
+	// The ScopeSentry placeholder is seeded by schema.sql because a raw psql
+	// import must produce it too. Built-in MCP specs and skill visibility are
+	// gated behind the catalog digest fast path so steady-state restarts skip
+	// redundant upserts while fresh and upgraded databases stay synced.
+	if !skipCatalog {
+		if err := d.seedBrowserMCP(); err != nil {
+			return fmt.Errorf("seed browser mcp: %w", err)
+		}
+		// nodriver reaches gated challenge pages without Playwright's control plane.
+		if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
 VALUES ('nodriver', 'stdio', 'python3', $1, $2, false)
 ON CONFLICT (name) DO NOTHING`,
-		`["/app/tools/nodriver-mcp/server.py"]`, nodriverEnv); err != nil {
-		return fmt.Errorf("seed nodriver mcp: %w", err)
-	}
-	if _, err := d.Exec(`
+			nodriverMCPArgs, nodriverMCPEnv); err != nil {
+			return fmt.Errorf("seed nodriver mcp: %w", err)
+		}
+		if _, err := d.Exec(`
 UPDATE mcp_servers SET env = $1
-WHERE name = 'nodriver' AND env::text NOT LIKE '%NODRIVER_TZ%'`, nodriverEnv); err != nil {
-		return fmt.Errorf("upgrade nodriver mcp env: %w", err)
-	}
-	if _, err := d.Exec(`
+WHERE name = 'nodriver' AND env::text NOT LIKE '%NODRIVER_TZ%'`, nodriverMCPEnv); err != nil {
+			return fmt.Errorf("upgrade nodriver mcp env: %w", err)
+		}
+		if _, err := d.Exec(`
 UPDATE mcp_servers SET env = jsonb_set(env, '{CHROME_PATH}', '"/opt/kudeta-browser/chrome"'::jsonb, true)
 WHERE name = 'nodriver' AND env::text LIKE '%ms-playwright%'`); err != nil {
-		return fmt.Errorf("upgrade nodriver chrome path: %w", err)
-	}
-	// The ScopeSentry placeholder is seeded by schema.sql because a raw psql
-	// import must produce it too.
-	if !skipCatalog {
+			return fmt.Errorf("upgrade nodriver chrome path: %w", err)
+		}
 		if err := d.SeedBuiltinSkillVisibility(); err != nil {
 			return fmt.Errorf("seed skill visibility: %w", err)
 		}

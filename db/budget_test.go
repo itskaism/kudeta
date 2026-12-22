@@ -4,6 +4,7 @@ package db
 import (
 	"context"
 	"math"
+	"strconv"
 	"testing"
 )
 
@@ -296,5 +297,88 @@ RETURNING id`, es.ID(), profID).Scan(&taskID); err != nil {
 	}
 	if uAct.TotalTokens != 1_530_000 || math.Abs(uAct.CacheHitRate-0.95) > 1e-9 || math.Abs(uAct.SpendUSD-0.735) > 1e-9 {
 		t.Fatalf("activity fallback math mismatch: %+v", uAct)
+	}
+}
+
+func TestTaskBudgetIncludesRetesterTaskIDRows(t *testing.T) {
+	pg, es := openExploration(t, "budget-retester", "goal")
+	if err := pg.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	profName := "Budget Retester Profile"
+	profID, err := pg.SaveProfile(&LLMProfile{
+		Name:                profName,
+		Format:              "anthropic",
+		BaseURL:             "https://api.anthropic.com",
+		Model:               "claude-sonnet-4-5",
+		Streaming:           true,
+		PriceInputPerM:      4.0,
+		PriceOutputPerM:     20.0,
+		PriceCacheReadPerM:  0.40,
+		PriceCacheWritePerM: 5.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteProfile(profID) })
+
+	var taskID int64
+	if err := pg.QueryRow(`
+INSERT INTO tasks(name, description, goal, exploration_id, llm_profile_id, active_llm_profile_id)
+VALUES ('budget-retester-task', 'desc', 'goal', $1, $2, $2)
+RETURNING id`, es.ID(), profID).Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+	taskIDStr := strconv.FormatInt(taskID, 10)
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM llm_usage WHERE exploration_id=$1 OR task_id=$2`, es.ID(), taskIDStr)
+		_, _ = pg.Exec(`DELETE FROM tasks WHERE id=$1`, taskID)
+	})
+
+	// Worker row carries both exploration_id and task_id (must be counted once).
+	if err := pg.InsertLLMUsage(&LLMUsage{
+		TaskID:        taskIDStr,
+		ExplorationID: es.ID(),
+		Worker:        "worker:Worker-1",
+		Model:         "claude-sonnet-4-5",
+		ProfileName:   profName,
+		InputTokens:   500_000,
+		OutputTokens:  50_000,
+		CacheRead:     400_000,
+		Status:        "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Retester row carries task_id only (exploration_id IS NULL).
+	if err := pg.InsertLLMUsage(&LLMUsage{
+		TaskID:        taskIDStr,
+		ExplorationID: 0,
+		Worker:        "retester",
+		Model:         "claude-sonnet-4-5",
+		ProfileName:   profName,
+		InputTokens:   200_000,
+		OutputTokens:  25_000,
+		CacheRead:     100_000,
+		Status:        "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Expected combined totals:
+	//   input = 700_000 (non_cached = 200_000 -> 0.20 * 4.0 = 0.80)
+	//   cache_read = 500_000 -> 0.50 * 0.40 = 0.20
+	//   output = 75_000 -> 0.075 * 20.0 = 1.50
+	//   total_tokens = 775_000, spend_usd = 2.50
+	u, err := pg.ComputeTaskBudgetUsage(ctx, es.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.InputTokens != 700_000 || u.OutputTokens != 75_000 || u.CacheReadTokens != 500_000 || u.TotalTokens != 775_000 {
+		t.Fatalf("retester tokens mismatch: %+v", u)
+	}
+	if math.Abs(u.SpendUSD-2.50) > 1e-9 {
+		t.Fatalf("spend_usd=%v, want 2.50", u.SpendUSD)
 	}
 }

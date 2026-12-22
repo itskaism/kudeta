@@ -28,6 +28,7 @@ const (
 	passiveMaxLimit        = 200
 	passiveMaxEvidenceLen  = 240
 	defaultPassiveScanRows = 2000
+	maxPassiveScanRows     = 5000
 )
 
 // PassiveScanOptions scopes a zero-packet passive security scan over captured traffic.
@@ -36,6 +37,7 @@ type PassiveScanOptions struct {
 	TaskID      int64  `json:"task_id,omitempty"`
 	MinSeverity string `json:"min_severity,omitempty"` // high | medium | low | info
 	Limit       int    `json:"limit,omitempty"`        // default 50, max 200
+	MaxRows     int    `json:"max_rows,omitempty"`     // default 2000, hard max 5000
 }
 
 // PassiveFinding is one deduplicated passive observation over already-captured traffic.
@@ -133,7 +135,9 @@ func (t *Traffic) PassiveScan(ctx context.Context, opts PassiveScanOptions) ([]P
 		limit = passiveMaxLimit
 	}
 
-	t.Flush()
+	if err := t.FlushContext(ctx); err != nil {
+		return nil, err
+	}
 
 	var (
 		qb   strings.Builder
@@ -164,11 +168,15 @@ LEFT JOIN exchange_bodies b ON b.id = e.id`)
 			args = append(args, "%://"+authority+"/%", "%://"+authority+"?%", "%://"+authority)
 		}
 	}
-	qb.WriteString(` ORDER BY e.ts DESC, e.id DESC`)
-	if opts.TaskID <= 0 && strings.TrimSpace(opts.Host) == "" {
-		qb.WriteString(` LIMIT ?`)
-		args = append(args, defaultPassiveScanRows)
+	scanRows := opts.MaxRows
+	if scanRows <= 0 {
+		scanRows = defaultPassiveScanRows
 	}
+	if scanRows > maxPassiveScanRows {
+		scanRows = maxPassiveScanRows
+	}
+	qb.WriteString(` ORDER BY e.ts DESC, e.id DESC LIMIT ?`)
+	args = append(args, scanRows)
 
 	rows, err := t.db.QueryContext(ctx, qb.String(), args...)
 	if err != nil {

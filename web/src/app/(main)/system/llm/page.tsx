@@ -111,10 +111,10 @@ const CANONICAL_ROLE_ORDER = [
 ] as const;
 
 const DEFAULT_ROLE_EFFORT: Record<string, "high" | "medium" | "low"> = {
-  planner: "high",
-  worker: "high",
   retester: "high",
   pentest: "high",
+  planner: "medium",
+  worker: "medium",
   mainagent: "medium",
   auto: "medium",
   goals: "low",
@@ -1258,7 +1258,7 @@ function RoleRoutingCard({
   const orderedRoles = React.useMemo(() => {
     const rank = new Map<string, number>(CANONICAL_ROLE_ORDER.map((key, index) => [key, index]));
     return agents
-      .filter((agent) => agent.builtin)
+      .filter((agent) => agent.builtin || rank.has(agent.key))
       .sort((left, right) => {
         const leftRank = rank.get(left.key) ?? Number.MAX_SAFE_INTEGER;
         const rightRank = rank.get(right.key) ?? Number.MAX_SAFE_INTEGER;

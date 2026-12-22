@@ -480,6 +480,9 @@ export interface Finding {
   name?: string;
   severity: Severity;
   status: FindingStatus;
+  cvss_vector?: string;
+  cvss_score?: number;
+  cwe_id?: string;
   summary: string;
   evidence: string;
   report?: string;
@@ -1836,7 +1839,7 @@ export interface TrafficReplayRequest {
   task_id: string;
   method: string;
   url: string;
-  headers?: Record<string, string>;
+  headers?: Record<string, string | string[]>;
   body?: string;
   record?: boolean;
 }

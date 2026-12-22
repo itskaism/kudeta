@@ -19,12 +19,14 @@ func TestWave5CHotIndexesPresent(t *testing.T) {
 	}
 
 	expected := []string{
-		"idx_act_result_usage",
+		"idx_act_result_usage_cov",
 		"idx_act_kind_created",
 		"idx_act_node_id_fk",
 		"idx_findings_node_id_fk",
+		"idx_server_logs_created_at",
 		"idx_llm_usage_ts",
 		"idx_llm_usage_worker_ts",
+		"idx_llm_usage_task_ts_id",
 		"idx_llm_records_task",
 		"idx_expnodes_exp_kind_id",
 		"idx_expnodes_exp_kind_state",
@@ -40,7 +42,7 @@ func TestWave5CHotIndexesPresent(t *testing.T) {
 			t.Errorf("missing expected index %q: %v", name, err)
 			continue
 		}
-		if name == "idx_act_result_usage" && indexDef == "" {
+		if name == "idx_act_result_usage_cov" && indexDef == "" {
 			t.Errorf("empty indexdef for %s", name)
 		}
 	}
@@ -233,5 +235,30 @@ func TestRewrittenQueriesCanUsePGIndexes(t *testing.T) {
 	planRecords := explain(`SELECT id FROM llm_records WHERE task_id = $1 ORDER BY ts DESC`, "42")
 	if !strings.Contains(planRecords, "idx_llm_records_task") {
 		t.Errorf("llm_records task_id query did not plan idx_llm_records_task:\n%s", planRecords)
+	}
+
+	// Refresh activity's visibility map and planner stats so PostgreSQL evaluates
+	// index-only scans on idx_act_result_usage_cov accurately after earlier tests
+	// populate activity in the shared test database.
+	_, _ = d.Exec(`VACUUM ANALYZE activity`)
+
+	planActCov := explain(`SELECT COALESCE(node_id, 0), COALESCE(worker, ''), COALESCE(main_seg, 0), COALESCE(tool, ''), kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM activity WHERE exploration_id = $1 AND kind IN ('result', 'usage') ORDER BY id`, int64(42))
+	if !strings.Contains(planActCov, "idx_act_result_usage_cov") {
+		t.Errorf("deduplicatedActivityTokens query did not plan idx_act_result_usage_cov:\n%s", planActCov)
+	}
+
+	planTel := explain(`SELECT input_tokens, cache_read, cache_write, COALESCE(model, ''), COALESCE(profile_name, ''), ts FROM llm_usage WHERE task_id = $1 AND status = 'ok' AND input_tokens > 0 ORDER BY ts DESC, id DESC LIMIT 1`, "42")
+	if !strings.Contains(planTel, "idx_llm_usage_task_ts_id") {
+		t.Errorf("LatestTaskLLMTelemetry query did not plan idx_llm_usage_task_ts_id:\n%s", planTel)
+	}
+
+	planLogs := explain(`SELECT id FROM server_logs WHERE created_at < now()`)
+	if !strings.Contains(planLogs, "idx_server_logs_created_at") {
+		t.Errorf("server_logs retention query did not plan idx_server_logs_created_at:\n%s", planLogs)
+	}
+
+	planCmds := explain(`SELECT use.id, result.detail FROM activity use LEFT JOIN activity result ON result.exploration_id = use.exploration_id AND result.tool_use_id = use.tool_use_id AND result.kind = 'tool_result' WHERE use.kind = 'tool_use' AND use.exploration_id = $1 ORDER BY use.id DESC LIMIT 20`, int64(42))
+	if !strings.Contains(planCmds, "idx_act_tool_call") {
+		t.Errorf("ListCommands query did not plan idx_act_tool_call:\n%s", planCmds)
 	}
 }

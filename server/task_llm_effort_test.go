@@ -655,6 +655,7 @@ func TestExecutionBoundaryControlPlaneDestinations(t *testing.T) {
 		"socks:1080",
 		"postgres:5432",
 		"impersonate:8081",
+		"172.20.0.2:8443",
 	}
 	for _, addr := range blocked {
 		if !isControlPlaneDestination(addr, peers) {
@@ -671,7 +672,7 @@ func TestExecutionBoundaryControlPlaneDestinations(t *testing.T) {
 		"127.0.0.1:38421",
 		"93.184.216.34:443",
 		"93.184.216.34:1080",
-		"172.20.0.2:8443",
+		"172.20.0.2:9443",
 	}
 	for _, addr := range allowed {
 		if isControlPlaneDestination(addr, peers) {

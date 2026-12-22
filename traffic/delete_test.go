@@ -3,9 +3,15 @@
 package traffic
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -519,5 +525,213 @@ func TestDeleteRemovesExchangeMeta(t *testing.T) {
 	}
 	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta`); got != 0 {
 		t.Fatalf("after DeleteAll exchange_meta rows=%d, want 0", got)
+	}
+}
+
+func TestDeleteOlderThanRemovesExchangesMetaAndOrphanBlobs(t *testing.T) {
+	tr, dir := openTraffic(t)
+
+	now := time.Now().Truncate(time.Second)
+	oldTime := now.Add(-48 * time.Hour)
+	cutoff := now.Add(-24 * time.Hour)
+	newTime := now.Add(-1 * time.Hour)
+
+	oldOnlyBody := bytes.Repeat([]byte("OLD_ONLY_BLOB_"), maxInlineBody/14+20)
+	sharedBody := bytes.Repeat([]byte("SHARED_BLOB_DATA_"), maxInlineBody/17+20)
+	newOnlyBody := bytes.Repeat([]byte("NEW_ONLY_BLOB_"), maxInlineBody/14+20)
+
+	oldID1, err := tr.RecordObserved(ObservedExchange{
+		Method: "GET", URL: "https://old.example.com/one", Status: 200,
+		ResponseHeaders: http.Header{"Content-Type": {"text/plain"}},
+		ResponseBody:    oldOnlyBody,
+		CapturedAt:      oldTime,
+	}, ExchangeSource{TaskID: 10, CapturedAt: oldTime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID2, err := tr.RecordObserved(ObservedExchange{
+		Method: "GET", URL: "https://old.example.com/shared", Status: 200,
+		ResponseHeaders: http.Header{"Content-Type": {"text/plain"}},
+		ResponseBody:    sharedBody,
+		CapturedAt:      oldTime.Add(time.Minute),
+	}, ExchangeSource{TaskID: 10, CapturedAt: oldTime.Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID1, err := tr.RecordObserved(ObservedExchange{
+		Method: "GET", URL: "https://new.example.com/shared", Status: 200,
+		ResponseHeaders: http.Header{"Content-Type": {"text/plain"}},
+		ResponseBody:    sharedBody,
+		CapturedAt:      newTime,
+	}, ExchangeSource{TaskID: 20, CapturedAt: newTime})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID2, err := tr.RecordObserved(ObservedExchange{
+		Method: "GET", URL: "https://new.example.com/two", Status: 200,
+		ResponseHeaders: http.Header{"Content-Type": {"text/plain"}},
+		ResponseBody:    newOnlyBody,
+		CapturedAt:      newTime.Add(time.Minute),
+	}, ExchangeSource{TaskID: 20, CapturedAt: newTime.Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.Flush()
+
+	blobHash := func(id string) string {
+		t.Helper()
+		var h string
+		if err := tr.DB().QueryRow(`SELECT resp_blob FROM exchange_bodies WHERE id=?`, id).Scan(&h); err != nil || h == "" {
+			t.Fatalf("blob hash for %s: h=%q err=%v", id, h, err)
+		}
+		return h
+	}
+	oldOnlyHash := blobHash(oldID1)
+	sharedHash := blobHash(oldID2)
+	newOnlyHash := blobHash(newID2)
+	_ = newID1
+
+	deleted, err := tr.DeleteOlderThan(cutoff)
+	if err != nil || deleted != 2 {
+		t.Fatalf("DeleteOlderThan=(%d, %v), want (2, nil)", deleted, err)
+	}
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchanges`); got != 2 {
+		t.Fatalf("remaining exchanges=%d, want 2", got)
+	}
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta`); got != 2 {
+		t.Fatalf("remaining exchange_meta=%d, want 2", got)
+	}
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta WHERE task_id=10`); got != 0 {
+		t.Fatalf("expired task 10 meta rows=%d, want 0", got)
+	}
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta WHERE task_id=20`); got != 2 {
+		t.Fatalf("active task 20 meta rows=%d, want 2", got)
+	}
+
+	oldBlobPath := filepath.Join(dir, "_blobs", "sha256", oldOnlyHash[:2], oldOnlyHash+".bin")
+	if _, err := os.Stat(oldBlobPath); !os.IsNotExist(err) {
+		t.Fatalf("unreferenced old blob survived: %v", err)
+	}
+	for _, keepHash := range []string{sharedHash, newOnlyHash} {
+		p := filepath.Join(dir, "_blobs", "sha256", keepHash[:2], keepHash+".bin")
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("live blob %s removed: %v", keepHash, err)
+		}
+	}
+
+	// Second call with same cutoff is a clean no-op.
+	if deleted2, err := tr.DeleteOlderThan(cutoff); err != nil || deleted2 != 0 {
+		t.Fatalf("second DeleteOlderThan=(%d, %v), want (0, nil)", deleted2, err)
+	}
+}
+
+func TestDeleteHostConcurrentRecordNoResurrection(t *testing.T) {
+	tr, _ := openTraffic(t)
+	now := time.Now()
+
+	// Phase 1: deterministic resurrection check. Enqueue async items for target
+	// without calling Flush, then immediately delete under wmu. None of those
+	// queued items may resurrect after DeleteHost returns.
+	for i := range 25 {
+		if _, err := tr.RecordObserved(ObservedExchange{
+			Method: "GET", URL: fmt.Sprintf("https://resurrect.example.com/pre/%d", i), Status: 200,
+			ResponseBody: []byte("pre"), CapturedAt: now,
+		}, ExchangeSource{TaskID: 55, CapturedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted, err := tr.DeleteHost("resurrect.example.com")
+	if err != nil {
+		t.Fatalf("DeleteHost: %v", err)
+	}
+	if deleted != 25 {
+		t.Fatalf("DeleteHost deleted=%d, want 25", deleted)
+	}
+	// Wait past observedFlushInterval and verify zero rows resurfaced.
+	time.Sleep(observedFlushInterval * 3)
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchanges WHERE host='resurrect.example.com'`); got != 0 {
+		t.Fatalf("resurrected rows=%d, want 0", got)
+	}
+
+	// Phase 2: concurrent delete + async RecordObserved + FlushContext stress under -race.
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; !stop.Load() && i < 60; i++ {
+				host := "churn.example.com"
+				if i%2 == 0 {
+					host = "keep.example.com"
+				}
+				_, _ = tr.RecordObserved(ObservedExchange{
+					Method: "GET", URL: fmt.Sprintf("https://%s/w%d/%d", host, worker, i), Status: 200,
+					ResponseBody: []byte("payload"), CapturedAt: now,
+				}, ExchangeSource{TaskID: int64(worker + 1), CapturedAt: now})
+			}
+		}(g)
+	}
+	for range 8 {
+		if _, err := tr.DeleteHost("churn.example.com"); err != nil {
+			t.Errorf("concurrent DeleteHost: %v", err)
+		}
+		if err := tr.FlushContext(context.Background()); err != nil {
+			t.Errorf("FlushContext: %v", err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	// Final delete after producers stop must leave zero churn rows even after flush timer.
+	if _, err := tr.DeleteHost("churn.example.com"); err != nil {
+		t.Fatalf("final DeleteHost: %v", err)
+	}
+	time.Sleep(observedFlushInterval * 2)
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchanges WHERE host='churn.example.com'`); got != 0 {
+		t.Fatalf("post-delete churn rows=%d, want 0", got)
+	}
+}
+
+func TestFlushContextIndexAndSyncRecord(t *testing.T) {
+	tr, _ := openTraffic(t)
+
+	// Verify idx_ex_meta_task exists in schema.
+	var idxCount int
+	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_ex_meta_task'`).Scan(&idxCount); err != nil {
+		t.Fatal(err)
+	}
+	if idxCount != 1 {
+		t.Fatalf("idx_ex_meta_task count=%d, want 1", idxCount)
+	}
+
+	// Cancelled context returns context.Canceled immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := tr.FlushContext(ctx); err != context.Canceled {
+		t.Fatalf("FlushContext(canceled)=%v, want context.Canceled", err)
+	}
+
+	// RecordObservedSync commits synchronously without needing Flush.
+	id, err := tr.RecordObservedSync(ObservedExchange{
+		Method: "POST", URL: "https://sync-check.example.com/item", Status: 201,
+		ResponseBody: []byte("created"), CapturedAt: time.Now(),
+	}, ExchangeSource{TaskID: 88})
+	if err != nil || id == "" {
+		t.Fatalf("RecordObservedSync=(%q, %v)", id, err)
+	}
+	countNoFlush, err := tr.CountNoFlush()
+	if err != nil || countNoFlush != 1 {
+		t.Fatalf("CountNoFlush=(%d, %v), want (1, nil)", countNoFlush, err)
+	}
+
+	// After Close, RecordObservedSync fails cleanly without returning an ID.
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if badID, err := tr.RecordObservedSync(ObservedExchange{
+		Method: "GET", URL: "https://sync-check.example.com/after-close", Status: 200,
+	}, ExchangeSource{TaskID: 88}); err == nil || badID != "" {
+		t.Fatalf("RecordObservedSync after Close = (%q, %v), want error", badID, err)
 	}
 }

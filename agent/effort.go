@@ -133,11 +133,12 @@ func hasConfiguredEffort(p llm.Provider) bool {
 // sidequestion.boundProvider, or llmpool.Pool):
 //  1. An explicit effort argument or RunInfo.ReasoningEffort on ctx always wins
 //     and is carried as an explicit override.
-//  2. Otherwise, if p (or any Unwrap() inner provider) declares an explicit
-//     operator-configured profile effort, that profile effort is left untouched.
-//  3. Otherwise, DefaultEffortForRole(agentKey) is attached via
-//     WithRoleDefaultEffort so managedProvider applies it transparently when
-//     the resolved profile has no explicit ReasoningEffort configured.
+//  2. Otherwise, DefaultEffortForRole(agentKey) is always attached via
+//     WithRoleDefaultEffort, even when the head provider has an explicit
+//     operator-configured profile effort. Each concrete provider/pool member
+//     checks its own cfg.ReasoningEffort per call so pinned profiles keep their
+//     explicit effort while rotated pins and failover successors with unset
+//     ReasoningEffort still receive the role default.
 func applyRoleEffort(ctx context.Context, prov llm.Provider, agentKey, explicit string) (context.Context, llm.Provider) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -158,7 +159,7 @@ func applyRoleEffort(ctx context.Context, prov llm.Provider, agentKey, explicit 
 	}
 
 	roleEffort := DefaultEffortForRole(agentKey)
-	if roleEffort == "" || hasConfiguredEffort(prov) {
+	if roleEffort == "" {
 		return ctx, prov
 	}
 	return WithRoleDefaultEffort(ctx, roleEffort), prov

@@ -3,6 +3,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"time"
 )
@@ -67,4 +68,32 @@ func (d *DB) DeleteTerminalTasksBefore(cutoff time.Time, skip []int64) ([]Expire
 		deleted = append(deleted, task)
 	}
 	return deleted, errors.Join(errs...)
+}
+
+// DeleteLLMRecordsBefore prunes recorded LLM request/response debug bodies
+// older than cutoff. Returns the deleted row count.
+func (d *DB) DeleteLLMRecordsBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := d.ExecContext(ctx, `DELETE FROM llm_records WHERE ts < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// DeleteServerLogsBefore prunes persisted server_logs rows older than cutoff.
+// Returns the deleted row count.
+func (d *DB) DeleteServerLogsBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := d.ExecContext(ctx, `DELETE FROM server_logs WHERE created_at < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }

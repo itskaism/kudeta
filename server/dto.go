@@ -324,15 +324,18 @@ type FindingDTO struct {
 	VerifiedAt            string                     `json:"verified_at,omitempty"`
 	VerificationReceipt   json.RawMessage            `json:"verification_receipt,omitempty"`
 
-	ID        string `json:"id"`
-	FindingID string `json:"finding_id,omitempty"`
-	VulnClass string `json:"vulnclass"`
-	Name      string `json:"name,omitempty"`
-	Severity  string `json:"severity"`
-	Status    string `json:"status"`
-	Summary   string `json:"summary"`
-	Evidence  string `json:"evidence"`
-	Report    string `json:"report,omitempty"`
+	ID         string   `json:"id"`
+	FindingID  string   `json:"finding_id,omitempty"`
+	VulnClass  string   `json:"vulnclass"`
+	Name       string   `json:"name,omitempty"`
+	Severity   string   `json:"severity"`
+	Status     string   `json:"status"`
+	CVSSVector string   `json:"cvss_vector,omitempty"`
+	CVSSScore  *float64 `json:"cvss_score,omitempty"`
+	CWEID      string   `json:"cwe_id,omitempty"`
+	Summary    string   `json:"summary"`
+	Evidence   string   `json:"evidence"`
+	Report     string   `json:"report,omitempty"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -429,6 +432,12 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 			d.TrafficCount = m.TrafficCount
 			d.VerificationState = m.VerificationState
 			d.Assets = findingAssetDTOs(m.AssetIDs, assets)
+			d.CVSSVector = m.CVSSVector
+			if m.CVSSScore != nil {
+				score := *m.CVSSScore
+				d.CVSSScore = &score
+			}
+			d.CWEID = m.CWEID
 		}
 		out = append(out, d)
 	}
@@ -474,11 +483,17 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Name:                  f.Name,
 		Severity:              f.Severity,
 		Status:                status,
+		CVSSVector:            f.CVSSVector,
+		CWEID:                 f.CWEID,
 		Summary:               f.Summary,
 		Evidence:              f.Evidence,
 		Report:                f.Report,
 		TS:                    rfc3339(f.CreatedAt),
 		Assets:                findingAssetDTOs(f.AssetIDs, assets),
+	}
+	if f.CVSSScore != nil {
+		score := *f.CVSSScore
+		d.CVSSScore = &score
 	}
 	if f.VerificationRetestID != nil {
 		d.VerificationRetestID = i64s(*f.VerificationRetestID)

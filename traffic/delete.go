@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // DeleteHost removes every exchange whose host contains the substring — the
@@ -19,7 +20,6 @@ import (
 // are shared between hosts and collected afterwards instead. Returns the rows
 // deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
-	t.Flush()
 	like := "%" + host + "%"
 	t.wmu.Lock()
 	locked := true
@@ -28,6 +28,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 			t.wmu.Unlock()
 		}
 	}()
+	t.drainBatchLocked()
 
 	// Resolved before the rows go: the index is the only record of which
 	// directories a substring match hit.
@@ -74,7 +75,6 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // to evidence live elsewhere and are untouched. Returns rows deleted and bytes
 // of index returned.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
-	t.Flush()
 	t.wmu.Lock()
 	locked := true
 	defer func() {
@@ -82,6 +82,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 			t.wmu.Unlock()
 		}
 	}()
+	t.drainBatchLocked()
 
 	before := t.indexBytes()
 	trees, err := t.allHostTrees()
@@ -117,6 +118,83 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 		return deleted, 0, err
 	}
 	return deleted, reclaimed, nil
+}
+
+// DeleteOlderThan removes exchanges (along with their bodies, exchange_meta,
+// full-text entries, and blob references) captured strictly before cutoff.Unix(),
+// then reclaims space and garbage-collects unreferenced blobs.
+func (t *Traffic) DeleteOlderThan(cutoff time.Time) (int64, error) {
+	if t == nil || t.db == nil {
+		return 0, nil
+	}
+	cutoffUnix := cutoff.Unix()
+	t.wmu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			t.wmu.Unlock()
+		}
+	}()
+	t.drainBatchLocked()
+
+	legacyPaths, err := t.legacyExchangePaths(`ts < ? AND path <> ''`, cutoffUnix)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := t.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	deleted, err := t.deleteWhere(tx, `ts < ?`, cutoffUnix)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit traffic retention deletion: %w", err)
+	}
+	for _, rel := range legacyPaths {
+		if !filepath.IsLocal(rel) {
+			continue
+		}
+		full := filepath.Join(t.dir, rel)
+		if !pathWithin(t.dir, full) {
+			continue
+		}
+		if err := os.RemoveAll(full); err != nil {
+			log.Printf("[traffic] failed to remove expired legacy exchange %s: %v", full, err)
+		}
+	}
+	if deleted > 0 {
+		t.reclaim()
+	}
+	locked = false
+	t.wmu.Unlock()
+	if deleted > 0 {
+		if err := t.gcBlobs(); err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, nil
+}
+
+func (t *Traffic) legacyExchangePaths(where string, args ...any) ([]string, error) {
+	rows, err := t.db.Query(`SELECT path FROM exchanges WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, rows.Err()
 }
 
 // allHostTrees lists every host directory of the legacy layout, including ones
@@ -396,8 +474,8 @@ func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, tas
 }
 
 func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
-	t.Flush()
 	t.wmu.Lock()
+	t.drainBatchLocked()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
 		if rollbackErr := stage.rollbackLocked(); rollbackErr != nil {
@@ -454,7 +532,6 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	if t == nil {
 		return nil
 	}
-	t.Flush()
 	t.wmu.Lock()
 	locked := true
 	defer func() {
@@ -462,6 +539,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 			t.wmu.Unlock()
 		}
 	}()
+	t.drainBatchLocked()
 
 	parent := filepath.Join(t.dir, "_delete_staging")
 	entries, err := os.ReadDir(parent)

@@ -398,6 +398,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	cfg.ProfileID = p.ID
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -523,9 +524,15 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// Match the provider cache when this config is the stored active profile, so
 	// task chains and bindings share one rate limiter with the global path.
 	if active, _ := s.m.pg.ActiveProfile(); active != nil {
-		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg.SameEndpoint(cfg) {
-			cfg.ProfileID = active.ID
-			prov, _, _ = s.providerForProfile(active.ID)
+		if activeCfg, ok := s.loadProfileConfig(active.ID); ok {
+			candidate := cfg
+			if candidate.ProfileID == 0 {
+				candidate.ProfileID = active.ID
+			}
+			if activeCfg.SameEndpoint(candidate) {
+				cfg.ProfileID = active.ID
+				prov, _, _ = s.providerForProfile(active.ID)
+			}
 		}
 	}
 	if prov == nil {
@@ -595,6 +602,7 @@ func (s *Server) loadProfileConfigRow(id int64) (*db.LLMProfile, agent.Config, b
 		return nil, agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	cfg.ProfileID = p.ID
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -1544,14 +1552,16 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateProfileAgents()
-	if _, ok := s.loadLLMConfig(); !ok {
+	loadedCfg, ok := s.loadLLMConfig()
+	if !ok {
 		writeErr(w, 500, "saved provider is unavailable")
 		return
 	}
-	if err := s.applyLLM(cfg); err != nil {
+	if err := s.applyLLM(loadedCfg); err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
+	cfg = loadedCfg
 	log.Printf("[engine] LLM configured via UI: %s / %s", cfg.Provider(), cfg.Model)
 	s.getLLM(w, r)
 }

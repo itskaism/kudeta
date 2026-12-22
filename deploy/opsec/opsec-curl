@@ -101,6 +101,10 @@ expand() {
     -e "s/{host}/${host:-x}/g" -e "s/{rand}/$RANDOM$RANDOM/g"
 }
 
+redact_proxy() {
+  printf '%s' "$1" | sed -E 's#^(([a-zA-Z0-9+.-]+://)?)[^/]+@#\1***@#'
+}
+
 if [ -n "$host" ] && is_public "$host"; then
   if [ "${#proxies[@]}" -gt 0 ]; then
     base=$(( $(printf '%s' "$host:$task" | cksum | awk '{print $1}') % ${#proxies[@]} ))
@@ -166,7 +170,9 @@ fi
 if [ -n "$host" ]; then
   ident="plain-$h"
   [ -n "$profile" ] && ident="${profile##*/}"
-  printf '%s\t%s\t%s\t%s\ttask=%s\n' "$(date -u +%FT%TZ)" "$host" "$ident" "${proxy:-direct}" "$task" >> "$opsec_dir/egress.log" 2>/dev/null || true
+  safe_proxy="direct"
+  [ -n "$proxy" ] && safe_proxy="$(redact_proxy "$proxy")"
+  printf '%s\t%s\t%s\t%s\ttask=%s\n' "$(date -u +%FT%TZ)" "$host" "$ident" "$safe_proxy" "$task" >> "$opsec_dir/egress.log" 2>/dev/null || true
 fi
 
 exec_args=("${QS[@]}" "${hdr[@]}")
@@ -174,13 +180,22 @@ exec_args=("${QS[@]}" "${hdr[@]}")
 [ -n "$jar" ] && exec_args+=(--cookie "$jar" --cookie-jar "$jar")
 
 hdrfile=""
+strikestmp=""
+cleanup_tmp() {
+  [ -n "${hdrfile:-}" ] && rm -f "$hdrfile"
+  [ -n "${strikestmp:-}" ] && rm -f "$strikestmp"
+}
+trap cleanup_tmp EXIT
+trap 'cleanup_tmp; trap - INT; kill -INT $$' INT
+trap 'cleanup_tmp; trap - TERM; kill -TERM $$' TERM
+
 if [ -n "$host" ]; then
   hdrfile=$(mktemp)
   exec_args+=(-D "$hdrfile")
 fi
 
 # A dead hop must not end the call: on a connect failure (7) burn it and try the
-# next pool slot, at most twice. Timeouts (28) stay single — they are ambiguous.
+# next pool slot, at most twice. Timeouts (28) stay single because they are ambiguous.
 tries=0
 while :; do
   "$real_curl" "${exec_args[@]}" "$@"
@@ -195,8 +210,12 @@ while :; do
   exec_args=("${QS[@]}" "${hdr[@]}")
   exec_args+=(--proxy "$proxy")
   [ -n "$jar" ] && exec_args+=(--cookie "$jar" --cookie-jar "$jar")
+  if [ -n "$hdrfile" ]; then
+    : > "$hdrfile"
+    exec_args+=(-D "$hdrfile")
+  fi
   tries=$((tries + 1))
-  printf 'opsec: hop failed, retrying on the next pool slot (%s)\n' "$proxy" >&2
+  printf 'opsec: hop failed, retrying on the next pool slot (%s)\n' "$(redact_proxy "$proxy")" >&2
 done
 
 # Turn a silent challenge into a concrete next step instead of leaving the agent
@@ -209,14 +228,22 @@ if [ -n "$hdrfile" ] && [ -s "$hdrfile" ]; then
       # count it as a challenge strike.
       if grep -qiE 'x-brd-err-code|x-error-message|x-error-description|proxy auth' "$hdrfile"; then
         [ -n "$proxy" ] && printf '%s\t%s\t%s\n' "$host" "$proxy" "$(( $(date +%s) + 1800 ))" >> "$burn" 2>/dev/null || true
-        printf 'opsec: proxy %s failed with %s (provider error, not target) — line burned 30m\n' "${proxy:-?}" "$status" >&2
-        rm -f "$hdrfile"; exit 8
+        printf 'opsec: proxy %s failed with %s (provider error, not target) - line burned 30m\n' "$(redact_proxy "${proxy:-?}")" "$status" >&2
+        exit 8
       fi ;;
   esac
   case "$status" in
     200|201|204|301|302|304)
       if [ -s "$strikes" ] && [ -n "$host" ]; then
-        grep -v -P "^\Q$host\E\t\Q$task\E\t" "$strikes" > "$strikes.tmp" 2>/dev/null && mv "$strikes.tmp" "$strikes" || rm -f "$strikes.tmp"
+        strikestmp=$(mktemp "$opsec_dir/.strikes.XXXXXX")
+        grep -v -P "^\Q$host\E\t\Q$task\E\t" "$strikes" > "$strikestmp" 2>/dev/null
+        rc=$?
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then
+          mv "$strikestmp" "$strikes" 2>/dev/null || rm -f "$strikestmp"
+        else
+          rm -f "$strikestmp"
+        fi
+        strikestmp=""
       fi ;;
   esac
   case "$status" in

@@ -245,7 +245,11 @@ func handleRequest(ctx context.Context, raw []byte) (resp response) {
 		target = req.Workdir
 	}
 
-	fdPath, display, isDir, held, err := openTarget(req.Workdir, target, op.kind)
+	if err := ctx.Err(); err != nil {
+		return fail("%s: %v", req.Op, err)
+	}
+
+	fdPath, display, isDir, held, cleanup, err := openTarget(req.Workdir, target, op.kind)
 	if err != nil {
 		switch req.Op {
 		case "Read", "Edit", "MultiEdit":
@@ -265,6 +269,12 @@ func handleRequest(ctx context.Context, raw []byte) (resp response) {
 		return fail("%s %q: %v", req.Op, target, err)
 	}
 	defer held.Close()
+	succeeded := false
+	if cleanup != nil {
+		defer func() {
+			cleanup(succeeded)
+		}()
+	}
 	workdir := req.Workdir
 	replaceFD := false
 	if op.kind == openDirectory {
@@ -332,6 +342,7 @@ func handleRequest(ctx context.Context, raw []byte) (resp response) {
 	if content == "" && !res.IsError {
 		content = "(no output)"
 	}
+	succeeded = !res.IsError
 	return response{Content: content, Error: res.IsError}
 }
 
@@ -342,51 +353,100 @@ func readStdin() []byte {
 
 // openTarget validates and opens one target beneath the workspace. The returned
 // descriptor path is what the SDK tool opens, so a later symlink swap cannot
-// redirect it.
-func openTarget(work, target string, kind openKind) (fdPath, display string, isDir bool, held *os.File, err error) {
+// redirect it. For newly created files, cleanup unlinks the empty file if the
+// tool fails or cancels before writing any bytes.
+func openTarget(work, target string, kind openKind) (fdPath, display string, isDir bool, held *os.File, cleanup func(succeeded bool), err error) {
 	canonicalWork, canonicalTarget, err := workspacepath.ResolveWorkspacePath(work, target)
 	if err != nil {
-		return "", "", false, nil, err
+		return "", "", false, nil, nil, err
 	}
 	rel, err := filepath.Rel(canonicalWork, canonicalTarget)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", "", false, nil, fmt.Errorf("outside workspace %s", canonicalWork)
+		return "", "", false, nil, nil, fmt.Errorf("outside workspace %s", canonicalWork)
+	}
+
+	if kind == openCreate {
+		f, clean, createErr := openCreateInRoot(canonicalWork, rel)
+		if createErr != nil {
+			return "", "", false, nil, nil, createErr
+		}
+		return descriptorPath(f), canonicalTarget, false, f, clean, nil
 	}
 
 	dirfd, err := unix.Open(canonicalWork, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return "", "", false, nil, err
+		return "", "", false, nil, nil, err
 	}
 	defer unix.Close(dirfd)
 
-	flags := uint64(unix.O_CLOEXEC)
-	mode := uint64(0)
-	switch kind {
-	case openDirectory:
-		flags |= unix.O_RDONLY | unix.O_DIRECTORY
-	case openCreate:
-		flags |= unix.O_RDONLY
-		if _, statErr := os.Stat(canonicalTarget); errors.Is(statErr, os.ErrNotExist) {
-			if mkErr := os.MkdirAll(filepath.Dir(canonicalTarget), 0o755); mkErr != nil {
-				return "", "", false, nil, mkErr
-			}
-			flags |= unix.O_CREAT
-			mode = 0o644
-		}
-	default:
-		flags |= unix.O_RDONLY
+	flags := uint64(unix.O_CLOEXEC | unix.O_RDONLY)
+	if kind == openDirectory {
+		flags |= unix.O_DIRECTORY
 	}
 
-	fd, err := unix.Openat2(dirfd, rel, &unix.OpenHow{Flags: flags, Mode: mode, Resolve: unix.RESOLVE_BENEATH})
+	fd, err := unix.Openat2(dirfd, rel, &unix.OpenHow{Flags: flags, Resolve: unix.RESOLVE_BENEATH})
 	if kind == openDirectory && errors.Is(err, unix.ENOTDIR) {
 		flags &^= unix.O_DIRECTORY
-		fd, err = unix.Openat2(dirfd, rel, &unix.OpenHow{Flags: flags, Mode: mode, Resolve: unix.RESOLVE_BENEATH})
+		fd, err = unix.Openat2(dirfd, rel, &unix.OpenHow{Flags: flags, Resolve: unix.RESOLVE_BENEATH})
 	}
 	if err != nil {
-		return "", "", false, nil, err
+		return "", "", false, nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), canonicalTarget)
-	return descriptorPath(f), canonicalTarget, kind != openDirectory || flags&unix.O_DIRECTORY != 0, f, nil
+	return descriptorPath(f), canonicalTarget, kind != openDirectory || flags&unix.O_DIRECTORY != 0, f, nil, nil
+}
+
+// openCreateInRoot opens or creates rel strictly inside canonicalWork via
+// os.Root so parent directory creation, existence checks, creation, and failure
+// cleanup stay confined beneath the workspace root without symlink TOCTOU.
+func openCreateInRoot(canonicalWork, rel string) (*os.File, func(succeeded bool), error) {
+	root, err := os.OpenRoot(canonicalWork)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, err := root.OpenFile(rel, os.O_RDONLY, 0)
+	if err == nil {
+		_ = root.Close()
+		return f, nil, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		_ = root.Close()
+		return nil, nil, err
+	}
+
+	if parent := filepath.Dir(rel); parent != "." {
+		if mkErr := root.MkdirAll(parent, 0o755); mkErr != nil {
+			_ = root.Close()
+			return nil, nil, mkErr
+		}
+	}
+	f, err = root.OpenFile(rel, os.O_RDONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			f, err = root.OpenFile(rel, os.O_RDONLY, 0)
+			if err == nil {
+				_ = root.Close()
+				return f, nil, nil
+			}
+		}
+		_ = root.Close()
+		return nil, nil, err
+	}
+
+	cleanup := func(succeeded bool) {
+		defer root.Close()
+		if succeeded {
+			return
+		}
+		fi, statErr := f.Stat()
+		if statErr != nil || fi.Size() != 0 {
+			return
+		}
+		if lfi, lstatErr := root.Lstat(rel); lstatErr == nil && os.SameFile(fi, lfi) {
+			_ = root.Remove(rel)
+		}
+	}
+	return f, cleanup, nil
 }
 
 func descriptorPath(f *os.File) string { return "/proc/self/fd/" + strconv.Itoa(int(f.Fd())) }

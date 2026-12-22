@@ -664,3 +664,94 @@ func TestAddFindingFollowUpIntent(t *testing.T) {
 		t.Fatalf("missing origin: %v", err)
 	}
 }
+
+func TestFindingStructuredScoringPersistenceAndMeta(t *testing.T) {
+	d := openFindingsDB(t)
+	defer d.Close()
+
+	task, err := d.CreateTask("scoring task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+
+	store := d.Exploration(task.ExplorationID)
+	nodeID, err := store.AddNode(KindFinding, map[string]any{"summary": "sqli"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := fmt.Sprintf("__scoring_%d__", time.Now().UnixNano())
+	id, err := d.AddFinding(task.ID, nodeID, marker, "Auth SQLi", SeverityCritical, "summary", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vec := "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+	score := 9.3
+	cwe := "CWE-89"
+	if n, err := d.SetFindingScoring(id, &vec, &score, false, &cwe); err != nil || n != 1 {
+		t.Fatalf("SetFindingScoring: n=%d err=%v", n, err)
+	}
+
+	check := func(label string, f *DBFinding) {
+		t.Helper()
+		if f == nil {
+			t.Fatalf("%s: nil finding", label)
+		}
+		if f.CVSSVector != vec || f.CVSSScore == nil || *f.CVSSScore != score || f.CWEID != cwe {
+			t.Fatalf("%s: got vector=%q score=%v cwe=%q", label, f.CVSSVector, f.CVSSScore, f.CWEID)
+		}
+	}
+
+	got, err := d.GetFinding(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("GetFinding", got)
+
+	page, total, err := d.ListFindingsPage(FindingFilter{VulnClass: marker}, 1, 10)
+	if err != nil || total != 1 || len(page) != 1 {
+		t.Fatalf("ListFindingsPage: len=%d total=%d err=%v", len(page), total, err)
+	}
+	check("ListFindingsPage", page[0])
+
+	exported, err := d.ListFindingsForExport(FindingFilter{}, []int64{id})
+	if err != nil || len(exported) != 1 {
+		t.Fatalf("ListFindingsForExport(ids): len=%d err=%v", len(exported), err)
+	}
+	check("ListFindingsForExport(ids)", exported[0])
+
+	allList, err := d.ListFindings(500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundInList *DBFinding
+	for _, item := range allList {
+		if item.ID == id {
+			foundInList = item
+			break
+		}
+	}
+	check("ListFindings", foundInList)
+
+	metaMap, err := d.FindingMetaByNodeID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := metaMap[nodeID]
+	if meta.ID != id || meta.CVSSVector != vec || meta.CVSSScore == nil || *meta.CVSSScore != score || meta.CWEID != cwe {
+		t.Fatalf("FindingMetaByNodeID: %+v", meta)
+	}
+
+	// Clearing score sets cvss_score = NULL while preserving vector and CWE.
+	if n, err := d.SetFindingScoring(id, nil, nil, true, nil); err != nil || n != 1 {
+		t.Fatalf("clear score: n=%d err=%v", n, err)
+	}
+	cleared, err := d.GetFinding(id)
+	if err != nil || cleared == nil {
+		t.Fatalf("GetFinding after clear: %+v %v", cleared, err)
+	}
+	if cleared.CVSSScore != nil || cleared.CVSSVector != vec || cleared.CWEID != cwe {
+		t.Fatalf("after clear: vector=%q score=%v cwe=%q", cleared.CVSSVector, cleared.CVSSScore, cleared.CWEID)
+	}
+}

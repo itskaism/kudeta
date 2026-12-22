@@ -3,6 +3,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"testing"
@@ -383,5 +384,64 @@ func TestParseExpID(t *testing.T) {
 		if got := ParseExpID(input); got != want {
 			t.Fatalf("ParseExpID(%q)=%d, want %d", input, got, want)
 		}
+	}
+}
+
+func TestLatestTaskLLMTelemetryFiltersFailuresAndPrefersPrimary(t *testing.T) {
+	d := openTest(t)
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	task := fmt.Sprintf("tel-%d", time.Now().UnixNano())
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM llm_usage WHERE task_id=$1`, task) })
+
+	// No rows yet -> nil.
+	if tel, err := d.LatestTaskLLMTelemetry(ctx, task); err != nil || tel != nil {
+		t.Fatalf("empty task telemetry = (%+v, %v), want (nil, nil)", tel, err)
+	}
+
+	// Failed 429/5xx and zero-token rows must never be returned.
+	insertUsage(t, d, LLMUsage{TaskID: task, Worker: "worker:Worker-1", Model: "m-err", InputTokens: 0, Status: "error"})
+	insertUsage(t, d, LLMUsage{TaskID: task, Worker: "worker:Worker-1", Model: "m-err-tok", InputTokens: 1200, Status: "error"})
+	insertUsage(t, d, LLMUsage{TaskID: task, Worker: "worker:Worker-1", Model: "m-zero", InputTokens: 0, Status: "ok"})
+	if tel, err := d.LatestTaskLLMTelemetry(ctx, task); err != nil || tel != nil {
+		t.Fatalf("failed/zero-token telemetry = (%+v, %v), want (nil, nil)", tel, err)
+	}
+
+	// When only utility/retest calls exist, fall back to the newest ok row with input_tokens > 0.
+	base := time.Now().UTC().Add(-10 * time.Minute)
+	insertWithTS := func(ts time.Time, worker, model string, inTok, cacheRead int, status string) {
+		t.Helper()
+		if _, err := d.Exec(`
+INSERT INTO llm_usage(ts, task_id, worker, model, profile_name, input_tokens, output_tokens, cache_read, cache_write, status)
+VALUES ($1, $2, $3, $4, 'prof', $5, 10, $6, 0, $7)`,
+			ts, task, worker, model, inTok, cacheRead, status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertWithTS(base.Add(1*time.Minute), "judge", "m-judge", 4000, 1000, "ok")
+	insertWithTS(base.Add(2*time.Minute), "retester", "m-retester", 7500, 2000, "ok")
+	tel, err := d.LatestTaskLLMTelemetry(ctx, task)
+	if err != nil || tel == nil {
+		t.Fatalf("utility fallback telemetry = (%+v, %v)", tel, err)
+	}
+	if tel.LastModel != "m-retester" || tel.LastInputTokens != 7500 || tel.LastCacheRead != 2000 {
+		t.Fatalf("unexpected utility fallback telemetry: %+v", tel)
+	}
+
+	// Primary agent call wins over newer utility/retest calls AND newer failed calls.
+	insertWithTS(base.Add(3*time.Minute), "worker:Worker-1", "m-primary", 42000, 38000, "ok")
+	insertWithTS(base.Add(4*time.Minute), "compactor", "m-compactor", 9000, 0, "ok")
+	insertWithTS(base.Add(5*time.Minute), "vision", "m-vision", 3000, 0, "ok")
+	insertWithTS(base.Add(6*time.Minute), "retester", "m-retester-2", 6000, 0, "ok")
+	insertWithTS(base.Add(7*time.Minute), "worker:Worker-1", "m-429", 0, 0, "error")
+
+	tel, err = d.LatestTaskLLMTelemetry(ctx, task)
+	if err != nil || tel == nil {
+		t.Fatalf("primary telemetry = (%+v, %v)", tel, err)
+	}
+	if tel.LastModel != "m-primary" || tel.LastInputTokens != 42000 || tel.LastCacheRead != 38000 {
+		t.Fatalf("expected primary telemetry (m-primary, 42000), got %+v", tel)
 	}
 }

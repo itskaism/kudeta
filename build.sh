@@ -173,6 +173,15 @@ package_binary() {
   rm -rf "$package_root" "$archive"
   mkdir -p "$package_root"
   cp "$binary" "$package_root/"
+  if [ "$goos" = "linux" ]; then
+    bin_dir="$(dirname "$binary")"
+    for helper in kudeta-egress-relay kudeta-files; do
+      if [ -f "${bin_dir}/${helper}" ]; then
+        cp "${bin_dir}/${helper}" "$package_root/"
+        chmod +x "${package_root}/${helper}"
+      fi
+    done
+  fi
   # The guardian start script is the official entry point: the page's one-click
   # update relies on it to relaunch the process after it exits; running the kudeta
   # binary directly means it never comes back up after an update. Ship only the one
@@ -227,6 +236,26 @@ build_target() {
 
   compress_binary "$output" "$goos"
   if command -v file >/dev/null 2>&1; then file "$output"; fi
+
+  if [ "$goos" = "linux" ]; then
+    out_dir="$(dirname "$output")"
+    for helper in kudeta-egress-relay kudeta-files; do
+      helper_out="${out_dir}/${helper}"
+      info "Compiling helper ${helper} for ${goos}/${goarch}"
+      GOSUMDB="$KUDETA_GOSUMDB" \
+      CGO_ENABLED=0 \
+      GOOS="$goos" \
+      GOARCH="$goarch" \
+      go build \
+        -trimpath \
+        -ldflags "-s -w -buildid=" \
+        -o "$helper_out" \
+        "./cmd/${helper}"
+      compress_binary "$helper_out" "$goos"
+      if command -v file >/dev/null 2>&1; then file "$helper_out"; fi
+    done
+  fi
+
   if [ "$KUDETA_PACKAGE" = "1" ]; then package_binary "$output" "$goos" "$goarch"; fi
   ok "Build complete: $output"
 }

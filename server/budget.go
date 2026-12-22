@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -46,7 +47,37 @@ type taskUsageBreakdownResponse struct {
 	CacheWarmRemainingSeconds int              `json:"cache_warm_remaining_seconds"`
 }
 
-func (s *Server) taskContextWindowTokens(t *Task) int {
+func normalizeContextWindowTokens(contextWindowK int) int {
+	return (agent.Config{ContextWindowK: contextWindowK}).CompactionWindow()
+}
+
+func (s *Server) profileContextWindowByName(name string) (int, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" || s == nil || s.m == nil || s.m.pg == nil {
+		return 0, false
+	}
+	profiles, err := s.m.pg.ListProfiles()
+	if err != nil {
+		return 0, false
+	}
+	for _, p := range profiles {
+		if p != nil && p.Name == name {
+			return normalizeContextWindowTokens(p.ContextWindowK), true
+		}
+	}
+	return 0, false
+}
+
+func (s *Server) taskContextWindowTokens(t *Task, telemetry ...*db.TaskLLMTelemetry) int {
+	var tel *db.TaskLLMTelemetry
+	if len(telemetry) > 0 {
+		tel = telemetry[0]
+	}
+	if tel != nil && strings.TrimSpace(tel.LastProfileName) != "" {
+		if win, ok := s.profileContextWindowByName(tel.LastProfileName); ok {
+			return win
+		}
+	}
 	if s != nil && t != nil && s.m != nil && s.m.pg != nil {
 		state := t.llmStateSnapshot()
 		var profID int64
@@ -59,25 +90,77 @@ func (s *Server) taskContextWindowTokens(t *Task) int {
 			profID = state.ProfileIDs[0]
 		}
 		if profID > 0 {
-			if cfg, _ := s.loadProfileConfig(profID); cfg.ContextWindowK > 0 {
-				return cfg.ContextWindowK * 1000
+			if p, err := s.m.pg.ProfileByID(profID); err == nil && p != nil {
+				return normalizeContextWindowTokens(p.ContextWindowK)
 			}
 		}
 	}
 	if s != nil {
 		s.cfgMu.Lock()
 		k := s.llmCfg.ContextWindowK
+		llmOn := s.llmOn
 		s.cfgMu.Unlock()
 		if k > 0 {
-			return k * 1000
+			return normalizeContextWindowTokens(k)
+		}
+		if llmOn {
+			return defaultContextWindowTokens
 		}
 		if s.m != nil && s.m.pg != nil {
-			if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil && active.ContextWindowK > 0 {
-				return active.ContextWindowK * 1000
+			if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
+				return normalizeContextWindowTokens(active.ContextWindowK)
 			}
 		}
 	}
 	return defaultContextWindowTokens
+}
+
+func aggregateRoleUsage(byWorker []db.WorkerUsage) []db.RoleUsage {
+	if len(byWorker) == 0 {
+		return []db.RoleUsage{}
+	}
+	type roleAcc struct {
+		usage      db.RoleUsage
+		latencySum int64
+	}
+	byRole := make(map[string]*roleAcc, len(byWorker))
+	for _, w := range byWorker {
+		role := strings.TrimSpace(w.Role)
+		if role == "" {
+			if w.Worker == "(unknown)" {
+				role = "(unknown)"
+			} else {
+				role = db.NormalizeUsageRole(w.Worker)
+			}
+		}
+		acc := byRole[role]
+		if acc == nil {
+			acc = &roleAcc{usage: db.RoleUsage{Role: role}}
+			byRole[role] = acc
+		}
+		acc.usage.Calls += w.Calls
+		acc.latencySum += int64(w.AvgLatencyMs) * int64(w.Calls)
+		acc.usage.InputTokens += w.InputTokens
+		acc.usage.OutputTokens += w.OutputTokens
+		acc.usage.CacheReadTokens += w.CacheReadTokens
+		acc.usage.CacheWriteTokens += w.CacheWriteTokens
+	}
+	out := make([]db.RoleUsage, 0, len(byRole))
+	for _, acc := range byRole {
+		if acc.usage.Calls > 0 {
+			acc.usage.AvgLatencyMs = int(math.Round(float64(acc.latencySum) / float64(acc.usage.Calls)))
+		}
+		out = append(out, acc.usage)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ti := out[i].InputTokens + out[i].OutputTokens
+		tj := out[j].InputTokens + out[j].OutputTokens
+		if ti != tj {
+			return ti > tj
+		}
+		return out[i].Role < out[j].Role
+	})
+	return out
 }
 
 func buildTaskUsageBreakdown(
@@ -119,7 +202,7 @@ func buildTaskUsageBreakdown(
 	}
 	if !tel.LastLLMAt.IsZero() {
 		resp.LastLLMAt = tel.LastLLMAt.UTC().Format(time.RFC3339)
-		if tel.LastCacheRead > 0 || tel.LastCacheWrite > 0 || tel.LastInputTokens > 0 {
+		if tel.LastCacheRead > 0 || tel.LastCacheWrite > 0 {
 			ttl := time.Duration(promptCacheTTLSeconds) * time.Second
 			elapsed := now.Sub(tel.LastLLMAt)
 			if elapsed < ttl {
@@ -151,11 +234,7 @@ func (s *Server) getTaskUsageBreakdown(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	byRole, err := pg.UsageByRole(t.ID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	byRole := aggregateRoleUsage(byWorker)
 	tel, err := pg.LatestTaskLLMTelemetry(r.Context(), t.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -166,7 +245,7 @@ func (s *Server) getTaskUsageBreakdown(w http.ResponseWriter, r *http.Request) {
 		byWorker,
 		byRole,
 		tel,
-		s.taskContextWindowTokens(t),
+		s.taskContextWindowTokens(t, tel),
 		time.Now(),
 	)
 	writeJSON(w, http.StatusOK, resp)

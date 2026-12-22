@@ -182,19 +182,39 @@ if [ -n "${KUDETA_EGRESS_CA:-}" ]; then
   ca=$(readlink -f "$KUDETA_EGRESS_CA") || exit 70
 fi
 
-# A host HOME would drag in ~/.ssh and unrelated state; only a home already
+# A host HOME would drag in ~/.ssh and unrelated state; only a resolved path
 # inside the per-run workspace is reused. Otherwise the run gets a private one
-# (the parent normally injects its own random state dir).
-home="${HOME:-$wd/.executor/home}"
-opdir="${OPSEC_HOME:-$home/.opsec}"
-# Shared .opsec state may carry pool files; only a per-run one inside the
-# workspace is trusted to line up with the relay.
-case "$opdir" in
-  "$wd"|"$wd"/*) ;;
-  *) opdir="$home/.opsec" ;;
-esac
-tmp="${TMPDIR:-$home/.tmp}"
-case "$tmp" in "$wd"|"$wd"/*) ;; *) tmp="$home/.tmp" ;; esac
+# under $wd (the parent normally injects its own random state dir).
+resolve_in_wd() {
+  local candidate="$1" fallback="$2" resolved=""
+  if [ -n "$candidate" ]; then
+    resolved=$(readlink -m -- "$candidate" 2>/dev/null) || resolved=""
+    case "$resolved" in
+      "$wd"|"$wd"/*)
+        printf '%s\n' "$resolved"
+        return 0
+        ;;
+    esac
+  fi
+  resolved=$(readlink -m -- "$fallback" 2>/dev/null) || {
+    echo "opsec-bash: cannot resolve private runtime path" >&2
+    return 1
+  }
+  case "$resolved" in
+    "$wd"|"$wd"/*)
+      printf '%s\n' "$resolved"
+      return 0
+      ;;
+    *)
+      echo "opsec-bash: runtime path escapes workspace" >&2
+      return 1
+      ;;
+  esac
+}
+
+home=$(resolve_in_wd "${HOME:-}" "$wd/.executor/home") || exit 70
+opdir=$(resolve_in_wd "${OPSEC_HOME:-}" "$home/.opsec") || exit 70
+tmp=$(resolve_in_wd "${TMPDIR:-}" "$home/.tmp") || exit 70
 
 args=(
   --clearenv

@@ -18,6 +18,7 @@ import type { TaskBudgetUsage, TaskUsageBreakdown } from "@/lib/types";
 import { usePoll } from "../resource";
 
 const BUDGET_POLL_MS = 5000;
+const LIVE_BREAKDOWN_MIN_INTERVAL_MS = 1000;
 
 function formatUsd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "$0.00";
@@ -109,6 +110,11 @@ export function TaskBudgetCard({
   const requestSeqRef = React.useRef(0);
   const breakdownSeqRef = React.useRef(0);
   const hasLoadedRef = React.useRef(Boolean(liveUsage));
+  const liveUsageKey = liveUsage
+    ? `${liveUsage.total_tokens}:${liveUsage.input_tokens}:${liveUsage.output_tokens}:${liveUsage.cache_read_tokens}:${liveUsage.cache_write_tokens}:${liveUsage.spend_usd}`
+    : null;
+  const lastLiveUsageKeyRef = React.useRef<string | null>(liveUsageKey);
+  const lastLiveBreakdownSyncAtRef = React.useRef(0);
   const costInputId = React.useId();
   const tokensInputId = React.useId();
 
@@ -173,6 +179,8 @@ export function TaskBudgetCard({
     requestSeqRef.current += 1;
     breakdownSeqRef.current += 1;
     hasLoadedRef.current = Boolean(liveUsage);
+    lastLiveUsageKeyRef.current = liveUsageKey;
+    lastLiveBreakdownSyncAtRef.current = 0;
     setUsage(liveUsage ?? null);
     setLoading(!liveUsage);
     setError(null);
@@ -182,6 +190,28 @@ export function TaskBudgetCard({
     setBreakdownFetchedAt(0);
     setBreakdownOpen(false);
   }, [taskId]);
+
+  // Refresh breakdown when SSE delivers new liveUsage values (including for paused/terminal tasks).
+  React.useEffect(() => {
+    if (liveUsageKey === null || liveUsageKey === lastLiveUsageKeyRef.current) return;
+    lastLiveUsageKeyRef.current = liveUsageKey;
+    const controller = new AbortController();
+    const now = Date.now();
+    const elapsed = now - lastLiveBreakdownSyncAtRef.current;
+    if (elapsed >= LIVE_BREAKDOWN_MIN_INTERVAL_MS) {
+      lastLiveBreakdownSyncAtRef.current = now;
+      void fetchBreakdown(controller.signal);
+      return () => controller.abort();
+    }
+    const timer = window.setTimeout(() => {
+      lastLiveBreakdownSyncAtRef.current = Date.now();
+      void fetchBreakdown(controller.signal);
+    }, LIVE_BREAKDOWN_MIN_INTERVAL_MS - elapsed);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [fetchBreakdown, liveUsageKey]);
 
   // Poll while the task is active unless a live SSE stream is actively pushing budget updates.
   const pollKey = liveStreaming ? null : taskId;

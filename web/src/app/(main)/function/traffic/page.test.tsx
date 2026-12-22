@@ -7,6 +7,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 
+import { CompareDialog } from "./_components/compare-dialog";
+import {
+  formatHeadersText,
+  parseHeadersText,
+  parseRawHttpRequest,
+  parseRawHttpResponse,
+  statusTone,
+} from "./_components/http-utils";
+import { RepeaterSheet } from "./_components/repeater-sheet";
 import TrafficPage from "./page";
 
 const apiMock = vi.hoisted(() => ({
@@ -510,5 +519,220 @@ describe("TrafficPage passive findings, repeater, and comparer", () => {
     expect(screen.getByText("X-Flow")).toBeVisible();
     expect(screen.getByText("body-101")).toBeVisible();
     expect(screen.getByText("body-102")).toBeVisible();
+  });
+
+  it("parses HTTP 200 without version, preserves repeated headers, strips @blob footers, and enforces 5xx contrast", () => {
+    const parsedResp = parseRawHttpResponse(
+      "HTTP 200\nContent-Type: text/plain\n\npartial-body\n…[truncated] @blob sha256:abcdef0123456789 (len=99999)",
+      { label: "A" },
+    );
+    expect(parsedResp.status).toBe(200);
+    expect(parsedResp.statusText).toBe("");
+    expect(parsedResp.body).toBe("partial-body");
+    expect(parsedResp.bodyTruncated).toBe(true);
+
+    const parsedReq = parseRawHttpRequest(
+      "POST /submit HTTP/1.1\nHost: app.local:80\nCookie: a=1\ncookie: b=2\n\nhello\n...[truncated] @blob sha256:0123456789abcdef (len=42000)",
+    );
+    expect(parsedReq.url).toBe("http://app.local:80/submit");
+    expect(parsedReq.body).toBe("hello");
+    expect(parsedReq.bodyTruncated).toBe(true);
+
+    const headerMap = parseHeadersText("Cookie: a=1\ncookie: b=2\nX-Single: ok\nX-Multi: first\nx-multi: second");
+    expect(headerMap).toEqual({
+      Cookie: ["a=1", "b=2"],
+      "X-Single": "ok",
+      "X-Multi": ["first", "second"],
+    });
+    expect(formatHeadersText(headerMap)).toBe(
+      "Cookie: a=1\nCookie: b=2\nX-Single: ok\nX-Multi: first\nX-Multi: second",
+    );
+    expect(statusTone(503)).toContain("text-red-700");
+  });
+
+  it("strips @blob truncation footer in Repeater with an amber warning, sends repeated headers, and discards stale replay responses on seed switch", async () => {
+    const firstReplay = Promise.withResolvers<{
+      status: number;
+      status_text: string;
+      headers: Record<string, string[]>;
+      body: string;
+      duration_ms: number;
+      bytes: number;
+      exchange_id?: string;
+    }>();
+    const onRecorded = vi.fn();
+
+    apiMock.trafficReplay.mockReturnValueOnce(firstReplay.promise);
+
+    const seedA = {
+      exchange: {
+        id: "501",
+        ts: "2026-01-01T00:00:00Z",
+        host: "api.example.com",
+        method: "POST",
+        url: "https://api.example.com/upload",
+        status: 200,
+        content_type: "application/json",
+        resp_len: 10,
+      },
+      rawRequest:
+        'POST /upload HTTP/1.1\r\nHost: api.example.com\r\nCookie: a=1\r\ncookie: b=2\r\n\r\n{"part":1}\n…[truncated] @blob sha256:deadbeef0123456789 (len=128000)',
+      rawResponse: 'HTTP 200\nContent-Type: application/json\n\n{"ok":true}',
+    };
+
+    const seedB = {
+      exchange: {
+        id: "502",
+        ts: "2026-01-01T00:00:05Z",
+        host: "api.example.com",
+        method: "GET",
+        url: "https://api.example.com/other",
+        status: 200,
+        content_type: "application/json",
+        resp_len: 10,
+      },
+      rawRequest: "GET /other HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+      rawResponse: "HTTP 200\n\nok",
+    };
+
+    const { rerender } = render(
+      <RepeaterSheet open seed={seedA} onOpenChange={() => undefined} onRecorded={onRecorded} />,
+    );
+    await advance(0);
+
+    // Stripped @blob footer and displayed amber truncation note.
+    expect(screen.getByLabelText("Request body")).toHaveValue('{"part":1}');
+    expect(screen.getByRole("note")).toHaveTextContent(/truncated/i);
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(apiMock.trafficReplay).toHaveBeenCalledWith({
+      task_id: "7",
+      method: "POST",
+      url: "https://api.example.com/upload",
+      headers: { Cookie: ["a=1", "b=2"] },
+      body: '{"part":1}',
+      record: true,
+    });
+    expect(screen.getByRole("button", { name: /Sending\.\.\./ })).toBeDisabled();
+
+    // Switch seed while first replay is still in flight.
+    rerender(<RepeaterSheet open seed={seedB} onOpenChange={() => undefined} onRecorded={onRecorded} />);
+    await advance(0);
+
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.getByLabelText("Request URL")).toHaveValue("https://api.example.com/other");
+
+    // Resolving the stale replay must not render its response or invoke onRecorded.
+    await act(async () => {
+      firstReplay.resolve({
+        status: 500,
+        status_text: "Internal Server Error",
+        headers: {},
+        body: "stale-response-body",
+        duration_ms: 99,
+        bytes: 19,
+        exchange_id: "999",
+      });
+    });
+    expect(screen.queryByText("stale-response-body")).toBeNull();
+    expect(onRecorded).not.toHaveBeenCalled();
+  });
+
+  it("disables Send to Repeater while detail loads and prefers detail.req URI and http scheme for off-page passive findings", async () => {
+    const detailDeferred = Promise.withResolvers<{ req: string; resp: string }>();
+    apiMock.trafficPassiveScan.mockResolvedValue({
+      enabled: true,
+      count: 1,
+      findings: [
+        {
+          rule_id: "cleartext-token",
+          severity: "high",
+          title: "Token in query string",
+          host: "legacy.example.com:8080",
+          path_template: "/users/{id}",
+          exchange_id: "999",
+          sample_url: "http://legacy.example.com:8080/users/42?token=***",
+          evidence: "token=***",
+          count: 1,
+        },
+      ],
+    });
+    apiMock.trafficExchange.mockReturnValueOnce(detailDeferred.promise);
+
+    render(
+      <TooltipProvider>
+        <TrafficPage />
+      </TooltipProvider>,
+    );
+    await advance(0);
+
+    const passiveTab = screen.getByRole("tab", { name: "Passive findings" });
+    fireEvent.mouseDown(passiveTab);
+    fireEvent.click(passiveTab);
+    await advance(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspect exchange #999" }));
+
+    // Disabled while exchange detail is loading.
+    const sendToRepeater = screen.getByRole("button", { name: "Send to Repeater" });
+    expect(sendToRepeater).toBeDisabled();
+
+    await act(async () => {
+      detailDeferred.resolve({
+        req: "POST /users/42?token=real-secret HTTP/1.1\r\nHost: legacy.example.com:8080\r\n\r\n",
+        resp: "HTTP 200\nContent-Type: text/plain\n\nok",
+      });
+    });
+
+    expect(sendToRepeater).toBeEnabled();
+    fireEvent.click(sendToRepeater);
+    await advance(0);
+
+    expect(screen.getByLabelText("Request URL")).toHaveValue(
+      "http://legacy.example.com:8080/users/42?token=real-secret",
+    );
+  });
+
+  it("shows truncated-match copy instead of identical when >400 lines share a prefix, surfaces @blob truncation banner, and clips ultra-long lines", () => {
+    const sharedPrefix = Array.from({ length: 400 }, (_, i) => `line-${i + 1}`).join("\n");
+    const { rerender } = render(
+      <CompareDialog
+        open
+        onOpenChange={() => undefined}
+        left={{
+          label: "A (#1)",
+          status: 200,
+          bytes: 5000,
+          headers: {},
+          body: `${sharedPrefix}\ndiff-a`,
+          bodyTruncated: true,
+        }}
+        right={{
+          label: "B (#2)",
+          status: 200,
+          bytes: 5000,
+          headers: {},
+          body: `${sharedPrefix}\ndiff-b`,
+          bodyTruncated: false,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("First 400 lines match; remaining lines omitted from diff.")).toBeVisible();
+    expect(screen.queryByText("Response bodies are identical.")).toBeNull();
+    expect(screen.getByRole("note")).toHaveTextContent(/A \(#1\) response body was truncated/i);
+
+    const longA = `{"a":"${"x".repeat(4500)}"}`;
+    const longB = `{"b":"${"y".repeat(4500)}"}`;
+    rerender(
+      <CompareDialog
+        open
+        onOpenChange={() => undefined}
+        left={{ label: "A (#1)", status: 200, bytes: longA.length, headers: {}, body: longA }}
+        right={{ label: "B (#2)", status: 200, bytes: longB.length, headers: {}, body: longB }}
+      />,
+    );
+
+    expect(screen.getAllByText(/\.\.\. \(line clipped\)$/).length).toBe(2);
   });
 });

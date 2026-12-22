@@ -509,7 +509,7 @@ export default function TrafficPage() {
         ts: "",
         host: finding.host,
         method: "GET",
-        url: finding.sample_url || `https://${finding.host}${finding.path_template}`,
+        url: finding.sample_url || finding.path_template || "",
         status: 0,
         content_type: "",
         resp_len: 0,
@@ -523,15 +523,55 @@ export default function TrafficPage() {
     setRepeaterOpen(true);
   }, [hostQuery]);
 
+  const resolvedSelectedRequest = React.useMemo(() => {
+    if (!selected || !detail?.req) return null;
+    return parseRawHttpRequest(requestWithHost(detail.req, selected), {
+      method: selected.method,
+      url: selected.url,
+      host: selected.host,
+    });
+  }, [selected, detail]);
+
+  const resolvedSelectedMethod = React.useMemo(() => {
+    if (!selected) return "";
+    if (selected.status > 0 || !resolvedSelectedRequest) return selected.method;
+    return resolvedSelectedRequest.method;
+  }, [selected, resolvedSelectedRequest]);
+
+  const resolvedSelectedUrl = React.useMemo(() => {
+    if (!selected) return "";
+    if (selected.status === 0 && !selected.ts && resolvedSelectedRequest?.url) {
+      return resolvedSelectedRequest.url;
+    }
+    return selected.url;
+  }, [selected, resolvedSelectedRequest]);
+
+  const resolvedSelectedStatus = React.useMemo(() => {
+    if (!selected) return 0;
+    if (selected.status > 0) return selected.status;
+    if (!detail?.resp) return 0;
+    return parseRawHttpResponse(detail.resp, { label: "" }).status;
+  }, [selected, detail]);
+
   const sendSelectedToRepeater = React.useCallback(() => {
-    if (!selected) return;
+    if (!selected || details.loading) return;
+    const isSyntheticPassive = selected.status === 0 && !selected.ts;
+    const effectiveExchange =
+      isSyntheticPassive && resolvedSelectedRequest
+        ? {
+            ...selected,
+            method: resolvedSelectedRequest.method,
+            url: resolvedSelectedRequest.url || selected.url,
+            status: resolvedSelectedStatus,
+          }
+        : selected;
     setRepeaterSeed({
-      exchange: selected,
-      rawRequest: detail ? requestWithHost(detail.req ?? "", selected) : "",
+      exchange: effectiveExchange,
+      rawRequest: detail ? requestWithHost(detail.req ?? "", effectiveExchange) : "",
       rawResponse: detail?.resp ?? "",
     });
     setRepeaterOpen(true);
-  }, [selected, detail]);
+  }, [selected, details.loading, resolvedSelectedRequest, resolvedSelectedStatus, detail]);
 
   const openDirectCompare = React.useCallback((left: ComparableHttpResponse, right: ComparableHttpResponse) => {
     compareRequestId.current += 1;
@@ -600,19 +640,6 @@ export default function TrafficPage() {
     void openExchangePairCompare(first, second);
   }, [selectedFlows, exchanges, openExchangePairCompare]);
 
-  const resolvedSelectedMethod = React.useMemo(() => {
-    if (!selected) return "";
-    if (selected.status > 0 || !detail?.req) return selected.method;
-    return parseRawHttpRequest(detail.req, { method: selected.method, host: selected.host }).method;
-  }, [selected, detail]);
-
-  const resolvedSelectedStatus = React.useMemo(() => {
-    if (!selected) return 0;
-    if (selected.status > 0) return selected.status;
-    if (!detail?.resp) return 0;
-    return parseRawHttpResponse(detail.resp, { label: "" }).status;
-  }, [selected, detail]);
-
   const shouldVirtualize =
     exchanges.length >= TRAFFIC_VIRTUALIZE_THRESHOLD &&
     tableScrollContainer.element !== null &&
@@ -646,7 +673,7 @@ export default function TrafficPage() {
             </>
           )}
           {activeTab === "traffic" ? (
-            <Button type="button" variant="outline" size="sm" className="h-8" onClick={refreshTraffic}>
+            <Button type="button" variant="outline" size="sm" className="min-h-11 sm:min-h-9" onClick={refreshTraffic}>
               <RefreshCwIcon aria-hidden="true" className={cn("size-3.5", list.loading && "animate-spin")} />
               Refresh
             </Button>
@@ -660,11 +687,15 @@ export default function TrafficPage() {
         className="flex min-h-0 flex-1 flex-col gap-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <TabsList>
-            <TabsTrigger value="traffic">Recorded traffic</TabsTrigger>
-            <TabsTrigger value="passive">Passive findings</TabsTrigger>
+          <TabsList className="h-auto max-w-full flex-wrap">
+            <TabsTrigger value="traffic" className="min-h-11 sm:min-h-9">
+              Recorded traffic
+            </TabsTrigger>
+            <TabsTrigger value="passive" className="min-h-11 sm:min-h-9">
+              Passive findings
+            </TabsTrigger>
           </TabsList>
-          <Button type="button" variant="outline" size="sm" className="h-8" onClick={openBlankRepeater}>
+          <Button type="button" variant="outline" size="sm" className="min-h-11 sm:min-h-9" onClick={openBlankRepeater}>
             <SendIcon aria-hidden="true" className="size-3.5" />
             Repeater
           </Button>
@@ -674,7 +705,7 @@ export default function TrafficPage() {
           <div className="flex flex-wrap items-center gap-2">
             <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
               <PopoverTrigger asChild>
-                <Button variant="outline" size="sm" className="h-8">
+                <Button variant="outline" size="sm" className="min-h-11 sm:min-h-9">
                   <ListChecksIcon className="size-3.5" />
                   {selectedHosts.length > 0 ? `Select targets (${selectedHosts.length})` : "Select targets…"}
                 </Button>
@@ -779,7 +810,7 @@ export default function TrafficPage() {
             <Button
               variant="destructive"
               size="sm"
-              className="h-8"
+              className="min-h-11 sm:min-h-9"
               disabled={!hostQuery || deleting}
               title={hostQuery ? undefined : "Select a target on the left or enter a host first"}
               onClick={() => {
@@ -796,7 +827,7 @@ export default function TrafficPage() {
             <Button
               variant="outline"
               size="sm"
-              className="h-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              className="min-h-11 text-destructive hover:bg-destructive/10 hover:text-destructive sm:min-h-9"
               disabled={!traffic?.count || deleting}
               title={
                 !traffic
@@ -859,7 +890,7 @@ export default function TrafficPage() {
                 aria-label="Previous traffic page"
                 variant="outline"
                 size="icon"
-                className="size-8"
+                className="min-h-11 min-w-11 sm:min-h-9 sm:min-w-9"
                 disabled={page <= 0}
                 onClick={() => setPage((value) => Math.max(0, value - 1))}
               >
@@ -874,7 +905,7 @@ export default function TrafficPage() {
                 aria-label="Next traffic page"
                 variant="outline"
                 size="icon"
-                className="size-8"
+                className="min-h-11 min-w-11 sm:min-h-9 sm:min-w-9"
                 disabled={page + 1 >= pageCount}
                 onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))}
               >
@@ -939,7 +970,7 @@ export default function TrafficPage() {
               />
             </div>
             {hasAdvancedFilter ? (
-              <Button variant="ghost" size="sm" className="h-8" onClick={resetAdvancedFilters}>
+              <Button variant="ghost" size="sm" className="min-h-11 sm:min-h-9" onClick={resetAdvancedFilters}>
                 <FilterXIcon className="size-3.5" />
                 Clear filters
               </Button>
@@ -949,17 +980,34 @@ export default function TrafficPage() {
           <ReadStatus resource={list} label="traffic records" />
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm text-muted-foreground">{selectedFlows.size} flows selected</span>
-            <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="min-h-11 sm:min-h-9"
+              disabled={selectedFlows.size === 0}
+              onClick={() => setLinking(true)}
+            >
               Link to finding
             </Button>
             {selectedFlows.size === 2 ? (
-              <Button type="button" variant="outline" size="sm" onClick={compareSelectedPair}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11 sm:min-h-9"
+                onClick={compareSelectedPair}
+              >
                 <GitCompareArrowsIcon aria-hidden="true" className="size-3.5" />
                 Compare selected (2)
               </Button>
             ) : null}
             {selectedFlows.size > 0 ? (
-              <Button variant="ghost" size="sm" onClick={() => setSelectedFlows(new Set())}>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="min-h-11 sm:min-h-9"
+                onClick={() => setSelectedFlows(new Set())}
+              >
                 Clear selection
               </Button>
             ) : null}
@@ -975,6 +1023,7 @@ export default function TrafficPage() {
                   type="button"
                   variant="outline"
                   size="xs"
+                  className="min-h-11 sm:min-h-9"
                   disabled={!compareA || !compareB}
                   onClick={() => {
                     if (compareA && compareB) void openExchangePairCompare(compareA, compareB);
@@ -987,6 +1036,7 @@ export default function TrafficPage() {
                   type="button"
                   variant="ghost"
                   size="xs"
+                  className="min-h-11 sm:min-h-9"
                   onClick={() => {
                     setCompareA(null);
                     setCompareB(null);
@@ -1150,9 +1200,18 @@ export default function TrafficPage() {
                   )}
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
-                <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
+                <SheetDescription className="break-all font-mono">
+                  {resolvedSelectedUrl || selected.url}
+                </SheetDescription>
                 <div className="flex flex-wrap items-center gap-2 pt-2">
-                  <Button type="button" variant="outline" size="xs" onClick={sendSelectedToRepeater}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="min-h-11 sm:min-h-9"
+                    disabled={details.loading}
+                    onClick={sendSelectedToRepeater}
+                  >
                     <SendIcon aria-hidden="true" className="size-3.5" />
                     Send to Repeater
                   </Button>
@@ -1160,6 +1219,7 @@ export default function TrafficPage() {
                     type="button"
                     variant={compareA?.id === selected.id ? "default" : "outline"}
                     size="xs"
+                    className="min-h-11 sm:min-h-9"
                     aria-pressed={compareA?.id === selected.id}
                     onClick={() => setCompareA(selected)}
                   >
@@ -1169,6 +1229,7 @@ export default function TrafficPage() {
                     type="button"
                     variant={compareB?.id === selected.id ? "default" : "outline"}
                     size="xs"
+                    className="min-h-11 sm:min-h-9"
                     aria-pressed={compareB?.id === selected.id}
                     onClick={() => setCompareB(selected)}
                   >
@@ -1179,6 +1240,7 @@ export default function TrafficPage() {
                       type="button"
                       variant="outline"
                       size="xs"
+                      className="min-h-11 sm:min-h-9"
                       onClick={() => void openExchangePairCompare(compareA, compareB)}
                     >
                       <GitCompareArrowsIcon aria-hidden="true" className="size-3.5" />

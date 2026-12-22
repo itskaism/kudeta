@@ -661,3 +661,85 @@ VALUES(?,?,?,'GET','/ok','https://new.example.com/ok',200,'text/plain',0,2,'')`)
 		t.Fatalf("task-scoped scan got %+v err=%v, want 1 secret-leak", byTask, err)
 	}
 }
+
+func TestPassiveScanBoundedRowCapEvenWhenFiltered(t *testing.T) {
+	tr, _ := openTraffic(t)
+
+	// Old finding on task 88 / bounded.example.com sits behind 2005 newer clean rows
+	// for the SAME host and task.
+	recordPassiveFixture(t, tr, 88, ObservedExchange{
+		Method:          "GET",
+		URL:             "https://bounded.example.com/old-debug",
+		Status:          500,
+		ResponseHeaders: http.Header{"Content-Type": {"text/plain"}},
+		ResponseBody:    []byte("goroutine 1 [running]:\nmain.old()\n"),
+		CapturedAt:      time.Unix(1600000000, 0),
+	})
+	tr.Flush()
+
+	tx, err := tr.DB().Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmtEx, err := tx.Prepare(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,'GET','/ok','https://bounded.example.com/ok',200,'text/plain',0,2,'')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmtBody, err := tx.Prepare(`INSERT INTO exchange_bodies(id,req_head,resp_head,resp_body) VALUES(?,'GET /ok HTTP/1.1','HTTP 200',?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmtMeta, err := tx.Prepare(`INSERT INTO exchange_meta(exchange_id,task_id,captured_at) VALUES(?,88,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range defaultPassiveScanRows + 5 {
+		ts := int64(1700000000 + i + 1)
+		id := fmt.Sprintf("%d-%04d", ts, i%10000)
+		if _, err := stmtEx.Exec(id, ts, "bounded.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stmtBody.Exec(id, []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stmtMeta.Exec(id, ts*1e9); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = stmtEx.Close()
+	_ = stmtBody.Close()
+	_ = stmtMeta.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default filtered scan applies LIMIT defaultPassiveScanRows (2000), skipping the older row at offset 2005.
+	byHost, err := tr.PassiveScan(context.Background(), PassiveScanOptions{Host: "bounded.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byHost) != 0 {
+		t.Fatalf("host-scoped default scan exceeded 2000-row cap: %+v", byHost)
+	}
+	byTask, err := tr.PassiveScan(context.Background(), PassiveScanOptions{TaskID: 88})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byTask) != 0 {
+		t.Fatalf("task-scoped default scan exceeded 2000-row cap: %+v", byTask)
+	}
+
+	// Explicit MaxRows up to 5000 reaches the row at offset 2005 (and clamps >5000 cleanly).
+	expanded, err := tr.PassiveScan(context.Background(), PassiveScanOptions{
+		Host:    "bounded.example.com",
+		TaskID:  88,
+		MaxRows: 99999,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expanded) != 1 || expanded[0].RuleID != "stack-trace-debug" {
+		t.Fatalf("expanded filtered scan got %+v, want 1 stack-trace-debug", expanded)
+	}
+}

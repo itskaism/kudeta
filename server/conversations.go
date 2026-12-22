@@ -479,6 +479,24 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 	return ctx, cancel
 }
 
+// shouldPersistConversationActivity filters out ephemeral streaming progress
+// chunks so polling-backed conversation logs do not bloat with transient rows.
+func shouldPersistConversationActivity(activity db.Activity) bool {
+	return activity.Kind != "progress"
+}
+
+func (s *Server) conversationActivityEmitter(convID int64) func(db.Activity) {
+	pg := s.m.pg
+	return func(activity db.Activity) {
+		if !shouldPersistConversationActivity(activity) {
+			return
+		}
+		if _, err := pg.AppendConvActivity(convID, activity); err != nil {
+			log.Printf("[conv %d] append activity: %v", convID, err)
+		}
+	}
+}
+
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, thread *db.Conversation, message, busyKey string) {
 	defer func() {
 		cancel(agent.AbortChatTurnFinished)
@@ -569,11 +587,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	if agentRow, err := pg.GetAgentByKey(thread.AgentKey); err == nil && agentRow != nil {
 		webSearch = agentRow.WebSearch
 	}
-	emit := func(activity db.Activity) {
-		if _, err := pg.AppendConvActivity(thread.ID, activity); err != nil {
-			log.Printf("[conv %d] append activity: %v", thread.ID, err)
-		}
-	}
+	emit := s.conversationActivityEmitter(thread.ID)
 	if _, err := chatAgent.Chat(ctx, thread.AgentKey, s.convBusyKey(thread.ID), message, maxTurns, maxDuration, webSearch, emit); err != nil {
 		reason = err.Error()
 		if ctx.Err() == nil {

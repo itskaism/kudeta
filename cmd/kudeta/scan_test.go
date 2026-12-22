@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,7 +21,6 @@ func TestScanEndToEndCreateScopePollExportsPass(t *testing.T) {
 
 	var (
 		createdReq  scanCreateTaskReq
-		scopeReq    scanScopePutReq
 		pollCount   atomic.Int32
 		exportCalls = map[string]int{}
 	)
@@ -41,15 +41,6 @@ func TestScanEndToEndCreateScopePollExportsPass(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(scanTaskResp{ID: "42", Status: "created"})
 
-		case r.Method == http.MethodPut && r.URL.Path == "/api/tasks/42/authorized-scope":
-			if err := json.NewDecoder(r.Body).Decode(&scopeReq); err != nil {
-				t.Errorf("decode scope: %v", err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(map[string]any{"source": scopeReq.Source, "digest": "abc123", "resumed": true})
-
 		case r.Method == http.MethodGet && r.URL.Path == "/api/tasks/42":
 			n := pollCount.Add(1)
 			status := "running"
@@ -67,14 +58,33 @@ func TestScanEndToEndCreateScopePollExportsPass(t *testing.T) {
 			})
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/exploration/findings":
-			if got := r.URL.Query().Get("task"); got != "42" {
-				t.Errorf("findings task query = %q, want 42", got)
+			q := r.URL.Query()
+			if got := q.Get("task"); got != "" {
+				t.Errorf("unexpected legacy task query = %q", got)
 			}
-			_ = json.NewEncoder(w).Encode([]scanFinding{
+			if got := q.Get("task_id"); got != "42" {
+				t.Errorf("findings task_id query = %q, want 42", got)
+			}
+			if got := q.Get("page"); got != "1" {
+				t.Errorf("findings page query = %q, want 1", got)
+			}
+			if got := q.Get("limit"); got != "200" {
+				t.Errorf("findings limit query = %q, want 200", got)
+			}
+			items := []scanFinding{
 				{ID: "1", Name: "False positive RCE", Severity: "critical", Status: "false_positive"},
 				{ID: "2", Name: "Duplicate SSRF", Severity: "high", Status: "duplicate"},
 				{ID: "3", Name: "Ignored SQLi", Severity: "high", Status: "ignored"},
-				{ID: "4", Name: "Info leak header", Severity: "low", Status: "confirmed"},
+				{ID: "4", Name: "Resolved IDOR", Severity: "critical", Status: "resolved"},
+				{ID: "5", Name: "Fixed XSS", Severity: "high", Status: "fixed"},
+				{ID: "6", Name: "Accepted CORS", Severity: "high", Status: "risk_accepted"},
+				{ID: "7", Name: "Info leak header", Severity: "low", Status: "confirmed"},
+			}
+			_ = json.NewEncoder(w).Encode(scanFindingsPage{
+				Items:    items,
+				Total:    len(items),
+				Page:     1,
+				PageSize: 200,
 			})
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/exploration/findings/export":
@@ -93,7 +103,7 @@ func TestScanEndToEndCreateScopePollExportsPass(t *testing.T) {
 				_, _ = w.Write([]byte(`<!doctype html><html><body>report</body></html>`))
 			case "json":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`[{"id":"4","severity":"low"}]`))
+				_, _ = w.Write([]byte(`[{"id":"7","severity":"low"}]`))
 			default:
 				w.WriteHeader(http.StatusBadRequest)
 			}
@@ -135,8 +145,8 @@ func TestScanEndToEndCreateScopePollExportsPass(t *testing.T) {
 		t.Fatalf("goal %q should contain target", createdReq.Goal)
 	}
 	wantScope := "allow staging.example.invalid\ndeny admin.staging.example.invalid"
-	if scopeReq.Source != wantScope || scopeReq.Digest != "" || !scopeReq.AutoResume {
-		t.Fatalf("unexpected scope PUT payload: %+v", scopeReq)
+	if createdReq.AuthorizedScope != wantScope {
+		t.Fatalf("create task authorized_scope = %q, want %q", createdReq.AuthorizedScope, wantScope)
 	}
 	if pollCount.Load() < 2 {
 		t.Fatalf("pollCount = %d, want >= 2", pollCount.Load())
@@ -144,6 +154,15 @@ func TestScanEndToEndCreateScopePollExportsPass(t *testing.T) {
 	for _, format := range []string{"sarif", "html", "json"} {
 		if exportCalls[format] != 1 {
 			t.Fatalf("export format %q calls = %d, want 1", format, exportCalls[format])
+		}
+	}
+	for _, path := range []string{sarifPath, htmlPath, jsonPath} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("export %s permissions = %04o, want 0600", path, perm)
 		}
 	}
 	sarifBytes, err := os.ReadFile(sarifPath)
@@ -158,7 +177,7 @@ func TestScanEndToEndCreateScopePollExportsPass(t *testing.T) {
 	if err != nil || !strings.Contains(string(jsonBytes), `"low"`) {
 		t.Fatalf("json file = %q err=%v", string(jsonBytes), err)
 	}
-	if !strings.Contains(stdout.String(), "Active findings: 1 (critical=0, high=0, medium=0, low=1, excluded=3)") {
+	if !strings.Contains(stdout.String(), "Active findings: 1 (critical=0, high=0, medium=0, low=1, excluded=6)") {
 		t.Fatalf("unexpected stdout summary:\n%s", stdout.String())
 	}
 	if !strings.Contains(stdout.String(), "Gate: PASSED (fail-on=high)") {
@@ -175,9 +194,18 @@ func TestScanThresholdExitCodes(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/tasks/77":
 			_ = json.NewEncoder(w).Encode(scanTaskResp{ID: "77", Status: "done"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/exploration/findings":
-			_ = json.NewEncoder(w).Encode([]scanFinding{
+			items := []scanFinding{
 				{ID: "10", Name: "Auth bypass", Severity: "high", Status: "confirmed"},
 				{ID: "11", Name: "False crit", Severity: "critical", Status: "false_positive"},
+				{ID: "12", Name: "Resolved crit", Severity: "critical", Status: "resolved"},
+				{ID: "13", Name: "Fixed crit", Severity: "critical", Status: "fixed"},
+				{ID: "14", Name: "Risk accepted crit", Severity: "critical", Status: "risk_accepted"},
+			}
+			_ = json.NewEncoder(w).Encode(scanFindingsPage{
+				Items:    items,
+				Total:    len(items),
+				Page:     1,
+				PageSize: 200,
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -273,7 +301,7 @@ func TestScanErrorsExit1(t *testing.T) {
 			case "/api/tasks/88":
 				_ = json.NewEncoder(w).Encode(scanTaskResp{ID: "88", Status: "failed"})
 			case "/api/exploration/findings":
-				_ = json.NewEncoder(w).Encode([]scanFinding{})
+				_ = json.NewEncoder(w).Encode(scanFindingsPage{Items: []scanFinding{}, Total: 0, Page: 1, PageSize: 200})
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
@@ -313,12 +341,219 @@ func TestScanErrorsExit1(t *testing.T) {
 			t.Fatalf("stderr missing interruption note:\n%s", stderr.String())
 		}
 	})
+	t.Run("paused task fast-fails with exit 1", func(t *testing.T) {
+		var polls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/tasks/91" {
+				n := polls.Add(1)
+				status := "running"
+				if n >= 2 {
+					status = "paused"
+				}
+				_ = json.NewEncoder(w).Encode(scanTaskResp{ID: "91", Status: status})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runScanWithIO([]string{
+			"--url", srv.URL,
+			"--task", "91",
+			"--poll-interval", "5ms",
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "paused") {
+			t.Fatalf("stderr missing paused message:\n%s", stderr.String())
+		}
+		if polls.Load() != 2 {
+			t.Fatalf("polls = %d, want 2 (must stop immediately on paused)", polls.Load())
+		}
+	})
+
+	t.Run("wait=false fails cleanly on missing task", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/tasks/404" {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "task not found"})
+				return
+			}
+			t.Errorf("unexpected request after 404 task check: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runScanWithIO([]string{
+			"--url", srv.URL,
+			"--task", "404",
+			"--wait=false",
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "HTTP 404") {
+			t.Fatalf("stderr missing HTTP 404:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("client-side wait timeout returns error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(scanTaskResp{ID: "92", Status: "running"})
+		}))
+		defer srv.Close()
+
+		client := &scanClient{
+			baseURL: srv.URL,
+			http:    &http.Client{Timeout: 5 * time.Second},
+		}
+		var stderr bytes.Buffer
+		_, err := client.waitForTask(context.Background(), "92", 5*time.Millisecond, 30*time.Millisecond, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("waitForTask err = %v, want timeout error", err)
+		}
+		if got := scanWaitTimeout(15); got != 17*time.Minute {
+			t.Fatalf("scanWaitTimeout(15) = %s, want 17m", got)
+		}
+		if got := scanWaitTimeout(0); got != 0 {
+			t.Fatalf("scanWaitTimeout(0) = %s, want 0", got)
+		}
+	})
+}
+
+func TestScanFindingsPaginationOver200(t *testing.T) {
+	const totalFindings = 250
+	var pagesSeen []int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tasks/55":
+			_ = json.NewEncoder(w).Encode(scanTaskResp{ID: "55", Status: "done"})
+		case "/api/exploration/findings":
+			q := r.URL.Query()
+			if q.Get("task") != "" {
+				t.Errorf("legacy task query should not be set, got %q", q.Get("task"))
+			}
+			if q.Get("task_id") != "55" {
+				t.Errorf("task_id = %q, want 55", q.Get("task_id"))
+			}
+			if q.Get("limit") != "200" {
+				t.Errorf("limit = %q, want 200", q.Get("limit"))
+			}
+			page, err := strconv.Atoi(q.Get("page"))
+			if err != nil || page < 1 {
+				t.Errorf("bad page query %q", q.Get("page"))
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			pagesSeen = append(pagesSeen, page)
+			start := (page - 1) * 200
+			end := start + 200
+			if end > totalFindings {
+				end = totalFindings
+			}
+			var items []scanFinding
+			for i := start; i < end; i++ {
+				sev := "low"
+				status := "confirmed"
+				if i == 240 {
+					// High finding on page 2 must not be missed by a 200-row cap.
+					sev = "high"
+				} else if i%5 == 0 {
+					status = "resolved"
+				}
+				items = append(items, scanFinding{
+					ID:       strconv.Itoa(i + 1),
+					Name:     "finding-" + strconv.Itoa(i+1),
+					Severity: sev,
+					Status:   status,
+				})
+			}
+			_ = json.NewEncoder(w).Encode(scanFindingsPage{
+				Items:    items,
+				Total:    totalFindings,
+				Page:     page,
+				PageSize: 200,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := runScanWithIO([]string{
+		"--url", srv.URL,
+		"--task", "55",
+		"--wait=false",
+		"--fail-on", "high",
+	}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2 (high finding on page 2)\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	if len(pagesSeen) != 2 || pagesSeen[0] != 1 || pagesSeen[1] != 2 {
+		t.Fatalf("pagesSeen = %v, want [1 2]", pagesSeen)
+	}
+	// Indices 0,5,...,245 excluding 240 -> 49 resolved, 1 high, 200 low.
+	if !strings.Contains(stdout.String(), "Active findings: 201 (critical=0, high=1, medium=0, low=200, excluded=49)") {
+		t.Fatalf("unexpected paginated tally:\n%s", stdout.String())
+	}
 }
 
 func TestScanScopeNormalization(t *testing.T) {
-	got := normalizeScanScope("example.invalid, deny admin.example.invalid\n# comment\nallow api.example.invalid\n")
-	want := "allow example.invalid\ndeny admin.example.invalid\nallow api.example.invalid"
+	raw := strings.Join([]string{
+		"# pure comment, with, commas, that must not become rules",
+		"example.invalid, deny admin.example.invalid # inline, comment, with commas",
+		"   # indented, comment, with, commas",
+		"allow api.example.invalid\r",
+		"sub.example.invalid",
+	}, "\n")
+	got := normalizeScanScope(raw)
+	want := strings.Join([]string{
+		"allow example.invalid",
+		"deny admin.example.invalid",
+		"allow api.example.invalid",
+		"allow sub.example.invalid",
+	}, "\n")
 	if got != want {
-		t.Fatalf("normalizeScanScope = %q, want %q", got, want)
+		t.Fatalf("normalizeScanScope =\n%q\nwant:\n%q", got, want)
+	}
+}
+
+func TestScanBuildGoalPassesGoalGate(t *testing.T) {
+	cases := []struct {
+		name   string
+		goal   string
+		target string
+	}{
+		{name: "https url", goal: defaultScanGoal, target: "https://staging.example.invalid"},
+		{name: "ipv6 bracketed", goal: defaultScanGoal, target: "[::1]"},
+		{name: "ipv6 bare", goal: defaultScanGoal, target: "::1"},
+		{name: "ipv6 bracketed port", goal: defaultScanGoal, target: "[::1]:8443"},
+		{name: "bare localhost", goal: defaultScanGoal, target: "localhost"},
+		{name: "single label host", goal: defaultScanGoal, target: "intranet"},
+		{name: "single label host port", goal: defaultScanGoal, target: "app:8080"},
+		{name: "short domain", goal: "Check auth", target: "a.io"},
+		{name: "goal already names bare localhost", goal: "Test localhost login", target: "localhost"},
+		{name: "short custom goal ipv6", goal: "Scan", target: "[2001:db8::1]"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildScanGoal(tc.goal, tc.target)
+			if len(got) < 80 {
+				t.Fatalf("goal len = %d (< 80): %q", len(got), got)
+			}
+			if !hasGoalGateTarget(got) {
+				t.Fatalf("goal fails goal gate target check: %q", got)
+			}
+		})
+	}
+
+	if got := buildScanGoal("Analyze [targetless] notes", "localhost"); got != "Analyze [targetless] notes" {
+		t.Fatalf("targetless goal altered: %q", got)
 	}
 }

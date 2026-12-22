@@ -36,6 +36,13 @@ export interface CompareDialogProps {
   onRetry?: () => void;
 }
 
+const MAX_DISPLAY_LINE_CHARS = 4000;
+
+function formatDiffLine(text: string): string {
+  if (text.length <= MAX_DISPLAY_LINE_CHARS) return text;
+  return `${text.slice(0, MAX_DISPLAY_LINE_CHARS)}... (line clipped)`;
+}
+
 function headerKindBadge(kind: "added" | "removed" | "changed") {
   if (kind === "added") {
     return "bg-emerald-100 text-emerald-950 border-emerald-300 dark:bg-emerald-950/70 dark:text-emerald-100 dark:border-emerald-800";
@@ -110,7 +117,7 @@ export function CompareDialog({
           <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-md border p-4 text-sm">
             <span className="text-destructive">{error}</span>
             {onRetry ? (
-              <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+              <Button type="button" variant="outline" size="sm" className="min-h-11 sm:min-h-9" onClick={onRetry}>
                 Retry
               </Button>
             ) : null}
@@ -236,6 +243,7 @@ export function CompareDialog({
                     type="button"
                     variant={changesOnly ? "default" : "outline"}
                     size="xs"
+                    className="min-h-11 sm:min-h-9"
                     aria-pressed={changesOnly}
                     onClick={() => setChangesOnly((current) => !current)}
                   >
@@ -243,6 +251,17 @@ export function CompareDialog({
                   </Button>
                 ) : null}
               </div>
+
+              {left.bodyTruncated || right.bodyTruncated ? (
+                <p
+                  role="note"
+                  className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-amber-900 text-xs dark:border-amber-400/40 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  {left.bodyTruncated && right.bodyTruncated
+                    ? "Both captured response bodies were truncated at the storage preview limit; diff reflects the available prefixes."
+                    : `${left.bodyTruncated ? left.label : right.label} response body was truncated at the storage preview limit; diff reflects the available prefix.`}
+                </p>
+              ) : null}
 
               {bodyDiff.truncated ? (
                 <p className="rounded-md border bg-muted/30 px-3 py-1.5 text-muted-foreground text-xs tabular-nums">
@@ -254,12 +273,14 @@ export function CompareDialog({
 
               {bodyDiff.addedCount === 0 && bodyDiff.removedCount === 0 ? (
                 <p className="rounded-md border px-3 py-4 text-center text-muted-foreground text-xs">
-                  Response bodies are identical.
+                  {bodyDiff.truncated
+                    ? `First ${bodyDiff.maxLines} lines match; remaining lines omitted from diff.`
+                    : "Response bodies are identical."}
                 </p>
               ) : (
                 <div className="max-h-[42vh] overflow-auto rounded-md border font-mono text-xs">
-                  <div className="sticky top-0 z-10 grid grid-cols-2 border-b bg-muted/60 font-medium font-sans text-xs">
-                    <div className="truncate border-r px-3 py-1.5">{left.label}</div>
+                  <div className="sticky top-0 z-10 grid grid-cols-1 border-b bg-muted/60 font-medium font-sans text-xs md:grid-cols-2">
+                    <div className="truncate border-b px-3 py-1.5 md:border-r md:border-b-0">{left.label}</div>
                     <div className="truncate px-3 py-1.5">{right.label}</div>
                   </div>
                   <div className="divide-y divide-border/50">
@@ -267,13 +288,13 @@ export function CompareDialog({
                       <div
                         // biome-ignore lint/suspicious/noArrayIndexKey: diff rows are positional snapshots.
                         key={index}
-                        className="grid grid-cols-2"
+                        className="grid grid-cols-1 md:grid-cols-2"
                       >
                         <div
                           data-diff-side="left"
                           data-diff-kind={row.left?.kind ?? "empty"}
                           className={cn(
-                            "grid min-w-0 grid-cols-[2.5rem_1.25rem_minmax(0,1fr)] border-r leading-relaxed",
+                            "grid min-w-0 grid-cols-[2.5rem_1.25rem_minmax(0,1fr)] border-b leading-relaxed md:border-r md:border-b-0",
                             diffCellSurface(row.left?.kind, row.left === null),
                           )}
                         >
@@ -290,7 +311,7 @@ export function CompareDialog({
                             {row.left?.kind === "removed" ? "-" : ""}
                           </span>
                           <span className="min-w-0 whitespace-pre-wrap break-all px-1.5 py-0.5">
-                            {row.left?.text ?? ""}
+                            {row.left ? formatDiffLine(row.left.text) : ""}
                           </span>
                         </div>
 
@@ -315,7 +336,7 @@ export function CompareDialog({
                             {row.right?.kind === "added" ? "+" : ""}
                           </span>
                           <span className="min-w-0 whitespace-pre-wrap break-all px-1.5 py-0.5">
-                            {row.right?.text ?? ""}
+                            {row.right ? formatDiffLine(row.right.text) : ""}
                           </span>
                         </div>
                       </div>
@@ -328,7 +349,7 @@ export function CompareDialog({
         ) : null}
 
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+          <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" onClick={() => onOpenChange(false)}>
             Close
           </Button>
         </DialogFooter>

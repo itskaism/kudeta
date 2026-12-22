@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS exchange_meta (
   resp_truncated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ex_meta_retest ON exchange_meta(retest_id, captured_at, exchange_id);
+CREATE INDEX IF NOT EXISTS idx_ex_meta_task ON exchange_meta(task_id);
 
 CREATE TABLE IF NOT EXISTS blob_refs (
   hash        TEXT NOT NULL,
@@ -173,12 +174,24 @@ type Traffic struct {
 	blobGCGrace time.Duration
 	now         func() time.Time
 
-	// batchCh queues background observed writes (RetestID == 0) and flush barriers.
-	batchCh      chan batchMsg
-	batchMu      sync.RWMutex
-	batchClosed  bool
-	batchWG      sync.WaitGroup
-	batchTxCount atomic.Int64
+	// batchCh signals the background batch writer when observed writes or flush
+	// barriers arrive. Lock order is strictly wmu -> batchMu; batchMu only guards
+	// in-memory queue state and never performs I/O or acquires wmu.
+	batchCh        chan struct{}
+	batchMu        sync.Mutex
+	batchClosed    bool
+	batchPending   []*pendingExchange
+	batchWaiters   []flushWaiter
+	batchSpaceCh   chan struct{}
+	batchEnqueued  uint64
+	batchCommitted uint64
+	batchWG        sync.WaitGroup
+	batchTxCount   atomic.Int64
+}
+
+type flushWaiter struct {
+	target uint64
+	ch     chan struct{}
 }
 
 // Open prepares the data directory and index, then builds the proxy and its CA
@@ -202,6 +215,8 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
+	indexDB.SetMaxOpenConns(8)
+	indexDB.SetMaxIdleConns(4)
 	t := &Traffic{dir: dir, addr: addr, db: indexDB, closed: make(chan struct{}), blobGCGrace: blobGCGracePeriod, now: time.Now}
 	if err := t.initIndex(); err != nil {
 		indexDB.Close()
@@ -349,29 +364,74 @@ func (t *Traffic) Start() error { return t.proxy.Start() }
 // Flush waits until all previously queued observed exchanges are committed.
 // Callers must not hold wmu because the background writer acquires it per batch.
 func (t *Traffic) Flush() {
+	_ = t.FlushContext(context.Background())
+}
+
+// FlushContext waits until all observed exchanges queued prior to the call are
+// committed in SQLite, or returns ctx.Err() if ctx expires first. Callers must
+// not hold wmu.
+func (t *Traffic) FlushContext(ctx context.Context) error {
 	if t == nil {
-		return
+		return nil
 	}
-	t.batchMu.RLock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t.batchMu.Lock()
 	if t.batchCh == nil {
-		t.batchMu.RUnlock()
-		return
+		t.batchMu.Unlock()
+		return nil
 	}
-	if t.batchClosed {
-		t.batchMu.RUnlock()
-		t.batchWG.Wait()
-		return
+	target := t.batchEnqueued
+	if t.batchCommitted >= target {
+		t.batchMu.Unlock()
+		return nil
 	}
 	done := make(chan struct{})
-	t.batchCh <- batchMsg{flush: done}
-	t.batchMu.RUnlock()
-	<-done
+	t.batchWaiters = append(t.batchWaiters, flushWaiter{target: target, ch: done})
+	t.batchMu.Unlock()
+
+	t.signalBatchWriter()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CountNoFlush returns the number of recorded exchanges without issuing a
+// redundant batch flush barrier.
+func (t *Traffic) CountNoFlush() (int, error) {
+	if t == nil || t.db == nil {
+		return 0, nil
+	}
+	var n int
+	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
+	return n, err
 }
 
 func (t *Traffic) startBatchWriter() {
-	t.batchCh = make(chan batchMsg, observedQueueCap)
+	t.batchMu.Lock()
+	t.batchCh = make(chan struct{}, 1)
+	t.batchSpaceCh = make(chan struct{})
+	t.batchClosed = false
+	t.batchMu.Unlock()
 	t.batchWG.Add(1)
 	go t.runBatchWriter()
+}
+
+func (t *Traffic) signalBatchWriter() {
+	if t.batchCh == nil {
+		return
+	}
+	select {
+	case t.batchCh <- struct{}{}:
+	default:
+	}
 }
 
 func (t *Traffic) stopBatchWriter() {
@@ -381,27 +441,133 @@ func (t *Traffic) stopBatchWriter() {
 	t.batchMu.Lock()
 	if !t.batchClosed && t.batchCh != nil {
 		t.batchClosed = true
-		close(t.batchCh)
+		if t.batchSpaceCh != nil {
+			close(t.batchSpaceCh)
+			t.batchSpaceCh = nil
+		}
 	}
 	t.batchMu.Unlock()
+	t.signalBatchWriter()
 	t.batchWG.Wait()
 }
 
+func (t *Traffic) isBatchClosed() bool {
+	t.batchMu.Lock()
+	closed := t.batchClosed
+	t.batchMu.Unlock()
+	return closed
+}
+
 func (t *Traffic) enqueueObserved(item *pendingExchange) error {
-	t.batchMu.RLock()
-	if t.batchClosed || t.batchCh == nil {
-		t.batchMu.RUnlock()
-		return fmt.Errorf("traffic recording store is closed")
+	for {
+		t.batchMu.Lock()
+		if t.batchClosed || t.batchCh == nil || t.stopping() {
+			t.batchMu.Unlock()
+			return fmt.Errorf("traffic recording store is closed")
+		}
+		if len(t.batchPending) < observedQueueCap {
+			t.batchEnqueued++
+			item.seq = t.batchEnqueued
+			t.batchPending = append(t.batchPending, item)
+			notify := len(t.batchPending) == 1 || len(t.batchPending) >= observedBatchSize
+			t.batchMu.Unlock()
+			if notify {
+				t.signalBatchWriter()
+			}
+			return nil
+		}
+		space := t.batchSpaceCh
+		t.batchMu.Unlock()
+
+		t.signalBatchWriter()
+		select {
+		case <-space:
+		case <-t.closed:
+			return fmt.Errorf("traffic recording store is closed")
+		}
 	}
-	t.batchCh <- batchMsg{item: item}
-	t.batchMu.RUnlock()
-	return nil
+}
+
+// collectSatisfiedWaitersLocked detaches waiters whose target sequence is
+// already committed. Callers must hold batchMu and close the returned channels
+// after releasing batchMu.
+func (t *Traffic) collectSatisfiedWaitersLocked() []chan struct{} {
+	if len(t.batchWaiters) == 0 {
+		return nil
+	}
+	var ready []chan struct{}
+	kept := t.batchWaiters[:0]
+	for _, w := range t.batchWaiters {
+		if t.batchCommitted >= w.target {
+			ready = append(ready, w.ch)
+		} else {
+			kept = append(kept, w)
+		}
+	}
+	clear(t.batchWaiters[len(kept):])
+	t.batchWaiters = kept
+	return ready
+}
+
+// flushOneBatchLocked commits up to maxBatch queued items while the caller
+// already holds wmu. Returns the number of committed items.
+func (t *Traffic) flushOneBatchLocked(maxBatch int) int {
+	t.batchMu.Lock()
+	if len(t.batchPending) == 0 {
+		ready := t.collectSatisfiedWaitersLocked()
+		t.batchMu.Unlock()
+		for _, ch := range ready {
+			close(ch)
+		}
+		return 0
+	}
+	n := len(t.batchPending)
+	if maxBatch > 0 && n > maxBatch {
+		n = maxBatch
+	}
+	batch := make([]*pendingExchange, n)
+	copy(batch, t.batchPending[:n])
+	rem := copy(t.batchPending, t.batchPending[n:])
+	clear(t.batchPending[rem:])
+	t.batchPending = t.batchPending[:rem]
+	if t.batchSpaceCh != nil {
+		close(t.batchSpaceCh)
+		t.batchSpaceCh = make(chan struct{})
+	}
+	t.batchMu.Unlock()
+
+	t.commitBatchLocked(batch)
+	lastSeq := batch[len(batch)-1].seq
+
+	t.batchMu.Lock()
+	if lastSeq > t.batchCommitted {
+		t.batchCommitted = lastSeq
+	}
+	ready := t.collectSatisfiedWaitersLocked()
+	t.batchMu.Unlock()
+	for _, ch := range ready {
+		close(ch)
+	}
+	return len(batch)
+}
+
+// drainBatchLocked flushes every pending observed exchange into SQLite while
+// the caller holds wmu. This eliminates the window where a queued write could
+// commit after a deletion releases wmu.
+func (t *Traffic) drainBatchLocked() {
+	if t == nil {
+		return
+	}
+	for {
+		if t.flushOneBatchLocked(observedBatchSize) == 0 {
+			return
+		}
+	}
 }
 
 func (t *Traffic) runBatchWriter() {
 	defer t.batchWG.Done()
 
-	batch := make([]*pendingExchange, 0, observedBatchSize)
 	timer := time.NewTimer(observedFlushInterval)
 	if !timer.Stop() {
 		select {
@@ -429,62 +595,64 @@ func (t *Traffic) runBatchWriter() {
 			timerRunning = false
 		}
 	}
-	flushBatch := func() {
-		stopTimer()
-		if len(batch) == 0 {
-			return
-		}
-		t.commitBatch(batch)
-		clear(batch)
-		batch = batch[:0]
-	}
 
 	for {
-		if len(batch) == 0 {
-			msg, ok := <-t.batchCh
-			if !ok {
-				return
+		t.batchMu.Lock()
+		pendingLen := len(t.batchPending)
+		ready := t.collectSatisfiedWaitersLocked()
+		hasWaiters := len(t.batchWaiters) > 0
+		closed := t.batchClosed
+		var remainingWaiters []chan struct{}
+		if closed && pendingLen == 0 && len(t.batchWaiters) > 0 {
+			for _, w := range t.batchWaiters {
+				remainingWaiters = append(remainingWaiters, w.ch)
 			}
-			if msg.item != nil {
-				batch = append(batch, msg.item)
-				startTimer()
+			clear(t.batchWaiters)
+			t.batchWaiters = nil
+		}
+		t.batchMu.Unlock()
+
+		for _, ch := range ready {
+			close(ch)
+		}
+		if closed && pendingLen == 0 {
+			stopTimer()
+			for _, ch := range remainingWaiters {
+				close(ch)
 			}
-			if msg.flush != nil {
-				flushBatch()
-				close(msg.flush)
+			return
+		}
+
+		if pendingLen >= observedBatchSize || (pendingLen > 0 && (hasWaiters || closed)) {
+			stopTimer()
+			t.wmu.Lock()
+			t.flushOneBatchLocked(observedBatchSize)
+			t.wmu.Unlock()
+			continue
+		}
+
+		if pendingLen > 0 {
+			startTimer()
+			select {
+			case <-t.batchCh:
+			case <-timer.C:
+				timerRunning = false
+				t.wmu.Lock()
+				t.flushOneBatchLocked(observedBatchSize)
+				t.wmu.Unlock()
 			}
 			continue
 		}
 
-		select {
-		case msg, ok := <-t.batchCh:
-			if !ok {
-				flushBatch()
-				return
-			}
-			if msg.item != nil {
-				batch = append(batch, msg.item)
-				if len(batch) >= observedBatchSize {
-					flushBatch()
-				}
-			}
-			if msg.flush != nil {
-				flushBatch()
-				close(msg.flush)
-			}
-		case <-timer.C:
-			timerRunning = false
-			flushBatch()
-		}
+		stopTimer()
+		<-t.batchCh
 	}
 }
 
-func (t *Traffic) commitBatch(batch []*pendingExchange) {
+func (t *Traffic) commitBatchLocked(batch []*pendingExchange) {
 	if len(batch) == 0 {
 		return
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
 	if err := t.insertExchanges(batch); err != nil {
 		log.Printf("[traffic] failed to commit observed batch (%d items): %v", len(batch), err)
 		// Retry individually so one failing row does not discard healthy siblings.
@@ -507,7 +675,13 @@ func (t *Traffic) Close() error {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
 	t.reaping.Wait()
-	return t.db.Close()
+	if t.db == nil {
+		return nil
+	}
+	t.wmu.Lock()
+	err := t.db.Close()
+	t.wmu.Unlock()
+	return err
 }
 
 // stopping reports whether Close has been called.

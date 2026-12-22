@@ -17,10 +17,15 @@ cd "$(dirname "$0")" || exit 1
 BIN=./kudeta
 [ -x "$BIN" ] || { echo "[kudeta] executable $BIN not found" >&2; exit 1; }
 
-# `docker run kudeta:fix arsenal doctor` should run the CLI, not start the server
-# with "arsenal doctor" as flags. Bare flags and no args still start kudeta.
+# Run one-shot kudeta subcommands directly so CI exit codes (0, 1, 2) propagate
+# immediately without entering the supervisor restart loop.
+# `docker run kudeta:fix arsenal doctor` also runs the CLI instead of starting
+# the server with "arsenal doctor" as flags. Bare flags and no args start kudeta.
 if [ "$#" -gt 0 ]; then
 	case "$1" in
+		scan|help|--help|-h|version)
+			exec "$BIN" "$@"
+			;;
 		-*) ;;
 		*)
 			if command -v "$1" >/dev/null 2>&1; then

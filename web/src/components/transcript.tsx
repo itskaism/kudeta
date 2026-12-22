@@ -544,6 +544,7 @@ function ToolBlock({
   onInspectArtifact?: (artifact: InspectedArtifact) => void;
 }) {
   const targetRef = React.useRef<HTMLElement>(null);
+  const liveOutputRef = React.useRef<HTMLPreElement>(null);
   const { use, result } = group;
   const toolName = use?.tool || result?.tool || "Tool";
   const ToolIcon = toolName === "Bash" ? Terminal : Wrench;
@@ -595,6 +596,12 @@ function ToolBlock({
     };
   }, [focused, open]);
 
+  React.useEffect(() => {
+    const element = liveOutputRef.current;
+    if (!element || result || !group.progress) return;
+    element.scrollTop = element.scrollHeight;
+  }, [group.progress, result]);
+
   return (
     <section
       ref={targetRef}
@@ -640,7 +647,10 @@ function ToolBlock({
             <span aria-hidden="true" className="size-1.5 rounded-full bg-sky-600 dark:bg-sky-400" />
             Live output
           </div>
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all p-2 font-mono text-xs leading-relaxed text-foreground">
+          <pre
+            ref={liveOutputRef}
+            className="max-h-48 overflow-auto whitespace-pre-wrap break-all p-2 font-mono text-xs leading-relaxed text-foreground"
+          >
             {group.progress}
           </pre>
         </section>

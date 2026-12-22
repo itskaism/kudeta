@@ -21,11 +21,23 @@ export function fmtByteDelta(delta: number): string {
 }
 
 export function statusTone(status: number): string {
-  if (status >= 500) return "text-red-600 dark:text-red-400";
+  if (status >= 500) return "text-red-700 dark:text-red-300";
   if (status >= 400) return "text-amber-700 dark:text-amber-400";
   if (status >= 300) return "text-blue-700 dark:text-blue-400";
   if (status >= 200) return "text-emerald-700 dark:text-emerald-400";
   return "text-muted-foreground";
+}
+
+const SPILLED_BLOB_FOOTER = /(?:\r?\n|^)(?:…|\.\.\.)\[truncated\]\s+@blob\s+sha256:[0-9a-f]+(?:\s*\(len=\d+\))?\s*$/i;
+
+export function stripSpilledBlobFooter(body: string): { body: string; truncated: boolean } {
+  if (!body || !SPILLED_BLOB_FOOTER.test(body)) {
+    return { body, truncated: false };
+  }
+  return {
+    body: body.replace(SPILLED_BLOB_FOOTER, ""),
+    truncated: true,
+  };
 }
 
 export interface ParsedHttpRequest {
@@ -33,6 +45,57 @@ export interface ParsedHttpRequest {
   url: string;
   headersText: string;
   body: string;
+  bodyTruncated: boolean;
+}
+
+function parseAbsoluteUrl(raw?: string): URL | null {
+  if (!raw || !/^https?:\/\//i.test(raw)) return null;
+  try {
+    return new URL(raw);
+  } catch {
+    return null;
+  }
+}
+
+function inferSchemeFromHost(host: string): "http" | "https" | null {
+  const trimmed = host.trim();
+  const match = /:(\d+)$/.exec(trimmed);
+  if (!match) return null;
+  const port = Number(match[1]);
+  if (port === 80) return "http";
+  if (port === 443) return "https";
+  return null;
+}
+
+function inferRequestScheme(options: {
+  fallbackUrl: URL | null;
+  forwardedProto: string;
+  originUrl: URL | null;
+  refererUrl: URL | null;
+  host: string;
+}): "http" | "https" {
+  if (options.fallbackUrl) {
+    return options.fallbackUrl.protocol === "http:" ? "http" : "https";
+  }
+  const proto = options.forwardedProto.split(",")[0]?.trim().toLowerCase();
+  if (proto === "http" || proto === "https") return proto;
+
+  const hostLower = options.host.trim().toLowerCase();
+  if (hostLower) {
+    for (const candidate of [options.originUrl, options.refererUrl]) {
+      if (candidate && candidate.host.toLowerCase() === hostLower) {
+        return candidate.protocol === "http:" ? "http" : "https";
+      }
+    }
+    const byPort = inferSchemeFromHost(hostLower);
+    if (byPort) return byPort;
+  }
+  return "https";
+}
+
+function normalizePathTarget(target: string): string {
+  if (!target || target === "*") return "/";
+  return target.startsWith("/") ? target : `/${target}`;
 }
 
 export function parseRawHttpRequest(
@@ -42,7 +105,8 @@ export function parseRawHttpRequest(
   const normalized = raw.replaceAll("\r\n", "\n");
   const separatorIndex = normalized.indexOf("\n\n");
   const head = separatorIndex >= 0 ? normalized.slice(0, separatorIndex) : normalized;
-  const body = separatorIndex >= 0 ? normalized.slice(separatorIndex + 2) : "";
+  const rawBody = separatorIndex >= 0 ? normalized.slice(separatorIndex + 2) : "";
+  const stripped = stripSpilledBlobFooter(rawBody);
   const lines = head.split("\n");
 
   const startMatch = /^([A-Z]+)\s+(\S+)(?:\s+HTTP\/\S+)?$/i.exec((lines[0] ?? "").trim());
@@ -50,6 +114,9 @@ export function parseRawHttpRequest(
   const target = startMatch?.[2] ?? "";
 
   let hostHeader = "";
+  let forwardedProto = "";
+  let originHeader = "";
+  let refererHeader = "";
   const headerLines: string[] = [];
   for (let index = 1; index < lines.length; index++) {
     const line = lines[index];
@@ -64,35 +131,50 @@ export function parseRawHttpRequest(
       continue;
     }
     if (lower === "content-length") continue;
+    if (lower === "x-forwarded-proto" && !forwardedProto) forwardedProto = value;
+    if (lower === "origin" && !originHeader) originHeader = value;
+    if (lower === "referer" && !refererHeader) refererHeader = value;
     headerLines.push(`${name}: ${value}`);
   }
 
-  let url = fallback?.url?.trim() ?? "";
-  if (!/^https?:\/\//i.test(url)) {
-    if (/^https?:\/\//i.test(target)) {
-      url = target;
-    } else {
-      const host = hostHeader || fallback?.host?.trim() || "";
-      if (host) {
-        let path = "/";
-        if (target) path = target.startsWith("/") ? target : `/${target}`;
-        url = `https://${host}${path}`;
-      } else if (target) {
-        url = target;
-      }
-    }
+  const fallbackRawUrl = fallback?.url?.trim() ?? "";
+  const fallbackUrl = parseAbsoluteUrl(fallbackRawUrl);
+  const resolvedHost = hostHeader || fallbackUrl?.host || fallback?.host?.trim() || "";
+  const scheme = inferRequestScheme({
+    fallbackUrl,
+    forwardedProto,
+    originUrl: parseAbsoluteUrl(originHeader),
+    refererUrl: parseAbsoluteUrl(refererHeader),
+    host: resolvedHost,
+  });
+
+  let url = "";
+  if (/^https?:\/\//i.test(target)) {
+    url = target;
+  } else if (target && resolvedHost) {
+    url = `${scheme}://${resolvedHost}${normalizePathTarget(target)}`;
+  } else if (fallbackUrl) {
+    url = fallbackRawUrl;
+  } else if (resolvedHost) {
+    url = `${scheme}://${resolvedHost}${normalizePathTarget(fallbackRawUrl)}`;
+  } else if (target) {
+    url = target;
+  } else {
+    url = fallbackRawUrl;
   }
 
   return {
     method,
     url,
     headersText: headerLines.join("\n"),
-    body,
+    body: stripped.body,
+    bodyTruncated: stripped.truncated,
   };
 }
 
-export function parseHeadersText(text: string): Record<string, string> {
-  const headers: Record<string, string> = {};
+export function parseHeadersText(text: string): Record<string, string | string[]> {
+  const headers: Record<string, string | string[]> = {};
+  const firstSeenKey = new Map<string, string>();
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -100,9 +182,33 @@ export function parseHeadersText(text: string): Record<string, string> {
     if (colon <= 0) continue;
     const key = line.slice(0, colon).trim();
     const value = line.slice(colon + 1).trim();
-    if (key) headers[key] = value;
+    if (!key) continue;
+    const lower = key.toLowerCase();
+    const existingKey = firstSeenKey.get(lower);
+    if (!existingKey) {
+      firstSeenKey.set(lower, key);
+      headers[key] = value;
+    } else {
+      const current = headers[existingKey];
+      if (Array.isArray(current)) current.push(value);
+      else headers[existingKey] = [current, value];
+    }
   }
   return headers;
+}
+
+export function formatHeadersText(headers: Record<string, string | string[]>): string {
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(headers)) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        lines.push(`${key}: ${item}`);
+      }
+    } else {
+      lines.push(`${key}: ${value}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 export interface ComparableHttpResponse {
@@ -129,10 +235,11 @@ export function parseRawHttpResponse(
   const normalized = raw.replaceAll("\r\n", "\n");
   const separatorIndex = normalized.indexOf("\n\n");
   const head = separatorIndex >= 0 ? normalized.slice(0, separatorIndex) : normalized;
-  const body = separatorIndex >= 0 ? normalized.slice(separatorIndex + 2) : "";
+  const rawBody = separatorIndex >= 0 ? normalized.slice(separatorIndex + 2) : "";
+  const stripped = stripSpilledBlobFooter(rawBody);
   const lines = head.split("\n");
 
-  const startMatch = /^HTTP\/\S+\s+(\d{3})(?:\s+(.*))?$/i.exec((lines[0] ?? "").trim());
+  const startMatch = /^HTTP(?:\/\S+)?\s+(\d{3})(?:\s+(.*))?$/i.exec((lines[0] ?? "").trim());
   const parsedStatus = startMatch ? Number(startMatch[1]) : (meta.status ?? 0);
   const statusText = startMatch?.[2]?.trim() ?? "";
 
@@ -154,9 +261,10 @@ export function parseRawHttpResponse(
     sublabel: meta.sublabel,
     status: parsedStatus,
     statusText,
-    bytes: meta.bytes && meta.bytes > 0 ? meta.bytes : utf8Bytes(body),
+    bytes: meta.bytes && meta.bytes > 0 ? meta.bytes : utf8Bytes(stripped.body),
     headers,
-    body,
+    body: stripped.body,
+    bodyTruncated: stripped.truncated,
   };
 }
 

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -322,5 +323,101 @@ func TestFindingsSARIFRuleDeduplicationUpgradesSeverityAndUnionsTags(t *testing.
 	}
 	if _, hasCVSS := r0Props["cvss"]; hasCVSS {
 		t.Fatalf("vector-only finding got bogus cvss property: %v", r0Props["cvss"])
+	}
+}
+
+func TestFindingsSARIFStructuredCVSSAndCWEPreference(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	score := 9.3
+	vector := "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+
+	f := &db.DBFinding{
+		ID:         301,
+		VulnClass:  "SQL Injection",
+		Name:       "Auth bypass via SQLi",
+		Severity:   "critical",
+		CVSSScore:  &score,
+		CVSSVector: vector,
+		CWEID:      "cwe-89",
+		// Conflicting prose values must be overridden by structured fields.
+		Summary:   "Legacy prose mentions CWE-200 and CVSS: 3.1 (CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N)",
+		CreatedAt: now,
+	}
+
+	raw, err := FindingsSARIF([]*db.DBFinding{f}, now)
+	if err != nil {
+		t.Fatalf("FindingsSARIF: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	run := doc["runs"].([]any)[0].(map[string]any)
+	rule := run["tool"].(map[string]any)["driver"].(map[string]any)["rules"].([]any)[0].(map[string]any)
+	ruleProps := rule["properties"].(map[string]any)
+	if ruleProps["security-severity"] != "9.3" {
+		t.Fatalf("rule security-severity=%v, want 9.3", ruleProps["security-severity"])
+	}
+	if ruleProps["cvss_score"] != float64(9.3) || ruleProps["cvss_vector"] != vector || ruleProps["cwe_id"] != "CWE-89" {
+		t.Fatalf("unexpected rule properties: %v", ruleProps)
+	}
+	rawTags := ruleProps["tags"].([]any)
+	tags := make(map[string]bool, len(rawTags))
+	for _, rt := range rawTags {
+		tags[rt.(string)] = true
+	}
+	if !tags["external/cwe/cwe-89"] {
+		t.Fatalf("rule tags missing structured cwe-89: %v", rawTags)
+	}
+	if tags["external/cwe/cwe-200"] {
+		t.Fatalf("structured CWEID should override prose CWE-200 in rule tags: %v", rawTags)
+	}
+
+	resultProps := run["results"].([]any)[0].(map[string]any)["properties"].(map[string]any)
+	if resultProps["cwe"] != "CWE-89" || resultProps["cwe_id"] != "CWE-89" ||
+		resultProps["cvss"] != float64(9.3) || resultProps["cvss_score"] != float64(9.3) ||
+		resultProps["cvss_vector"] != vector {
+		t.Fatalf("unexpected result properties: %v", resultProps)
+	}
+}
+
+func TestFindingsExportsHandleNilSliceItems(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 30, 0, 0, time.UTC)
+	f := &db.DBFinding{
+		ID:        401,
+		VulnClass: "XSS",
+		Name:      "Stored XSS",
+		Severity:  "high",
+		Summary:   "Payload executes in admin view",
+		CreatedAt: now,
+	}
+	input := []*db.DBFinding{nil, f, nil}
+
+	sarifRaw, err := FindingsSARIF(input, now)
+	if err != nil {
+		t.Fatalf("FindingsSARIF with nil items: %v", err)
+	}
+	var doc sarifLog
+	if err := json.Unmarshal(sarifRaw, &doc); err != nil {
+		t.Fatalf("unmarshal sarif: %v", err)
+	}
+	if len(doc.Runs) != 1 || len(doc.Runs[0].Results) != 1 {
+		t.Fatalf("expected 1 SARIF result, got %+v", doc.Runs)
+	}
+
+	md := FindingsMarkdown(input, now)
+	if !strings.Contains(md, "Total findings**: 1") || !strings.Contains(md, "Stored XSS") {
+		t.Fatalf("unexpected markdown output: %s", md)
+	}
+
+	csvOut := string(FindingsCSV(input))
+	if !strings.Contains(csvOut, "Stored XSS") {
+		t.Fatalf("unexpected csv output: %s", csvOut)
+	}
+
+	htmlOut := string(FindingsHTML(input, now))
+	if !strings.Contains(htmlOut, "Stored XSS") {
+		t.Fatalf("unexpected html output")
 	}
 }

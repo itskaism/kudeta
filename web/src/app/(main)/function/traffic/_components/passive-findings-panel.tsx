@@ -85,7 +85,7 @@ export function PassiveFindingsPanel({ host, hostQuery, onHostChange, onInspectE
                 aria-pressed={active}
                 onClick={() => setMinSeverity(option.value)}
                 className={cn(
-                  "cursor-pointer rounded px-2.5 py-1 font-medium text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                  "min-h-11 cursor-pointer rounded px-2.5 py-1 font-medium text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring sm:min-h-9",
                   active
                     ? "bg-primary text-primary-foreground"
                     : "text-foreground hover:bg-accent hover:text-accent-foreground",
@@ -103,7 +103,7 @@ export function PassiveFindingsPanel({ host, hostQuery, onHostChange, onInspectE
               <span className="tabular-nums">{findings.length}</span> findings
             </span>
           ) : null}
-          <Button type="button" variant="outline" size="sm" className="h-8" onClick={scan.retry}>
+          <Button type="button" variant="outline" size="sm" className="min-h-11 sm:min-h-9" onClick={scan.retry}>
             <RefreshCwIcon aria-hidden="true" className={cn("size-3.5", scan.loading && "animate-spin")} />
             Refresh
           </Button>
@@ -180,6 +180,7 @@ export function PassiveFindingsPanel({ host, hostQuery, onHostChange, onInspectE
                             type="button"
                             variant="outline"
                             size="xs"
+                            className="min-h-11 sm:min-h-9"
                             aria-label={`Inspect exchange #${finding.exchange_id}`}
                             onClick={(event) => onInspectExchange(finding, event.currentTarget)}
                           >

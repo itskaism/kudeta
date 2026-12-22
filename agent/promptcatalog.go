@@ -178,5 +178,6 @@ func BuiltinPromptSeeds() map[string]string {
 		"worker":    workerDefaultTmpl + sandboxNetworkGuidance,
 		"auto":      autoDefaultTmpl,
 		"pentest":   pentestDefaultTmpl,
+		"compactor": compressionSystemPrompt,
 	}
 }

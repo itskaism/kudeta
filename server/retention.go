@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"io/fs"
 	"log"
 	"os"
@@ -153,11 +154,40 @@ func (s *Server) runRetention(now time.Time) error {
 			s.m.forgetTask(strconv.FormatInt(task.ID, 10), task.ID)
 		}
 	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	archiveBytes := s.queueExpiredArchives(cutoff)
 	evidenceBytes := pruneEvidenceStaging(filepath.Join(s.m.dir, "evidence", ".staging"), cutoff)
-	if reclaimed+archiveBytes+evidenceBytes > 0 {
-		log.Printf("[retention] reclaimed %d bytes (tasks=%d archives=%d evidence=%d)",
-			reclaimed+archiveBytes+evidenceBytes, len(removed), archiveBytes, evidenceBytes)
+
+	var trafficDeleted int64
+	if tr := s.m.Traffic(); tr != nil {
+		n, err := tr.DeleteOlderThan(cutoff)
+		if err != nil {
+			log.Printf("[retention] prune traffic: %v", err)
+		} else {
+			trafficDeleted = n
+		}
+	}
+	var llmRecordsDeleted int64
+	if n, err := s.m.pg.DeleteLLMRecordsBefore(ctx, cutoff); err != nil {
+		log.Printf("[retention] prune llm_records: %v", err)
+	} else {
+		llmRecordsDeleted = n
+	}
+	var serverLogsDeleted int64
+	if n, err := s.m.pg.DeleteServerLogsBefore(ctx, cutoff); err != nil {
+		log.Printf("[retention] prune server_logs: %v", err)
+	} else {
+		serverLogsDeleted = n
+	}
+
+	if reclaimed+archiveBytes+evidenceBytes > 0 || trafficDeleted+llmRecordsDeleted+serverLogsDeleted > 0 {
+		log.Printf("[retention] reclaimed %d bytes (tasks=%d archives=%d evidence=%d traffic_rows=%d llm_records=%d server_logs=%d)",
+			reclaimed+archiveBytes+evidenceBytes, len(removed), archiveBytes, evidenceBytes,
+			trafficDeleted, llmRecordsDeleted, serverLogsDeleted)
 	}
 	return nil
 }

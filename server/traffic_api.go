@@ -36,7 +36,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Sort:    q.Get("sort"),
 		Order:   q.Get("order"),
 	}, page, size)
-	count, _ := tr.Count() // unfiltered global total for the stat card
+	count, _ := tr.CountNoFlush() // unfiltered global total; Page already flushed
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // mirrors the capture toggle
 		"proxy":     s.m.ProxyAddr(),
@@ -115,11 +115,12 @@ func (s *Server) getTrafficPassive(w http.ResponseWriter, r *http.Request) {
 		Limit:       limit,
 	})
 	if err != nil {
-		if strings.HasPrefix(err.Error(), "invalid ") {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		msg := err.Error()
+		if strings.HasPrefix(msg, "invalid ") || strings.HasPrefix(msg, "cannot parse host") {
+			writeErr(w, http.StatusBadRequest, msg)
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, msg)
 		return
 	}
 	if findings == nil {

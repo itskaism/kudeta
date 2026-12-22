@@ -98,6 +98,9 @@ func (d *DB) ComputeTaskBudgetUsage(ctx context.Context, explorationID int64) (*
 	if explorationID <= 0 {
 		return nil, errors.New("exploration_id is required")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	usage := &TaskBudgetUsage{ExplorationID: explorationID}
 
 	if budget, err := d.GetTaskBudget(ctx, explorationID); err != nil {
@@ -113,6 +116,7 @@ func (d *DB) ComputeTaskBudgetUsage(ctx context.Context, explorationID int64) (*
 	}
 
 	var (
+		taskID          sql.NullString
 		profID          sql.NullInt64
 		profName        sql.NullString
 		priceIn         float64
@@ -121,16 +125,19 @@ func (d *DB) ComputeTaskBudgetUsage(ctx context.Context, explorationID int64) (*
 		priceCacheWrite float64
 	)
 	err = d.QueryRowContext(ctx, `
-SELECT p.id, p.name,
+SELECT t.id::text, p.id, p.name,
        COALESCE(p.price_input_per_m, 0),
        COALESCE(p.price_output_per_m, 0),
        COALESCE(p.price_cache_read_per_m, 0),
        COALESCE(p.price_cache_write_per_m, 0)
 FROM tasks t
-JOIN llm_profiles p ON p.id = COALESCE(t.active_llm_profile_id, t.llm_profile_id)
+LEFT JOIN llm_profiles p ON p.id = COALESCE(t.active_llm_profile_id, t.llm_profile_id)
 WHERE t.exploration_id = $1
-LIMIT 1`, explorationID).Scan(&profID, &profName, &priceIn, &priceOut, &priceCacheRead, &priceCacheWrite)
-	if errors.Is(err, sql.ErrNoRows) {
+LIMIT 1`, explorationID).Scan(&taskID, &profID, &profName, &priceIn, &priceOut, &priceCacheRead, &priceCacheWrite)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if !profID.Valid {
 		err = d.QueryRowContext(ctx, `
 SELECT id, name,
        COALESCE(price_input_per_m, 0),
@@ -140,9 +147,9 @@ SELECT id, name,
 FROM llm_profiles
 WHERE is_default
 LIMIT 1`).Scan(&profID, &profName, &priceIn, &priceOut, &priceCacheRead, &priceCacheWrite)
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
 	}
 	if profID.Valid {
 		usage.ProfileID = profID.Int64
@@ -150,8 +157,10 @@ LIMIT 1`).Scan(&profID, &profName, &priceIn, &priceOut, &priceCacheRead, &priceC
 	}
 
 	// Prefer per-profile pricing and token totals from llm_usage when metered
-	// rows exist for this exploration so multi-profile / rotated / failover tasks
-	// price each call accurately without double-billing cached input tokens.
+	// rows exist for this exploration or task (including retester runs where
+	// exploration_id is NULL and task_id holds the task id string) so
+	// multi-profile / rotated / failover tasks price each call accurately
+	// without double-billing cached input tokens.
 	var (
 		llmRows   int64
 		llmIn     int64
@@ -161,7 +170,7 @@ LIMIT 1`).Scan(&profID, &profName, &priceIn, &priceOut, &priceCacheRead, &priceC
 		llmSpend  float64
 		usedMulti bool
 	)
-	multiErr := d.QueryRowContext(ctx, `
+	const llmUsageBudgetBase = `
 SELECT COUNT(*),
        COALESCE(SUM(u.input_tokens), 0),
        COALESCE(SUM(u.output_tokens), 0),
@@ -180,10 +189,19 @@ LEFT JOIN LATERAL (
     WHERE name = u.profile_name
     ORDER BY id DESC
     LIMIT 1
-) p ON u.profile_name IS NOT NULL AND u.profile_name <> ''
+) p ON u.profile_name IS NOT NULL AND u.profile_name <> ''`
+	var multiErr error
+	if taskID.Valid && taskID.String != "" {
+		multiErr = d.QueryRowContext(ctx, llmUsageBudgetBase+`
+WHERE (u.exploration_id = $1 OR u.task_id = $6)`,
+			explorationID, priceIn, priceOut, priceCacheRead, priceCacheWrite, taskID.String,
+		).Scan(&llmRows, &llmIn, &llmOut, &llmCR, &llmCW, &llmSpend)
+	} else {
+		multiErr = d.QueryRowContext(ctx, llmUsageBudgetBase+`
 WHERE u.exploration_id = $1`,
-		explorationID, priceIn, priceOut, priceCacheRead, priceCacheWrite,
-	).Scan(&llmRows, &llmIn, &llmOut, &llmCR, &llmCW, &llmSpend)
+			explorationID, priceIn, priceOut, priceCacheRead, priceCacheWrite,
+		).Scan(&llmRows, &llmIn, &llmOut, &llmCR, &llmCW, &llmSpend)
+	}
 	if multiErr == nil && llmRows > 0 {
 		usedMulti = true
 		usage.InputTokens = llmIn

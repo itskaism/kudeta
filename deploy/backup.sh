@@ -189,6 +189,8 @@ tar_data() {
     --exclude='data/traffic/_index'
     --exclude='data/traffic/_delete_staging'
     --exclude='data/tasks/*/cmd-output'
+    --exclude='tasks/*/browser-*'
+    --exclude='data/tasks/*/browser-*'
     --exclude='data/.delete-staging'
   )
   # data/.opsec is root-owned 0700 (written by the container), so a plain user tar
