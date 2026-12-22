@@ -37,6 +37,9 @@ func sealedSessionOptions(opts agentcore.Options) agentcore.Options {
 		if opts.MaxTurns > 0 {
 			run.maxTurns = opts.MaxTurns
 		}
+		if opts.Compaction != nil && opts.Compaction.ContextWindow > 0 {
+			run.contextWindowTokens = opts.Compaction.ContextWindow
+		}
 		run.activeSession = true
 		if run.loopGuard == nil {
 			run.loopGuard = newToolCallLoopGuard()

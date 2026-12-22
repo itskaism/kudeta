@@ -235,10 +235,38 @@ func TestPassiveScanInsecureSessionCookies(t *testing.T) {
 		Method: "POST", URL: "https://cookie.example.com/login/samesite", Status: 200,
 		ResponseHeaders: http.Header{"Set-Cookie": {"auth_token=val_bbb_789; HttpOnly; SameSite=None"}},
 	})
-	// _csrf missing Secure on HTTPS.
+	// Future Expires on HTTPS session cookie without flags must still trigger.
+	futureRFC1123 := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC1123)
+	recordPassiveFixture(t, tr, 4, ObservedExchange{
+		Method: "POST", URL: "https://cookie.example.com/login/future-exp", Status: 200,
+		ResponseHeaders: http.Header{"Set-Cookie": {"session_id=val_future_111; Expires=" + futureRFC1123 + "; Path=/"}},
+	})
+	// Positive Max-Age overrides a past Expires per RFC 6265.
+	recordPassiveFixture(t, tr, 4, ObservedExchange{
+		Method: "POST", URL: "https://cookie.example.com/login/maxage-override", Status: 200,
+		ResponseHeaders: http.Header{"Set-Cookie": {"session_live=val_live_222; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/"}},
+	})
+	// Safe: CSRF/XSRF cookies are intentionally readable by client scripts.
 	recordPassiveFixture(t, tr, 4, ObservedExchange{
 		Method: "GET", URL: "https://cookie.example.com/login/csrf", Status: 200,
-		ResponseHeaders: http.Header{"Set-Cookie": {"_csrf=val_ccc_999; HttpOnly"}},
+		ResponseHeaders: http.Header{"Set-Cookie": {
+			"_csrf=val_ccc_999; Path=/",
+			"csrf_token=val_csrf_1; Path=/",
+			"xsrf-token=val_xsrf_2; Path=/",
+			"XSRF-TOKEN=val_xsrf_3; Path=/",
+			"csrftoken=val_csrf_4; Path=/",
+		}},
+	})
+	// Safe: logout/deletion cookies with past Expires in all HTTP date formats.
+	recordPassiveFixture(t, tr, 4, ObservedExchange{
+		Method: "POST", URL: "https://cookie.example.com/logout/expires", Status: 200,
+		ResponseHeaders: http.Header{"Set-Cookie": {
+			"session_a=deleted; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
+			"session_b=deleted; Expires=Thu, 01 Jan 1970 00:00:00 +0000; Path=/",
+			"session_c=deleted; Expires=Thursday, 01-Jan-70 00:00:00 GMT; Path=/",
+			"session_d=deleted; Expires=Thu Jan  1 00:00:00 1970; Path=/",
+			"session_e=deleted; Expires=Thu, 01-Jan-1970 00:00:01 GMT; Path=/",
+		}},
 	})
 	// Safe: HTTPS session cookie with HttpOnly + Secure.
 	recordPassiveFixture(t, tr, 4, ObservedExchange{
@@ -265,11 +293,11 @@ func TestPassiveScanInsecureSessionCookies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(findings) != 4 {
-		t.Fatalf("cookie findings=%d, want 4: %+v", len(findings), findings)
+	if len(findings) != 5 {
+		t.Fatalf("cookie findings=%d, want 5: %+v", len(findings), findings)
 	}
 	rawJSON, _ := json.Marshal(findings)
-	for _, secretVal := range []string{"secret_cookie_val_123", "val_aaa_456", "val_bbb_789", "val_ccc_999"} {
+	for _, secretVal := range []string{"secret_cookie_val_123", "val_aaa_456", "val_bbb_789", "val_future_111", "val_live_222", "val_ccc_999"} {
 		if strings.Contains(string(rawJSON), secretVal) {
 			t.Fatalf("raw cookie value %q leaked in output: %s", secretVal, rawJSON)
 		}
@@ -318,15 +346,42 @@ func TestPassiveScanSensitiveSourceMapOrEnv(t *testing.T) {
 		ResponseBody:    []byte("<!DOCTYPE html><html><body><pre>DB_PASSWORD=changeme</pre></body></html>"),
 	})
 
+	// Same path having both an env leak and a SourceMap header must stay distinct.
+	recordPassiveFixture(t, tr, 5, ObservedExchange{
+		Method: "GET", URL: "https://leak.example.com/shared", Status: 200,
+		ResponseHeaders: http.Header{"Content-Type": {"application/javascript"}, "SourceMap": {"/shared.map"}},
+		ResponseBody:    []byte("DB_PASSWORD=shared_secret_val\n"),
+	})
+
 	findings, err := tr.PassiveScan(context.Background(), PassiveScanOptions{Host: "leak.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(findings) != 4 {
-		t.Fatalf("env/sourcemap findings=%d, want 4: %+v", len(findings), findings)
+	if len(findings) != 6 {
+		t.Fatalf("env/sourcemap findings=%d, want 6: %+v", len(findings), findings)
+	}
+	envCount, mapCount := 0, 0
+	for _, f := range findings {
+		switch f.RuleID {
+		case "sensitive-env-or-git-exposure":
+			envCount++
+			if f.Severity != "high" {
+				t.Fatalf("env/git finding severity=%q, want high: %+v", f.Severity, f)
+			}
+		case "exposed-source-map":
+			mapCount++
+			if f.Severity != "low" {
+				t.Fatalf("sourcemap finding severity=%q, want low: %+v", f.Severity, f)
+			}
+		default:
+			t.Fatalf("unexpected rule_id %q: %+v", f.RuleID, f)
+		}
+	}
+	if envCount != 3 || mapCount != 3 {
+		t.Fatalf("envCount=%d mapCount=%d, want 3 and 3: %+v", envCount, mapCount, findings)
 	}
 	rawJSON, _ := json.Marshal(findings)
-	for _, secret := range []string{envAppKey, envDBPass, "gitpass"} {
+	for _, secret := range []string{envAppKey, envDBPass, "gitpass", "shared_secret_val"} {
 		if strings.Contains(string(rawJSON), secret) {
 			t.Fatalf("sensitive value %q leaked in output: %s", secret, rawJSON)
 		}
@@ -457,8 +512,8 @@ func TestPassiveScanDedupFiltersBlobCapAndCleanZeroFP(t *testing.T) {
 	if all[1].RuleID != "stack-trace-debug" || all[1].PathTemplate != "/api/users/{id}" || all[1].Count != 3 || all[1].ExchangeID != lastID {
 		t.Fatalf("deduped finding=%+v, want count=3 exchange_id=%s", all[1], lastID)
 	}
-	if all[2].RuleID != "sensitive-source-map-or-env" || all[2].Severity != "low" {
-		t.Fatalf("third finding=%+v, want low SourceMap", all[2])
+	if all[2].RuleID != "exposed-source-map" || all[2].Severity != "low" {
+		t.Fatalf("third finding=%+v, want low exposed-source-map", all[2])
 	}
 
 	// min_severity filtering.
@@ -539,5 +594,70 @@ func TestPassiveScanToolConcurrencyAndRoundTrip(t *testing.T) {
 	emptyRes, err := passiveTool.Call(context.Background(), json.RawMessage(`{"host":"bg.example.com"}`), nil)
 	if err != nil || emptyRes.IsError || !strings.Contains(emptyRes.Flatten(), "No passive security findings") {
 		t.Fatalf("empty scan result=%q isErr=%v err=%v", emptyRes.Flatten(), emptyRes.IsError, err)
+	}
+}
+
+func TestPassiveScanDefaultRowCapWhenUnfiltered(t *testing.T) {
+	tr, _ := openTraffic(t)
+
+	// Record one old finding (task 77) that falls beyond the unfiltered scan cap.
+	recordPassiveFixture(t, tr, 77, ObservedExchange{
+		Method:          "GET",
+		URL:             "https://old.example.com/secret",
+		Status:          200,
+		ResponseHeaders: http.Header{"Content-Type": {"text/plain"}},
+		ResponseBody:    []byte("AKIA1234567890ABCDEF"),
+		CapturedAt:      time.Unix(1600000000, 0),
+	})
+	tr.Flush()
+
+	// Bulk-insert defaultPassiveScanRows newer clean rows so the old row sits at
+	// offset defaultPassiveScanRows+1 in the unfiltered scan order.
+	tx, err := tr.DB().Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmtEx, err := tx.Prepare(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,'GET','/ok','https://new.example.com/ok',200,'text/plain',0,2,'')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmtBody, err := tx.Prepare(`INSERT INTO exchange_bodies(id,req_head,resp_head,resp_body) VALUES(?,'GET /ok HTTP/1.1','HTTP 200',?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range defaultPassiveScanRows {
+		ts := int64(1700000000 + i + 1)
+		id := fmt.Sprintf("%d-%04d", ts, i%10000)
+		if _, err := stmtEx.Exec(id, ts, "new.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stmtBody.Exec(id, []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = stmtEx.Close()
+	_ = stmtBody.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unfiltered scan caps at defaultPassiveScanRows newest rows and skips the old row.
+	unfiltered, err := tr.PassiveScan(context.Background(), PassiveScanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unfiltered) != 0 {
+		t.Fatalf("unfiltered scan exceeded default row cap, got %+v", unfiltered)
+	}
+
+	// Host-scoped and task-scoped scans still reach the older row.
+	byHost, err := tr.PassiveScan(context.Background(), PassiveScanOptions{Host: "old.example.com"})
+	if err != nil || len(byHost) != 1 || byHost[0].RuleID != "secret-leak" {
+		t.Fatalf("host-scoped scan got %+v err=%v, want 1 secret-leak", byHost, err)
+	}
+	byTask, err := tr.PassiveScan(context.Background(), PassiveScanOptions{TaskID: 77})
+	if err != nil || len(byTask) != 1 || byTask[0].RuleID != "secret-leak" {
+		t.Fatalf("task-scoped scan got %+v err=%v, want 1 secret-leak", byTask, err)
 	}
 }

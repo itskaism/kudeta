@@ -89,6 +89,17 @@ func TestCompleteForwardsInnerResult(t *testing.T) {
 	}
 }
 
+func TestRecorderUnwrap(t *testing.T) {
+	inner := &echoProvider{}
+	rec := Wrap(inner, nil, "model", "profile", "", "", nil)
+	if got := rec.Unwrap(); got != inner {
+		t.Fatalf("Unwrap()=%T, want inner %T", got, inner)
+	}
+	if got := (*Recorder)(nil).Unwrap(); got != nil {
+		t.Fatalf("nil Recorder.Unwrap()=%v, want nil", got)
+	}
+}
+
 type streamProvider struct{ echoProvider }
 
 func (streamProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {

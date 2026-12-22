@@ -40,7 +40,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SortableHead } from "@/components/ui/sortable-head";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
@@ -283,7 +283,7 @@ export default function TrafficPage() {
   const [sort, setSort] = useStoredSortPreference<SortField>("traffic-sort", SORT_FIELDS, "ts", "desc");
 
   const opener = React.useRef<HTMLButtonElement>(null);
-  const tableScrollRef = React.useRef<HTMLDivElement>(null);
+  const tableScrollRef = React.useRef<HTMLElement>(null);
   const [tableScrollContainer, setTableScrollContainer] = React.useState<{
     element: HTMLElement | null;
     height: number;
@@ -805,8 +805,18 @@ export default function TrafficPage() {
 
       <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
-          <div ref={tableScrollRef} data-slot="traffic-scroll-viewport" className="min-h-0 flex-1 overflow-auto">
-            <Table aria-label="HTTP traffic" aria-rowcount={shouldVirtualize ? exchanges.length + 1 : undefined}>
+          <section
+            ref={tableScrollRef}
+            data-slot="traffic-scroll-viewport"
+            aria-label="HTTP traffic"
+            className="min-h-0 flex-1 overflow-auto"
+          >
+            <table
+              data-slot="table"
+              className="w-full caption-bottom text-sm"
+              aria-label="HTTP traffic"
+              aria-rowcount={shouldVirtualize ? exchanges.length + 1 : undefined}
+            >
               <TableHeader className="sticky top-0 z-10 bg-card">
                 <TableRow>
                   <TableHead className="w-10">
@@ -887,8 +897,8 @@ export default function TrafficPage() {
                   ) : null}
                 </TableBody>
               )}
-            </Table>
-          </div>
+            </table>
+          </section>
         </Card>
       </div>
 

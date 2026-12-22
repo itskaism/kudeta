@@ -470,3 +470,54 @@ func TestRecoverRejectsOutOfBoundsJournal(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestDeleteRemovesExchangeMeta(t *testing.T) {
+	tr, _ := openTraffic(t)
+	recordHost := func(host string, taskID int64) {
+		t.Helper()
+		if _, err := tr.RecordObserved(ObservedExchange{
+			Method:       "GET",
+			URL:          "https://" + host + "/probe",
+			Status:       200,
+			ResponseBody: []byte("ok"),
+			CapturedAt:   time.Now(),
+		}, ExchangeSource{TaskID: taskID, RetestID: taskID}); err != nil {
+			t.Fatalf("RecordObserved(%s): %v", host, err)
+		}
+	}
+
+	recordHost("a.example.com", 1)
+	recordHost("b.example.com", 2)
+	recordHost("c.example.com", 3)
+
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta`); got != 3 {
+		t.Fatalf("initial exchange_meta rows=%d, want 3", got)
+	}
+
+	if deleted, err := tr.DeleteHost("a.example.com"); err != nil || deleted != 1 {
+		t.Fatalf("DeleteHost=(%d,%v), want (1,nil)", deleted, err)
+	}
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta`); got != 2 {
+		t.Fatalf("after DeleteHost exchange_meta rows=%d, want 2", got)
+	}
+	if orphans := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta WHERE exchange_id NOT IN (SELECT id FROM exchanges)`); orphans != 0 {
+		t.Fatalf("after DeleteHost orphan exchange_meta rows=%d", orphans)
+	}
+
+	if deleted, err := tr.DeleteHostsExact([]string{"b.example.com"}); err != nil || deleted != 1 {
+		t.Fatalf("DeleteHostsExact=(%d,%v), want (1,nil)", deleted, err)
+	}
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta`); got != 1 {
+		t.Fatalf("after DeleteHostsExact exchange_meta rows=%d, want 1", got)
+	}
+	if orphans := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta WHERE exchange_id NOT IN (SELECT id FROM exchanges)`); orphans != 0 {
+		t.Fatalf("after DeleteHostsExact orphan exchange_meta rows=%d", orphans)
+	}
+
+	if deleted, _, err := tr.DeleteAll(); err != nil || deleted != 1 {
+		t.Fatalf("DeleteAll=(%d,%v), want (1,nil)", deleted, err)
+	}
+	if got := countRows(t, tr, `SELECT COUNT(*) FROM exchange_meta`); got != 0 {
+		t.Fatalf("after DeleteAll exchange_meta rows=%d, want 0", got)
+	}
+}

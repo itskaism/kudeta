@@ -468,6 +468,21 @@ func TestParentKeys(t *testing.T) {
 	}
 }
 
+func TestBoundProviderUnwrap(t *testing.T) {
+	inner := &fakeProvider{}
+	bound := Bind(inner, Model{Model: "actual"})
+	unwrapper, ok := bound.(interface{ Unwrap() llm.Provider })
+	if !ok {
+		t.Fatalf("Bind() returned %T without Unwrap() llm.Provider", bound)
+	}
+	if got := unwrapper.Unwrap(); got != inner {
+		t.Fatalf("Unwrap()=%T, want inner %T", got, inner)
+	}
+	if got := (*boundProvider)(nil).Unwrap(); got != nil {
+		t.Fatalf("nil boundProvider.Unwrap()=%v, want nil", got)
+	}
+}
+
 // Ensure the fake provider still satisfies llm.Provider when only one half is
 // set, so tests never panic on a nil func by accident.
 var _ llm.Provider = fakeProvider{

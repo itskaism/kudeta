@@ -42,7 +42,7 @@ import { cn } from "@/lib/utils";
 
 // Host tools gated by the global traffic capture switch (kept in sync with
 // traffic.SeedToolMetas): bindable, usable only while capture is on.
-const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
+const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get", "traffic_blob", "traffic_passive_scan"]);
 
 export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?: () => void }) {
   const [detail, setDetail] = React.useState<AgentDetail | null>(null);

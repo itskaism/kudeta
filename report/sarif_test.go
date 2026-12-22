@@ -200,8 +200,30 @@ func TestExtractCVSSFormats(t *testing.T) {
 		{"CVSS 8.6", 8.6, true},
 		{"CVSS: 9.8", 9.8, true},
 		{"CVSS v3.1: 7.5", 7.5, true},
+		{"CVSS v3.1: 8.5", 8.5, true},
 		{"CVSS 3.1 score: 10.0", 10.0, true},
 		{"CVSS 4.0 score 6.4", 6.4, true},
+		{"CVSS 3.1 Base Score: 9.8", 9.8, true},
+		{"CVSS v3.1 Base Score: 0.0", 0.0, true},
+		{"CVSS 3.1: 3.1", 3.1, true},
+		{"CVSS: 3.1", 3.1, true},
+		{"CVSS score: 3.1", 3.1, true},
+		{"CVSS: 9.8.", 9.8, true},
+		{"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8)", 9.8, true},
+		{"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H - Base Score: 9.8", 9.8, true},
+		{"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (Base Score: 8.8)", 8.8, true},
+		{"CVSS 3.1 Base Score: 9.1 (CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N)", 9.1, true},
+		{"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N (9.3)", 9.3, true},
+		// Vector-only strings and bare version strings must never capture the version as a score.
+		{"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 0, false},
+		{"CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 0, false},
+		{"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", 0, false},
+		{"CVSS:4.0/AV:N/...", 0, false},
+		{"CVSS 3.1", 0, false},
+		{"CVSS v3.1", 0, false},
+		{"CVSS 4.0", 0, false},
+		{"CVSS 3.1 vector without numeric score", 0, false},
+		{"CVSS: 10.5", 0, false},
 		{"no score here", 0, false},
 	}
 	for _, tc := range cases {
@@ -209,5 +231,96 @@ func TestExtractCVSSFormats(t *testing.T) {
 		if ok != tc.ok || got != tc.want {
 			t.Errorf("extractCVSS(%q) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
 		}
+	}
+
+	// Vector-only summary must not shadow an explicit score in the report field.
+	if got, ok := extractCVSS("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "CVSS 3.1 Base Score: 9.8"); !ok || got != 9.8 {
+		t.Fatalf("multi-field extractCVSS = (%v, %v), want (9.8, true)", got, ok)
+	}
+}
+
+func TestFindingsSARIFRuleDeduplicationUpgradesSeverityAndUnionsTags(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+
+	// Newest high finding has no CVSS (defaults to 8.0) and only a vector string, no CWE/OWASP.
+	f1 := &db.DBFinding{
+		ID:        201,
+		VulnClass: "SQL Injection",
+		Name:      "SQLi on /login",
+		Severity:  "high",
+		Summary:   "Vector CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		CreatedAt: now,
+	}
+	// Older high finding carries CVSS 10.0, CWE-89, and OWASP A03:2021.
+	f2 := &db.DBFinding{
+		ID:        202,
+		VulnClass: "SQL Injection",
+		Name:      "SQLi on /admin",
+		Severity:  "high",
+		Summary:   "Full DB compromise (CWE-89, OWASP A03:2021, CVSS 3.1 Base Score: 10.0)",
+		CreatedAt: now.Add(-5 * time.Minute),
+	}
+	// Older medium finding carries a second CWE and OWASP tag plus a lower score.
+	f3 := &db.DBFinding{
+		ID:        203,
+		VulnClass: "SQL Injection",
+		Name:      "ORM SQLi on /search",
+		Severity:  "medium",
+		Summary:   "Hibernate SQLi (CWE-89, CWE-564, OWASP A01:2021, CVSS v3.1: 6.5)",
+		CreatedAt: now.Add(-10 * time.Minute),
+	}
+
+	raw, err := FindingsSARIF([]*db.DBFinding{f3, f1, f2}, now)
+	if err != nil {
+		t.Fatalf("FindingsSARIF: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	run := doc["runs"].([]any)[0].(map[string]any)
+	rules := run["tool"].(map[string]any)["driver"].(map[string]any)["rules"].([]any)
+	if len(rules) != 1 {
+		t.Fatalf("rules=%d, want 1: %s", len(rules), raw)
+	}
+	rule := rules[0].(map[string]any)
+	props := rule["properties"].(map[string]any)
+	if props["security-severity"] != "10.0" {
+		t.Fatalf("security-severity=%v, want 10.0", props["security-severity"])
+	}
+
+	rawTags := props["tags"].([]any)
+	gotTags := make([]string, 0, len(rawTags))
+	seen := make(map[string]bool)
+	for _, rt := range rawTags {
+		tag := rt.(string)
+		if seen[tag] {
+			t.Fatalf("duplicate rule tag %q in %v", tag, rawTags)
+		}
+		seen[tag] = true
+		gotTags = append(gotTags, tag)
+	}
+	for _, want := range []string{
+		"security",
+		"sql-injection",
+		"external/cwe/cwe-89",
+		"external/cwe/cwe-564",
+		"external/owasp/a03-2021",
+		"external/owasp/a01-2021",
+	} {
+		if !seen[want] {
+			t.Fatalf("missing tag %q in %v", want, gotTags)
+		}
+	}
+
+	// Verify vector-only f1 result did not get a bogus 3.1 CVSS property.
+	results := run["results"].([]any)
+	r0Props := results[0].(map[string]any)["properties"].(map[string]any)
+	if r0Props["finding_id"] != float64(201) {
+		t.Fatalf("first result finding_id=%v, want 201", r0Props["finding_id"])
+	}
+	if _, hasCVSS := r0Props["cvss"]; hasCVSS {
+		t.Fatalf("vector-only finding got bogus cvss property: %v", r0Props["cvss"])
 	}
 }

@@ -428,4 +428,84 @@ describe("transcript list virtualization", () => {
       viewport.remove();
     }
   });
+
+  it("persists expanded tool and message block state when scrolled out of the virtualizer window and back", async () => {
+    const steps: Activity[] = [
+      {
+        seq: 1,
+        worker: "main",
+        ts: "2026-01-01T00:00:00Z",
+        kind: "tool_use",
+        tool: "Bash",
+        tool_use_id: "call-1",
+        summary: "Bash step-1",
+      },
+      {
+        seq: 2,
+        worker: "main",
+        ts: "2026-01-01T00:00:00Z",
+        kind: "thinking",
+        summary: "Note step-2",
+      },
+      ...Array.from({ length: 88 }, (_, index) => ({
+        seq: index + 3,
+        worker: "main",
+        ts: "2026-01-01T00:00:00Z",
+        kind: "tool_use" as const,
+        tool: "Bash",
+        tool_use_id: `call-${index + 3}`,
+        summary: `Bash step-${index + 3}`,
+      })),
+    ];
+    const load = vi.fn(async (seq: number) =>
+      seq === 2 ? "Expanded note detail 2" : `{"command":"echo step-${seq}"}`,
+    );
+
+    const viewport = document.createElement("div");
+    viewport.setAttribute("data-slot", "scroll-area-viewport");
+    Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 360 });
+    Object.defineProperty(viewport, "clientWidth", { configurable: true, value: 800 });
+    viewport.scrollTo = vi.fn();
+    document.body.appendChild(viewport);
+
+    try {
+      const { rerender } = render(<Transcript activity={steps} fetchDetail={load} />, { container: viewport });
+
+      const toolToggle = screen.getByRole("button", { name: /Bash step-1 / });
+      const msgToggle = screen.getByRole("button", { name: /Note step-2/ });
+      fireEvent.click(toolToggle);
+      fireEvent.click(msgToggle);
+
+      expect(toolToggle).toHaveAttribute("aria-expanded", "true");
+      expect(msgToggle).toHaveAttribute("aria-expanded", "true");
+      expect(await screen.findByText(/echo step-1/)).toBeVisible();
+      expect(await screen.findByText(/Expanded note detail 2/)).toBeVisible();
+
+      // Scroll past overscan so both expanded blocks unmount from the DOM.
+      Object.defineProperty(viewport, "scrollTop", { configurable: true, writable: true, value: 2800 });
+      fireEvent.scroll(viewport);
+
+      expect(await screen.findByRole("button", { name: /Bash step-90 / })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Bash step-1 / })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Note step-2/ })).toBeNull();
+
+      // Scroll back to the top: both blocks remount expanded without re-fetching cached details.
+      Object.defineProperty(viewport, "scrollTop", { configurable: true, writable: true, value: 0 });
+      fireEvent.scroll(viewport);
+
+      const remountedTool = await screen.findByRole("button", { name: /Bash step-1 / });
+      const remountedMsg = await screen.findByRole("button", { name: /Note step-2/ });
+      expect(remountedTool).toHaveAttribute("aria-expanded", "true");
+      expect(remountedMsg).toHaveAttribute("aria-expanded", "true");
+      expect(await screen.findByText(/echo step-1/)).toBeVisible();
+      expect(await screen.findByText(/Expanded note detail 2/)).toBeVisible();
+      expect(load).toHaveBeenCalledTimes(2);
+
+      // Shrinking the list while virtualized remains safe (guarded getItemKey).
+      rerender(<Transcript activity={steps.slice(0, 65)} fetchDetail={load} />);
+      expect(screen.getByRole("button", { name: /Bash step-1 / })).toHaveAttribute("aria-expanded", "true");
+    } finally {
+      viewport.remove();
+    }
+  });
 });

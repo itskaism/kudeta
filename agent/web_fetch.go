@@ -142,7 +142,6 @@ func newWebFetchBaseTool() actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name:        "WebFetch",
 		Description: webFetchDescription,
-		Prompt:      webFetchDescription,
 		Schema:      webFetchSchema(),
 		ReadOnly:    func(json.RawMessage) bool { return true },
 		Concurrent:  func(json.RawMessage) bool { return true },

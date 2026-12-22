@@ -220,7 +220,33 @@ func (m *managedProvider) ProviderForEffort(effort string) llm.Provider {
 	return prov
 }
 
+// resolveEffortProvider selects the cached derived provider when ctx carries an
+// explicit reasoning effort override or, if the profile has no explicit
+// ReasoningEffort configured, a role-default effort fallback.
+func (m *managedProvider) resolveEffortProvider(ctx context.Context) llm.Provider {
+	if ctx == nil {
+		return m
+	}
+	if eff := strings.TrimSpace(ReasoningEffortFrom(ctx)); eff != "" {
+		if derived := m.ProviderForEffort(eff); derived != nil && derived != m {
+			return derived
+		}
+		return m
+	}
+	if strings.TrimSpace(m.cfg.ReasoningEffort) == "" {
+		if eff := strings.TrimSpace(RoleDefaultEffortFrom(ctx)); eff != "" {
+			if derived := m.ProviderForEffort(eff); derived != nil && derived != m {
+				return derived
+			}
+		}
+	}
+	return m
+}
+
 func (m *managedProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	if target := m.resolveEffortProvider(ctx); target != m {
+		return target.Stream(ctx, req)
+	}
 	if m.limiter == nil {
 		return m.Provider.Stream(ctx, req)
 	}
@@ -238,6 +264,9 @@ func (m *managedProvider) Stream(ctx context.Context, req llm.CompletionRequest)
 }
 
 func (m *managedProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if target := m.resolveEffortProvider(ctx); target != m {
+		return target.Complete(ctx, req)
+	}
 	if m.limiter != nil {
 		if err := m.limiter.Wait(ctx); err != nil {
 			return llm.Message{}, "", llm.Usage{}, err
@@ -331,13 +360,17 @@ func (c Config) CompactionWindow() int {
 	return k * 1000
 }
 
-// compactionConfig wraps a window for agentcore's summarizer; non-positive
-// windows take the default.
-func compactionConfig(windowTokens int) *compaction.Config {
+// compactionConfig wraps a window and optional max output token cap for
+// agentcore's summarizer; non-positive windows take the default.
+func compactionConfig(windowTokens int, maxOutputTokens ...int) *compaction.Config {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
-	return &compaction.Config{ContextWindow: windowTokens}
+	cfg := &compaction.Config{ContextWindow: windowTokens}
+	if len(maxOutputTokens) > 0 && maxOutputTokens[0] > 0 {
+		cfg.MaxOutputTokens = maxOutputTokens[0]
+	}
+	return cfg
 }
 
 // FromEnv resolves a provider config from KUDETA_LLM_PROVIDER, KUDETA_LLM_MODEL,

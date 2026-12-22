@@ -275,9 +275,9 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	}
 
 	selection := taskLLMSelection{task: t, revision: revision}
-	effort := agent.ReasoningEffortFrom(ctx)
 	if provider, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		selection.provider, selection.retry = r.s.applyEffortOverride(provider, cfg, effort), cfg.Retry
+		effort, roleDefault := resolveContextEffort(ctx, cfg)
+		selection.provider, selection.retry = r.s.applyEffortOverrideMode(provider, cfg, effort, roleDefault), cfg.Retry
 		return selection, nil
 	}
 	if len(profileIDs) > 0 {
@@ -300,7 +300,8 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 		if cfg.ProfileID == 0 {
 			cfg.ProfileID = selection.profileID
 		}
-		selection.provider, selection.retry = r.s.applyEffortOverride(provider, cfg, effort), cfg.Retry
+		effort, roleDefault := resolveContextEffort(ctx, cfg)
+		selection.provider, selection.retry = r.s.applyEffortOverrideMode(provider, cfg, effort, roleDefault), cfg.Retry
 		return selection, nil
 	}
 	provider, cfg, ok := r.s.globalProvider()
@@ -312,8 +313,24 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 			cfg.ProfileID = active.ID
 		}
 	}
-	selection.provider, selection.retry = r.s.applyEffortOverride(provider, cfg, effort), cfg.Retry
+	effort, roleDefault := resolveContextEffort(ctx, cfg)
+	selection.provider, selection.retry = r.s.applyEffortOverrideMode(provider, cfg, effort, roleDefault), cfg.Retry
 	return selection, nil
+}
+
+// resolveContextEffort resolves the effective effort override from ctx. An
+// explicit RunInfo.ReasoningEffort always applies; a role-default fallback
+// applies only when the active profile leaves ReasoningEffort unset.
+func resolveContextEffort(ctx context.Context, cfg agent.Config) (effort string, roleDefault bool) {
+	if eff := strings.TrimSpace(agent.ReasoningEffortFrom(ctx)); eff != "" {
+		return eff, false
+	}
+	if strings.TrimSpace(cfg.ReasoningEffort) == "" {
+		if eff := strings.TrimSpace(agent.RoleDefaultEffortFrom(ctx)); eff != "" {
+			return eff, true
+		}
+	}
+	return "", false
 }
 
 // effortProviderCache memoizes derived providers when a spawned child requests
@@ -338,6 +355,101 @@ type effortProfileShared struct {
 type sharedProviderResources interface {
 	SharedTransport() *http.Transport
 	SharedRateLimiter() *agent.RateLimiter
+}
+
+// unwrapSharedProviderResources walks provider wrappers implementing
+// Unwrap() llm.Provider before checking sharedProviderResources so derived
+// effort providers reuse the base transport and rate limiter through wrappers
+// such as llmrec.Wrap and bindSideProvider.
+func unwrapSharedProviderResources(base llm.Provider) sharedProviderResources {
+	for cur := base; cur != nil; {
+		if sr, ok := cur.(sharedProviderResources); ok && sr != nil {
+			return sr
+		}
+		u, ok := cur.(interface{ Unwrap() llm.Provider })
+		if !ok {
+			return nil
+		}
+		next := u.Unwrap()
+		if next == cur {
+			return nil
+		}
+		cur = next
+	}
+	return nil
+}
+
+func unwrapLLMPool(base llm.Provider) *llmpool.Pool {
+	for cur := base; cur != nil; {
+		if pool, ok := cur.(*llmpool.Pool); ok {
+			return pool
+		}
+		u, ok := cur.(interface{ Unwrap() llm.Provider })
+		if !ok {
+			return nil
+		}
+		next := u.Unwrap()
+		if next == cur {
+			return nil
+		}
+		cur = next
+	}
+	return nil
+}
+
+type resourcePreservingProvider struct {
+	llm.Provider
+	resources sharedProviderResources
+}
+
+func (p *resourcePreservingProvider) Unwrap() llm.Provider { return p.Provider }
+
+func (p *resourcePreservingProvider) SharedTransport() *http.Transport {
+	if p.resources == nil {
+		return nil
+	}
+	return p.resources.SharedTransport()
+}
+
+func (p *resourcePreservingProvider) SharedRateLimiter() *agent.RateLimiter {
+	if p.resources == nil {
+		return nil
+	}
+	return p.resources.SharedRateLimiter()
+}
+
+func preserveSharedResources(wrapped, raw llm.Provider) llm.Provider {
+	sr := unwrapSharedProviderResources(raw)
+	if sr == nil || wrapped == nil {
+		return wrapped
+	}
+	return &resourcePreservingProvider{Provider: wrapped, resources: sr}
+}
+
+// chatEffortProvider exposes effort derivation and operator-configured effort
+// detection on top of recorded/side-bound/pooled chat providers without
+// dropping wrappers when role-based effort tiers are derived.
+type chatEffortProvider struct {
+	llm.Provider
+	s   *Server
+	cfg agent.Config
+}
+
+func (p *chatEffortProvider) Unwrap() llm.Provider { return p.Provider }
+
+func (p *chatEffortProvider) ConfiguredEffort() string {
+	return strings.TrimSpace(p.cfg.ReasoningEffort)
+}
+
+func (p *chatEffortProvider) HasConfiguredEffort() bool {
+	return p.ConfiguredEffort() != ""
+}
+
+func (p *chatEffortProvider) ProviderForEffort(effort string) llm.Provider {
+	if p == nil || p.s == nil {
+		return p.Provider
+	}
+	return p.s.applyEffortOverride(p.Provider, p.cfg, effort)
 }
 
 var effortProviderCache = struct {
@@ -399,7 +511,7 @@ func effortProviderKey(cfg agent.Config, effort string, recorded bool) string {
 func acquireEffortProfileShared(base llm.Provider, cfg agent.Config, cacheable bool) (sharedKey string, tr *http.Transport, lim *agent.RateLimiter, err error) {
 	var baseTR *http.Transport
 	var baseLim *agent.RateLimiter
-	if sr, ok := base.(sharedProviderResources); ok && sr != nil {
+	if sr := unwrapSharedProviderResources(base); sr != nil {
 		baseTR = sr.SharedTransport()
 		baseLim = sr.SharedRateLimiter()
 	}
@@ -495,12 +607,17 @@ func (s *Server) effortProfileName(profileID int64) string {
 }
 
 func (s *Server) applyEffortOverride(base llm.Provider, cfg agent.Config, effort string) llm.Provider {
+	return s.applyEffortOverrideMode(base, cfg, effort, false)
+}
+
+func (s *Server) applyEffortOverrideMode(base llm.Provider, cfg agent.Config, effort string, roleDefault bool) llm.Provider {
 	var wrap func(llm.Provider, agent.Config) llm.Provider
 	if s != nil && s.m != nil && s.m.PG() != nil {
 		wrap = func(p llm.Provider, derived agent.Config) llm.Provider {
 			profName := s.effortProfileName(derived.ProfileID)
-			p = llmrec.Wrap(p, s.m.PG(), derived.Model, profName, derived.ThinkingType, derived.ReasoningEffort, s.m.LLMRecordEnabled)
-			return bindSideProvider(p, derived, derived.ProfileID, profName)
+			var wrapped llm.Provider = llmrec.Wrap(p, s.m.PG(), derived.Model, profName, derived.ThinkingType, derived.ReasoningEffort, s.m.LLMRecordEnabled)
+			wrapped = bindSideProvider(wrapped, derived, derived.ProfileID, profName)
+			return preserveSharedResources(wrapped, p)
 		}
 	}
 	var health *llmpool.Registry
@@ -511,7 +628,7 @@ func (s *Server) applyEffortOverride(base llm.Provider, cfg agent.Config, effort
 			memberCfg = s.loadProfileConfig
 		}
 	}
-	return applyEffortOverrideInternal(base, cfg, effort, health, memberCfg, wrap)
+	return applyEffortOverrideInternalMode(base, cfg, effort, roleDefault, health, memberCfg, wrap)
 }
 
 func applyEffortOverride(base llm.Provider, cfg agent.Config, effort string) llm.Provider {
@@ -530,20 +647,33 @@ func applyEffortOverrideInternal(
 	memberCfg func(int64) (agent.Config, bool),
 	wrap func(llm.Provider, agent.Config) llm.Provider,
 ) llm.Provider {
+	return applyEffortOverrideInternalMode(base, cfg, effort, false, health, memberCfg, wrap)
+}
+
+func applyEffortOverrideInternalMode(
+	base llm.Provider,
+	cfg agent.Config,
+	effort string,
+	roleDefault bool,
+	health *llmpool.Registry,
+	memberCfg func(int64) (agent.Config, bool),
+	wrap func(llm.Provider, agent.Config) llm.Provider,
+) llm.Provider {
 	norm, err := db.NormalizeRuntimeEffort(effort)
 	if err != nil || norm == "" {
 		return base
 	}
-	if pool, ok := base.(*llmpool.Pool); ok {
-		return applyEffortOverridePool(pool, cfg, norm, health, memberCfg, wrap)
+	if pool := unwrapLLMPool(base); pool != nil {
+		return applyEffortOverridePool(pool, cfg, norm, roleDefault, health, memberCfg, wrap)
 	}
-	return applySingleEffortOverride(base, cfg, norm, wrap)
+	return applySingleEffortOverrideMode(base, cfg, norm, roleDefault, wrap)
 }
 
 func applyEffortOverridePool(
 	pool *llmpool.Pool,
 	headCfg agent.Config,
 	norm string,
+	roleDefault bool,
 	health *llmpool.Registry,
 	memberCfg func(int64) (agent.Config, bool),
 	wrap func(llm.Provider, agent.Config) llm.Provider,
@@ -555,7 +685,7 @@ func applyEffortOverridePool(
 	cacheable := headCfg.ProfileID != 0 || (headCfg.AuthInjector == nil && headCfg.TransportWrapper == nil)
 	var poolCacheKey string
 	if cacheable {
-		poolCacheKey = fmt.Sprintf("pool\x00%p\x00%s\x00%t\x00%s", pool, norm, wrap != nil, effortProviderKey(headCfg, norm, wrap != nil))
+		poolCacheKey = fmt.Sprintf("pool\x00%p\x00%s\x00%t\x00%t\x00%s", pool, norm, roleDefault, wrap != nil, effortProviderKey(headCfg, norm, wrap != nil))
 		effortProviderCache.Lock()
 		if entry, ok := effortProviderCache.m[poolCacheKey]; ok && entry.basePool == pool {
 			effortProviderCache.lru.MoveToFront(entry.elem)
@@ -588,7 +718,7 @@ func applyEffortOverridePool(
 			}
 		}
 		if hasCfg {
-			mProv := applySingleEffortOverride(m.Prov, mCfg, norm, wrap)
+			mProv := applySingleEffortOverrideMode(m.Prov, mCfg, norm, roleDefault, wrap)
 			if mProv != m.Prov {
 				cp.Prov = mProv
 				changed = true
@@ -631,7 +761,14 @@ func applyEffortOverridePool(
 }
 
 func applySingleEffortOverride(base llm.Provider, cfg agent.Config, norm string, wrap func(llm.Provider, agent.Config) llm.Provider) llm.Provider {
+	return applySingleEffortOverrideMode(base, cfg, norm, false, wrap)
+}
+
+func applySingleEffortOverrideMode(base llm.Provider, cfg agent.Config, norm string, roleDefault bool, wrap func(llm.Provider, agent.Config) llm.Provider) llm.Provider {
 	if norm == "" || norm == cfg.ReasoningEffort || cfg.Model == "" {
+		return base
+	}
+	if roleDefault && strings.TrimSpace(cfg.ReasoningEffort) != "" {
 		return base
 	}
 	// Ad-hoc OAuth configs without a ProfileID carry opaque closures that cannot
@@ -745,6 +882,22 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 		return cfg, true
 	}
 	return agent.Config{}, false
+}
+
+// ConfiguredEffort returns the active task profile's explicit reasoning effort,
+// or "" when unset so role defaults may apply.
+func (r *taskLLMRuntime) ConfiguredEffort() string {
+	cfg, ok := r.activeCfg()
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(cfg.ReasoningEffort)
+}
+
+// HasConfiguredEffort reports whether the active task profile specifies an
+// explicit reasoning effort so role defaults never overwrite it.
+func (r *taskLLMRuntime) HasConfiguredEffort() bool {
+	return r.ConfiguredEffort() != ""
 }
 
 // nonStreaming follows the active source; unresolvable means streaming.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
@@ -420,4 +421,57 @@ func TestConsumerMayIgnoreAnErrorEvent(t *testing.T) {
 	if b.count() != 0 {
 		t.Fatal("failed over after the terminal error was delivered")
 	}
+}
+
+func TestPoolUnwrap(t *testing.T) {
+	if got := (*Pool)(nil).Unwrap(); got != nil {
+		t.Fatalf("nil Pool.Unwrap()=%v, want nil", got)
+	}
+
+	a, b := succeeds("a"), succeeds("b")
+	reg := NewRegistry(nil, nil)
+	p := chain(t, reg, chainMember(1, RankActive, a), chainMember(2, 5, b))
+
+	if got := p.Unwrap(); got != a {
+		t.Fatalf("healthy pool Unwrap()=%v, want head provider", got)
+	}
+
+	// Opening the head breaker moves Unwrap to the active healthy backup.
+	reg.Trip(1, "402", true)
+	if got := p.Unwrap(); got != b {
+		t.Fatalf("tripped head Unwrap()=%v, want backup provider", got)
+	}
+
+	// When every breaker is open, Unwrap falls back to the head probe provider.
+	reg.Trip(2, "402", true)
+	if got := p.Unwrap(); got != a {
+		t.Fatalf("all-open pool Unwrap()=%v, want head probe provider", got)
+	}
+
+	// Resetting restores normal head selection and stays race-free under concurrent access.
+	reg.Reset(1)
+	reg.Reset(2)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				got := p.Unwrap()
+				if got != a && got != b {
+					t.Errorf("unexpected provider %v", got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			reg.Trip(1, "402", true)
+			reg.Reset(1)
+		}
+	}()
+	wg.Wait()
 }

@@ -10,10 +10,14 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -267,5 +271,123 @@ func TestServeInvalidJSONOversizedAndPanicRecovery(t *testing.T) {
 	_ = h.inW.Close()
 	if err := <-h.doneCh; err != nil {
 		t.Fatalf("serve EOF error: %v", err)
+	}
+}
+
+func TestHandleRequestAndServeCancelInFlightTool(t *testing.T) {
+	work := t.TempDir()
+	target := filepath.Join(work, "target.txt")
+	if err := os.WriteFile(target, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{}, 2)
+	canceled := make(chan struct{}, 2)
+	operations["__CancelTest"] = operation{
+		key:  "file_path",
+		kind: openRead,
+		tool: func() actool.CoreTool {
+			return actool.Build(actool.Spec{
+				Name:        "__CancelTest",
+				Description: "blocks until ctx is canceled",
+				Schema:      map[string]any{"type": "object"},
+				Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+					return permission.Allowed()
+				},
+				Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+					started <- struct{}{}
+					<-ctx.Done()
+					canceled <- struct{}{}
+					return actool.Result{}, ctx.Err()
+				},
+			})
+		},
+	}
+	t.Cleanup(func() { delete(operations, "__CancelTest") })
+
+	// 1. Direct handleRequest propagates context cancellation into op.tool().Call.
+	ctx, cancel := context.WithCancel(context.Background())
+	input, _ := json.Marshal(map[string]any{"file_path": target})
+	rawReq, _ := json.Marshal(request{Op: "__CancelTest", Workdir: work, Input: input})
+	respCh := make(chan response, 1)
+	go func() {
+		respCh <- handleRequest(ctx, rawReq)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight tool did not start")
+	}
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight tool did not observe context cancellation")
+	}
+	select {
+	case resp := <-respCh:
+		if !resp.Error || !strings.Contains(resp.Content, "canceled") {
+			t.Fatalf("expected cancellation error response, got %+v", resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleRequest did not return after cancellation")
+	}
+
+	// 2. serve() propagates cancellation into an in-flight tool and exits cleanly.
+	h := startServeHarness(t, maxRequestBytes)
+	if _, err := io.WriteString(h.inW, string(rawReq)+"\n"); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve in-flight tool did not start")
+	}
+	h.cancel()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve in-flight tool did not observe cancellation")
+	}
+	select {
+	case err := <-h.doneCh:
+		if err != nil {
+			t.Fatalf("serve returned unexpected error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not exit promptly after context cancel")
+	}
+}
+
+func TestServeBinaryExitsCleanlyOnSIGTERM(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "kudeta-files")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build kudeta-files: %v: %s", err, out)
+	}
+	cmd := exec.Command(bin, "--serve")
+	stdinW, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinW.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Give the process a brief moment to install signal handlers, then send SIGTERM.
+	time.Sleep(100 * time.Millisecond)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("kudeta-files --serve exited with error on SIGTERM: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("kudeta-files --serve did not exit promptly on SIGTERM")
 	}
 }

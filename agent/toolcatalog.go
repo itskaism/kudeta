@@ -44,9 +44,10 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		// The goal decomposer needs the two submission tools it uses to write
 		// goals and constraints.
 		"goals": {ts.setGoals(), ts.setConstraints()},
-		// Auto and pentest get their reporting/asset baseline. Other domain
-		// tools stay available for manual binding.
-		"auto":    {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
+		// Auto is a task-less platform operator (uses add_task_hint for task
+		// handoff rather than task-only report_finding). Pentest keeps the full
+		// solo reporting/asset baseline. Other domain tools stay manually bindable.
+		"auto":    {ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
 		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.saveTaskCredential(), ts.listTaskCredentials(), ts.dnsLookup()},
 	}
 }

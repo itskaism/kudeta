@@ -516,6 +516,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("planner", plannerSettleDisabled, clamped)
 	}
+	maxTokens := p.maxTokens()
 	opts := agentcore.Options{
 		Provider:        prov,
 		SystemPrompt:    system,
@@ -529,11 +530,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		ToolOutputDir:   cmdOutDir(taskDir),
 		MaxTurns:        p.maxTurns,
 		MaxDuration:     maxDur,
-		Compaction:      compactionConfig(p.compactionWindow()),
+		Compaction:      compactionConfig(p.compactionWindow(), maxTokens),
 		Todos:           p.todoFor(ts),
 		Settlement:      settle,
 		NonStreaming:    p.nonStreaming(),
-		MaxTokens:       p.maxTokens(),
+		MaxTokens:       maxTokens,
 	}
 	if hooks.commit != nil {
 		opts.Hooks = hooks

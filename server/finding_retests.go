@@ -231,6 +231,10 @@ var (
 	retestOwned  sync.Map // retest id claimed by this process's launcher, consumed by its runner
 )
 
+func (s *Server) findingRetestsEnabled() bool {
+	return s != nil && s.m != nil && s.m.pg != nil && s.m.pg.GetBool(settingFindingRetestAuto, true)
+}
+
 // autoQueueFindingRetest durably queues exactly one retest for a fresh candidate
 // when the operator enabled automatic verification. Queueing and launching are
 // separate: pending rows wait for a bounded run slot.
@@ -239,7 +243,7 @@ func (s *Server) autoQueueFindingRetest(recorded *db.RecordedFinding) {
 		return
 	}
 	findingID := recorded.FindingID
-	if !s.m.pg.GetBool(settingFindingRetestAuto, true) {
+	if !s.findingRetestsEnabled() {
 		recorded.AutoRetest = "disabled"
 		return
 	}
@@ -457,6 +461,45 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 	}
 }
 
+// toolRetestListTaskCredentials exposes the owning task's stored test accounts
+// strictly inside an active retest session so retesters can check credentials
+// when a baseline returns 401/403 without leaking credentials across tasks.
+func (s *Server) toolRetestListTaskCredentials() actool.CoreTool {
+	return roTool("list_task_credentials",
+		"List the test accounts stored for the finding's owning task (user-declared aliases plus accounts recorded during the task). Call this once if a baseline returns HTTP 401/403 due to missing credentials; never guess credentials.",
+		objSchema(map[string]any{}),
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			retest, err := s.retestForContext(ctx)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			finding, err := s.m.pg.GetFinding(retest.FindingID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if finding == nil {
+				return actool.Errorf("the retested finding no longer exists"), nil
+			}
+			if finding.TaskID == nil || *finding.TaskID <= 0 {
+				return jsonResult(map[string]any{"credentials": []db.TaskCredential{}})
+			}
+			taskID := *finding.TaskID
+			var list []db.TaskCredential
+			if task, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && task != nil && task.Store != nil {
+				list, err = task.Store.TaskCredentials(taskID)
+			} else {
+				list, err = s.m.pg.TaskCredentials(taskID)
+			}
+			if err != nil {
+				return actool.Errorf("list_task_credentials failed: " + err.Error()), nil
+			}
+			if list == nil {
+				list = []db.TaskCredential{}
+			}
+			return jsonResult(map[string]any{"task_id": taskID, "credentials": list})
+		})
+}
+
 // trafficEvidenceView aliases the traffic callback type without importing it
 // into every branch (the package name is already used by the field).
 type trafficEvidenceView = traffic.EvidenceExchange
@@ -503,6 +546,17 @@ func (s *Server) runFindingRetesterMigrations() error {
 	if err := s.syncRetesterPrompt(); err != nil {
 		log.Printf("[retest] sync prompt: %v", err)
 	}
+	if err := s.ensureFindingRetesterAgent(); err != nil {
+		return err
+	}
+	s.reseedRetesterPrompt()
+	if err := s.seedRetesterCredentialBinding(); err != nil {
+		log.Printf("[retest] seed credential binding: %v", err)
+	}
+	return nil
+}
+
+func (s *Server) ensureFindingRetesterAgent() error {
 	const flag = "finding_retester_seed_v1"
 	tx, err := s.m.pg.Begin()
 	if err != nil {
@@ -542,6 +596,24 @@ func (s *Server) runFindingRetesterMigrations() error {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Server) reseedRetesterPrompt() {
+	s.reseedPromptDefault("retester_prompt_wave5_6_v3", db.FindingRetestAgentKey, "Wave 5/6 6-turn retester contract")
+}
+
+func (s *Server) seedRetesterCredentialBinding() error {
+	const flag = "retester_task_credentials_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return nil
+	}
+	if row, err := s.m.pg.GetTool("list_task_credentials"); err != nil || row == nil {
+		return err
+	}
+	if err := s.m.pg.AddAgentToToolBinding(db.FindingRetestAgentKey, []string{"list_task_credentials"}); err != nil {
+		return err
+	}
+	return s.m.pg.SetSetting(flag, "true")
 }
 
 // syncRetestToolDefinitions upgrades the shipped schemas once. A later user
@@ -598,7 +670,7 @@ func (s *Server) maybeRefreshReporterAfterRetest(retestID int64) bool {
 	if s == nil || s.m == nil || s.m.pg == nil || s.ctx == nil || s.ctx.Err() != nil {
 		return false
 	}
-	if s.chatAgentRef() == nil {
+	if s.resolveChatAgent(&db.Conversation{AgentKey: "reporter"}) == nil {
 		return false
 	}
 	retest, err := s.m.pg.GetFindingRetest(retestID)

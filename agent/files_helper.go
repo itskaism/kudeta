@@ -109,7 +109,7 @@ func callFilesHelper(ctx context.Context, op string, input json.RawMessage, tc *
 		if err != nil {
 			return actool.Errorf(fmt.Sprintf("workspace fence: %v", err)), nil
 		}
-		return daemon.call(ctx, payload)
+		return daemon.call(ctx, op, payload)
 	}
 	return callFilesHelperOneShot(ctx, work, helper, shell, tc.Env, payload)
 }
@@ -265,7 +265,19 @@ func (d *filesDaemon) startLocked() (*filesDaemonProc, error) {
 	return p, nil
 }
 
-func (d *filesDaemon) call(ctx context.Context, payload []byte) (actool.Result, error) {
+// isIdempotentFilesOp reports whether op is a read-only file helper operation
+// safe to auto-retry once if a reused daemon fails mid-request. Mutating
+// operations (write, edit, multi_edit) must never be retried after dispatch.
+func isIdempotentFilesOp(op string) bool {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "read", "ls", "glob", "grep":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *filesDaemon) call(ctx context.Context, op string, payload []byte) (actool.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return actool.Errorf(fmt.Sprintf("workspace fence: file helper cancelled: %v", err)), nil
 	}
@@ -278,6 +290,7 @@ func (d *filesDaemon) call(ctx context.Context, payload []byte) (actool.Result, 
 		return actool.Errorf(fmt.Sprintf("workspace fence: file helper cancelled: %v", err)), nil
 	}
 
+	retryable := isIdempotentFilesOp(op)
 	for attempt := 0; attempt < 2; attempt++ {
 		reused := false
 		if d.proc != nil {
@@ -307,7 +320,7 @@ func (d *filesDaemon) call(ctx context.Context, payload []byte) (actool.Result, 
 		if err != nil {
 			d.proc = nil
 			p.stop(false)
-			if reused && attempt == 0 {
+			if reused && retryable && attempt == 0 {
 				continue
 			}
 			detail := strings.TrimSpace(p.stderr.String())

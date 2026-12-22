@@ -227,7 +227,13 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			if event.Tool == "" || (event.ToolIsErr && event.Tool == "report_finding") {
 				return false
 			}
-			return containsFold(trigger.ToolNames, event.Tool)
+			if !containsFold(trigger.ToolNames, event.Tool) {
+				return false
+			}
+			if trigger.AgentKey == "reporter" && strings.EqualFold(event.Tool, "report_finding") && sc.s != nil && sc.s.shouldDeferCandidateReporter(event) {
+				return false
+			}
+			return true
 		})
 }
 

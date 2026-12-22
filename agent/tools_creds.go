@@ -58,7 +58,7 @@ func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 }
 
 func (t *ToolSet) listTaskCredentials() actool.CoreTool {
-	return writeTool(
+	return readTool(
 		"list_task_credentials",
 		"List this task's test accounts: user-declared accounts (e.g. program-provided aliases; a user-declared entry with an empty password means: register an account on that domain with a strong password, then record it via save_task_credential) plus accounts recorded by earlier runs. Check this BEFORE registering a new account, and use matching entries for authenticated testing.",
 		obj(map[string]any{}),
@@ -78,8 +78,9 @@ func (t *ToolSet) listTaskCredentials() actool.CoreTool {
 		})
 }
 
-// requireTaskID returns the wired task id or looks it up once from the store.
-// Task-less callers get the tool-specific refusal.
+// requireTaskID returns the wired task id or looks it up from the store.
+// Task-less callers get the tool-specific refusal. It does not mutate t.taskID
+// so concurrent read-only calls remain race-free.
 func (t *ToolSet) requireTaskID(name string) (int64, error) {
 	if t.taskID > 0 {
 		return t.taskID, nil
@@ -88,7 +89,6 @@ func (t *ToolSet) requireTaskID(name string) (int64, error) {
 	if err != nil || taskID <= 0 {
 		return 0, errNotInTask(name)
 	}
-	t.taskID = taskID
 	return taskID, nil
 }
 

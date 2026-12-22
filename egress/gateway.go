@@ -570,10 +570,37 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 			w.Header().Add(k, v)
 		}
 	}
+	observeExchange := func(respBody []byte, respTruncated bool) {
+		if g.opts.Observe == nil {
+			return
+		}
+		observe := g.opts.Observe
+		exchange := Exchange{
+			Method: out.Method, URL: u.String(), Status: resp.StatusCode,
+			RequestHeaders: out.Header.Clone(), ResponseHeaders: resp.Header.Clone(),
+			RequestBody: reqCaptured, ResponseBody: respBody,
+			RequestTruncated: reqTruncated, ResponseTruncated: respTruncated,
+			CapturedAt: started,
+		}
+		func() {
+			defer func() { _ = recover() }()
+			observe(exchange)
+		}()
+	}
+
+	bodyless := resp.ContentLength == 0 || out.Method == http.MethodHead ||
+		resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
+	if g.opts.Observe != nil && bodyless {
+		// Observe before writing headers so empty responses do not reach EOF on
+		// the client before the exchange is recorded.
+		observeExchange(nil, false)
+		w.WriteHeader(resp.StatusCode)
+		return
+	}
+
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
-	if flusher != nil && resp.ContentLength == -1 && out.Method != http.MethodHead &&
-		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
+	if flusher != nil && resp.ContentLength == -1 && !bodyless {
 		flusher.Flush()
 	}
 
@@ -589,22 +616,67 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 	if flusher != nil {
 		dst = flushingWriter{w: w, flusher: flusher}
 	}
+	var holdback *holdbackWriter
+	if g.opts.Observe != nil && resp.ContentLength > 0 {
+		// Hold only the final byte so known Content-Length responses cannot
+		// finish on the client before Observe completes.
+		holdback = &holdbackWriter{dst: dst, holdAfter: resp.ContentLength - 1}
+		dst = holdback
+	}
 	_, copyErr := io.Copy(dst, bodySrc)
 
 	if g.opts.Observe != nil {
-		observe := g.opts.Observe
-		exchange := Exchange{
-			Method: out.Method, URL: u.String(), Status: resp.StatusCode,
-			RequestHeaders: out.Header.Clone(), ResponseHeaders: resp.Header.Clone(),
-			RequestBody: reqCaptured, ResponseBody: capBuf.bytes(),
-			RequestTruncated: reqTruncated, ResponseTruncated: capBuf.truncated || copyErr != nil,
-			CapturedAt: started,
-		}
-		func() {
-			defer func() { _ = recover() }()
-			observe(exchange)
-		}()
+		observeExchange(capBuf.bytes(), capBuf.truncated || copyErr != nil)
 	}
+	if holdback != nil && copyErr == nil {
+		_ = holdback.flushHeld()
+	}
+}
+
+// holdbackWriter streams bytes 0..holdAfter-1 immediately through dst and
+// retains only the trailing byte until flushHeld runs after Observe completes.
+type holdbackWriter struct {
+	dst       io.Writer
+	holdAfter int64
+	written   int64
+	held      []byte
+}
+
+func (h *holdbackWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if h.written < h.holdAfter {
+		pass := int64(len(p))
+		if rem := h.holdAfter - h.written; pass > rem {
+			pass = rem
+		}
+		n, err := h.dst.Write(p[:pass])
+		h.written += int64(n)
+		if err != nil {
+			return n, err
+		}
+		if int64(n) < pass {
+			return n, io.ErrShortWrite
+		}
+		if pass < int64(len(p)) {
+			h.held = append(h.held, p[pass:]...)
+			h.written += int64(len(p)) - pass
+		}
+		return len(p), nil
+	}
+	h.held = append(h.held, p...)
+	h.written += int64(len(p))
+	return len(p), nil
+}
+
+func (h *holdbackWriter) flushHeld() error {
+	if len(h.held) == 0 {
+		return nil
+	}
+	_, err := h.dst.Write(h.held)
+	h.held = nil
+	return err
 }
 
 // cappedBuffer records up to limit bytes and notes if more bytes were written.

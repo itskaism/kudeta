@@ -99,9 +99,16 @@ type sarifProofRef struct {
 }
 
 var (
-	reCWE       = regexp.MustCompile(`(?i)\bCWE-(\d{1,5})\b`)
-	reCVSS      = regexp.MustCompile(`(?i)\bCVSS(?:\s*(?:v\d(?:\.\d)?|3\.[01]|4\.0|2\.0))?(?:\s+score)?(?:\s*[:=]\s*|\s+)(10(?:\.0)?|[0-9]\.[0-9]|[0-9])\b`)
-	reTargetURL = regexp.MustCompile(`https?://[^\s<>"'\x60]+`)
+	reCWE   = regexp.MustCompile(`(?i)\bCWE-(\d{1,5})\b`)
+	reOWASP = regexp.MustCompile(`(?i)\b(?:OWASP(?:\s+Top\s+10)?[\s:/-]*)?(A(?:0[1-9]|10)|API(?:0?[1-9]|10)):(20\d{2})\b`)
+	// Match CVSS vector strings first so version prefixes like CVSS:3.1/... are
+	// never mistaken for numeric scores.
+	reCVSSVector       = regexp.MustCompile(`(?i)\bCVSS[:\s]+[0-9]+(?:\.[0-9]+)?(?:/[A-Za-z0-9._:-]+)+`)
+	reCVSSVectorScore  = regexp.MustCompile(`(?i)\bCVSS[:\s]+[0-9]+(?:\.[0-9]+)?(?:/[A-Za-z0-9._:-]+)+\s*(?:[-,|)\]]\s*)*(?:(?:(?:\(\s*)?(?:(?:base|temporal|environmental|overall)\s+)?score\s*[:=]?\s*(10(?:\.0)?|[0-9](?:\.[0-9])?)\b)|(?:\(\s*(?:(?:critical|high|medium|low|none)\s*[,:-]\s*)?(10(?:\.0)?|[0-9]\.[0-9])\s*\)))`)
+	reCVSSVersioned    = regexp.MustCompile(`(?i)\bCVSS\s*(?:v\d(?:\.\d)?|2\.0|3\.[01]|4\.0)(?:\s+(?:(?:base|temporal|environmental|overall)\s+)?score)?(?:\s*[:=]\s*|\s*\(\s*|\s+)(10(?:\.0)?|[0-9](?:\.[0-9])?)\b`)
+	reCVSSKeywordScore = regexp.MustCompile(`(?i)\bCVSS\s+(?:(?:base|temporal|environmental|overall)\s+)?score(?:\s*[:=]\s*|\s*\(\s*|\s+)(10(?:\.0)?|[0-9](?:\.[0-9])?)\b`)
+	reCVSS             = regexp.MustCompile(`(?i)\bCVSS(\s*[:=]\s*|\s*\(\s*|\s+)(10(?:\.0)?|[0-9](?:\.[0-9])?)\b`)
+	reTargetURL        = regexp.MustCompile(`https?://[^\s<>"'\x60]+`)
 )
 
 // FindingsSARIF renders findings as a SARIF 2.1.0 JSON document.
@@ -123,15 +130,19 @@ func FindingsSARIFWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, now
 			continue
 		}
 		cwe := extractCWE(f.VulnClass, f.Name, f.Summary, f.Report)
+		cwes := extractCWEs(f.VulnClass, f.Name, f.Summary, f.Report)
+		owasps := extractOWASPs(f.VulnClass, f.Name, f.Summary, f.Report)
 		cvss, hasCVSS := extractCVSS(f.Summary, f.Report, f.Evidence)
 		ruleID := sarifRuleID(f.VulnClass, cwe)
 		level := sarifLevel(f.Severity)
 		title := findingTitle(f.Name, f.VulnClass)
+		secSev := sarifSecuritySeverity(f.Severity, cvss, hasCVSS)
+		tags := sarifRuleTags(cwes, owasps, f.VulnClass)
 
 		if idx, exists := ruleIdx[ruleID]; !exists {
 			ruleProps := map[string]any{
-				"tags":              sarifRuleTags(cwe, f.VulnClass),
-				"security-severity": sarifSecuritySeverity(f.Severity, cvss, hasCVSS),
+				"tags":              tags,
+				"security-severity": secSev,
 			}
 			ruleIdx[ruleID] = len(rules)
 			rules = append(rules, sarifRule{
@@ -143,8 +154,15 @@ func FindingsSARIFWithAssets(fs []*db.DBFinding, assets map[int64]*db.Asset, now
 				},
 				Properties: ruleProps,
 			})
-		} else if sarifLevelRank(level) < sarifLevelRank(rules[idx].DefaultConfiguration.Level) {
-			rules[idx].DefaultConfiguration.Level = level
+		} else {
+			if sarifLevelRank(level) < sarifLevelRank(rules[idx].DefaultConfiguration.Level) {
+				rules[idx].DefaultConfiguration.Level = level
+			}
+			if curSev, _ := rules[idx].Properties["security-severity"].(string); higherSecuritySeverity(secSev, curSev) {
+				rules[idx].Properties["security-severity"] = secSev
+			}
+			curTags, _ := rules[idx].Properties["tags"].([]string)
+			rules[idx].Properties["tags"] = unionStringSlice(curTags, tags)
 		}
 
 		uris := sarifLocationsForFinding(f, assets)
@@ -265,15 +283,159 @@ func extractCWE(fields ...string) string {
 	return ""
 }
 
+func extractCWEs(fields ...string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, field := range fields {
+		for _, m := range reCWE.FindAllStringSubmatch(field, -1) {
+			if len(m) != 2 {
+				continue
+			}
+			cwe := "CWE-" + m[1]
+			if !seen[cwe] {
+				seen[cwe] = true
+				out = append(out, cwe)
+			}
+		}
+	}
+	return out
+}
+
+func extractOWASPs(fields ...string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, field := range fields {
+		for _, m := range reOWASP.FindAllStringSubmatch(field, -1) {
+			if len(m) != 3 {
+				continue
+			}
+			tag := strings.ToLower(m[1]) + "-" + m[2]
+			if !seen[tag] {
+				seen[tag] = true
+				out = append(out, tag)
+			}
+		}
+	}
+	return out
+}
+
 func extractCVSS(fields ...string) (float64, bool) {
 	for _, field := range fields {
-		if m := reCVSS.FindStringSubmatch(field); len(m) == 2 {
-			if score, err := strconv.ParseFloat(m[1], 64); err == nil && score >= 0 && score <= 10 {
+		if score, ok := extractCVSSFromText(field); ok {
+			return score, true
+		}
+	}
+	return 0, false
+}
+
+func extractCVSSFromText(field string) (float64, bool) {
+	if field == "" {
+		return 0, false
+	}
+	if score, ok := firstValidCVSSMatch(field, reCVSSVectorScore, []int{1, 2}); ok {
+		return score, true
+	}
+	cleaned := reCVSSVector.ReplaceAllString(field, " ")
+	if score, ok := firstValidCVSSMatch(cleaned, reCVSSVersioned, []int{1}); ok {
+		return score, true
+	}
+	if score, ok := firstValidCVSSMatch(cleaned, reCVSSKeywordScore, []int{1}); ok {
+		return score, true
+	}
+	for _, loc := range reCVSS.FindAllStringSubmatchIndex(cleaned, -1) {
+		if len(loc) < 6 || loc[2] < 0 || loc[4] < 0 {
+			continue
+		}
+		sep := cleaned[loc[2]:loc[3]]
+		raw := cleaned[loc[4]:loc[5]]
+		if !validCVSSScoreBoundary(cleaned, loc[5]) {
+			continue
+		}
+		// Reject bare "CVSS 3.1" or "CVSS 4.0" version references without ":"/"="/score.
+		if strings.TrimSpace(sep) == "" && isCVSSVersionLiteral(raw) {
+			continue
+		}
+		if score, ok := parseCVSSScore(raw); ok {
+			return score, true
+		}
+	}
+	return 0, false
+}
+
+func firstValidCVSSMatch(s string, re *regexp.Regexp, groups []int) (float64, bool) {
+	for _, loc := range re.FindAllStringSubmatchIndex(s, -1) {
+		for _, g := range groups {
+			startIdx, endIdx := g*2, g*2+1
+			if endIdx >= len(loc) || loc[startIdx] < 0 {
+				continue
+			}
+			if !validCVSSScoreBoundary(s, loc[endIdx]) {
+				continue
+			}
+			if score, ok := parseCVSSScore(s[loc[startIdx]:loc[endIdx]]); ok {
 				return score, true
 			}
 		}
 	}
 	return 0, false
+}
+
+func validCVSSScoreBoundary(s string, end int) bool {
+	if end >= len(s) {
+		return true
+	}
+	if s[end] == '/' {
+		return false
+	}
+	if s[end] == '.' && end+1 < len(s) && s[end+1] >= '0' && s[end+1] <= '9' {
+		return false
+	}
+	return true
+}
+
+func isCVSSVersionLiteral(raw string) bool {
+	switch raw {
+	case "2.0", "3.0", "3.1", "4.0":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCVSSScore(raw string) (float64, bool) {
+	score, err := strconv.ParseFloat(raw, 64)
+	if err != nil || score < 0 || score > 10 {
+		return 0, false
+	}
+	return score, true
+}
+
+func higherSecuritySeverity(candidate, current string) bool {
+	candVal, err := strconv.ParseFloat(candidate, 64)
+	if err != nil {
+		return false
+	}
+	curVal, err := strconv.ParseFloat(current, 64)
+	if err != nil {
+		return true
+	}
+	return candVal > curVal
+}
+
+func unionStringSlice(existing, incoming []string) []string {
+	out := append([]string(nil), existing...)
+	seen := make(map[string]bool, len(out))
+	for _, item := range out {
+		seen[item] = true
+	}
+	for _, item := range incoming {
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
 }
 
 func sarifRuleID(vulnClass, cwe string) string {
@@ -307,15 +469,22 @@ func slugifyRule(s string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-func sarifRuleTags(cwe, vulnClass string) []string {
+func sarifRuleTags(cwes, owasps []string, vulnClass string) []string {
 	tags := []string{"security"}
-	if cwe != "" {
-		tags = append(tags, "external/cwe/"+strings.ToLower(cwe))
+	for _, cwe := range cwes {
+		if cwe != "" {
+			tags = append(tags, "external/cwe/"+strings.ToLower(cwe))
+		}
+	}
+	for _, owasp := range owasps {
+		if owasp != "" {
+			tags = append(tags, "external/owasp/"+owasp)
+		}
 	}
 	if slug := slugifyRule(vulnClass); slug != "" {
 		tags = append(tags, slug)
 	}
-	return tags
+	return unionStringSlice(nil, tags)
 }
 
 func sarifLocationsForFinding(f *db.DBFinding, assets map[int64]*db.Asset) []string {

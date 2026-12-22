@@ -114,8 +114,11 @@ func WithRunInfo(ctx context.Context, ri RunInfo) context.Context {
 
 }
 
-// RunInfoFrom reads the attribution; an unattached context yields the zero value.
+// RunInfoFrom reads the attribution; an unattached or nil context yields the zero value.
 func RunInfoFrom(ctx context.Context) RunInfo {
+	if ctx == nil {
+		return RunInfo{}
+	}
 	if v, ok := ctx.Value(runInfoKey{}).(RunInfo); ok {
 		return v
 	}

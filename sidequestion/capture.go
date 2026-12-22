@@ -178,6 +178,14 @@ func Bind(inner llm.Provider, model Model) llm.Provider {
 	return &boundProvider{inner: inner, model: model}
 }
 
+// Unwrap returns the wrapped provider for capability inspection.
+func (p *boundProvider) Unwrap() llm.Provider {
+	if p == nil {
+		return nil
+	}
+	return p.inner
+}
+
 func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
 		capture, _ := ctx.Value(attemptKey{}).(*Capture)

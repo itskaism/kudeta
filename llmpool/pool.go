@@ -89,6 +89,28 @@ func (p *Pool) Members() []*Member { return p.members }
 // Head returns the first member of the chain.
 func (p *Pool) Head() *Member { return p.members[0] }
 
+// Unwrap returns the provider of the first healthy member in chain order, or
+// the head member's provider when every breaker is open.
+func (p *Pool) Unwrap() llm.Provider {
+	if p == nil || len(p.members) == 0 {
+		return nil
+	}
+	for _, m := range p.members {
+		if m == nil || m.Prov == nil {
+			continue
+		}
+		if p.health == nil || !p.health.IsOpen(m.ID) {
+			return m.Prov
+		}
+	}
+	for _, m := range p.members {
+		if m != nil && m.Prov != nil {
+			return m.Prov
+		}
+	}
+	return nil
+}
+
 // Stream implements llm.Provider with failover. The order is fixed when the
 // sequence is created. Each member is pumped until either it finishes, fails
 // before producing output, or the caller stops consuming; see pumpMember.

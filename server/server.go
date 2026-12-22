@@ -528,7 +528,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	}
 	if prov == nil {
 		var err error
-		prov, err = cfg.NewProvider()
+		rawProv, err := cfg.NewProvider()
 		if err != nil {
 			return err
 		}
@@ -536,8 +536,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(rawProv, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, 0, profName)
+		prov = preserveSharedResources(prov, rawProv)
 	}
 	s.cfgMu.Lock()
 	s.llmDirect = prov
@@ -562,7 +563,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// Many agents share this runner, so it holds the global search options and
 	// lets each conversation decide whether to enable them. Chat always uses the
 	// active profile.
-	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
+	chatProv := &chatEffortProvider{Provider: prov, s: s, cfg: cfg}
+	s.chatAgent = agent.NewChatAgent(chatProv, cfg.Model, s.m.dir, tx, win) // chat page runner
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
@@ -685,6 +687,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	if p != nil {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
+		prov = preserveSharedResources(prov, rawProv)
 	}
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen { // cache was dropped while building; start over
@@ -699,6 +702,9 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		discardedTR = tr
 		prov, cfg = e.prov, e.cfg
 	} else {
+		if s.provByProfile == nil {
+			s.provByProfile = map[int64]*provEntry{}
+		}
 		s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg, transport: tr}
 		log.Printf("[engine] built provider for LLM profile %d (%s / %s)", id, cfg.Provider(), cfg.Model)
 	}
@@ -722,8 +728,12 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	if !ok {
 		return nil
 	}
+	if cfg.ProfileID == 0 {
+		cfg.ProfileID = id
+	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	chatProv := &chatEffortProvider{Provider: s.poolForBinding(id, prov, cfg), s: s, cfg: cfg}
+	ca := agent.NewChatAgent(chatProv, cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
@@ -735,6 +745,9 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	if ex := s.profChatAgents[id]; ex != nil { // another caller won the race
 		ca = ex
 	} else {
+		if s.profChatAgents == nil {
+			s.profChatAgents = map[int64]*agent.ChatAgent{}
+		}
 		s.profChatAgents[id] = ca
 	}
 	s.profMu.Unlock()
@@ -760,7 +773,7 @@ func (s *Server) invalidateProfileAgents() {
 		}
 		if entry.transport != nil {
 			entry.transport.CloseIdleConnections()
-		} else if sr, ok := entry.prov.(sharedProviderResources); ok && sr != nil {
+		} else if sr := unwrapSharedProviderResources(entry.prov); sr != nil {
 			if tr := sr.SharedTransport(); tr != nil {
 				tr.CloseIdleConnections()
 			}

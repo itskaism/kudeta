@@ -446,13 +446,13 @@ func TestRefreshBuiltinToolSchemasUpdatesWebFetchAndAddTaskScope(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer pg.Close()
+	t.Cleanup(func() { _ = pg.Close() })
 
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("manager unavailable (%v)", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	s := &Server{m: m}
 
 	// Seed a stale pre-Wave-2 web_fetch row with custom binding and disabled state.
@@ -465,14 +465,43 @@ func TestRefreshBuiltinToolSchemasUpdatesWebFetchAndAddTaskScope(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_, _ = pg.Exec(`DELETE FROM tools WHERE key = 'web_fetch'`)
-		_, _ = pg.Exec(`DELETE FROM settings WHERE key = 'tool_schema_refresh_v9_fetch_search_dns_scope'`)
+		_, _ = pg.Exec(`DELETE FROM settings WHERE key = 'tool_schema_refresh_v10_wave5_6_slim'`)
+	})
+
+	// Seed stale Wave 4 rows for Wave 5/6 slimmed tools to verify schema refresh.
+	staleKeys := []string{"record_fact", "add_intent", "report_finding", "spawn_agent", "traffic_passive_scan"}
+	origRows := map[string]*db.Tool{}
+	for _, key := range staleKeys {
+		origRows[key], _ = pg.GetTool(key)
+		if origRows[key] == nil {
+			_ = pg.SeedTool(key, "stale "+key, json.RawMessage(`{"type":"object","properties":{"old":{"type":"string"}}}`), json.RawMessage(`["worker"]`))
+		}
+		agents := json.RawMessage(`["worker"]`)
+		if origRows[key] != nil {
+			agents, _ = json.Marshal(origRows[key].Agents)
+		}
+		if err := pg.UpdateTool(key, "stale "+key+" desc", json.RawMessage(`{"type":"object","properties":{"old":{"type":"string"}}}`), agents, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, key := range staleKeys {
+			if row := origRows[key]; row != nil {
+				agentsRaw, _ := json.Marshal(row.Agents)
+				_ = pg.UpdateTool(key, row.Description, row.Schema, agentsRaw, row.Enabled)
+			} else {
+				_, _ = pg.Exec(`DELETE FROM tools WHERE key = $1`, key)
+			}
+		}
 	})
 
 	// Ensure add_task_scope exists with a stale pre-Wave-3 description.
-	if err := pg.SeedTool("add_task_scope", "old scope desc", json.RawMessage(`{}`), json.RawMessage(`["worker"]`)); err != nil {
-		t.Fatal(err)
-	}
 	origScopeRow, _ := pg.GetTool("add_task_scope")
+	if origScopeRow == nil {
+		if err := pg.SeedTool("add_task_scope", "old scope desc", json.RawMessage(`{}`), json.RawMessage(`["worker"]`)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := pg.UpdateTool("add_task_scope", "old scope desc", json.RawMessage(`{}`), json.RawMessage(`["worker","planner"]`), true); err != nil {
 		t.Fatal(err)
 	}
@@ -480,14 +509,40 @@ func TestRefreshBuiltinToolSchemasUpdatesWebFetchAndAddTaskScope(t *testing.T) {
 		if origScopeRow != nil {
 			agentsRaw, _ := json.Marshal(origScopeRow.Agents)
 			_ = pg.UpdateTool("add_task_scope", origScopeRow.Description, origScopeRow.Schema, agentsRaw, origScopeRow.Enabled)
+		} else {
+			_, _ = pg.Exec(`DELETE FROM tools WHERE key = 'add_task_scope'`)
 		}
 	})
 
 	_, _ = pg.Exec(`DELETE FROM settings WHERE key LIKE 'tool_schema_refresh_%'`)
 	s.refreshBuiltinToolSchemas()
 
-	if v, _, _ := pg.GetSetting("tool_schema_refresh_v9_fetch_search_dns_scope"); v != "true" {
+	if v, _, _ := pg.GetSetting("tool_schema_refresh_v10_wave5_6_slim"); v != "true" {
 		t.Fatalf("refresh flag=%q, want true", v)
+	}
+
+	spawnRow, err := pg.GetTool("spawn_agent")
+	if err != nil || spawnRow == nil {
+		t.Fatalf("spawn_agent row missing: %v", err)
+	}
+	var spawnSchema map[string]any
+	if err := json.Unmarshal(spawnRow.Schema, &spawnSchema); err != nil {
+		t.Fatalf("unmarshal spawn_agent schema: %v", err)
+	}
+	if props, _ := spawnSchema["properties"].(map[string]any); props["effort"] == nil {
+		t.Fatalf("refreshed spawn_agent schema missing effort property: %s", string(spawnRow.Schema))
+	}
+	for _, key := range []string{"record_fact", "add_intent", "report_finding", "traffic_passive_scan"} {
+		row, err := pg.GetTool(key)
+		if err != nil || row == nil {
+			t.Fatalf("%s row missing: %v", key, err)
+		}
+		if strings.HasPrefix(row.Description, "stale ") {
+			t.Fatalf("%s description not refreshed: %q", key, row.Description)
+		}
+		if strings.Contains(string(row.Schema), `"old"`) {
+			t.Fatalf("%s schema not refreshed: %s", key, string(row.Schema))
+		}
 	}
 
 	wfRow, err := pg.GetTool("web_fetch")

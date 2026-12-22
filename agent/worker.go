@@ -578,7 +578,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		MaxDuration:     maxDur,
 		Settlement:      settle,
 		ToolOutputDir:   cmdOutDir(runDir),
-		Compaction:      compactionConfig(w.compactionWindow()),
+		Compaction:      compactionConfig(w.compactionWindow(), maxTokens),
 		Todos:           todos,
 		NonStreaming:    w.nonStreaming(),
 		MaxTokens:       maxTokens,

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,28 +45,22 @@ func TestDefaultEffortForRole(t *testing.T) {
 }
 
 type recordingEffortProvider struct {
-	mu               sync.Mutex
-	configuredEffort string
-	requestedEfforts []string
-	seenCtxEfforts   []string
-	seenThinkings    []string
-	reply            string
+	mu                     sync.Mutex
+	configuredEffort       string
+	seenExplicitEfforts    []string
+	seenRoleDefaultEfforts []string
+	seenThinkings          []string
+	reply                  string
 }
 
 func (p *recordingEffortProvider) ConfiguredEffort() string {
 	return p.configuredEffort
 }
 
-func (p *recordingEffortProvider) ProviderForEffort(effort string) llm.Provider {
-	p.mu.Lock()
-	p.requestedEfforts = append(p.requestedEfforts, effort)
-	p.mu.Unlock()
-	return &effortBoundChild{parent: p}
-}
-
 func (p *recordingEffortProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.mu.Lock()
-	p.seenCtxEfforts = append(p.seenCtxEfforts, ReasoningEffortFrom(ctx))
+	p.seenExplicitEfforts = append(p.seenExplicitEfforts, ReasoningEffortFrom(ctx))
+	p.seenRoleDefaultEfforts = append(p.seenRoleDefaultEfforts, RoleDefaultEffortFrom(ctx))
 	p.seenThinkings = append(p.seenThinkings, req.Thinking)
 	reply := p.reply
 	p.mu.Unlock()
@@ -94,27 +89,42 @@ func (p *recordingEffortProvider) Stream(ctx context.Context, req llm.Completion
 	}
 }
 
-type effortBoundChild struct {
-	parent *recordingEffortProvider
+// testUnwrapProvider simulates production wrapper layers (llmrec.Recorder,
+// sidequestion.boundProvider, llmpool.Pool) implementing Unwrap() llm.Provider.
+type testUnwrapProvider struct {
+	inner llm.Provider
+	calls atomic.Int32
 }
 
-func (c *effortBoundChild) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	return c.parent.Complete(ctx, req)
+func (w *testUnwrapProvider) Unwrap() llm.Provider { return w.inner }
+
+func (w *testUnwrapProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	w.calls.Add(1)
+	return w.inner.Complete(ctx, req)
 }
 
-func (c *effortBoundChild) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	return c.parent.Stream(ctx, req)
+func (w *testUnwrapProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	w.calls.Add(1)
+	return w.inner.Stream(ctx, req)
 }
 
-// plainMockProvider does not implement EffortProvider and must pass through untouched.
+type cyclicProvider struct {
+	llm.Provider
+}
+
+func (c *cyclicProvider) Unwrap() llm.Provider { return c }
+
+// plainMockProvider does not implement configuredEffortProvider or EffortProvider.
 type plainMockProvider struct {
-	seenThinking string
-	seenEffort   string
+	seenThinking    string
+	seenExplicit    string
+	seenRoleDefault string
 }
 
 func (p *plainMockProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.seenThinking = req.Thinking
-	p.seenEffort = ReasoningEffortFrom(ctx)
+	p.seenExplicit = ReasoningEffortFrom(ctx)
+	p.seenRoleDefault = RoleDefaultEffortFrom(ctx)
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("plain-ok")}}, "end_turn", llm.Usage{}, nil
 }
 
@@ -135,68 +145,89 @@ func (p *plainMockProvider) Stream(ctx context.Context, req llm.CompletionReques
 	}
 }
 
-func TestApplyRoleEffortPrecedenceAndMockSafety(t *testing.T) {
-	// 1. Role default applies when no operator or explicit override is present.
-	ep := &recordingEffortProvider{}
-	ctx, derived := applyRoleEffort(context.Background(), ep, "goals", "")
-	if derived == ep {
-		t.Fatal("expected derived EffortProvider for goals")
+func TestApplyRoleEffortPrecedenceUnwrapAndWrapperPreservation(t *testing.T) {
+	// 1. Role default attaches RoleDefaultEffort without replacing outer wrappers.
+	inner := &recordingEffortProvider{}
+	rec := &testUnwrapProvider{inner: inner}
+	bound := &testUnwrapProvider{inner: rec}
+	pool := &testUnwrapProvider{inner: bound}
+
+	if got := unwrapProvider(pool); got != inner {
+		t.Fatalf("unwrapProvider(nested) = %T, want inner", got)
 	}
-	if got := ReasoningEffortFrom(ctx); got != "low" {
-		t.Fatalf("ctx effort = %q, want low", got)
-	}
-	if len(ep.requestedEfforts) != 1 || ep.requestedEfforts[0] != "low" {
-		t.Fatalf("requestedEfforts = %v, want [low]", ep.requestedEfforts)
+	if hasConfiguredEffort(pool) {
+		t.Fatal("hasConfiguredEffort should be false when inner configuredEffort is empty")
 	}
 
-	// 2. Operator-configured profile effort is NOT overridden by role fallback.
-	opConfigured := &recordingEffortProvider{configuredEffort: "high"}
-	ctx2, derived2 := applyRoleEffort(context.Background(), opConfigured, "goals", "")
-	if derived2 != opConfigured {
-		t.Fatal("role fallback must not override operator-configured profile effort")
+	ctx, prov := applyRoleEffort(context.Background(), pool, "goals", "")
+	if prov != pool {
+		t.Fatal("applyRoleEffort must NOT replace outer wrapper stack")
+	}
+	if got := RoleDefaultEffortFrom(ctx); got != "low" {
+		t.Fatalf("RoleDefaultEffortFrom(ctx) = %q, want low", got)
+	}
+	if got := ReasoningEffortFrom(ctx); got != "" {
+		t.Fatalf("ReasoningEffortFrom(ctx) = %q, want empty for role default", got)
+	}
+
+	// 2. Operator-configured profile effort behind nested Unwrap() wrappers is respected.
+	pinnedInner := &recordingEffortProvider{configuredEffort: "high"}
+	pinnedStack := &testUnwrapProvider{inner: &testUnwrapProvider{inner: &testUnwrapProvider{inner: pinnedInner}}}
+	if !hasConfiguredEffort(pinnedStack) {
+		t.Fatal("hasConfiguredEffort failed to find configuredEffortProvider through 3 Unwrap() layers")
+	}
+	ctx2, prov2 := applyRoleEffort(context.Background(), pinnedStack, "goals", "")
+	if prov2 != pinnedStack {
+		t.Fatal("outer wrapper was replaced on pinned provider")
+	}
+	if got := RoleDefaultEffortFrom(ctx2); got != "" {
+		t.Fatalf("role default attached despite pinned profile effort: %q", got)
 	}
 	if got := ReasoningEffortFrom(ctx2); got != "" {
-		t.Fatalf("ctx effort = %q, want empty when profile effort is pinned", got)
-	}
-	if len(opConfigured.requestedEfforts) != 0 {
-		t.Fatalf("unexpected ProviderForEffort call: %v", opConfigured.requestedEfforts)
+		t.Fatalf("explicit effort unexpectedly set: %q", got)
 	}
 
-	// 3. Explicit RunInfo override DOES override both role default and operator profile.
-	explicitCtx := WithRunInfo(context.Background(), RunInfo{ReasoningEffort: "max"})
-	ctx3, derived3 := applyRoleEffort(explicitCtx, opConfigured, "goals", "")
-	if derived3 == opConfigured {
-		t.Fatal("explicit RunInfo override should invoke ProviderForEffort")
+	// 3. Explicit RunInfo override wins over both role default and operator profile, keeping wrapper intact.
+	explicitCtx := WithReasoningEffort(context.Background(), "max")
+	ctx3, prov3 := applyRoleEffort(explicitCtx, pinnedStack, "goals", "")
+	if prov3 != pinnedStack {
+		t.Fatal("outer wrapper was replaced on explicit override")
 	}
 	if got := ReasoningEffortFrom(ctx3); got != "max" {
-		t.Fatalf("ctx effort = %q, want max", got)
-	}
-	if len(opConfigured.requestedEfforts) != 1 || opConfigured.requestedEfforts[0] != "max" {
-		t.Fatalf("requestedEfforts = %v, want [max]", opConfigured.requestedEfforts)
+		t.Fatalf("ReasoningEffortFrom(ctx3) = %q, want max", got)
 	}
 
 	// 4. Explicit argument overrides existing RunInfo effort.
-	ctx4, _ := applyRoleEffort(explicitCtx, ep, "worker", "low")
+	ctx4, prov4 := applyRoleEffort(explicitCtx, pool, "worker", "low")
+	if prov4 != pool {
+		t.Fatal("outer wrapper was replaced on explicit arg")
+	}
 	if got := ReasoningEffortFrom(ctx4); got != "low" {
 		t.Fatalf("explicit arg lost to RunInfo: got %q want low", got)
 	}
 
 	// 5. Unknown role leaves provider and context untouched.
-	epUnknown := &recordingEffortProvider{}
-	ctx5, derived5 := applyRoleEffort(context.Background(), epUnknown, "custom-agent", "")
-	if derived5 != epUnknown || ReasoningEffortFrom(ctx5) != "" || len(epUnknown.requestedEfforts) != 0 {
-		t.Fatalf("unknown role should leave provider untouched: effort=%q calls=%v", ReasoningEffortFrom(ctx5), epUnknown.requestedEfforts)
+	ctx5, prov5 := applyRoleEffort(context.Background(), pool, "custom-agent", "")
+	if prov5 != pool || RoleDefaultEffortFrom(ctx5) != "" || ReasoningEffortFrom(ctx5) != "" {
+		t.Fatalf("unknown role altered ctx/prov: role=%q explicit=%q", RoleDefaultEffortFrom(ctx5), ReasoningEffortFrom(ctx5))
 	}
 
-	// 6. Plain mock provider without EffortProvider is returned untouched.
+	// 6. Plain mock provider and cyclic wrappers are handled safely.
 	mock := &plainMockProvider{}
-	_, gotMock := applyRoleEffort(context.Background(), mock, "reporter", "")
-	if gotMock != mock {
-		t.Fatal("plain mock provider was unexpectedly wrapped or replaced")
+	ctx6, prov6 := applyRoleEffort(context.Background(), mock, "reporter", "")
+	if prov6 != mock || RoleDefaultEffortFrom(ctx6) != "low" {
+		t.Fatalf("plain mock handling failed: same=%v role=%q", prov6 == mock, RoleDefaultEffortFrom(ctx6))
+	}
+	cyc := &cyclicProvider{Provider: mock}
+	if hasConfiguredEffort(cyc) {
+		t.Fatal("cyclic wrapper should not report configured effort")
+	}
+	if unwrapProvider(cyc) != cyc {
+		t.Fatal("cyclic wrapper should stop without infinite loop")
 	}
 }
 
-func TestManagedProviderForEffortWireAndSharing(t *testing.T) {
+func TestManagedProviderForEffortWireSharingAndContextDelegation(t *testing.T) {
 	var mu sync.Mutex
 	var openAIEfforts []any
 	openAISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -206,17 +237,26 @@ func TestManagedProviderForEffortWireAndSharing(t *testing.T) {
 		mu.Lock()
 		openAIEfforts = append(openAIEfforts, body["reasoning_effort"])
 		mu.Unlock()
+		if body["stream"] == true {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
 	}))
 	defer openAISrv.Close()
 
+	// 1. Profile with NO explicit ReasoningEffort honors RoleDefaultEffort on both Complete and Stream,
+	//    even through nested Unwrap() wrappers, while preserving every wrapper and sharing transport/limiter.
 	base, err := (Config{
 		Format:        llm.FormatOpenAI,
 		BaseURL:       openAISrv.URL,
 		APIKey:        "test-key",
 		Model:         "gpt-5",
-		RatePerSecond: 10,
+		RatePerSecond: 100,
 	}).NewProvider()
 	if err != nil {
 		t.Fatal(err)
@@ -234,13 +274,61 @@ func TestManagedProviderForEffortWireAndSharing(t *testing.T) {
 	if lowMP.SharedTransport() != mp.SharedTransport() || lowMP.SharedRateLimiter() != mp.SharedRateLimiter() {
 		t.Fatal("derived provider must share base transport and rate limiter")
 	}
-	if _, _, _, err := low1.Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hi")}}); err != nil {
-		t.Fatalf("low effort Complete failed: %v", err)
+
+	outerRec := &testUnwrapProvider{inner: base}
+	outerBound := &testUnwrapProvider{inner: outerRec}
+
+	roleCtx, prov := applyRoleEffort(context.Background(), outerBound, "goals", "")
+	if prov != outerBound {
+		t.Fatal("applyRoleEffort dropped outer wrapper")
 	}
+	if _, _, _, err := prov.Complete(roleCtx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hi")}}); err != nil {
+		t.Fatalf("role-default Complete failed: %v", err)
+	}
+	for _, streamErr := range prov.Stream(roleCtx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hi-stream")}}) {
+		if streamErr != nil {
+			t.Fatalf("role-default Stream failed: %v", streamErr)
+		}
+	}
+	if outerBound.calls.Load() != 2 || outerRec.calls.Load() != 2 {
+		t.Fatalf("outer wrappers were bypassed: bound=%d rec=%d, want 2/2", outerBound.calls.Load(), outerRec.calls.Load())
+	}
+
+	// 2. Profile WITH explicit operator ReasoningEffort="high":
+	//    - WithRoleDefaultEffort("low") MUST yield to "high" (even if wrapper does not implement Unwrap!).
+	//    - WithReasoningEffort("low") (explicit override) MUST override to "low".
+	pinnedBase, err := (Config{
+		Format:          llm.FormatOpenAI,
+		BaseURL:         openAISrv.URL,
+		APIKey:          "test-key",
+		Model:           "gpt-5",
+		ReasoningEffort: "high",
+	}).NewProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := pinnedBase.Complete(WithRoleDefaultEffort(context.Background(), "low"), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("yield-complete")}}); err != nil {
+		t.Fatalf("pinned yield Complete failed: %v", err)
+	}
+	for _, streamErr := range pinnedBase.Stream(WithRoleDefaultEffort(context.Background(), "low"), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("yield-stream")}}) {
+		if streamErr != nil {
+			t.Fatalf("pinned yield Stream failed: %v", streamErr)
+		}
+	}
+	if _, _, _, err := pinnedBase.Complete(WithReasoningEffort(context.Background(), "low"), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("override-complete")}}); err != nil {
+		t.Fatalf("pinned explicit override Complete failed: %v", err)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(openAIEfforts) != 1 || openAIEfforts[0] != "low" {
-		t.Fatalf("wire reasoning_effort = %v, want [low]", openAIEfforts)
+	want := []any{"low", "low", "high", "high", "low"}
+	if len(openAIEfforts) != len(want) {
+		t.Fatalf("wire efforts = %v, want %v", openAIEfforts, want)
+	}
+	for i := range want {
+		if openAIEfforts[i] != want[i] {
+			t.Fatalf("wire effort[%d] = %v, want %v (all=%v)", i, openAIEfforts[i], want[i], openAIEfforts)
+		}
 	}
 }
 
@@ -251,56 +339,90 @@ func TestRoleEffortWiredInGoalsCompactorChatAndSpawnAgent(t *testing.T) {
 		ToolAugment, ToolResolve, OpenRunStore = prevAugment, prevResolve, prevStore
 	})
 
-	// 1. DecomposeGoalsWithProvider defaults to "low" and respects explicit override.
-	goalsEP := &recordingEffortProvider{reply: "done"}
-	DecomposeGoalsWithProvider(context.Background(), goalsEP, t.TempDir(), "test goal", "", nil, nil, 0, true, 0, nil)
-	if len(goalsEP.requestedEfforts) != 1 || goalsEP.requestedEfforts[0] != "low" {
-		t.Fatalf("DecomposeGoals effort = %v, want [low]", goalsEP.requestedEfforts)
-	}
-	goalsOverride := &recordingEffortProvider{reply: "done"}
-	DecomposeGoalsWithProvider(WithRunInfo(context.Background(), RunInfo{ReasoningEffort: "high"}), goalsOverride, t.TempDir(), "test goal", "", nil, nil, 0, true, 0, nil)
-	if len(goalsOverride.requestedEfforts) != 1 || goalsOverride.requestedEfforts[0] != "high" {
-		t.Fatalf("DecomposeGoals override effort = %v, want [high]", goalsOverride.requestedEfforts)
+	// Shared httptest server to verify real wire reasoning_effort through wrapped managedProvider.
+	var mu sync.Mutex
+	var wireEfforts []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		wireEfforts = append(wireEfforts, body["reasoning_effort"])
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
+	}))
+	defer srv.Close()
+
+	newWrapped := func(profileEffort string) (*testUnwrapProvider, *testUnwrapProvider) {
+		base, err := (Config{
+			Format:          llm.FormatOpenAI,
+			BaseURL:         srv.URL,
+			APIKey:          "test-key",
+			Model:           "gpt-5",
+			ReasoningEffort: profileEffort,
+		}).NewProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		innerWrap := &testUnwrapProvider{inner: base}
+		outerWrap := &testUnwrapProvider{inner: innerWrap}
+		return outerWrap, innerWrap
 	}
 
+	// 1. DecomposeGoalsWithProvider defaults to "low" through wrappers, yields to pinned profile,
+	//    and honors explicit override.
+	goalsWrap, goalsInner := newWrapped("")
+	DecomposeGoalsWithProvider(context.Background(), goalsWrap, t.TempDir(), "test goal", "", nil, nil, 0, true, 0, nil)
+	if goalsWrap.calls.Load() != 1 || goalsInner.calls.Load() != 1 {
+		t.Fatalf("DecomposeGoals bypassed wrappers: outer=%d inner=%d", goalsWrap.calls.Load(), goalsInner.calls.Load())
+	}
+
+	goalsPinned, _ := newWrapped("high")
+	DecomposeGoalsWithProvider(context.Background(), goalsPinned, t.TempDir(), "test goal", "", nil, nil, 0, true, 0, nil)
+
+	goalsOverride, _ := newWrapped("")
+	DecomposeGoalsWithProvider(WithRunInfo(context.Background(), RunInfo{ReasoningEffort: "high"}), goalsOverride, t.TempDir(), "test goal", "", nil, nil, 0, true, 0, nil)
+
 	// 2. Compactor.compress defaults to "low" while preserving Thinking="disabled" and plain mock safety.
-	compEP := &recordingEffortProvider{reply: "compressed body"}
-	comp := NewCompactor(compEP, "m")
+	compWrap, _ := newWrapped("")
+	comp := NewCompactor(compWrap, "m")
 	g := newColdGraph([]cgNode{{ID: 1, Kind: db.KindFact, State: "confirmed"}}, nil)
 	nodes := map[int64]*db.Node{1: {ID: 1, Kind: db.KindFact, State: "confirmed", Payload: json.RawMessage(`{"summary":"fact 1"}`)}}
 	body, err := comp.compress(context.Background(), g, block{Members: []int64{1}}, nodes)
-	if err != nil || body != "compressed body" {
+	if err != nil || body != "done" {
 		t.Fatalf("Compactor.compress failed: body=%q err=%v", body, err)
-	}
-	if len(compEP.requestedEfforts) != 1 || compEP.requestedEfforts[0] != "low" {
-		t.Fatalf("Compactor effort = %v, want [low]", compEP.requestedEfforts)
-	}
-	if len(compEP.seenThinkings) != 1 || compEP.seenThinkings[0] != "disabled" {
-		t.Fatalf("Compactor Thinking = %v, want [disabled]", compEP.seenThinkings)
 	}
 
 	plainComp := &plainMockProvider{}
 	if _, err := NewCompactor(plainComp, "m").compress(context.Background(), g, block{Members: []int64{1}}, nodes); err != nil {
 		t.Fatalf("plain mock Compactor.compress failed: %v", err)
 	}
-	if plainComp.seenThinking != "disabled" || plainComp.seenEffort != "low" {
-		t.Fatalf("plain mock Compactor saw thinking=%q effort=%q", plainComp.seenThinking, plainComp.seenEffort)
+	if plainComp.seenThinking != "disabled" || plainComp.seenRoleDefault != "low" || plainComp.seenExplicit != "" {
+		t.Fatalf("plain mock Compactor saw thinking=%q roleDefault=%q explicit=%q", plainComp.seenThinking, plainComp.seenRoleDefault, plainComp.seenExplicit)
 	}
 
-	// 3. ChatAgent.Chat routes reporter->low, retester->high, and explicit override->max.
+	// 3. ChatAgent.Chat routes reporter->low, retester->high, yields to pinned profile,
+	//    and honors explicit override while keeping outer wrapper intact.
 	for _, tc := range []struct {
-		name       string
-		role       string
-		ctxEffort  string
-		wantEffort string
+		name          string
+		role          string
+		profileEffort string
+		ctxEffort     string
+		wantEffort    any
 	}{
-		{"reporter_default", "reporter", "", "low"},
-		{"retester_default", db.FindingRetestAgentKey, "", "high"},
-		{"explicit_override", "reporter", "max", "max"},
+		{"reporter_default", "reporter", "", "", "low"},
+		{"retester_default", db.FindingRetestAgentKey, "", "", "high"},
+		{"pinned_profile_yields", "reporter", "high", "", "high"},
+		{"explicit_override", "reporter", "high", "max", "max"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ep := &recordingEffortProvider{reply: "chat-ok"}
-			ca := NewChatAgent(ep, "m", t.TempDir(), nil, 100000)
+			mu.Lock()
+			before := len(wireEfforts)
+			mu.Unlock()
+
+			wrap, _ := newWrapped(tc.profileEffort)
+			ca := NewChatAgent(wrap, "m", t.TempDir(), nil, 100000)
 			ca.SetNonStreaming(func() bool { return true })
 			ctx := context.Background()
 			if tc.ctxEffort != "" {
@@ -309,14 +431,31 @@ func TestRoleEffortWiredInGoalsCompactorChatAndSpawnAgent(t *testing.T) {
 			if _, err := ca.Chat(ctx, tc.role, "s1", "hello", 1, time.Minute, false, nil); err != nil {
 				t.Fatalf("Chat(%s) failed: %v", tc.role, err)
 			}
-			if len(ep.requestedEfforts) != 1 || ep.requestedEfforts[0] != tc.wantEffort {
-				t.Fatalf("Chat(%s) effort = %v, want [%s]", tc.role, ep.requestedEfforts, tc.wantEffort)
+			if wrap.calls.Load() != 1 {
+				t.Fatalf("Chat(%s) bypassed outer wrapper: calls=%d", tc.role, wrap.calls.Load())
+			}
+			mu.Lock()
+			got := wireEfforts[before:]
+			mu.Unlock()
+			if len(got) != 1 || got[0] != tc.wantEffort {
+				t.Fatalf("Chat(%s) wire effort = %v, want [%v]", tc.role, got, tc.wantEffort)
 			}
 		})
 	}
 
-	// 4. spawn_agent defaults omitted effort to DefaultEffortForRole("worker") ("medium"),
-	// and preserves an explicit effort argument.
+	mu.Lock()
+	// Check the first 4 calls (goals default, goals pinned, goals override, compactor default).
+	prefix := append([]any(nil), wireEfforts[:4]...)
+	mu.Unlock()
+	wantPrefix := []any{"low", "high", "high", "low"}
+	for i := range wantPrefix {
+		if prefix[i] != wantPrefix[i] {
+			t.Fatalf("prefix wire effort[%d] = %v, want %v (all=%v)", i, prefix[i], wantPrefix[i], prefix)
+		}
+	}
+
+	// 4. spawn_agent leaves omitted effort empty (NOT persisted as explicit "medium"),
+	//    so an operator's explicit profile effort is NOT overwritten; explicit "low" is persisted.
 	var capturedEfforts []string
 	store := &effortCapturingSpawnStore{
 		fakeRuntimeStore: &fakeRuntimeStore{
@@ -341,8 +480,41 @@ func TestRoleEffortWiredInGoalsCompactorChatAndSpawnAgent(t *testing.T) {
 	if res, err := ts.SpawnAgentTool().Call(ctx, json.RawMessage(`{"name":"fast-child","brief":"recon","effort":"low"}`), nil); err != nil || res.IsError {
 		t.Fatalf("spawn_agent explicit low failed: err=%v res=%s", err, res.Flatten())
 	}
-	if len(capturedEfforts) != 2 || capturedEfforts[0] != "medium" || capturedEfforts[1] != "low" {
-		t.Fatalf("spawn_agent efforts = %v, want [medium low]", capturedEfforts)
+	if len(capturedEfforts) != 2 || capturedEfforts[0] != "" || capturedEfforts[1] != "low" {
+		t.Fatalf("spawn_agent efforts = %q, want [\"\" \"low\"]", capturedEfforts)
+	}
+
+	// Verify omitted spawn_agent effort yields to explicit operator profile effort="high"
+	// and falls back to worker role default "medium" when profile effort is empty.
+	mu.Lock()
+	startIdx := len(wireEfforts)
+	mu.Unlock()
+
+	pinnedWorkerWrap, _ := newWrapped("high")
+	wCtx1, wProv1 := applyRoleEffort(context.Background(), pinnedWorkerWrap, "worker", capturedEfforts[0])
+	if _, _, _, err := wProv1.Complete(wCtx1, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("worker-omitted-pinned")}}); err != nil {
+		t.Fatal(err)
+	}
+	unpinnedWorkerWrap, _ := newWrapped("")
+	wCtx2, wProv2 := applyRoleEffort(context.Background(), unpinnedWorkerWrap, "worker", capturedEfforts[0])
+	if _, _, _, err := wProv2.Complete(wCtx2, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("worker-omitted-unpinned")}}); err != nil {
+		t.Fatal(err)
+	}
+	wCtx3, wProv3 := applyRoleEffort(context.Background(), pinnedWorkerWrap, "worker", capturedEfforts[1])
+	if _, _, _, err := wProv3.Complete(wCtx3, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("worker-explicit-low")}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	workerGot := append([]any(nil), wireEfforts[startIdx:]...)
+	mu.Unlock()
+	wantWorker := []any{"high", "medium", "low"}
+	if len(workerGot) != len(wantWorker) {
+		t.Fatalf("worker wire efforts = %v, want %v", workerGot, wantWorker)
+	}
+	for i := range wantWorker {
+		if workerGot[i] != wantWorker[i] {
+			t.Fatalf("worker wire effort[%d] = %v, want %v (all=%v)", i, workerGot[i], wantWorker[i], workerGot)
+		}
 	}
 }
 

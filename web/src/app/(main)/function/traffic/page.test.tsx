@@ -194,4 +194,35 @@ describe("TrafficPage virtualization", () => {
       heightSpy.mockRestore();
     }
   });
+
+  it("places the table directly inside the single bounded scroll container so sticky thead is not trapped by overflow-x-auto", async () => {
+    const { container } = render(
+      <TooltipProvider>
+        <TrafficPage />
+      </TooltipProvider>,
+    );
+
+    await advance(0);
+
+    const viewport = container.querySelector('[data-slot="traffic-scroll-viewport"]');
+    const table = container.querySelector('table[data-slot="table"]');
+    const header = container.querySelector('thead[data-slot="table-header"]');
+
+    expect(viewport).not.toBeNull();
+    expect(viewport).toHaveClass("overflow-auto");
+    expect(table).not.toBeNull();
+    expect(table?.parentElement).toBe(viewport);
+    expect(header).not.toBeNull();
+    expect(header).toHaveClass("sticky", "top-0");
+    expect(header?.parentElement).toBe(table);
+
+    // Ensure no nested overflow-x-auto wrapper sits between the scroll viewport and sticky thead.
+    let ancestor = header?.parentElement ?? null;
+    while (ancestor && ancestor !== viewport) {
+      expect(ancestor).not.toHaveClass("overflow-x-auto");
+      expect(ancestor.getAttribute("data-slot")).not.toBe("table-container");
+      ancestor = ancestor.parentElement;
+    }
+    expect(ancestor).toBe(viewport);
+  });
 });

@@ -279,7 +279,7 @@ func (t *executionTool) Description() string {
 
 func (t *executionTool) Prompt() string {
 	if t.kind == "fetch" {
-		return webFetchDescription
+		return ""
 	}
 	prompt := t.CoreTool.Prompt()
 	if prompt != "" && executionName(t.Name()) == "bash" && !strings.Contains(prompt, "no raw UDP/53") {

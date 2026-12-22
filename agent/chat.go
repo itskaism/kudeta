@@ -132,7 +132,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		ws.Enabled = false
 		useTodos = false
 	case "auto":
-		base = defaultToolsExcept("MultiEdit")
+		base = defaultToolsExcept("MultiEdit", "sleep")
 	default:
 		base = actool.DefaultTools()
 	}
@@ -141,6 +141,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	base = appendWebSearch(base, ws)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
+	if agentKey == "auto" && RunInfoFrom(ctx).TaskID <= 0 {
+		// report_finding requires an active task exploration graph and always
+		// errors in task-less auto chat; drop it even when legacy DB bindings carry it.
+		tools = dropToolsByName(tools, "report_finding")
+		def.Deferred, def.GlobalNames = restrictDeferredInfo(tools, def.Deferred, def.GlobalNames)
+	}
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
 	maxTokens := c.maxTokens()
@@ -176,7 +182,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		WorkingDir:      sessionWorkDir,
 		MaxTurns:        maxTurns,
 		MaxDuration:     maxDuration,
-		Compaction:      compactionConfig(c.window),
+		Compaction:      compactionConfig(c.window, maxTokens),
 		Todos:           todos,
 		ToolOutputDir:   filepath.Join(sessionWorkDir, "cmd-output"),
 		Settlement:      wrapupSettlement(agentKey, nil),
@@ -208,4 +214,22 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		}
 	})
 	return text, err
+}
+
+func dropToolsByName(tools []actool.CoreTool, names ...string) []actool.CoreTool {
+	if len(tools) == 0 || len(names) == 0 {
+		return tools
+	}
+	drop := make(map[string]bool, len(names))
+	for _, name := range names {
+		drop[name] = true
+	}
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, tool := range tools {
+		if drop[tool.Name()] {
+			continue
+		}
+		out = append(out, tool)
+	}
+	return out
 }

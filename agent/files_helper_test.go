@@ -204,3 +204,102 @@ done
 		t.Fatalf("expected fresh daemon after timeout, got PID %d (old %d)", pidAfter, pidBefore)
 	}
 }
+
+func TestFilesDaemonMutatingNeverAutoRetriesAndReadOnlyRetries(t *testing.T) {
+	shell := executorShell(t)
+	work := t.TempDir()
+	logFile := filepath.Join(work, "requests.log")
+	helper := filepath.Join(t.TempDir(), "crash-on-second-helper")
+
+	// Fake --serve helper running inside bwrap with CWD=work: logs every line
+	// received on stdin to ./requests.log inside the mounted workspace.
+	// Request #1 in a process succeeds; request #2 crashes the process without
+	// writing a response (simulating a reused daemon dying mid-request).
+	script := `#!/bin/sh
+count=0
+while IFS= read -r line; do
+  count=$((count + 1))
+  printf '%s\n' "$line" >> ./requests.log
+  if [ "$count" -eq 2 ]; then
+    exit 1
+  fi
+  printf '{"content":"ok","is_error":false}\n'
+done
+`
+	if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUDETA_EXECUTOR_SHELL", shell)
+	t.Setenv("KUDETA_FILES_HELPER", helper)
+
+	countLogged := func(substr string) int {
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			return 0
+		}
+		n := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if line != "" && strings.Contains(line, substr) {
+				n++
+			}
+		}
+		return n
+	}
+
+	tc := &actool.ToolContext{WorkingDir: work}
+
+	// Mutating operations must NEVER auto-retry when a reused daemon fails after stdin write.
+	for _, op := range []string{"Write", "Edit", "MultiEdit"} {
+		t.Run("no_retry_"+op, func(t *testing.T) {
+			_ = os.Remove(logFile)
+			state := &executionState{ctx: context.Background()}
+			run := &runLifecycle{execution: state}
+			ctx := context.WithValue(context.Background(), runLifecycleKey{}, run)
+			defer state.close()
+
+			inPrime, _ := json.Marshal(map[string]string{"file_path": filepath.Join(work, "prime.txt")})
+			if res, err := callFilesHelper(ctx, "Read", inPrime, tc); err != nil || res.IsError {
+				t.Fatalf("prime Read failed: err=%v res=%s", err, res.Flatten())
+			}
+
+			marker := "MUTATE_" + op + "_MARKER"
+			inMutate, _ := json.Marshal(map[string]string{"file_path": filepath.Join(work, marker)})
+			res, err := callFilesHelper(ctx, op, inMutate, tc)
+			if err != nil {
+				t.Fatalf("unexpected Go error: %v", err)
+			}
+			if !res.IsError {
+				t.Fatalf("expected error on crashed reused daemon for %s, got success: %s", op, res.Flatten())
+			}
+			if got := countLogged(marker); got != 1 {
+				t.Fatalf("%s was dispatched %d times, want exactly 1 (must never auto-retry mutating ops)", op, got)
+			}
+		})
+	}
+
+	// Idempotent read-only operations DO auto-retry once on a fresh daemon and succeed.
+	for _, op := range []string{"Read", "LS", "Glob", "Grep"} {
+		t.Run("retry_"+op, func(t *testing.T) {
+			_ = os.Remove(logFile)
+			state := &executionState{ctx: context.Background()}
+			run := &runLifecycle{execution: state}
+			ctx := context.WithValue(context.Background(), runLifecycleKey{}, run)
+			defer state.close()
+
+			inPrime, _ := json.Marshal(map[string]string{"file_path": filepath.Join(work, "prime.txt")})
+			if res, err := callFilesHelper(ctx, "Read", inPrime, tc); err != nil || res.IsError {
+				t.Fatalf("prime Read failed: err=%v res=%s", err, res.Flatten())
+			}
+
+			marker := "READONLY_" + op + "_MARKER"
+			inRead, _ := json.Marshal(map[string]string{"file_path": filepath.Join(work, marker)})
+			res, err := callFilesHelper(ctx, op, inRead, tc)
+			if err != nil || res.IsError || res.Flatten() != "ok" {
+				t.Fatalf("expected idempotent %s retry to succeed: err=%v res=%s", op, err, res.Flatten())
+			}
+			if got := countLogged(marker); got != 2 {
+				t.Fatalf("%s was dispatched %d times, want 2 (reused crash + single retry)", op, got)
+			}
+		})
+	}
+}

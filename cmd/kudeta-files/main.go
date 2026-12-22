@@ -77,31 +77,32 @@ var operations = map[string]operation{
 
 func main() {
 	_ = os.Setenv("NORMA_RIPGREP_NO_INSTALL", "1") // the helper has no host network
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 	for _, arg := range os.Args[1:] {
 		if arg == "--serve" {
-			if err := serveStdio(); err != nil {
+			if err := serveStdio(ctx); err != nil {
 				fmt.Fprintln(os.Stderr, "kudeta-files:", err)
 				os.Exit(1)
 			}
 			return
 		}
 	}
-	resp := handleRequest(readStdin())
+	resp := handleRequest(ctx, readStdin())
 	if err := json.NewEncoder(os.Stdout).Encode(resp); err != nil {
 		fmt.Fprintln(os.Stderr, "kudeta-files:", err)
 		os.Exit(1)
 	}
 }
 
-func serveStdio() error {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		<-ctx.Done()
-		// Closing stdin unblocks an idle line read so the loop exits cleanly.
-		_ = os.Stdin.Close()
-	}()
+func serveStdio(ctx context.Context) error {
 	return serve(ctx, os.Stdin, os.Stdout, maxRequestBytes)
+}
+
+type readLineResult struct {
+	line     []byte
+	tooLarge bool
+	err      error
 }
 
 func serve(ctx context.Context, r io.Reader, w io.Writer, maxLine int) error {
@@ -110,11 +111,38 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, maxLine int) error {
 	}
 	br := bufio.NewReaderSize(r, 64<<10)
 	bw := bufio.NewWriterSize(w, 64<<10)
+
+	// Read lines on demand from a dedicated goroutine so ctx cancellation
+	// (SIGTERM/SIGINT) unblocks idle stdin pipe reads immediately on Linux.
+	reqCh := make(chan struct{})
+	resCh := make(chan readLineResult, 1)
+	go func() {
+		for range reqCh {
+			line, tooLarge, err := readBoundedLine(br, maxLine)
+			resCh <- readLineResult{line: line, tooLarge: tooLarge, err: err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	defer close(reqCh)
+
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		line, tooLarge, err := readBoundedLine(br, maxLine)
+		select {
+		case reqCh <- struct{}{}:
+		case <-ctx.Done():
+			return nil
+		}
+		var res readLineResult
+		select {
+		case res = <-resCh:
+		case <-ctx.Done():
+			return nil
+		}
+		line, tooLarge, err := res.line, res.tooLarge, res.err
 		if err != nil && !errors.Is(err, io.EOF) {
 			if ctx.Err() != nil {
 				return nil
@@ -131,7 +159,10 @@ func serve(ctx context.Context, r io.Reader, w io.Writer, maxLine int) error {
 		if tooLarge {
 			resp = fail("file helper request exceeds %d bytes", maxLine)
 		} else {
-			resp = handleRequest(line)
+			resp = handleRequest(ctx, line)
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		if writeErr := writeResponseLine(bw, resp); writeErr != nil {
 			return writeErr
@@ -179,7 +210,10 @@ func writeResponseLine(bw *bufio.Writer, resp response) error {
 	return bw.Flush()
 }
 
-func handleRequest(raw []byte) (resp response) {
+func handleRequest(ctx context.Context, raw []byte) (resp response) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			resp = fail("file helper panic: %v", r)
@@ -261,8 +295,11 @@ func handleRequest(raw []byte) (resp response) {
 	fields[op.key], _ = json.Marshal(fdPath)
 	input, _ := json.Marshal(fields)
 
+	if err := ctx.Err(); err != nil {
+		return fail("%s: %v", req.Op, err)
+	}
 	tc := &actool.ToolContext{WorkingDir: workdir, MaxOutputChars: req.MaxOutput, OutputDir: req.OutputDir}
-	res, err := op.tool().Call(context.Background(), input, tc)
+	res, err := op.tool().Call(ctx, input, tc)
 	if err != nil {
 		return fail("%s: %v", req.Op, err)
 	}

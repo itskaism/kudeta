@@ -617,7 +617,7 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 }
 
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.chatAgentRef() == nil {
+	if s.m.pg == nil || s.resolveChatAgent(&db.Conversation{AgentKey: agentKey}) == nil {
 		return
 	}
 	behavior := s.readTriggerBehavior(agentKey)

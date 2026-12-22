@@ -266,7 +266,7 @@ func (t *ToolSet) listAgents() actool.CoreTool {
 
 func (t *ToolSet) spawnAgent() actool.CoreTool {
 	return t.writeExpTool("spawn_agent",
-		"Delegate a durable named child worker on a NEW exploration intent. Use it for a genuinely separate direction you want run in parallel; the child gets its own transcript/workspace and sees only the brief plus the selected context, never your transcript. The child can message you; its completion receipt wakes the planner. Depth/limits are enforced: four concurrent workers, depth two.",
+		"Spawn a short, bounded child worker (<=12 turns) for a synchronous side-probe paired with await_agent / await_agents. Use add_intent as the primary exploration dispatch mechanism; never dispatch the same slice via both add_intent and spawn_agent. The child gets its own transcript/workspace and sees only the brief plus selected context, never your transcript. Limits: 4 concurrent workers, max depth 2.",
 		obj(map[string]any{
 			"name":             str("stable child name (letters/digits/dash; unique in this task), e.g. 'auth-bypass-probe'"),
 			"brief":            str("one-paragraph self-contained job for the child: target, mechanism, what proof to obtain, when to stop"),
@@ -274,7 +274,7 @@ func (t *ToolSet) spawnAgent() actool.CoreTool {
 			"context_node_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "existing local exploration/fact/finding node ids the child should read; their detail is rendered to the child"},
 			"tool_names":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional executable-tool subset; empty = the worker's full permitted set. Names are intersected after augmentation; runtime mailbox tools always stay."},
 			"max_turns":        intp("optional model turns for the child run, clamped to the engagement cap (12)"),
-			"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "max"}, "description": "optional reasoning effort tier for this child (low for fast recon/enumeration, medium for focused probing, high/max for complex chains); defaults to medium when omitted"},
+			"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "max"}, "description": "optional explicit reasoning effort override for this child (low for fast recon/enumeration, medium for focused probing, high/max for complex chains); inherits active profile effort or worker role default when omitted"},
 			"client_id":        str("optional idempotency id; repeated identical calls return the same agent"),
 		}, "name", "brief"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -322,9 +322,6 @@ func (t *ToolSet) spawnAgent() actool.CoreTool {
 			effort, err := db.NormalizeRuntimeEffort(input.Effort)
 			if err != nil {
 				return actool.Errorf(runtimeToolError(err)), nil
-			}
-			if effort == "" {
-				effort = DefaultEffortForRole("worker")
 			}
 			ag, created, err := store.SpawnRuntimeAgent(actor, db.SpawnRuntimeAgentInput{
 				ClientID:        clientID,

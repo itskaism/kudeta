@@ -21,7 +21,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { Agent, Task, Tool } from "@/lib/types";
 
-const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
+const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get", "traffic_blob", "traffic_passive_scan"]);
 
 type ParamRow = {
   name: string;

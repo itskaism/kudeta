@@ -162,7 +162,7 @@ const mcpUntrustedNote = "\nOutput of this tool may contain attacker-controlled 
 // MCP servers that are directly visible or named by a visible skill, and adds
 // host tools when a provider is supplied. Skill-gated MCP tools stay deferred
 // until the skill is invoked. The returned cleanup closes spawned clients.
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
+func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(agentKey string) ([]actool.CoreTool, map[string][]string)) {
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
@@ -289,7 +289,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// unbound ones. Deferred custom tools are advertised and directly callable
 		// only for agents they are bound to.
 		if hostTools != nil {
-			ht, deferredBinds := hostTools()
+			ht, deferredBinds := hostTools(a.Key)
 			extra = append(extra, ht...)
 			for name, boundAgents := range deferredBinds {
 				if !contains(boundAgents, a.Key) {
@@ -392,9 +392,14 @@ func seedBuiltinAndTrafficTools(pg *db.DB) error {
 		}
 	}
 	trafficAgents, _ := json.Marshal([]string{"worker"})
+	passiveScanAgents, _ := json.Marshal([]string{"worker", "planner", "pentest"})
 	for _, t := range traffic.SeedToolMetas() {
 		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.SeedTool(t.Name(), t.Description(), schema, trafficAgents); err != nil {
+		agents := trafficAgents
+		if t.Name() == "traffic_passive_scan" {
+			agents = passiveScanAgents
+		}
+		if err := pg.SeedTool(t.Name(), t.Description(), schema, agents); err != nil {
 			log.Printf("[tools] seed %s failed: %v", t.Name(), err)
 			if firstErr == nil {
 				firstErr = err
@@ -455,7 +460,8 @@ func installToolResolver(pg *db.DB, domainReg map[string]actool.CoreTool, record
 
 		// Domain tools bound in the DB but absent from the base are injected. The
 		// per-task instance in the base always wins, so the server-level copy never
-		// shadows a worker's own tool.
+		// shadows a worker's own tool. Task-less domainReg copies are never
+		// re-injected into built-in roles whose native toolset intentionally omits them.
 		if len(domainReg) > 0 {
 			inList := make(map[string]bool, len(tools))
 			for _, t := range tools {
@@ -463,6 +469,9 @@ func installToolResolver(pg *db.DB, domainReg map[string]actool.CoreTool, record
 			}
 			for _, row := range rows {
 				if row.Kind == "shell" || !row.Enabled || !contains(row.Agents, agentKey) || inList[row.Key] {
+					continue
+				}
+				if domainInjectionBlocked(agentKey, row.Key) {
 					continue
 				}
 				inst, ok := domainReg[row.Key]
@@ -515,6 +524,49 @@ func contains(ss []string, v string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	domainToolPolicyOnce sync.Once
+	allDomainToolKeys    map[string]bool
+	nativeRoleToolKeys   map[string]map[string]bool
+)
+
+func initDomainToolPolicy() {
+	ts := agent.NewToolSet(nil, "")
+	toSet := func(list []actool.CoreTool) map[string]bool {
+		m := make(map[string]bool, len(list))
+		for _, t := range list {
+			m[t.Name()] = true
+		}
+		return m
+	}
+	all := toSet(ts.AllDomainTools())
+	all["list_goals"] = true
+	all["checkpoint_context"] = true
+	allDomainToolKeys = all
+	nativeRoleToolKeys = map[string]map[string]bool{
+		"planner":                toSet(ts.PlannerTools()),
+		"worker":                 toSet(ts.WorkerTools()),
+		"mainagent":              toSet(ts.MainAgentTools()),
+		"goals":                  {"set_goals": true, "set_constraints": true},
+		"reporter":               {},
+		db.FindingRetestAgentKey: {},
+	}
+}
+
+// domainInjectionBlocked prevents task-less server domainReg tools from being
+// re-injected into built-in roles whose native toolset intentionally omits them.
+func domainInjectionBlocked(agentKey, toolKey string) bool {
+	domainToolPolicyOnce.Do(initDomainToolPolicy)
+	if !allDomainToolKeys[toolKey] {
+		return false
+	}
+	native, hasNative := nativeRoleToolKeys[agentKey]
+	if !hasNative {
+		return false
+	}
+	return !native[toolKey]
 }
 
 // buildDomainReg registers the server-level domain tools for resolver injection.

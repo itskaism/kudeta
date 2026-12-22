@@ -48,6 +48,8 @@ type runLifecycle struct {
 	eventSequence, presentedSequence, savedSequence uint64
 	toolCallCount                                   uint64
 	turnCount                                       int
+	lastInputTokens                                 int
+	contextWindowTokens                             int
 	graphPersisted                                  bool
 
 	cachedCheckpoint  *db.RunCheckpoint
@@ -116,6 +118,15 @@ func (r *runLifecycle) setCachedCheckpoint(cp *db.RunCheckpoint) {
 	r.mu.Unlock()
 }
 
+func (r *runLifecycle) setLastInputTokens(tokens int) {
+	if r == nil || tokens <= 0 {
+		return
+	}
+	r.mu.Lock()
+	r.lastInputTokens = tokens
+	r.mu.Unlock()
+}
+
 func (r *runLifecycle) recordToolResultNotices(name string, input []byte, resultBody string, isErr bool) []string {
 	if r == nil || !r.activeSession || r.loopGuard == nil || name == "checkpoint_context" {
 		return nil
@@ -126,9 +137,14 @@ func (r *runLifecycle) recordToolResultNotices(name string, input []byte, result
 	maxTurns := r.maxTurns
 	startedAt := r.startedAt
 	maxDuration := r.maxDuration
+	lastInputTokens := r.lastInputTokens
+	contextWindowTokens := r.contextWindowTokens
 	r.mu.Unlock()
 	if watermark := r.loopGuard.CheckBudgetWatermark(turnCount, maxTurns, startedAt, maxDuration, time.Now()); watermark != "" {
 		notices = append(notices, watermark)
+	}
+	if ctxNotice := r.loopGuard.CheckContextPressure(lastInputTokens, contextWindowTokens); ctxNotice != "" {
+		notices = append(notices, ctxNotice)
 	}
 	return notices
 }
@@ -500,6 +516,8 @@ func (p *runStateProvider) prepare(ctx context.Context, request llm.CompletionRe
 	return request, nil
 }
 
+func (p *runStateProvider) Unwrap() llm.Provider { return p.Provider }
+
 func (p *runStateProvider) canonicalizeToolName(name string) string {
 	if len(p.aliasMap) == 0 {
 		return name
@@ -528,6 +546,11 @@ func (p *runStateProvider) Complete(ctx context.Context, request llm.CompletionR
 	if err != nil {
 		return msg, stopReason, usage, err
 	}
+	if p.run != nil {
+		if tok := usage.InputTokens + usage.OutputTokens; tok > 0 {
+			p.run.setLastInputTokens(tok)
+		}
+	}
 	if len(p.aliasMap) > 0 {
 		for i := range msg.Content {
 			if msg.Content[i].Type == llm.BlockToolUse {
@@ -549,9 +572,29 @@ func (p *runStateProvider) Stream(ctx context.Context, request llm.CompletionReq
 		if stream == nil {
 			stream = p.Provider.Stream
 		}
+		var turnUsage llm.Usage
 		for event, err := range stream(ctx, prepared) {
-			if err == nil && event.Type == llm.SEToolUseStart && len(p.aliasMap) > 0 {
-				event.ToolName = p.canonicalizeToolName(event.ToolName)
+			if err == nil {
+				switch event.Type {
+				case llm.SEMessageStart:
+					turnUsage.Add(event.Usage)
+					if p.run != nil {
+						if tok := turnUsage.InputTokens + turnUsage.OutputTokens; tok > 0 {
+							p.run.setLastInputTokens(tok)
+						}
+					}
+				case llm.SEMessageDelta:
+					turnUsage.MergeEcho(event.Usage)
+					if p.run != nil {
+						if tok := turnUsage.InputTokens + turnUsage.OutputTokens; tok > 0 {
+							p.run.setLastInputTokens(tok)
+						}
+					}
+				case llm.SEToolUseStart:
+					if len(p.aliasMap) > 0 {
+						event.ToolName = p.canonicalizeToolName(event.ToolName)
+					}
+				}
 			}
 			if !yield(event, err) {
 				return

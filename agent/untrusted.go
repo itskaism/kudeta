@@ -39,12 +39,13 @@ var untrustedTools = map[string]bool{
 	"Grep": true, "grep": true, "GREP": true,
 	"browser": true, "browser_screenshot": true, "shell_open": true, "shell_send": true,
 	"traffic_search": true, "traffic_get": true, "traffic_blob": true,
+	"traffic_passive_scan": true, "trafficpassivescan": true,
 }
 
 func isUntrustedTool(name string) bool {
 	execName := executionName(name)
 	switch execName {
-	case "bash", "monitor", "taskoutput", "shellopen", "shellsend", "shellread", "dnslookup":
+	case "bash", "monitor", "taskoutput", "shellopen", "shellsend", "shellread", "dnslookup", "trafficpassivescan":
 		return true
 	}
 	if untrustedTools[name] {

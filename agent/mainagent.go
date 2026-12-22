@@ -190,6 +190,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		}
 		defer persistStoreAgentTodos(ts, todoKey, todos, hadInitialTodos)
 	}
+	maxTokens := m.maxTokens()
 	opts := agentcore.Options{
 		Provider:        prov,
 		SystemPrompt:    system,
@@ -202,11 +203,11 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		WorkingDir:      mainDir,
 		ToolOutputDir:   cmdOutDir(mainDir),
 		MaxTurns:        m.maxTurns,
-		Compaction:      compactionConfig(m.compactionWindow()),
+		Compaction:      compactionConfig(m.compactionWindow(), maxTokens),
 		Todos:           todos,
 		Settlement:      wrapupSettlement("mainagent", nil),
 		NonStreaming:    m.nonStreaming(),
-		MaxTokens:       m.maxTokens(),
+		MaxTokens:       maxTokens,
 	}
 	if hasHooks {
 		opts.Hooks = hooks

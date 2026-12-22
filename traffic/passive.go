@@ -19,13 +19,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
-	passiveBodyReadLimit  = 64 * 1024 // 64 KiB cap per scanned response body
-	passiveDefaultLimit   = 50
-	passiveMaxLimit       = 200
-	passiveMaxEvidenceLen = 240
+	passiveBodyReadLimit   = 64 * 1024 // 64 KiB cap per scanned response body
+	passiveDefaultLimit    = 50
+	passiveMaxLimit        = 200
+	passiveMaxEvidenceLen  = 240
+	defaultPassiveScanRows = 2000
 )
 
 // PassiveScanOptions scopes a zero-packet passive security scan over captured traffic.
@@ -163,6 +165,10 @@ LEFT JOIN exchange_bodies b ON b.id = e.id`)
 		}
 	}
 	qb.WriteString(` ORDER BY e.ts DESC, e.id DESC`)
+	if opts.TaskID <= 0 && strings.TrimSpace(opts.Host) == "" {
+		qb.WriteString(` LIMIT ?`)
+		args = append(args, defaultPassiveScanRows)
+	}
 
 	rows, err := t.db.QueryContext(ctx, qb.String(), args...)
 	if err != nil {
@@ -317,7 +323,10 @@ func evaluatePassiveRules(u *url.URL, rawURL string, status int, contentType str
 	if hit, ok := checkInsecureSessionCookie(u, respHeaders); ok {
 		hits = append(hits, hit)
 	}
-	if hit, ok := checkSensitiveSourceMapOrEnv(u, status, contentType, respHeaders, body); ok {
+	if hit, ok := checkSensitiveEnvOrGitExposure(u, status, body); ok {
+		hits = append(hits, hit)
+	}
+	if hit, ok := checkExposedSourceMap(u, status, contentType, respHeaders); ok {
 		hits = append(hits, hit)
 	}
 	if hit, ok := checkJWTInURL(u, rawURL); ok {
@@ -449,6 +458,7 @@ func checkInsecureSessionCookie(u *url.URL, respHeaders http.Header) (passiveHit
 		return passiveHit{}, false
 	}
 	isHTTPS := u != nil && strings.EqualFold(u.Scheme, "https")
+	now := time.Now()
 	var issues []string
 	for _, raw := range cookies {
 		parts := strings.Split(raw, ";")
@@ -465,7 +475,7 @@ func checkInsecureSessionCookie(u *url.URL, respHeaders http.Header) (passiveHit
 			continue
 		}
 
-		var hasHttpOnly, hasSecure, sameSiteNone, clearing bool
+		var hasHttpOnly, hasSecure, sameSiteNone, hasMaxAge, clearing, expired bool
 		for _, attr := range parts[1:] {
 			attr = strings.TrimSpace(attr)
 			if attr == "" {
@@ -485,13 +495,22 @@ func checkInsecureSessionCookie(u *url.URL, respHeaders http.Header) (passiveHit
 				}
 			case "max-age":
 				if hasEq {
-					if n, err := strconv.Atoi(v); err == nil && n <= 0 {
-						clearing = true
+					if n, err := strconv.Atoi(v); err == nil {
+						hasMaxAge = true
+						if n <= 0 {
+							clearing = true
+						}
+					}
+				}
+			case "expires":
+				if hasEq {
+					if ts, ok := parseCookieExpires(v); ok && ts.Before(now) {
+						expired = true
 					}
 				}
 			}
 		}
-		if clearing {
+		if clearing || (!hasMaxAge && expired) {
 			continue
 		}
 
@@ -522,41 +541,68 @@ func checkInsecureSessionCookie(u *url.URL, respHeaders http.Header) (passiveHit
 	}, true
 }
 
-func checkSensitiveSourceMapOrEnv(u *url.URL, status int, contentType string, respHeaders http.Header, body string) (passiveHit, bool) {
+var cookieExpiresLayouts = []string{
+	time.RFC1123,
+	time.RFC1123Z,
+	"Mon, 2 Jan 2006 15:04:05 MST",
+	"Mon, 02-Jan-2006 15:04:05 MST",
+	"Mon, 2-Jan-2006 15:04:05 MST",
+	"Mon, 02-Jan-2006 15:04:05 -0700",
+	time.RFC850,
+	time.ANSIC,
+}
+
+func parseCookieExpires(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range cookieExpiresLayouts {
+		if ts, err := time.Parse(layout, raw); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func checkSensitiveEnvOrGitExposure(u *url.URL, status int, body string) (passiveHit, bool) {
+	if status != http.StatusOK || body == "" || looksLikeHTML(body) {
+		return passiveHit{}, false
+	}
+	if strings.Contains(body, "[core]") &&
+		(strings.Contains(body, "repositoryformatversion") || strings.Contains(body, `[remote "`) || strings.Contains(body, "filemode =")) {
+		return passiveHit{
+			ruleID:   "sensitive-env-or-git-exposure",
+			severity: "high",
+			title:    "Exposed .git/config or environment file",
+			evidence: "HTTP 200 response exposes .git/config repository metadata ([core])",
+		}, true
+	}
+
+	var envKeys []string
+	for _, m := range reSensitiveEnvLine.FindAllStringSubmatch(body, 3) {
+		envKeys = append(envKeys, m[1]+"=[REDACTED]")
+	}
+	if len(envKeys) == 0 && u != nil && reEnvPath.MatchString(u.Path) {
+		for _, m := range reGenericEnvLine.FindAllStringSubmatch(body, 3) {
+			envKeys = append(envKeys, m[1]+"=[REDACTED]")
+		}
+	}
+	if len(envKeys) > 0 {
+		return passiveHit{
+			ruleID:   "sensitive-env-or-git-exposure",
+			severity: "high",
+			title:    "Exposed .git/config or environment file",
+			evidence: "HTTP 200 response exposes environment configuration keys: " + strings.Join(envKeys, ", "),
+		}, true
+	}
+	return passiveHit{}, false
+}
+
+func checkExposedSourceMap(u *url.URL, status int, contentType string, respHeaders http.Header) (passiveHit, bool) {
 	if status != http.StatusOK {
 		return passiveHit{}, false
 	}
-	// Check high-severity exposures (.git/config and .env) before SourceMap headers.
-	if body != "" && !looksLikeHTML(body) {
-		if strings.Contains(body, "[core]") &&
-			(strings.Contains(body, "repositoryformatversion") || strings.Contains(body, `[remote "`) || strings.Contains(body, "filemode =")) {
-			return passiveHit{
-				ruleID:   "sensitive-source-map-or-env",
-				severity: "high",
-				title:    "Exposed .git/config or environment file",
-				evidence: "HTTP 200 response exposes .git/config repository metadata ([core])",
-			}, true
-		}
-
-		var envKeys []string
-		for _, m := range reSensitiveEnvLine.FindAllStringSubmatch(body, 3) {
-			envKeys = append(envKeys, m[1]+"=[REDACTED]")
-		}
-		if len(envKeys) == 0 && u != nil && reEnvPath.MatchString(u.Path) {
-			for _, m := range reGenericEnvLine.FindAllStringSubmatch(body, 3) {
-				envKeys = append(envKeys, m[1]+"=[REDACTED]")
-			}
-		}
-		if len(envKeys) > 0 {
-			return passiveHit{
-				ruleID:   "sensitive-source-map-or-env",
-				severity: "high",
-				title:    "Exposed .git/config or environment file",
-				evidence: "HTTP 200 response exposes environment configuration keys: " + strings.Join(envKeys, ", "),
-			}, true
-		}
-	}
-
 	sourceMapHeader := ""
 	sourceMapVal := ""
 	if v := strings.TrimSpace(respHeaders.Get("SourceMap")); v != "" {
@@ -566,7 +612,7 @@ func checkSensitiveSourceMapOrEnv(u *url.URL, status int, contentType string, re
 	}
 	if sourceMapVal != "" && isHTMLOrJSResponse(u, contentType) {
 		return passiveHit{
-			ruleID:   "sensitive-source-map-or-env",
+			ruleID:   "exposed-source-map",
 			severity: "low",
 			title:    "SourceMap header exposed on HTML/JS response",
 			evidence: fmt.Sprintf("HTTP 200 response advertises %s: %s", sourceMapHeader, sourceMapVal),
@@ -641,7 +687,11 @@ func isValidJWT(token string) bool {
 
 func isSessionCookieName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
-	for _, kw := range []string{"session", "token", "auth", "jwt", "jsessionid", "phpsessid", "connect.sid", "_csrf"} {
+	// Double-submit CSRF cookies are intentionally readable by client scripts.
+	if strings.Contains(lower, "csrf") || strings.Contains(lower, "xsrf") {
+		return false
+	}
+	for _, kw := range []string{"session", "token", "auth", "jwt", "jsessionid", "phpsessid", "connect.sid"} {
 		if strings.Contains(lower, kw) {
 			return true
 		}

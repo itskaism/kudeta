@@ -85,6 +85,14 @@ func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasonin
 	}
 }
 
+// Unwrap returns the wrapped provider for capability inspection.
+func (r *Recorder) Unwrap() llm.Provider {
+	if r == nil {
+		return nil
+	}
+	return r.inner
+}
+
 // parseSession splits "exp<N>-<role>[-suffix]" into N and role.
 func parseSession(s string) (taskID, worker string) {
 	if !strings.HasPrefix(s, "exp") {

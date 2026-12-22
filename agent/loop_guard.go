@@ -35,6 +35,8 @@ type toolCallLoopGuard struct {
 	consecutiveErrOrThrottle int
 	warned50                 bool
 	warned80                 bool
+	warnedCtx65              bool
+	warnedCtx85              bool
 }
 
 func newToolCallLoopGuard() *toolCallLoopGuard {
@@ -201,6 +203,37 @@ func (g *toolCallLoopGuard) CheckBudgetWatermark(turnCount, maxTurns int, starte
 		return fmt.Sprintf("[KUDETA budget notice] 80%% budget reached (%s). Stop opening new branches; verify and persist remaining facts/findings now.", detail)
 	}
 	return fmt.Sprintf("[KUDETA budget notice] 50%% budget reached (%s). Focus on verification and persist key facts/assets as you go.", detail)
+}
+
+// CheckContextPressure emits a single 1-line notice once when context fill
+// crosses 65%, and once when it crosses 85%.
+func (g *toolCallLoopGuard) CheckContextPressure(lastInputTokens, contextWindowTokens int) string {
+	if g == nil || lastInputTokens <= 0 || contextWindowTokens <= 0 {
+		return ""
+	}
+	frac := float64(lastInputTokens) / float64(contextWindowTokens)
+	pct := int(frac * 100)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	var level int
+	switch {
+	case frac >= 0.85 && !g.warnedCtx85:
+		g.warnedCtx85 = true
+		g.warnedCtx65 = true
+		level = 85
+	case frac >= 0.65 && !g.warnedCtx65:
+		g.warnedCtx65 = true
+		level = 65
+	default:
+		return ""
+	}
+
+	if level == 85 {
+		return fmt.Sprintf("[KUDETA context notice] Context window %d%% full (%d/%d tokens). Compaction is imminent; persist remaining facts/findings/assets now and avoid verbose output.", pct, lastInputTokens, contextWindowTokens)
+	}
+	return fmt.Sprintf("[KUDETA context notice] Context window %d%% full (%d/%d tokens). Keep tool output targeted and persist key facts/findings before compaction.", pct, lastInputTokens, contextWindowTokens)
 }
 
 func isNetworkToolName(name string) bool {

@@ -46,9 +46,12 @@ func jsonResult(v any) (actool.Result, error) {
 // tool keys against the agents they are bound to; binding still filters.
 //
 //nolint:unused // installed as the host provider by wireAgentAugment
-func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
+func (s *Server) hostTools(agentKey string) ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
+	if agentKey == db.FindingRetestAgentKey {
+		tools = append(tools, s.toolRetestListTaskCredentials())
+	}
 	tools = append(tools, s.platformTools()...)
 	tools = append(tools, agent.InspectImageToolWithOptions(agent.InspectImageOptions{
 		ConfigProvider: s.resolveVisionLLMConfig,
@@ -949,15 +952,20 @@ func (s *Server) runOrchestrationMigrations() {
 	s.seedWorkerReadToolsUnbind()
 	s.seedWorkerReadbackRebind()
 	s.seedTaskCredentialBindings()
+	s.seedTrafficPassiveScanBindings()
 	s.seedWorkerWritebackBindings()
 	s.seedMainAgentRuntimeBindings()
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
+	s.unbindStaleBuiltinTools()
 	s.reseedGoalsPrompt()
 	s.reseedMainAgentPrompt()
 	s.reseedPlannerPrompt()
 	s.reseedWorkerPrompt()
+	s.reseedAutoPrompt()
+	s.reseedPentestPrompt()
 	s.seedReporterAgent()
+	s.reseedReporterPrompt()
 	s.upgradeReporterTriggerMessage()
 	s.seedFindingTrafficTools()
 	s.seedFindingWorkflowTools()
@@ -967,7 +975,7 @@ func (s *Server) runOrchestrationMigrations() {
 // once per version, leaving bindings and enabled state intact. Bump the flag
 // whenever those definitions change.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v9_fetch_search_dns_scope"
+	const flag = "tool_schema_refresh_v10_wave5_6_slim"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -979,19 +987,27 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		}
 	}
 	refreshBuiltin := map[string]bool{
-		"goal_met":           true,
-		"insert_assets":      true,
-		"list_facts":         true,
-		"WebFetch":           true,
-		"web_fetch":          true,
-		"web_search":         true,
-		"Bash":               true,
-		"add_task_scope":     true,
-		"checkpoint_context": true,
-		"dns_lookup":         true,
-		"TaskOutput":         true,
+		"goal_met":             true,
+		"insert_assets":        true,
+		"list_facts":           true,
+		"record_fact":          true,
+		"add_intent":           true,
+		"report_finding":       true,
+		"spawn_agent":          true,
+		"traffic_passive_scan": true,
+		"WebFetch":             true,
+		"web_fetch":            true,
+		"web_search":           true,
+		"Bash":                 true,
+		"add_task_scope":       true,
+		"checkpoint_context":   true,
+		"dns_lookup":           true,
+		"TaskOutput":           true,
 	}
 	allSeeds := append(agent.BuiltinToolSeeds(), agent.RuntimeBuiltinToolSeeds()...)
+	for _, t := range traffic.SeedToolMetas() {
+		allSeeds = append(allSeeds, agent.ToolSeed{Key: t.Name(), Desc: t.Description(), Schema: t.InputSchema()})
+	}
 	for _, seed := range allSeeds {
 		if !refreshBuiltin[seed.Key] {
 			continue
@@ -1032,6 +1048,66 @@ func (s *Server) unbindGoalMetDefault() {
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
+// unbindStaleBuiltinTools removes retired default bindings on upgraded
+// databases once while keeping later operator re-bindings intact.
+func (s *Server) unbindStaleBuiltinTools() {
+	const flag = "unbind_stale_builtin_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	removals := []struct {
+		agentKey string
+		toolKeys []string
+	}{
+		{"planner", []string{"graph_overview", "list_goals", "checkpoint_context"}},
+		{"reporter", []string{"checkpoint_context"}},
+		{db.FindingRetestAgentKey, []string{"checkpoint_context"}},
+		{"goals", []string{"checkpoint_context"}},
+	}
+	for _, r := range removals {
+		for _, toolKey := range r.toolKeys {
+			if err := s.m.pg.RemoveAgentFromTool(r.agentKey, toolKey); err != nil {
+				log.Printf("[tools] failed to unbind %s from %s: %v", toolKey, r.agentKey, err)
+				return
+			}
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedTrafficPassiveScanBindings adds planner and pentest to
+// traffic_passive_scan once on upgraded databases so they match fresh installs.
+func (s *Server) seedTrafficPassiveScanBindings() {
+	const flag = "bind_traffic_passive_scan_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if row, err := s.m.pg.GetTool("traffic_passive_scan"); err != nil || row == nil {
+		return
+	}
+	for _, agentKey := range []string{"worker", "planner", "pentest"} {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"traffic_passive_scan"}); err != nil {
+			log.Printf("[%s] traffic_passive_scan default binding failed: %v", agentKey, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+func defaultPromptForAgent(agentKey string) string {
+	if tmpl := agent.BuiltinPromptSeeds()[agentKey]; tmpl != "" {
+		return tmpl
+	}
+	switch agentKey {
+	case "reporter":
+		return agent.ReporterDefaultPrompt
+	case db.FindingRetestAgentKey:
+		return agent.RetesterDefaultPrompt
+	default:
+		return ""
+	}
+}
+
 // reseedPromptDefault appends the current builtin default as a new version and
 // activates it once, unless the agent is absent, the template empty, or the
 // current version already equals the template. Old versions stay recoverable.
@@ -1044,7 +1120,7 @@ func (s *Server) reseedPromptDefault(flag, agentKey, label string) {
 	if err != nil || a == nil {
 		return
 	}
-	tmpl := agent.BuiltinPromptSeeds()[agentKey]
+	tmpl := defaultPromptForAgent(agentKey)
 	if tmpl == "" {
 		return
 	}
@@ -1059,19 +1135,31 @@ func (s *Server) reseedPromptDefault(flag, agentKey, label string) {
 }
 
 func (s *Server) reseedGoalsPrompt() {
-	s.reseedPromptDefault("goals_prompt_constraint_step_v1", "goals", "adds the extract-constraints step")
+	s.reseedPromptDefault("goals_prompt_wave5_6_v2", "goals", "Wave 5/6 slimmed goals prompt")
 }
 
 func (s *Server) reseedMainAgentPrompt() {
-	s.reseedPromptDefault("mainagent_prompt_research_ladder_v2", "mainagent", "adds 3-tier web research ladder and screenshot verification guidance")
+	s.reseedPromptDefault("mainagent_prompt_wave5_6_v3", "mainagent", "Wave 5/6 slimmed mainagent prompt")
 }
 
 func (s *Server) reseedPlannerPrompt() {
-	s.reseedPromptDefault("planner_prompt_sandbox_dns_v3", "planner", "adds sandbox DNS boundary and 3-tier browser research ladder guidance")
+	s.reseedPromptDefault("planner_prompt_wave5_6_v4", "planner", "Wave 5/6 slimmed planner prompt and passive traffic guidance")
 }
 
 func (s *Server) reseedWorkerPrompt() {
-	s.reseedPromptDefault("worker_prompt_sandbox_dns_v5", "worker", "adds sandbox DNS boundary and 3-tier browser research ladder guidance")
+	s.reseedPromptDefault("worker_prompt_wave5_6_v6", "worker", "Wave 5/6 slimmed worker prompt and passive traffic guidance")
+}
+
+func (s *Server) reseedAutoPrompt() {
+	s.reseedPromptDefault("auto_prompt_wave5_6_v1", "auto", "Wave 5/6 slimmed auto prompt")
+}
+
+func (s *Server) reseedPentestPrompt() {
+	s.reseedPromptDefault("pentest_prompt_wave5_6_v1", "pentest", "Wave 5/6 slimmed pentest prompt")
+}
+
+func (s *Server) reseedReporterPrompt() {
+	s.reseedPromptDefault("reporter_prompt_wave5_6_v1", "reporter", "Wave 5/6 slimmed 2-turn reporter prompt")
 }
 
 // reporterToolCallMessage now always requires reading get_finding_traffic first.
@@ -1103,7 +1191,11 @@ func reporterPostRetestMessage(finding *db.DBFinding, retest *db.FindingRetest) 
 	if summary := strings.TrimSpace(retest.Summary); summary != "" {
 		fmt.Fprintf(&b, "Retest summary: %s\n", trunc(summary, 1000))
 	}
-	b.WriteString("\nRefresh this finding's detailed report to include the independent verification outcome (mention `retest #")
+	action := "Refresh"
+	if strings.TrimSpace(finding.Report) == "" {
+		action = "Write"
+	}
+	b.WriteString("\n" + action + " this finding's detailed report to include the independent verification outcome (mention `retest #")
 	b.WriteString(strconv.FormatInt(retest.ID, 10))
 	b.WriteString("` and its verdict). First call get_finding_traffic(finding_id=")
 	b.WriteString(strconv.FormatInt(finding.ID, 10))
@@ -1111,6 +1203,40 @@ func reporterPostRetestMessage(finding *db.DBFinding, retest *db.FindingRetest) 
 	b.WriteString(strconv.FormatInt(*finding.NodeID, 10))
 	b.WriteString(", report, evidence_version=the version read). Do not call report_finding or start another retest.")
 	return b.String()
+}
+
+// parseReportFindingAutoRetest extracts the auto_retest status from the JSON
+// payload emitted by report_finding, or "" when absent.
+func parseReportFindingAutoRetest(output string) string {
+	idx := strings.IndexByte(output, '{')
+	if idx < 0 {
+		return ""
+	}
+	var payload struct {
+		AutoRetest string `json:"auto_retest"`
+	}
+	if err := json.Unmarshal([]byte(output[idx:]), &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.AutoRetest)
+}
+
+// shouldDeferCandidateReporter reports whether the immediate report_finding
+// trigger for reporter should be skipped so maybeRefreshReporterAfterRetest
+// runs one authoritative pass after automatic retesting completes.
+func (s *Server) shouldDeferCandidateReporter(event db.TaskEvent) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || event.TaskID <= 0 {
+		return false
+	}
+	autoStatus := parseReportFindingAutoRetest(event.ToolOutput)
+	switch {
+	case autoStatus == "disabled", strings.HasPrefix(autoStatus, "skipped:"):
+		return false
+	case autoStatus == "queued", autoStatus == "already-active":
+		return s.retestReady() == nil
+	default:
+		return s.findingRetestsEnabled() && s.retestReady() == nil
+	}
 }
 
 // upgradeReporterTriggerMessage rewrites untouched legacy trigger copy once,

@@ -516,6 +516,8 @@ function ToolBlock({
   showWorker,
   running,
   focused = false,
+  open,
+  onToggle,
   onInspectArtifact,
 }: {
   group: Extract<Group, { type: "tool" }>;
@@ -523,9 +525,10 @@ function ToolBlock({
   running: boolean;
   showWorker?: boolean;
   focused?: boolean;
+  open: boolean;
+  onToggle: () => void;
   onInspectArtifact?: (artifact: InspectedArtifact) => void;
 }) {
-  const [open, setOpen] = React.useState(focused);
   const targetRef = React.useRef<HTMLElement>(null);
   const { use, result } = group;
   const toolName = use?.tool || result?.tool || "Tool";
@@ -544,12 +547,11 @@ function ToolBlock({
 
   const scrolledRef = React.useRef(false);
   React.useEffect(() => {
-    scrolledRef.current = false;
-    if (focused) setOpen(true);
-  }, [focused]);
-
-  React.useEffect(() => {
-    if (!focused || !open || scrolledRef.current) return;
+    if (!focused) {
+      scrolledRef.current = false;
+      return;
+    }
+    if (!open || scrolledRef.current) return;
     const element = targetRef.current;
     const viewport = element?.closest(SCROLL_VIEWPORT);
     if (!element || !viewport) return;
@@ -589,7 +591,7 @@ function ToolBlock({
         type="button"
         aria-label={`${showWorker ? `${group.worker} ` : ""}${toolName} ${command} ${statusText}`}
         aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
+        onClick={onToggle}
         className="flex w-full items-start gap-2 rounded-sm py-1 text-left hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring"
       >
         <span className="mt-0.5 text-muted-foreground">
@@ -623,12 +625,15 @@ function MessageBlock({
   group,
   getDetail,
   showWorker,
+  open,
+  onToggle,
 }: {
   group: Extract<Group, { type: "msg" }>;
   getDetail: GetDetail;
   showWorker?: boolean;
+  open: boolean;
+  onToggle: () => void;
 }) {
-  const [open, setOpen] = React.useState(false);
   const spoken = group.steps.filter((step) => step.kind !== "thinking");
   const hasThinking = group.steps.some((step) => step.kind === "thinking");
   const isError = group.steps.some((step) => step.is_error);
@@ -641,7 +646,7 @@ function MessageBlock({
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
+        onClick={onToggle}
         className="flex w-full items-start gap-2 rounded-sm py-1 text-left hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-ring"
       >
         <span className="mt-0.5 text-muted-foreground">
@@ -908,6 +913,8 @@ function TranscriptGroupItem({
   live,
   boundary,
   focusedSeq,
+  openBlocks,
+  onToggleBlock,
   attachmentScope,
   onInspectArtifact,
 }: {
@@ -917,6 +924,8 @@ function TranscriptGroupItem({
   live?: boolean;
   boundary?: Activity;
   focusedSeq?: number;
+  openBlocks: ReadonlyMap<string, boolean>;
+  onToggleBlock: (key: string, defaultOpen?: boolean) => void;
   attachmentScope?: AttachmentScope;
   onInspectArtifact?: (artifact: InspectedArtifact) => void;
 }) {
@@ -936,13 +945,17 @@ function TranscriptGroupItem({
     return <AnswerBlock step={group.step} getDetail={getDetail} />;
   }
   if (group.type === "tool") {
+    const key = groupItemKey(group);
+    const focused = focusedSeq != null && group.use?.seq === focusedSeq;
     return (
       <ToolBlock
         group={group}
         getDetail={getDetail}
         showWorker={showWorker}
         running={Boolean(live && !group.result && !group.use?.inherited && (!boundary || group.key > boundary.seq))}
-        focused={focusedSeq != null && group.use?.seq === focusedSeq}
+        focused={focused}
+        open={openBlocks.get(key) ?? focused}
+        onToggle={() => onToggleBlock(key, focused)}
         onInspectArtifact={onInspectArtifact}
       />
     );
@@ -950,7 +963,16 @@ function TranscriptGroupItem({
   if (group.type === "intercept") {
     return <InterceptCard step={group.step} getDetail={getDetail} />;
   }
-  return <MessageBlock group={group} getDetail={getDetail} showWorker={showWorker} />;
+  const key = groupItemKey(group);
+  return (
+    <MessageBlock
+      group={group}
+      getDetail={getDetail}
+      showWorker={showWorker}
+      open={openBlocks.get(key) ?? false}
+      onToggle={() => onToggleBlock(key, false)}
+    />
+  );
 }
 
 // Opt out of React Compiler memoization here because useVirtualizer returns a
@@ -965,6 +987,8 @@ function VirtualizedTranscriptGroups({
   live,
   boundary,
   focusedSeq,
+  openBlocks,
+  onToggleBlock,
   attachmentScope,
   onInspectArtifact,
 }: {
@@ -977,6 +1001,8 @@ function VirtualizedTranscriptGroups({
   live?: boolean;
   boundary?: Activity;
   focusedSeq?: number;
+  openBlocks: ReadonlyMap<string, boolean>;
+  onToggleBlock: (key: string, defaultOpen?: boolean) => void;
   attachmentScope?: AttachmentScope;
   onInspectArtifact?: (artifact: InspectedArtifact) => void;
 }) {
@@ -986,7 +1012,10 @@ function VirtualizedTranscriptGroups({
     count: groups.length,
     getScrollElement: () => scrollElement,
     estimateSize: (index) => estimateGroupSize(groups[index]),
-    getItemKey: (index) => groupItemKey(groups[index]),
+    getItemKey: (index) => {
+      const group = groups[index];
+      return group ? groupItemKey(group) : index;
+    },
     measureElement: (element, entry, instance) => {
       const boxHeight = entry?.borderBoxSize?.[0]?.blockSize;
       if (boxHeight && boxHeight > 0) return Math.round(boxHeight);
@@ -1048,6 +1077,8 @@ function VirtualizedTranscriptGroups({
               live={live}
               boundary={boundary}
               focusedSeq={focusedSeq}
+              openBlocks={openBlocks}
+              onToggleBlock={onToggleBlock}
               attachmentScope={attachmentScope}
               onInspectArtifact={onInspectArtifact}
             />
@@ -1141,6 +1172,35 @@ function ExecView({
     [cache, fetchDetail, taskId],
   );
 
+  const [openBlocks, setOpenBlocks] = React.useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const lastFocusedSeqRef = React.useRef<number | undefined>(undefined);
+  React.useEffect(() => {
+    if (focusedSeq == null) {
+      lastFocusedSeqRef.current = undefined;
+      return;
+    }
+    if (lastFocusedSeqRef.current === focusedSeq) return;
+    const match = groups.find((group) => group.type === "tool" && group.use?.seq === focusedSeq);
+    if (!match) return;
+    lastFocusedSeqRef.current = focusedSeq;
+    const key = groupItemKey(match);
+    setOpenBlocks((prev) => {
+      if (prev.get(key) === true) return prev;
+      const next = new Map(prev);
+      next.set(key, true);
+      return next;
+    });
+  }, [focusedSeq, groups]);
+
+  const onToggleBlock = React.useCallback((key: string, defaultOpen = false) => {
+    setOpenBlocks((prev) => {
+      const current = prev.get(key) ?? defaultOpen;
+      const next = new Map(prev);
+      next.set(key, !current);
+      return next;
+    });
+  }, []);
+
   const shouldVirtualize =
     groups.length >= TRANSCRIPT_VIRTUALIZE_THRESHOLD && scrollContainer.element !== null && scrollContainer.height > 0;
 
@@ -1157,6 +1217,8 @@ function ExecView({
           live={live}
           boundary={boundary}
           focusedSeq={focusedSeq}
+          openBlocks={openBlocks}
+          onToggleBlock={onToggleBlock}
           attachmentScope={attachmentScope}
           onInspectArtifact={onInspectArtifact}
         />
@@ -1170,6 +1232,8 @@ function ExecView({
             live={live}
             boundary={boundary}
             focusedSeq={focusedSeq}
+            openBlocks={openBlocks}
+            onToggleBlock={onToggleBlock}
             attachmentScope={attachmentScope}
             onInspectArtifact={onInspectArtifact}
           />

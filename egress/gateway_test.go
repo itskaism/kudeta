@@ -997,3 +997,226 @@ func TestGatewayStreamsBeforeUpstreamClosesAndObservesCompleteBody(t *testing.T)
 		}
 	})
 }
+
+func TestGatewayObserveCompletesBeforeClientEOF(t *testing.T) {
+	t.Run("known Content-Length streams chunk 1 early and finishes Observe before EOF", func(t *testing.T) {
+		const chunk1 = "chunk-1\n"
+		const chunk2 = "chunk-2\n"
+		releaseChunk2 := make(chan struct{})
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(chunk1)+len(chunk2)))
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = w.Write([]byte(chunk1))
+			flusher.Flush()
+			select {
+			case <-releaseChunk2:
+			case <-time.After(3 * time.Second):
+				t.Error("client never received chunk 1 before upstream wrote chunk 2")
+				return
+			}
+			_, _ = w.Write([]byte(chunk2))
+			flusher.Flush()
+		}))
+		defer target.Close()
+
+		observeStarted := make(chan struct{}, 1)
+		releaseObserve := make(chan struct{})
+		var observeDone atomic.Bool
+		var observedBody atomic.Value
+		_, client := gatewayClient(t, Options{
+			Policy: testPolicy(t, "allow "+target.URL),
+			Observe: func(e Exchange) {
+				observeStarted <- struct{}{}
+				<-releaseObserve
+				observedBody.Store(string(e.ResponseBody))
+				observeDone.Store(true)
+			},
+		})
+
+		resp, err := client.Get(target.URL + "/cl-stream")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+
+		// Chunk 1 must reach the client before upstream sends chunk 2.
+		reader := bufio.NewReader(resp.Body)
+		firstLine, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read chunk 1: %v", err)
+		}
+		if firstLine != chunk1 {
+			t.Fatalf("chunk 1 = %q, want %q", firstLine, chunk1)
+		}
+
+		type readResult struct {
+			rest              string
+			err               error
+			observedBeforeEOF bool
+		}
+		readDone := make(chan readResult, 1)
+		go func() {
+			b, rerr := io.ReadAll(reader)
+			readDone <- readResult{rest: string(b), err: rerr, observedBeforeEOF: observeDone.Load()}
+		}()
+
+		close(releaseChunk2)
+
+		select {
+		case <-observeStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Observe did not start after upstream finished body")
+		}
+
+		// Client must stay blocked on the final held byte while Observe runs.
+		select {
+		case res := <-readDone:
+			t.Fatalf("client saw EOF before Observe finished: %+v", res)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releaseObserve)
+
+		select {
+		case res := <-readDone:
+			if res.err != nil {
+				t.Fatalf("read remaining body: %v", res.err)
+			}
+			if res.rest != chunk2 {
+				t.Fatalf("chunk 2 = %q, want %q", res.rest, chunk2)
+			}
+			if !res.observedBeforeEOF {
+				t.Fatal("Observe had not completed when client io.ReadAll returned")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("client did not finish after Observe completed")
+		}
+		if got, _ := observedBody.Load().(string); got != chunk1+chunk2 {
+			t.Fatalf("observed body = %q, want %q", got, chunk1+chunk2)
+		}
+	})
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		want   string
+		status int
+	}{
+		{name: "known Content-Length multi-byte", method: http.MethodGet, path: "/fixed", want: "hello, world!", status: http.StatusOK},
+		{name: "known Content-Length single-byte", method: http.MethodGet, path: "/one", want: "X", status: http.StatusOK},
+		{name: "Content-Length zero", method: http.MethodGet, path: "/empty", want: "", status: http.StatusOK},
+		{name: "204 No Content", method: http.MethodGet, path: "/nocontent", want: "", status: http.StatusNoContent},
+		{name: "HEAD with non-zero Content-Length", method: http.MethodHead, path: "/fixed", want: "", status: http.StatusOK},
+		{name: "chunked unknown Content-Length", method: http.MethodGet, path: "/chunked", want: "chunked-body", status: http.StatusOK},
+	}
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fixed":
+			body := []byte("hello, world!")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(body)
+			}
+		case "/one":
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("X"))
+		case "/empty":
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+		case "/nocontent":
+			w.WriteHeader(http.StatusNoContent)
+		case "/chunked":
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("chunked-body"))
+		}
+	}))
+	defer target.Close()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			observeStarted := make(chan struct{}, 1)
+			releaseObserve := make(chan struct{})
+			var observeDone atomic.Bool
+			var gotExchange atomic.Value
+
+			_, client := gatewayClient(t, Options{
+				Policy: testPolicy(t, "allow "+target.URL),
+				Observe: func(e Exchange) {
+					observeStarted <- struct{}{}
+					<-releaseObserve
+					gotExchange.Store(e)
+					observeDone.Store(true)
+				},
+			})
+
+			type clientResult struct {
+				status            int
+				body              string
+				err               error
+				observedBeforeEOF bool
+			}
+			done := make(chan clientResult, 1)
+			go func() {
+				req, err := http.NewRequest(tc.method, target.URL+tc.path, nil)
+				if err != nil {
+					done <- clientResult{err: err}
+					return
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					done <- clientResult{err: err}
+					return
+				}
+				b, rerr := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				done <- clientResult{
+					status:            resp.StatusCode,
+					body:              string(b),
+					err:               rerr,
+					observedBeforeEOF: observeDone.Load(),
+				}
+			}()
+
+			select {
+			case <-observeStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Observe did not start")
+			}
+
+			select {
+			case res := <-done:
+				t.Fatalf("client returned EOF before Observe completed: %+v", res)
+			case <-time.After(40 * time.Millisecond):
+			}
+
+			close(releaseObserve)
+
+			select {
+			case res := <-done:
+				if res.err != nil {
+					t.Fatalf("client error: %v", res.err)
+				}
+				if res.status != tc.status || res.body != tc.want {
+					t.Fatalf("client got (%d, %q), want (%d, %q)", res.status, res.body, tc.status, tc.want)
+				}
+				if !res.observedBeforeEOF {
+					t.Fatal("Observe had not completed before client io.ReadAll returned")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("client did not finish after Observe released")
+			}
+
+			ex, ok := gotExchange.Load().(Exchange)
+			if !ok || ex.Status != tc.status || string(ex.ResponseBody) != tc.want {
+				t.Fatalf("observed exchange = %+v, want status=%d body=%q", ex, tc.status, tc.want)
+			}
+		})
+	}
+}

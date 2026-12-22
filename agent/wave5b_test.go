@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -723,5 +724,229 @@ func TestSandboxGuidanceCodeOwnedTailAndZeroEmDashes(t *testing.T) {
 	nodriverData, _ := os.ReadFile(filepath.Join(skillRoot, "nodriver", "SKILL.md"))
 	if !strings.Contains(string(nodriverData), "ask_operator") || strings.Contains(string(nodriverData), "Solve what the challenge asks") {
 		t.Fatal("skills/nodriver/SKILL.md must escalate interactive challenges to ask_operator")
+	}
+}
+
+func TestWave7A2ToolFlagsAutoTrimCompactionAndContextPressure(t *testing.T) {
+	// 1. list_task_credentials and expand_digest must be read-only and concurrency-safe.
+	ts := NewToolSet(nil, "worker")
+	for _, tool := range []actool.CoreTool{ts.listTaskCredentials(), ts.expandDigest()} {
+		if !tool.IsReadOnly(nil) {
+			t.Errorf("%s IsReadOnly = false, want true", tool.Name())
+		}
+		if !tool.IsConcurrencySafe(nil) {
+			t.Errorf("%s IsConcurrencySafe = false, want true", tool.Name())
+		}
+	}
+
+	// 2. spawn_agent description aligns with plannerDefaultTmpl and has no em dashes.
+	spawnDesc := ts.SpawnAgentTool().Description()
+	if strings.Contains(spawnDesc, "\u2014") {
+		t.Fatalf("spawn_agent description contains em dash: %q", spawnDesc)
+	}
+	for _, want := range []string{"side-probe", "add_intent", "await_agent"} {
+		if !strings.Contains(spawnDesc, want) {
+			t.Errorf("spawn_agent description missing %q: %q", want, spawnDesc)
+		}
+	}
+
+	// 3. auto default catalog omits report_finding, and task-less auto ChatAgent drops report_finding.
+	for _, seed := range BuiltinToolSeeds() {
+		if seed.Key == "report_finding" && slices.Contains(seed.Agents, "auto") {
+			t.Fatalf("report_finding must not be bound to task-less auto by default: %v", seed.Agents)
+		}
+	}
+	prevAug, prevRes, prevStore := ToolAugment, ToolResolve, OpenRunStore
+	t.Cleanup(func() { ToolAugment, ToolResolve, OpenRunStore = prevAug, prevRes, prevStore })
+	ToolResolve, OpenRunStore = nil, nil
+	ToolAugment = func(context.Context, string) ([]actool.CoreTool, DeferredInfo, func()) {
+		return []actool.CoreTool{ts.addFinding(), ts.listCompanies()}, DeferredInfo{}, nil
+	}
+	var autoSeenTools []string
+	autoProv := &aliasDispatchProvider{
+		onReq: func(req llm.CompletionRequest) (llm.Message, string) {
+			for _, s := range req.Tools {
+				autoSeenTools = append(autoSeenTools, s.Name)
+			}
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("ok")}}, "end_turn"
+		},
+	}
+	ca := NewChatAgent(autoProv, "m", t.TempDir(), nil, 100000)
+	ca.SetNonStreaming(func() bool { return true })
+	if _, err := ca.Chat(t.Context(), "auto", "s-auto", "status", 1, time.Minute, false, nil); err != nil {
+		t.Fatalf("auto Chat failed: %v", err)
+	}
+	if slices.Contains(autoSeenTools, "report_finding") {
+		t.Fatalf("task-less auto chat exposed broken report_finding tool: %v", autoSeenTools)
+	}
+	if !slices.Contains(autoSeenTools, "list_companies") {
+		t.Fatalf("task-less auto chat dropped valid tool list_companies: %v", autoSeenTools)
+	}
+
+	// 4. compactionConfig propagates MaxOutputTokens cleanly when configured.
+	ccDefault := compactionConfig(0)
+	if ccDefault.ContextWindow != defaultWindowK*1000 || ccDefault.MaxOutputTokens != 0 {
+		t.Fatalf("default compactionConfig = %+v", ccDefault)
+	}
+	ccCustom := compactionConfig(128000, 16384)
+	if ccCustom.ContextWindow != 128000 || ccCustom.MaxOutputTokens != 16384 {
+		t.Fatalf("custom compactionConfig = %+v", ccCustom)
+	}
+
+	// 5. CheckContextPressure fires once at >=65% and once at >=85%.
+	g := newToolCallLoopGuard()
+	if got := g.CheckContextPressure(0, 100000); got != "" {
+		t.Fatalf("zero tokens should not warn: %q", got)
+	}
+	if got := g.CheckContextPressure(64000, 100000); got != "" {
+		t.Fatalf("64%% should not warn: %q", got)
+	}
+	if got := g.CheckContextPressure(65000, 100000); !strings.Contains(got, "65% full") || strings.Contains(got, "\n") || strings.Contains(got, "\u2014") {
+		t.Fatalf("65%% should emit single-line notice without em dash, got %q", got)
+	}
+	if got := g.CheckContextPressure(75000, 100000); got != "" {
+		t.Fatalf("75%% should not repeat 65%% notice: %q", got)
+	}
+	if got := g.CheckContextPressure(85000, 100000); !strings.Contains(got, "85% full") || strings.Contains(got, "\n") || strings.Contains(got, "\u2014") {
+		t.Fatalf("85%% should emit single-line notice without em dash, got %q", got)
+	}
+	if got := g.CheckContextPressure(95000, 100000); got != "" {
+		t.Fatalf("95%% should not repeat 85%% notice: %q", got)
+	}
+
+	// Jumping straight to >=85% suppresses 65% and emits only 85% once.
+	gJump := newToolCallLoopGuard()
+	if got := gJump.CheckContextPressure(90000, 100000); !strings.Contains(got, "90% full") || !strings.Contains(got, "Compaction is imminent") {
+		t.Fatalf("90%% jump should emit 85%%-tier notice, got %q", got)
+	}
+	if got := gJump.CheckContextPressure(92000, 100000); got != "" {
+		t.Fatalf("subsequent call after jump should not repeat notice: %q", got)
+	}
+}
+
+func TestContextPressureEndToEndOnToolResultsNeverMutatesSystem(t *testing.T) {
+	oldPolicy, oldResolve, oldAugment, oldStore := FindingTrafficBindingEnabled, ToolResolve, ToolAugment, OpenRunStore
+	t.Cleanup(func() {
+		FindingTrafficBindingEnabled, ToolResolve, ToolAugment, OpenRunStore = oldPolicy, oldResolve, oldAugment, oldStore
+	})
+	FindingTrafficBindingEnabled, ToolResolve, ToolAugment, OpenRunStore = nil, nil, nil, nil
+
+	probe := actool.Build(actool.Spec{
+		Name:        "ContextProbe",
+		Description: "returns ok",
+		Schema:      map[string]any{"type": "object"},
+		Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+			return actool.Text("probe-ok"), nil
+		},
+	})
+
+	for _, nonStreaming := range []bool{true, false} {
+		name := "stream"
+		if nonStreaming {
+			name = "complete"
+		}
+		t.Run(name, func(t *testing.T) {
+			tools, _, cleanup := AugmentTools(t.Context(), "worker", []actool.CoreTool{probe})
+			defer cleanup()
+
+			var seenSystems [][]string
+			var saw65, saw85 bool
+			turn := 0
+			prov := &usageScriptedProvider{
+				onReq: func(req llm.CompletionRequest) (llm.Message, string, llm.Usage) {
+					turn++
+					seenSystems = append(seenSystems, slices.Clone(req.System))
+					for _, m := range req.Messages {
+						for _, b := range m.Content {
+							if b.Type == llm.BlockToolResult {
+								txt := blocksText(b.Content)
+								if strings.Contains(txt, "[KUDETA context notice]") && strings.Contains(txt, "66% full") {
+									saw65 = true
+								}
+								if strings.Contains(txt, "[KUDETA context notice]") && strings.Contains(txt, "86% full") {
+									saw85 = true
+								}
+							}
+						}
+					}
+					switch turn {
+					case 1:
+						return llm.Message{
+							Role: llm.RoleAssistant,
+							Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "c1", Name: "ContextProbe", Input: json.RawMessage(`{}`)}},
+						}, "tool_use", llm.Usage{InputTokens: 65000, OutputTokens: 1000}
+					case 2:
+						return llm.Message{
+							Role: llm.RoleAssistant,
+							Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "c2", Name: "ContextProbe", Input: json.RawMessage(`{}`)}},
+						}, "tool_use", llm.Usage{InputTokens: 85000, OutputTokens: 1000}
+					default:
+						return llm.Message{
+							Role:    llm.RoleAssistant,
+							Content: []llm.ContentBlock{llm.TextBlock("wrapped up")},
+						}, "end_turn", llm.Usage{InputTokens: 87000, OutputTokens: 200}
+					}
+				},
+			}
+
+			_, _, err := captureRun(t.Context(), agentcore.Options{
+				Provider:       prov,
+				SystemPrompt:   []string{"static-system-prefix"},
+				Tools:          tools,
+				PermissionMode: permission.ModeBypass,
+				WorkingDir:     t.TempDir(),
+				MaxTurns:       5,
+				Compaction:     compactionConfig(100000),
+				NonStreaming:   nonStreaming,
+			}, "probe context", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !saw65 || !saw85 {
+				t.Fatalf("missing context pressure notices: saw65=%v saw85=%v", saw65, saw85)
+			}
+			for i, sys := range seenSystems {
+				if !slices.Equal(sys, []string{"static-system-prefix"}) {
+					t.Fatalf("turn %d mutated System: %v", i+1, sys)
+				}
+			}
+		})
+	}
+}
+
+type usageScriptedProvider struct {
+	onReq func(llm.CompletionRequest) (llm.Message, string, llm.Usage)
+}
+
+func (p *usageScriptedProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	msg, stop, usage := p.onReq(req)
+	return msg, stop, usage, nil
+}
+
+func (p *usageScriptedProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		msg, stop, usage := p.onReq(req)
+		if !yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: usage.InputTokens}}, nil) {
+			return
+		}
+		for _, b := range msg.Content {
+			switch b.Type {
+			case llm.BlockText:
+				if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: b.Text}, nil) {
+					return
+				}
+			case llm.BlockToolUse:
+				if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: b.ID, ToolName: b.Name}, nil) {
+					return
+				}
+				if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: string(b.Input)}, nil) {
+					return
+				}
+			}
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: stop, Usage: usage}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
 	}
 }

@@ -176,7 +176,11 @@ func TestMCPLifecycleAndStatus(t *testing.T) {
 	if res := callPlatform(t, s.toolUpdateMCP(), map[string]any{"id": id, "name": "zplatform-mcp", "transport": "stdio", "command": "false"}); res.IsError {
 		t.Fatalf("update mcp: %+v", res)
 	}
-	status := callPlatform(t, s.toolMCPStatus(), map[string]any{})
+	mcpStatusTool := s.toolMCPStatus()
+	if !mcpStatusTool.IsReadOnly(nil) || !mcpStatusTool.IsConcurrencySafe(nil) {
+		t.Fatal("mcp_status must be read-only and concurrency-safe")
+	}
+	status := callPlatform(t, mcpStatusTool, map[string]any{})
 	if status.IsError || !strings.Contains(status.Flatten(), "zplatform-mcp") {
 		t.Fatalf("status: %+v", status)
 	}

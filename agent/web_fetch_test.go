@@ -84,8 +84,14 @@ func TestWebFetchSchemaAndDescription(t *testing.T) {
 		if !strings.Contains(candidate.Description(), "Markdown") {
 			t.Errorf("Description missing Markdown guidance: %q", candidate.Description())
 		}
-		if candidate.Prompt() != candidate.Description() && candidate.Prompt() == "" {
-			t.Errorf("Prompt empty for %s", candidate.Name())
+		if candidate.Prompt() != "" {
+			t.Errorf("Prompt must be empty to avoid duplicating webFetchDescription for %s, got %q", candidate.Name(), candidate.Prompt())
+		}
+		reg := actool.NewRegistry(candidate)
+		for _, schema := range reg.Schemas() {
+			if strings.Count(schema.Description, "Fetch an HTTP(S) URL through the engagement gateway") != 1 {
+				t.Errorf("%s schema description duplicated: %q", candidate.Name(), schema.Description)
+			}
 		}
 		props, _ := candidate.InputSchema()["properties"].(map[string]any)
 		for _, field := range []string{"url", "extract", "raw", "start_line", "max_lines", "headers"} {
