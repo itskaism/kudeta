@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
@@ -41,6 +44,7 @@ type Planner struct {
 	nonStreamingFn    func() bool
 	noaEnabledFn      func() bool
 	maxTokensFn       func() int
+	roundDurationVal  time.Duration
 	compactor         *Compactor
 	lessonsBlock      string
 	// notify wakes the task loop after a spawn creates a new intent.
@@ -98,6 +102,25 @@ func (p *Planner) SetNoaEnabled(fn func() bool) { p.noaEnabledFn = fn }
 
 // SetMaxTokens chooses the per-reply output cap per run; nil or 0 sends none.
 func (p *Planner) SetMaxTokens(fn func() int) { p.maxTokensFn = fn }
+
+const defaultPlannerRoundDuration = 10 * time.Minute
+
+// SetRoundDuration sets a per-round wall-clock budget for the planner so a
+// stalled provider cannot hang a planning round indefinitely. Zero falls back
+// to KUDETA_PLANNER_ROUND_SECONDS or defaultPlannerRoundDuration.
+func (p *Planner) SetRoundDuration(d time.Duration) { p.roundDurationVal = d }
+
+func (p *Planner) roundDuration() time.Duration {
+	if p != nil && p.roundDurationVal > 0 {
+		return p.roundDurationVal
+	}
+	if raw := strings.TrimSpace(os.Getenv("KUDETA_PLANNER_ROUND_SECONDS")); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec > 0 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return defaultPlannerRoundDuration
+}
 
 func (p *Planner) maxTokens() int {
 	if p.maxTokensFn == nil {
@@ -509,8 +532,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 	}
 	system, boundary := deferredSystem(sysBody, def)
-	// The planner has no own budget; a task deadline clamps it into wrap-up.
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
+	// Give the planner a bounded per-round wall-clock budget so a stalled
+	// provider cannot hang a round indefinitely; a tighter task deadline still
+	// clamps it into task-timeout wrap-up.
+	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, p.roundDuration())
 	plannerSettleDisabled := []string{"Bash", "WebFetch"}
 	settle := wrapupSettlement("planner", plannerSettleDisabled)
 	if tc.DeadlineUnix > 0 {

@@ -488,19 +488,19 @@ func ClearEffortProviderCache() {
 
 func effortProfileResourceKey(cfg agent.Config) string {
 	keyHash := sha256.Sum256([]byte(cfg.APIKey))
-	return fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%g\x00%g\x00%t\x00%t\x00%s",
+	return fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%g\x00%g\x00%d\x00%t\x00%t\x00%s",
 		cfg.ProfileID, cfg.Format, cfg.BaseURL, cfg.Proxy,
-		cfg.RatePerSecond, cfg.RatePerMinute,
+		cfg.RatePerSecond, cfg.RatePerMinute, cfg.MaxConcurrency,
 		cfg.AuthInjector != nil, cfg.TransportWrapper != nil,
 		hex.EncodeToString(keyHash[:16]))
 }
 
 func effortProviderKey(cfg agent.Config, effort string, recorded bool) string {
 	keyHash := sha256.Sum256([]byte(cfg.APIKey))
-	return fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%g\x00%g\x00%t\x00%t\x00%t\x00%d:%d:%d:%d:%d:%d\x00%s",
+	return fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%g\x00%g\x00%d\x00%t\x00%t\x00%t\x00%d:%d:%d:%d:%d:%d\x00%s",
 		cfg.ProfileID, cfg.Format, cfg.BaseURL, cfg.Model, cfg.Proxy, cfg.ThinkingType,
 		cfg.MaxTokensField, cfg.SessionHeaderKey, effort,
-		cfg.RatePerSecond, cfg.RatePerMinute,
+		cfg.RatePerSecond, cfg.RatePerMinute, cfg.MaxConcurrency,
 		cfg.AuthInjector != nil, cfg.TransportWrapper != nil, recorded,
 		cfg.Retry.ConnectAttempts, cfg.Retry.ConnectInterval,
 		cfg.Retry.EmptyAttempts, cfg.Retry.EmptyInterval,
@@ -539,8 +539,8 @@ func acquireEffortProfileShared(base llm.Provider, cfg agent.Config, cacheable b
 		ownedTR = true
 	}
 	lim = baseLim
-	if lim == nil && (cfg.RatePerSecond > 0 || cfg.RatePerMinute > 0) {
-		lim = agent.NewRateLimiter(cfg.RatePerSecond, cfg.RatePerMinute)
+	if lim == nil && (cfg.RatePerSecond > 0 || cfg.RatePerMinute > 0 || cfg.MaxConcurrency > 0) {
+		lim = agent.NewRateLimiterWithConcurrency(cfg.RatePerSecond, cfg.RatePerMinute, cfg.MaxConcurrency)
 	}
 
 	effortProviderCache.Lock()

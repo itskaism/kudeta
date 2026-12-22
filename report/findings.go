@@ -44,12 +44,16 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 	fmt.Fprintf(&b, "- **Generated at**: %s\n", generatedAt.Format(timestampLayout))
 	fmt.Fprintf(&b, "- **Total findings**: %d\n", len(items))
 	machine := 0
+	unreproduced := 0
 	for _, f := range items {
 		if f.VerificationState == db.VerificationReproduced || f.VerificationState == db.VerificationFixed {
 			machine++
+		} else {
+			unreproduced++
 		}
 	}
-	fmt.Fprintf(&b, "- **HTTP evidence validated**: %d (separate from triage)\n\n", machine)
+	fmt.Fprintf(&b, "- **HTTP evidence validated**: %d (separate from triage)\n", machine)
+	fmt.Fprintf(&b, "- **Unreproduced / candidate leads**: %d\n\n", unreproduced)
 
 	counts := make(map[string]int, len(items))
 	for _, f := range items {

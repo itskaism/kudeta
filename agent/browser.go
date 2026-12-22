@@ -278,10 +278,11 @@ type browserSession struct {
 	client        *mcp.Client
 	tools         map[string]actool.CoreTool
 	closed        bool
-	lastSnapURL   string
-	lastSnapText  string
-	actionTimeout time.Duration
-	startFn       func(tc *actool.ToolContext, session *ExecutionSession) error
+	lastSnapURL     string
+	lastSnapText    string
+	actionTimeout   time.Duration
+	roleSlotRelease func()
+	startFn         func(tc *actool.ToolContext, session *ExecutionSession) error
 }
 
 func (b *browserSession) attachSharedState(state *executionState) {
@@ -354,6 +355,17 @@ func (t *isolatedBrowserTool) Call(ctx context.Context, in json.RawMessage, tc *
 		return actool.Errorf("KUDETA browser: " + err.Error()), nil
 	}
 	if b.client == nil && len(b.tools) == 0 {
+		agentKey := ""
+		if b.state != nil {
+			agentKey = b.state.info.AgentKey
+		}
+		if b.roleSlotRelease == nil {
+			release, slotErr := acquireBrowserSlot(ctx, agentKey)
+			if slotErr != nil {
+				return actool.Errorf("KUDETA browser: waiting for browser slot: " + slotErr.Error()), nil
+			}
+			b.roleSlotRelease = release
+		}
 		start := b.start
 		if b.startFn != nil {
 			start = b.startFn
@@ -453,6 +465,10 @@ func (b *browserSession) resetLocked() {
 	if b.client != nil {
 		_ = b.client.Close()
 		b.client = nil
+	}
+	if b.roleSlotRelease != nil {
+		b.roleSlotRelease()
+		b.roleSlotRelease = nil
 	}
 	b.tools = nil
 	b.lastSnapURL = ""

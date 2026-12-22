@@ -173,6 +173,7 @@ type Traffic struct {
 	// blobGCGrace skips recently modified blobs during lock-free GC.
 	blobGCGrace time.Duration
 	now         func() time.Time
+	loop        *loopPreemptor
 
 	// batchCh signals the background batch writer when observed writes or flush
 	// barriers arrive. Lock order is strictly wmu -> batchMu; batchMu only guards
@@ -217,7 +218,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	}
 	indexDB.SetMaxOpenConns(8)
 	indexDB.SetMaxIdleConns(4)
-	t := &Traffic{dir: dir, addr: addr, db: indexDB, closed: make(chan struct{}), blobGCGrace: blobGCGracePeriod, now: time.Now}
+	t := &Traffic{dir: dir, addr: addr, db: indexDB, closed: make(chan struct{}), blobGCGrace: blobGCGracePeriod, now: time.Now, loop: newLoopPreemptor(time.Now)}
 	if err := t.initIndex(); err != nil {
 		indexDB.Close()
 		return nil, err
@@ -706,9 +707,24 @@ type sink struct {
 	t *Traffic
 }
 
+func (s *sink) Request(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || s.t == nil || s.t.loop == nil {
+		return
+	}
+	if msg := s.t.loop.check(f.Request); msg != "" {
+		f.Response = makePreemptedResponse(msg)
+	}
+}
+
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
+	}
+	if f.Response.Header != nil && f.Response.Header.Get(ProxyLoopPreemptHeader) != "" {
+		return
+	}
+	if s.t.loop != nil {
+		s.t.loop.observe(f)
 	}
 	s.t.record(f)
 }

@@ -46,10 +46,11 @@ type Config struct {
 	// Proxy carries http/https/socks5 requests, optionally with userinfo. Empty
 	// means direct and deliberately does not read the *_PROXY environment.
 	Proxy string
-	// RatePerSecond/RatePerMinute bound the shared provider instance; 0 leaves
-	// that window unlimited.
-	RatePerSecond float64
-	RatePerMinute float64
+	// RatePerSecond/RatePerMinute/MaxConcurrency bound the shared provider
+	// instance; 0 leaves each limit unlimited.
+	RatePerSecond  float64
+	RatePerMinute  float64
+	MaxConcurrency int
 	// ContextWindowK is the model's window in K tokens. Local only: it sizes
 	// compaction and is never sent.
 	ContextWindowK int
@@ -91,11 +92,12 @@ type Config struct {
 	SharedRateLimiter *RateLimiter
 }
 
-// RateLimiter enforces per-second and per-minute request budgets across
-// multiple Provider instances sharing one profile.
+// RateLimiter enforces per-second, per-minute, and in-flight concurrency
+// budgets across multiple Provider instances sharing one profile.
 type RateLimiter struct {
 	sec *rateBucket
 	min *rateBucket
+	sem chan struct{}
 }
 
 type rateBucket struct {
@@ -109,7 +111,13 @@ type rateBucket struct {
 // NewRateLimiter returns a shared limiter for perSecond/perMinute, or nil when
 // both windows are disabled.
 func NewRateLimiter(perSecond, perMinute float64) *RateLimiter {
-	if perSecond <= 0 && perMinute <= 0 {
+	return NewRateLimiterWithConcurrency(perSecond, perMinute, 0)
+}
+
+// NewRateLimiterWithConcurrency returns a shared limiter enforcing RPS, RPM,
+// and optional maximum simultaneous in-flight requests (0 = unlimited).
+func NewRateLimiterWithConcurrency(perSecond, perMinute float64, maxConcurrency int) *RateLimiter {
+	if perSecond <= 0 && perMinute <= 0 && maxConcurrency <= 0 {
 		return nil
 	}
 	l := &RateLimiter{}
@@ -118,6 +126,9 @@ func NewRateLimiter(perSecond, perMinute float64) *RateLimiter {
 	}
 	if perMinute > 0 {
 		l.min = newRateBucket(perMinute/60.0, max(perMinute, 1.0))
+	}
+	if maxConcurrency > 0 {
+		l.sem = make(chan struct{}, maxConcurrency)
 	}
 	return l
 }
@@ -142,8 +153,31 @@ func (b *rateBucket) reserve() time.Duration {
 	return time.Duration(-b.tokens / b.rate * float64(time.Second))
 }
 
-// Wait blocks until one logical request is permitted by every configured window
-// or ctx is cancelled.
+// Acquire claims an in-flight concurrency slot (if configured) and waits for
+// RPS/RPM token buckets. Callers must invoke the returned release function when
+// the request completes.
+func (l *RateLimiter) Acquire(ctx context.Context) (func(), error) {
+	if l == nil {
+		return func() {}, nil
+	}
+	var release func()
+	if l.sem != nil {
+		select {
+		case l.sem <- struct{}{}:
+			var once sync.Once
+			release = func() { once.Do(func() { <-l.sem }) }
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		release = func() {}
+	}
+	if err := l.Wait(ctx); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
 func (l *RateLimiter) Wait(ctx context.Context) error {
 	if l == nil {
 		return nil
@@ -251,10 +285,12 @@ func (m *managedProvider) Stream(ctx context.Context, req llm.CompletionRequest)
 		return m.Provider.Stream(ctx, req)
 	}
 	return func(yield func(llm.StreamEvent, error) bool) {
-		if err := m.limiter.Wait(ctx); err != nil {
+		release, err := m.limiter.Acquire(ctx)
+		if err != nil {
 			yield(llm.StreamEvent{}, err)
 			return
 		}
+		defer release()
 		for ev, err := range m.Provider.Stream(ctx, req) {
 			if !yield(ev, err) {
 				return
@@ -268,9 +304,11 @@ func (m *managedProvider) Complete(ctx context.Context, req llm.CompletionReques
 		return target.Complete(ctx, req)
 	}
 	if m.limiter != nil {
-		if err := m.limiter.Wait(ctx); err != nil {
+		release, err := m.limiter.Acquire(ctx)
+		if err != nil {
 			return llm.Message{}, "", llm.Usage{}, err
 		}
+		defer release()
 	}
 	return m.Provider.Complete(ctx, req)
 }
@@ -332,6 +370,7 @@ func (c Config) SameEndpoint(o Config) bool {
 		c.Proxy == o.Proxy &&
 		c.RatePerSecond == o.RatePerSecond &&
 		c.RatePerMinute == o.RatePerMinute &&
+		c.MaxConcurrency == o.MaxConcurrency &&
 		c.ContextWindowK == o.ContextWindowK &&
 		c.ThinkingType == o.ThinkingType &&
 		c.ReasoningEffort == o.ReasoningEffort &&
@@ -539,8 +578,8 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		EmptyResponseInterval: c.Retry.EmptyInterval,
 	}
 	limiter := c.SharedRateLimiter
-	if limiter == nil && (c.RatePerSecond > 0 || c.RatePerMinute > 0) {
-		limiter = NewRateLimiter(c.RatePerSecond, c.RatePerMinute)
+	if limiter == nil && (c.RatePerSecond > 0 || c.RatePerMinute > 0 || c.MaxConcurrency > 0) {
+		limiter = NewRateLimiterWithConcurrency(c.RatePerSecond, c.RatePerMinute, c.MaxConcurrency)
 	}
 	prov, err := llm.NewProvider(lc)
 	if err != nil {

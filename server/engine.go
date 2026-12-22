@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1460,7 +1461,36 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	e.registerWork(intent.ID, workCancel)
 
 	intentID := intent.ID
+	var recentToolsMu sync.Mutex
+	var recentTools []string
+	recordToolCall := func(activity db.Activity) {
+		if activity.Kind != "tool_use" || strings.TrimSpace(activity.Tool) == "" {
+			return
+		}
+		entry := activity.Tool
+		if s := strings.TrimSpace(activity.Summary); s != "" {
+			entry += ": " + s
+		}
+		recentToolsMu.Lock()
+		recentTools = append(recentTools, entry)
+		if len(recentTools) > 5 {
+			recentTools = recentTools[len(recentTools)-5:]
+		}
+		recentToolsMu.Unlock()
+	}
+	snapshotRecentTools := func() []string {
+		recentToolsMu.Lock()
+		defer recentToolsMu.Unlock()
+		return append([]string(nil), recentTools...)
+	}
+	intentRunDir := func() string {
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && taskID > 0 {
+			return filepath.Join(e.m.dir, "tasks", strconv.FormatInt(taskID, 10), fmt.Sprintf("i%d", intentID))
+		}
+		return ""
+	}
 	intentEmit := func(activity db.Activity) {
+		recordToolCall(activity)
 		node := intentID
 		activity.NodeID, activity.Worker = &node, agentName
 		emit(activity)
@@ -1542,7 +1572,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	execute := func() (harness.TerminalReason, agent.WriteCounts, string, error) {
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 		rt := &agent.RuntimeRun{Agent: &claim.Agent, Mailbox: launchMailbox}
-		return worker.ExecuteRuntime(workCtx, agentName, taskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, rt)
+		return worker.ExecuteRuntime(workCtx, agentName, taskID, e.m.assets, t.Store, intent, hooks, intentEmit, e.m.enrich, t.NotifyFinding, rt)
 	}
 
 	e.BeginLLMCall(t.ID)
@@ -1611,6 +1641,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		return true
 	}
 	if taskCtx.Err() != nil && e.isSettling(t.ID) {
+		if wrote.Facts == 0 && wrote.Findings == 0 {
+			_, _ = agent.RecordExhaustedIntentCheckpoint(t.Store, intent.ID, intentRunDir(), "task_timeout_settlement", snapshotRecentTools())
+		}
 		if err := e.completeRuntime(t, runLog, intent.ID, "exhausted", outcome); err != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to persist the timeout-settlement state: %v", agentName, t.ID, intent.ID, err)
 		}
@@ -1640,15 +1673,21 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		log.Printf("[worker %s] intent %d: %v", agentName, intent.ID, err)
 	}
 	state := "done"
+	exhaustReason := ""
 	switch {
 	case err != nil:
 		state = "blocked"
 	case reason == harness.ReasonMaxTurns:
 		state = "exhausted"
+		exhaustReason = "turn_limit"
 		log.Printf("[worker %s] intent %d hit the turn cap (exhausted), wrote back %s", agentName, intent.ID, wrote)
 	case reason == harness.ReasonTimeout:
 		state = "exhausted"
+		exhaustReason = "timeout"
 		log.Printf("[worker %s] intent %d ran out of time (exhausted), wrote back %s after settling", agentName, intent.ID, wrote)
+	}
+	if state == "exhausted" && wrote.Facts == 0 && wrote.Findings == 0 {
+		_, _ = agent.RecordExhaustedIntentCheckpoint(t.Store, intent.ID, intentRunDir(), exhaustReason, snapshotRecentTools())
 	}
 	if err := e.completeRuntime(t, runLog, intent.ID, state, outcome); err != nil {
 		log.Printf("[worker %s] task %s intent #%d failed to persist terminal state %s: %v", agentName, t.ID, intent.ID, state, err)

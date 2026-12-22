@@ -571,6 +571,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 
 	const recentFactsCap = 20
 	recentFacts := make([]map[string]any, 0, recentFactsCap)
+	seenRecent := make(map[int64]bool, recentFactsCap)
 	for _, node := range factNodes {
 		if len(recentFacts) >= recentFactsCap {
 			break
@@ -578,6 +579,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		if hidden(node.ID) {
 			continue
 		}
+		seenRecent[node.ID] = true
 		entry := compactNode(node)
 		if from := factFrom[node.ID]; from > 0 {
 			entry["from_intent"] = from
@@ -591,6 +593,37 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		recentFacts = append(recentFacts, entry)
 	}
 	out["recent_facts"] = recentFacts
+
+	// Preserve key task decisions and incomplete automatic checkpoints even
+	// after newer facts push them past the recent_facts window.
+	const keyDecisionsCap = 15
+	keyDecisions := make([]map[string]any, 0, keyDecisionsCap)
+	for _, node := range factNodes {
+		if len(keyDecisions) >= keyDecisionsCap {
+			break
+		}
+		if seenRecent[node.ID] || node.State == "dismissed" {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal(node.Payload, &payload) != nil {
+			continue
+		}
+		_, hasDecision := payload["decision"]
+		_, hasDecisions := payload["decisions"]
+		incomplete, _ := payload["incomplete"].(bool)
+		if !hasDecision && !hasDecisions && !incomplete && node.Origin != AutoCheckpointOrigin {
+			continue
+		}
+		entry := compactNode(node)
+		if from := factFrom[node.ID]; from > 0 {
+			entry["from_intent"] = from
+		}
+		keyDecisions = append(keyDecisions, entry)
+	}
+	if len(keyDecisions) > 0 {
+		out["key_decisions"] = keyDecisions
+	}
 
 	const recentDoneCap = 12
 	if len(recentDone) > recentDoneCap {

@@ -266,21 +266,30 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			t.notify()
 		}
 		t.writes.Findings++
+		hasProofTraffic := false
 		for i := range recorded.Traffic.Bindings {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
 			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
+			role := strings.ToLower(strings.TrimSpace(recorded.Traffic.Bindings[i].Role))
+			if role == "proof" || role == "verification" {
+				hasProofTraffic = true
+			}
 		}
 		result := struct {
 			*db.RecordedFinding
 			EvidenceStatus string `json:"evidence_status"`
+			ProofBound     bool   `json:"proof_bound"`
 			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", ProofBound: hasProofTraffic}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic. TCP/no-packet cases can proceed normally; if you already have verified HTTP traffic, bind it via the available bind_finding_traffic or the findings page before finishing the evidence handover. Do not create the finding again."
 			if !findingTrafficBindingEnabled() {
 				result.EvidenceNote = "Finding saved. Automatic agent traffic binding is off; you can link traffic manually on the page."
 			}
+		} else if !hasProofTraffic {
+			result.EvidenceStatus = "baseline_only"
+			result.EvidenceNote = "Only baseline/supporting control traffic is bound so far; baseline control traffic alone cannot prove a finding. Bind a proof or verification capture as well."
 		}
 		raw, _ := json.Marshal(result)
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil

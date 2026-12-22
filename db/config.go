@@ -24,6 +24,9 @@ type LLMProfile struct {
 	APIKeyHint    string  `json:"api_key_hint,omitempty"`
 	RatePerSecond float64 `json:"rate_per_second"`
 	RatePerMinute float64 `json:"rate_per_minute"`
+	// MaxConcurrency caps simultaneous in-flight LLM requests for this profile;
+	// 0 leaves in-flight concurrency unlimited.
+	MaxConcurrency int `json:"max_concurrency"`
 	// ContextWindowK sizes local compaction; 0 means the 200K default.
 	ContextWindowK int `json:"context_window_k"`
 	// ThinkingType is the thinking switch: "", "disabled" or "enabled".
@@ -82,7 +85,7 @@ func profileSelect(withKey bool) string {
 		keyCol = `COALESCE(p.api_key,'')`
 	}
 	return `p.id,p.name,p.format,COALESCE(p.base_url,''),COALESCE(p.proxy,''),p.model,` + keyCol +
-		`,p.rate_per_second,p.rate_per_minute,p.context_window_k,COALESCE(p.reasoning_effort,''),` +
+		`,p.rate_per_second,p.rate_per_minute,COALESCE(p.max_concurrency,0),p.context_window_k,COALESCE(p.reasoning_effort,''),` +
 		`p.is_default,p.priority,p.pool_exclude,COALESCE(p.thinking_type,''),COALESCE(p.streaming,true),` +
 		`COALESCE(p.max_tokens,0),COALESCE(p.max_tokens_field,''),COALESCE(p.session_header_key,''),` +
 		profileRetryCols + `,` + profilePriceCols + `,` + profileOAuthCols
@@ -99,7 +102,7 @@ var (
 func scanProfile(sc interface{ Scan(...any) error }, withKey bool, keyTarget *string, p *LLMProfile) error {
 	var oauthExpires sql.NullTime
 	if err := sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, keyTarget,
-		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault,
+		&p.RatePerSecond, &p.RatePerMinute, &p.MaxConcurrency, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault,
 		&p.Priority, &p.PoolExclude, &p.ThinkingType, &p.Streaming, &p.MaxTokens,
 		&p.MaxTokensField, &p.SessionHeaderKey,
 		&p.Retry.Connect.Attempts, &p.Retry.Connect.IntervalMS,
@@ -205,6 +208,9 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	if len(plainKey) >= 4 {
 		hint = "…" + plainKey[len(plainKey)-4:]
 	}
+	if p.MaxConcurrency < 0 {
+		p.MaxConcurrency = 0
+	}
 	retry := p.Retry.Clamped()
 	if p.ID == 0 {
 		// Insert with table/column AAD first, then immediately re-seal with the
@@ -214,10 +220,10 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 			return 0, fmt.Errorf("encrypt profile api key: %w", err)
 		}
 		var id int64
-		err = d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms)
-VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING id`,
+		err = d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,max_concurrency,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms)
+VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25) RETURNING id`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, storedKey, hint,
-			p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort,
+			p.RatePerSecond, p.RatePerMinute, p.MaxConcurrency, p.ContextWindowK, p.ReasoningEffort,
 			p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens,
 			p.MaxTokensField, p.SessionHeaderKey,
 			retry.Connect.Attempts, retry.Connect.IntervalMS,
@@ -236,9 +242,9 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 		return id, err
 	}
 	if p.APIKey == "" {
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22 WHERE id=$23`,
+		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,max_concurrency=$8,context_window_k=$9,reasoning_effort=$10,priority=$11,pool_exclude=$12,thinking_type=$13,streaming=$14,max_tokens=$15,max_tokens_field=$16,session_header_key=$17,retry_connect_attempts=$18,retry_connect_interval_ms=$19,retry_empty_attempts=$20,retry_empty_interval_ms=$21,retry_stream_attempts=$22,retry_stream_interval_ms=$23 WHERE id=$24`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute,
-			p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType,
+			p.MaxConcurrency, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType,
 			p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			retry.Connect.Attempts, retry.Connect.IntervalMS,
 			retry.Empty.Attempts, retry.Empty.IntervalMS,
@@ -252,9 +258,9 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 	if err != nil {
 		return 0, fmt.Errorf("encrypt profile api key: %w", err)
 	}
-	_, err = d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24 WHERE id=$25`,
+	_, err = d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,max_concurrency=$10,context_window_k=$11,reasoning_effort=$12,priority=$13,pool_exclude=$14,thinking_type=$15,streaming=$16,max_tokens=$17,max_tokens_field=$18,session_header_key=$19,retry_connect_attempts=$20,retry_connect_interval_ms=$21,retry_empty_attempts=$22,retry_empty_interval_ms=$23,retry_stream_attempts=$24,retry_stream_interval_ms=$25 WHERE id=$26`,
 		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, storedKey, hint,
-		p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort,
+		p.RatePerSecond, p.RatePerMinute, p.MaxConcurrency, p.ContextWindowK, p.ReasoningEffort,
 		p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens,
 		p.MaxTokensField, p.SessionHeaderKey,
 		retry.Connect.Attempts, retry.Connect.IntervalMS,

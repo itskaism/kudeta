@@ -126,6 +126,7 @@ func newW8SQLiteDB(t *testing.T) *db.DB {
 			api_key_hint TEXT,
 			rate_per_second REAL NOT NULL DEFAULT 0,
 			rate_per_minute REAL NOT NULL DEFAULT 0,
+			max_concurrency INTEGER NOT NULL DEFAULT 0,
 			context_window_k INTEGER NOT NULL DEFAULT 0,
 			reasoning_effort TEXT,
 			is_default BOOLEAN NOT NULL DEFAULT 0,
