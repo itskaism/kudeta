@@ -232,7 +232,7 @@ function QuestionCard({
                 <span className="truncate">Add {scopeSuggestion.primaryLabel} to scope</span>
               </Button>
             )}
-            {scopeSuggestion && scopeSuggestion.wildcardSource && (
+            {scopeSuggestion?.wildcardSource && (
               <Button
                 type="button"
                 size="sm"

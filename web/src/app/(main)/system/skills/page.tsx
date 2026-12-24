@@ -64,17 +64,19 @@ function buildTree(entries: string[]): TreeNode[] {
   const directories = new Map<string, TreeNode>();
 
   function ensureDirectory(dirPath: string): TreeNode[] {
-    if (directories.has(dirPath)) return directories.get(dirPath)!.children;
+    const existing = directories.get(dirPath);
+    if (existing) return existing.children;
     let level = root;
     let current = "";
     for (const part of dirPath.split("/")) {
       current = current ? `${current}/${part}` : part;
-      if (!directories.has(current)) {
-        const node: TreeNode = { name: part, path: current, type: "dir", children: [] };
+      let node = directories.get(current);
+      if (!node) {
+        node = { name: part, path: current, type: "dir", children: [] };
         level.push(node);
         directories.set(current, node);
       }
-      level = directories.get(current)!.children;
+      level = node.children;
     }
     return level;
   }
@@ -89,12 +91,13 @@ function buildTree(entries: string[]): TreeNode[] {
     let current = "";
     for (let index = 0; index < parts.length - 1; index++) {
       current = current ? `${current}/${parts[index]}` : parts[index];
-      if (!directories.has(current)) {
-        const node: TreeNode = { name: parts[index], path: current, type: "dir", children: [] };
+      let node = directories.get(current);
+      if (!node) {
+        node = { name: parts[index], path: current, type: "dir", children: [] };
         level.push(node);
         directories.set(current, node);
       }
-      level = directories.get(current)!.children;
+      level = node.children;
     }
     const filename = parts[parts.length - 1];
     if (filename) level.push({ name: filename, path: entry, type: "file", children: [] });
@@ -136,8 +139,8 @@ function SkillsOverview({
     const ranked = [...used].sort((a, b) => b.calls - a.calls);
     const neverUsed = skills.filter((skill) => skill.calls === 0);
     const recent = skills
-      .filter((skill) => skill.last_used)
-      .sort((a, b) => (a.last_used! < b.last_used! ? 1 : -1))
+      .filter((skill) => Boolean(skill.last_used))
+      .sort((a, b) => ((a.last_used ?? "") < (b.last_used ?? "") ? 1 : -1))
       .slice(0, 6);
     return {
       totalCalls,

@@ -57,17 +57,25 @@ update_local(){
   ok "Go: $(go version)"
 
   if command -v npm >/dev/null 2>&1; then
-    info "Rebuilding frontend static assets…"
+    info "Rebuilding frontend static assets..."
     ( cd web && npm ci && npm run build:static )
     rm -rf server/webui/dist && cp -r web/out server/webui/dist
-    info "Recompiling the embedded single binary…"
+    info "Recompiling the embedded single binary..."
     CGO_ENABLED=0 go build -tags embedui -trimpath -o kudeta ./cmd/kudeta
   else
-    warn "npm not detected: building a backend **without the embedded frontend** (run the frontend separately with npm run dev)"
+    warn "npm not detected: building a backend without the embedded frontend (run the frontend separately with npm run dev)"
     CGO_ENABLED=0 go build -o kudeta ./cmd/kudeta
   fi
-  ok "Build complete → ./kudeta"
-  warn "Restart the running kudeta process to take effect (schema migrates automatically on restart)"
+
+  mkdir -p .bin
+  info "Recompiling companion binaries into .bin/..."
+  CGO_ENABLED=0 go build -trimpath -o .bin/kudeta-mcp-server ./cmd/kudeta-mcp-server
+  if [ "$(uname -s)" = "Linux" ]; then
+    CGO_ENABLED=0 go build -trimpath -o .bin/kudeta-egress-relay ./cmd/kudeta-egress-relay
+    CGO_ENABLED=0 go build -trimpath -o .bin/kudeta-files ./cmd/kudeta-files
+  fi
+  ok "Build complete -> ./kudeta (helpers in ./.bin)"
+  warn "Restart the running kudeta process (via ./start.sh) to take effect (schema migrates automatically on restart)"
 }
 
 echo "=============================="

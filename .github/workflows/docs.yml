@@ -2,7 +2,7 @@ name: docs
 # Check that in-repo links, image references and heading anchors in tracked
 # Markdown point at real files and headings on every push and pull request.
 # Targets may live anywhere in the repository (for example ../LICENSE or
-# screenshots/login.png), so the job runs on every change without a paths filter.
+# screenshots/dashboard.png), so the job runs on every change without a paths filter.
 # External URLs are excluded here because network access makes them flaky;
 # scripts/check-doc-links.py reads local targets only. The script uses the Python
 # standard library and no network. Go build, vet and tests are in ci.yml, detection

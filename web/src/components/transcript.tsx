@@ -549,8 +549,9 @@ function ToolBlock({
   const toolName = use?.tool || result?.tool || "Tool";
   const ToolIcon = toolName === "Bash" ? Terminal : Wrench;
   const tone = result?.is_error ? "text-red-700 dark:text-red-300" : "text-muted-foreground";
-  const rawCommand =
-    use && use.summary.startsWith(toolName) ? use.summary.slice(toolName.length).trimStart() : (use?.summary ?? "");
+  const rawCommand = use?.summary.startsWith(toolName)
+    ? use.summary.slice(toolName.length).trimStart()
+    : (use?.summary ?? "");
   const command = toolInputText(toolName, rawCommand);
   const statusText = result
     ? result.is_error

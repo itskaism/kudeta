@@ -277,7 +277,9 @@ func (m *meteredTool) Call(ctx context.Context, input json.RawMessage, tc *actoo
 	}); err != nil {
 		log.Printf("[toolusage] insert %s: %v", m.toolKey, err)
 	}
+	start := time.Now()
 	res, err := m.CoreTool.Call(ctx, input, tc)
+	agent.ObserveToolExec(m.agentKey, time.Since(start), err != nil || res.IsError)
 	if err == nil {
 		res = appendPostToolSteerResult(ctx, res)
 	}

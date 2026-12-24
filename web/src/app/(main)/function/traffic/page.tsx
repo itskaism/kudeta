@@ -313,7 +313,9 @@ export default function TrafficPage() {
     height: number;
   }>({ element: null, height: 0 });
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
-  const details = useResource(selected ? String(selected.id) : null, () => api.trafficExchange(selected!.id));
+  const details = useResource(selected ? String(selected.id) : null, () =>
+    selected ? api.trafficExchange(selected.id) : Promise.reject(new Error("no exchange selected")),
+  );
   const detail = details.data;
   const targets = useResource("traffic-hosts", () => api.trafficHosts(), HOSTS_POLL_MS);
   const hosts = targets.data?.hosts ?? [];

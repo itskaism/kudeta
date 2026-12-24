@@ -85,7 +85,6 @@ import {
   keyForSession,
   MAIN_ID,
   MAIN_SESSION,
-  MAX_KEEP,
   mainSessionId,
   mainSessionKey,
   mainSessionTitle,
@@ -1181,8 +1180,6 @@ export function SessionsTab({
     },
     [store],
   );
-
-  const currentMainKey = mainSessionKey(currentSeg);
 
   const liveMainSeg = React.useMemo<number | null>(() => {
     if (!(sending || mainChatRunning)) return null;

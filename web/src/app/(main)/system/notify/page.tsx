@@ -418,7 +418,7 @@ export default function NotifyPage() {
               <button
                 type="button"
                 onClick={openAdd}
-                disabled={!meta || !meta.kinds.length || updating}
+                disabled={!meta?.kinds.length || updating}
                 className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[130px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
               >
                 <PlusIcon className="size-6" />

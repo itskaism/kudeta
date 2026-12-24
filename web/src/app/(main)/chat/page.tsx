@@ -1768,7 +1768,7 @@ export default function ChatPage() {
             Authorize &amp; open task
           </Button>
         )}
-        {pendingScopeSuggestion && pendingScopeSuggestion.wildcardSource && (
+        {pendingScopeSuggestion?.wildcardSource && (
           <Button
             type="button"
             size="sm"

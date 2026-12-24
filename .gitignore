@@ -14,8 +14,10 @@ __pycache__/
 # frontend
 web/node_modules/
 web/.next/
+web/out/
 web/tsconfig.tsbuildinfo
 web/next-env.d.ts
+web/AGENTS.md
 *.local
 
 # development tools
@@ -63,6 +65,7 @@ Thumbs.db
 
 # local binaries and arsenal run output
 /kudeta
+/.bin/
 /arsenal/
 
 # posture probe raw output

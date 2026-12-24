@@ -116,6 +116,25 @@ func (s *Server) getSystemMetrics(w http.ResponseWriter, _ *http.Request) {
 	writeMetric("Configured LLM profiles.", "gauge", "kudeta_llm_profiles_total",
 		fmt.Sprintf("kudeta_llm_profiles_total %d", profileCount))
 
+	writeHistogram := func(help, name string, series []agent.DurationHistogramSeries) {
+		if len(series) == 0 {
+			return
+		}
+		lines := make([]string, 0, len(series)*13)
+		for _, ser := range series {
+			for i, bound := range ser.Bounds {
+				lines = append(lines, fmt.Sprintf(`%s_bucket{role=%q,status=%q,le="%g"} %d`, name, ser.Role, ser.Status, bound, ser.Buckets[i]))
+			}
+			lines = append(lines, fmt.Sprintf(`%s_bucket{role=%q,status=%q,le="+Inf"} %d`, name, ser.Role, ser.Status, ser.Count))
+			lines = append(lines, fmt.Sprintf(`%s_sum{role=%q,status=%q} %.6f`, name, ser.Role, ser.Status, ser.Sum))
+			lines = append(lines, fmt.Sprintf(`%s_count{role=%q,status=%q} %d`, name, ser.Role, ser.Status, ser.Count))
+		}
+		writeMetric(help, "histogram", name, lines...)
+	}
+	hists := agent.SnapshotDurationHistograms()
+	writeHistogram("LLM turn latency in seconds partitioned by role and outcome.", "kudeta_llm_call_duration_seconds", hists.LLM)
+	writeHistogram("Tool execution duration in seconds partitioned by role and outcome.", "kudeta_tool_exec_duration_seconds", hists.Tool)
+
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(b.String()))

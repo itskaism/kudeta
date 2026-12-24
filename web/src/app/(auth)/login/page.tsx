@@ -20,13 +20,7 @@ import { auth } from "@/lib/auth";
 function resolveNextDestination(): string {
   if (typeof window === "undefined") return "/chat";
   const next = new URLSearchParams(window.location.search).get("next");
-  if (
-    !next ||
-    !next.startsWith("/") ||
-    next.startsWith("//") ||
-    next.startsWith("/login") ||
-    next.startsWith("/setup")
-  ) {
+  if (!next?.startsWith("/") || next.startsWith("//") || next.startsWith("/login") || next.startsWith("/setup")) {
     return "/chat";
   }
   return next;

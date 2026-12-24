@@ -708,8 +708,8 @@ function CustomToolDialog({
       deferred: kind === "shell" ? false : deferred,
     };
     try {
-      if (isNew) await api.createCustomTool({ key: key.trim(), ...payload });
-      else await api.updateCustomTool(tool!.key, payload);
+      if (isNew || !tool) await api.createCustomTool({ key: key.trim(), ...payload });
+      else await api.updateCustomTool(tool.key, payload);
       toast.success(isNew ? "Custom tool created" : "Saved");
       onSaved();
     } catch (error) {

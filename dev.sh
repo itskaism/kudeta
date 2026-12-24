@@ -10,6 +10,15 @@ cd "$(dirname "$0")"
 cleanup() { kill 0 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
+# Ensure Linux isolated-executor helper binaries are built and discoverable without sudo.
+if [ "$(uname -s)" = "Linux" ]; then
+  mkdir -p .bin
+  CGO_ENABLED=0 go build -o .bin/kudeta-egress-relay ./cmd/kudeta-egress-relay
+  CGO_ENABLED=0 go build -o .bin/kudeta-files ./cmd/kudeta-files
+  export PATH="$(pwd)/.bin:$PATH"
+  export KUDETA_FILES_HELPER="${KUDETA_FILES_HELPER:-$(pwd)/.bin/kudeta-files}"
+fi
+
 # Backend (plain go run, frontend not embedded); the concurrent work agent count is configured under "System Settings".
 go run ./cmd/kudeta -addr :8787 -proxy 127.0.0.1:8788 &
 

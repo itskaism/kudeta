@@ -746,7 +746,7 @@ export function OverviewTab({
       <TaskInterceptRulesCard taskId={taskId} />
 
       <ReadStatus resource={coverageResult} label="asset coverage" />
-      {coverage && coverage.enabled && coverage.scope_rows > 0 && (
+      {coverage?.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">

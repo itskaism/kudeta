@@ -638,7 +638,7 @@ function TaskView({ id }: { id: string }) {
                   Authorize {scopeSuggestion.primaryLabel} &amp; start
                 </Button>
               )}
-              {scopeSuggestion && scopeSuggestion.wildcardSource && (
+              {scopeSuggestion?.wildcardSource && (
                 <Button
                   type="button"
                   size="sm"

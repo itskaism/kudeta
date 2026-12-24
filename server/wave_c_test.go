@@ -11,12 +11,43 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/guard"
 	"github.com/itskaism/kudeta/traffic"
 )
+
+func TestSystemMetricsDurationHistograms(t *testing.T) {
+	agent.ResetDurationHistograms()
+	t.Cleanup(agent.ResetDurationHistograms)
+	agent.ObserveLLMCall("planner", 750*time.Millisecond, false)
+	agent.ObserveLLMCall("worker:sqli", 3*time.Second, true)
+	agent.ObserveToolExec("worker", 120*time.Millisecond, false)
+
+	s := &Server{startedAt: time.Now().Add(-5 * time.Second)}
+	rec := httptest.NewRecorder()
+	s.getSystemMetrics(rec, httptest.NewRequest(http.MethodGet, "/api/system/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics status=%d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"# TYPE kudeta_llm_call_duration_seconds histogram",
+		`kudeta_llm_call_duration_seconds_bucket{role="planner",status="ok",le="1"} 1`,
+		`kudeta_llm_call_duration_seconds_bucket{role="planner",status="ok",le="+Inf"} 1`,
+		`kudeta_llm_call_duration_seconds_count{role="planner",status="ok"} 1`,
+		`kudeta_llm_call_duration_seconds_count{role="worker",status="error"} 1`,
+		"# TYPE kudeta_tool_exec_duration_seconds histogram",
+		`kudeta_tool_exec_duration_seconds_bucket{role="worker",status="ok",le="0.25"} 1`,
+		`kudeta_tool_exec_duration_seconds_count{role="worker",status="ok"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, body)
+		}
+	}
+}
 
 func TestHARImportAndExportRoundTrip(t *testing.T) {
 	tr, err := traffic.Open(t.TempDir(), "")
@@ -264,14 +295,30 @@ func TestEmergencyStopPauseCauseAdmissionGateAndMetrics(t *testing.T) {
 		t.Fatalf("pgTestCustomTool during emergency stop = %d, want 423", recTool.Code)
 	}
 
-	// Metrics endpoint must report emergency stop active = 1 in Prometheus format.
+	// Metrics endpoint must report emergency stop active = 1 and duration histograms in Prometheus format.
+	agent.ResetDurationHistograms()
+	t.Cleanup(agent.ResetDurationHistograms)
+	agent.ObserveLLMCall("planner", 750*time.Millisecond, false)
+	agent.ObserveToolExec("worker", 120*time.Millisecond, false)
+
 	recMetrics := httptest.NewRecorder()
 	s.getSystemMetrics(recMetrics, httptest.NewRequest(http.MethodGet, "/api/system/metrics", nil))
 	if recMetrics.Code != http.StatusOK {
 		t.Fatalf("metrics status=%d", recMetrics.Code)
 	}
-	if !strings.Contains(recMetrics.Body.String(), "kudeta_emergency_stop_active 1") {
-		t.Fatalf("metrics missing emergency stop gauge: %s", recMetrics.Body.String())
+	metricsBody := recMetrics.Body.String()
+	for _, want := range []string{
+		"kudeta_emergency_stop_active 1",
+		"# TYPE kudeta_llm_call_duration_seconds histogram",
+		`kudeta_llm_call_duration_seconds_bucket{role="planner",status="ok",le="+Inf"} 1`,
+		`kudeta_llm_call_duration_seconds_count{role="planner",status="ok"} 1`,
+		"# TYPE kudeta_tool_exec_duration_seconds histogram",
+		`kudeta_tool_exec_duration_seconds_bucket{role="worker",status="ok",le="+Inf"} 1`,
+		`kudeta_tool_exec_duration_seconds_count{role="worker",status="ok"} 1`,
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, metricsBody)
+		}
 	}
 
 	// Persistence reload test when PG is available.

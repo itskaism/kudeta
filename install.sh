@@ -104,10 +104,18 @@ JSON
     warn "npm not detected: building a backend WITHOUT the embedded frontend (run npm run dev separately for the frontend)"
     CGO_ENABLED=0 go build -o kudeta ./cmd/kudeta
   fi
-  ok "build complete → ./kudeta"
 
-  info "starting... (Ctrl-C to exit)"
-  ./kudeta
+  mkdir -p .bin
+  info "compiling companion binaries into .bin/..."
+  CGO_ENABLED=0 go build -trimpath -o .bin/kudeta-mcp-server ./cmd/kudeta-mcp-server
+  if [ "$(uname -s)" = "Linux" ]; then
+    CGO_ENABLED=0 go build -trimpath -o .bin/kudeta-egress-relay ./cmd/kudeta-egress-relay
+    CGO_ENABLED=0 go build -trimpath -o .bin/kudeta-files ./cmd/kudeta-files
+  fi
+  ok "build complete -> ./kudeta (helpers in ./.bin)"
+
+  info "starting via ./start.sh... (Ctrl-C to exit)"
+  ./start.sh
 }
 
 echo "=============================="

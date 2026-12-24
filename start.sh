@@ -14,6 +14,16 @@ set -u
 
 cd "$(dirname "$0")" || exit 1
 
+# Expose locally built companion helpers (.bin/) without requiring a system-wide /usr/local/bin install.
+if [ -d "$(pwd)/.bin" ]; then
+	PATH="$(pwd)/.bin:$PATH"
+	export PATH
+	if [ -z "${KUDETA_FILES_HELPER:-}" ] && [ -x "$(pwd)/.bin/kudeta-files" ]; then
+		KUDETA_FILES_HELPER="$(pwd)/.bin/kudeta-files"
+		export KUDETA_FILES_HELPER
+	fi
+fi
+
 BIN=./kudeta
 [ -x "$BIN" ] || { echo "[kudeta] executable $BIN not found" >&2; exit 1; }
 

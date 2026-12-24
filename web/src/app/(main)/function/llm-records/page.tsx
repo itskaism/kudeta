@@ -148,7 +148,9 @@ export default function LLMRecordsPage() {
   const index = useResource("llm-tasks", () => api.llmTasks());
   const tasks = index.data?.tasks ?? [];
   const selected = selection?.key === key ? selection.record : null;
-  const details = useResource(selected ? String(selected.id) : null, () => api.llmRecordDetail(selected!.id));
+  const details = useResource(selected ? String(selected.id) : null, () =>
+    selected ? api.llmRecordDetail(selected.id) : Promise.reject(new Error("no record selected")),
+  );
   const detail = details.data;
 
   const hasRaw = Boolean(detail?.raw_request || detail?.raw_response);

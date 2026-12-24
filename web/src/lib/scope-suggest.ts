@@ -555,7 +555,7 @@ export function mergeAuthorizedScopeRules(
 }
 
 export function suggestScopeRulesFromText(text: string): ScopeSuggestion {
-  if (!text || !text.trim()) {
+  if (!text?.trim()) {
     return EMPTY_SCOPE_SUGGESTION;
   }
 

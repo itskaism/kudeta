@@ -278,7 +278,7 @@ function AssetSheet({
   const Icon = meta?.icon;
   const assetId = node?.asset_id;
   const references = useResource(assetId ? JSON.stringify([taskId, assetId]) : null, () =>
-    api.taskAssetRefs(taskId, assetId!),
+    assetId ? api.taskAssetRefs(taskId, assetId) : Promise.reject(new Error("no asset selected")),
   );
   const refs = references.data;
 

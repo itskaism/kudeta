@@ -533,6 +533,7 @@ func (p *runStateProvider) Complete(ctx context.Context, request llm.CompletionR
 	if err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}
+	start := time.Now()
 	var (
 		msg        llm.Message
 		stopReason string
@@ -543,6 +544,7 @@ func (p *runStateProvider) Complete(ctx context.Context, request llm.CompletionR
 	} else {
 		msg, stopReason, usage, err = p.Provider.Complete(ctx, prepared)
 	}
+	ObserveLLMCall(RunInfoFrom(ctx).AgentKey, time.Since(start), err != nil)
 	if err != nil {
 		return msg, stopReason, usage, err
 	}
@@ -572,9 +574,16 @@ func (p *runStateProvider) Stream(ctx context.Context, request llm.CompletionReq
 		if stream == nil {
 			stream = p.Provider.Stream
 		}
+		start := time.Now()
+		failed := false
+		defer func() {
+			ObserveLLMCall(RunInfoFrom(ctx).AgentKey, time.Since(start), failed)
+		}()
 		var turnUsage llm.Usage
 		for event, err := range stream(ctx, prepared) {
-			if err == nil {
+			if err != nil {
+				failed = true
+			} else {
 				switch event.Type {
 				case llm.SEMessageStart:
 					turnUsage.Add(event.Usage)
