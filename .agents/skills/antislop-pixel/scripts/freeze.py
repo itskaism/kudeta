@@ -5,7 +5,7 @@ Usage:
                            [--states state2.json state3.json ...] [--no-inline-css] [--no-js]
 
 Reads capture outputs from <workdir> and writes ONLY clean deliverables (`index.html`,
-`styles.css`) into <--out> (defaults to <workdir>). Masks stay in <workdir>.
+`styles.css`) into <--out> (defaults to <workdir>). Masks and targets.json stay in <workdir>.
 """
 import argparse
 import difflib
@@ -13,6 +13,7 @@ import json
 import pathlib
 import re
 import urllib.parse
+from html import escape as html_escape, unescape as html_unescape
 from html.parser import HTMLParser
 
 STATE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -81,14 +82,15 @@ def extract_and_inline_css(head_html, base_url, cached_css=None, inline=True):
         href = re.search(r'href=["\']([^"\']+)', tag)
         if not href:
             return tag
-        url = urllib.parse.urljoin(base_url, href.group(1))
+        url = urllib.parse.urljoin(base_url, html_unescape(href.group(1)))
         if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
             return tag
         if inline and url in cache:
             css = cache[url]
             chunks.append(f"/* {url} */\n{absolutize_css_urls(css, url)}")
             return ""
-        return re.sub(r'href=["\'][^"\']+["\']', f'href="{url}"', tag, count=1)
+        escaped = html_escape(url, quote=True)
+        return re.sub(r'href=["\'][^"\']+["\']', lambda _: f'href="{escaped}"', tag, count=1)
 
     head_html = re.sub(r'<link\b[^>]*rel=["\']?stylesheet["\']?[^>]*>', sub_link, head_html, flags=re.I)
     head_html = re.sub(
@@ -109,8 +111,29 @@ def strip_noise(html):
 
 
 def absolutize_html_attrs(html, base_url):
-    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(base_url))
-    return re.sub(r'(\b(?:href|src)=["\'])/([^/"\'])', rf'\1{origin}/\2', html)
+    def absolute(url):
+        # A bare #fragment stays local, and data:, mailto: or https: is already complete.
+        try:
+            local = not url or url.startswith("#") or urllib.parse.urlsplit(url).scheme
+            return url if local else urllib.parse.urljoin(base_url, url)
+        except ValueError:
+            return url
+
+    def sub_attr(m):
+        name, quote, value = m.group(1), m.group(2), html_unescape(m.group(3))
+        if name == "srcset":
+            full = re.sub(r"((?:[^\s,]\S*)?[^\s,])((?:\s+[^\s,]+)*\s*(?:,|$))",
+                          lambda c: absolute(c.group(1)) + c.group(2), value)
+        else:
+            full = absolute(value.strip())
+        return m.group(0) if full == value else f"{name}={quote}{html_escape(full)}{quote}"
+
+    # Only inside tags, so a code sample shown on the page keeps its text.
+    return re.sub(
+        r"""<[a-z](?:"[^"]*"|'[^']*'|[^>"'])*>""",
+        lambda t: re.sub(r"""\b(href|srcset|src)=(["'])(.*?)\2""", sub_attr, t.group(0), flags=re.S),
+        html, flags=re.I,
+    )
 
 
 def replace_logos_and_media(html, by_id, logos, placeholders):
@@ -388,12 +411,19 @@ def match_base_to_state(base_els, st_els):
     return mapping
 
 
+def media_ids(elements):
+    logos = {el["id"] for el in elements if el.get("isLogo") and el["box"]["w"] > 0 and el["box"]["h"] > 0}
+    placeholders = {el["id"] for el in elements if el.get("isImage") and el["id"] not in logos
+                    and el["box"]["w"] * el["box"]["h"] > PHOTO_AREA}
+    return logos, placeholders
+
+
 def compute_masks(elements, logos, placeholders, dsf):
     masks = []
     for el in elements:
         if el["id"] in logos or el["id"] in placeholders:
             b = el["box"]
-            if b["w"] <= 0 or b["h"] <= 0 or b["x"] + b["w"] <= 0:
+            if b["w"] <= 0 or b["h"] <= 0 or b["x"] + b["w"] <= 0 or b["y"] + b["h"] <= 0:
                 continue
             masks.append({
                 "name": f"{'logo' if el['id'] in logos else 'placeholder'}-{el['id']}",
@@ -423,12 +453,11 @@ def main():
     sheets_path = work / "stylesheets.json"
     cached_css = json.loads(sheets_path.read_text(encoding="utf-8-sig")) if sheets_path.exists() else {}
     dsf = float(dump.get("viewport", {}).get("dsf", 1.0))
-    base_url = dump["url"]
+    base_url = (dump.get("meta") or {}).get("baseURI") or dump["url"]
     els = dump["elements"]
     by_id = {el["id"]: el for el in els}
 
-    logos = {el["id"] for el in els if el.get("isLogo") and el["box"]["w"] > 0 and el["box"]["h"] > 0}
-    placeholders = {el["id"] for el in els if el.get("isImage") and el["id"] not in logos and el["box"]["w"] * el["box"]["h"] > PHOTO_AREA}
+    logos, placeholders = media_ids(els)
 
     cleaned = strip_noise(dom_html)
     head_part, body_part = cleaned.split("</head>", 1)
@@ -446,7 +475,25 @@ def main():
     css_parts.append("/* === Base computed rules === */\n" + rules_from_elements(els, logos, placeholders, nowrap_ids=nowrap_ids))
 
     masks = compute_masks(els, logos, placeholders, dsf)
-    (work / "masks.json").write_text(json.dumps(masks, indent=1), encoding="utf-8")
+    base_masks_path = (work / "masks.json").resolve()
+    base_masks_path.write_text(json.dumps(masks, indent=1), encoding="utf-8")
+
+    # Build batch targets for gate.py --batch --link (mirrors shots.py and record.py).
+    vp = dump.get("viewport") or {}
+    vp_w, vp_h = vp.get("width", 1520), vp.get("height", 848)
+    full_page = bool(dump.get("fullPage", True))
+    html_target = str((out / "index.html").resolve())
+    base_ref = safe_work_path(work, dump.get("screenshot") or "before.png")
+    targets = [{
+        "name": "base",
+        "html": html_target,
+        "ref": str(base_ref),
+        "width": vp_w,
+        "height": vp_h,
+        "dsf": dsf,
+        "masks": str(base_masks_path),
+        "full": full_page,
+    }]
 
     # Process state deltas if --states provided
     portal_html_blocks = []
@@ -525,7 +572,21 @@ def main():
                 if new_frags:
                     portal_html_blocks.append(f'<div class="px-portal" data-portal="{cls_name}">{"".join(new_frags)}</div>')
             css_parts.append("\n".join(st_css))
-            safe_work_path(work, f"{st_name}-masks.json").write_text(json.dumps(masks, indent=1), encoding="utf-8")
+            st_logos, st_placeholders = media_ids(st_els)
+            st_masks = compute_masks(st_els, st_logos, st_placeholders, dsf)
+            st_masks_path = safe_work_path(work, f"{st_name}-masks.json")
+            st_masks_path.write_text(json.dumps(st_masks, indent=1), encoding="utf-8")
+            st_ref = safe_work_path(work, st_data.get("screenshot") or f"{st_name}.png")
+            targets.append({
+                "name": st_name,
+                "html": f"{html_target}?state={idx_s}",
+                "ref": str(st_ref),
+                "width": vp_w,
+                "height": vp_h,
+                "dsf": dsf,
+                "masks": str(st_masks_path),
+                "full": full_page,
+            })
 
     styles_path = out / "styles.css"
     styles_path.write_text("\n\n".join(p for p in css_parts if p), encoding="utf-8")
@@ -554,6 +615,7 @@ def main():
         body_part += extras
 
     (out / "index.html").write_text(head_part + "</head>" + body_part, encoding="utf-8")
+    (work / "targets.json").write_text(json.dumps(targets, indent=1), encoding="utf-8")
     print(f"froze {len(els)} elements -> {out / 'index.html'} + styles.css ({styles_path.stat().st_size // 1024} KB) | masks {len(masks)} | states {len(a.states or [])}")
 
 

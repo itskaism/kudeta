@@ -18,7 +18,7 @@ func TestAntiSlopDirectiveEnabledByDefaultAndToggleable(t *testing.T) {
 	stubAntiSlop(t, nil)
 	got := antiSlopDirective()
 	for _, want := range []string{
-		"Response quality contract (Anti Slop v4.1.2)",
+		"Response quality contract (Anti Slop v4.1.6)",
 		"evidence-first",
 		"em dashes",
 		"completely unchanged",
@@ -55,7 +55,7 @@ func TestAntiSlopInjectedAcrossAllAgentPromptsBeforeLanguageTail(t *testing.T) {
 		{"mainagent", mainAgentSystem("audit target", "/data", "/work")},
 	}
 	for _, tc := range userFacing {
-		antiIdx := strings.Index(tc.sys, "Response quality contract (Anti Slop v4.1.2)")
+		antiIdx := strings.Index(tc.sys, "Response quality contract (Anti Slop v4.1.6)")
 		langIdx := strings.LastIndex(tc.sys, "Output language contract")
 		if antiIdx < 0 {
 			t.Errorf("%s prompt missing full Anti Slop directive", tc.name)
@@ -65,7 +65,7 @@ func TestAntiSlopInjectedAcrossAllAgentPromptsBeforeLanguageTail(t *testing.T) {
 			t.Errorf("%s prompt must keep Output language contract after Anti Slop (anti=%d lang=%d)", tc.name, antiIdx, langIdx)
 		}
 		system, boundary := deferredSystem(tc.sys, DeferredInfo{})
-		if boundary != len(system) || !strings.Contains(system[0], "Response quality contract (Anti Slop v4.1.2)") {
+		if boundary != len(system) || !strings.Contains(system[0], "Response quality contract (Anti Slop v4.1.6)") {
 			t.Errorf("%s Anti Slop directive did not remain in cached prefix", tc.name)
 		}
 	}
@@ -79,7 +79,7 @@ func TestAntiSlopInjectedAcrossAllAgentPromptsBeforeLanguageTail(t *testing.T) {
 		{"retester", chatSystem("retester", "/data", "/work")},
 	}
 	for _, tc := range internalRoles {
-		if strings.Contains(tc.sys, "Response quality contract (Anti Slop v4.1.2)") {
+		if strings.Contains(tc.sys, "Response quality contract (Anti Slop v4.1.6)") {
 			t.Errorf("%s internal role should use compact note, not full Anti Slop directive", tc.name)
 		}
 		compactIdx := strings.Index(tc.sys, "no em dashes")
@@ -104,7 +104,7 @@ func TestAntiSlopInjectedAcrossAllAgentPromptsBeforeLanguageTail(t *testing.T) {
 		{"worker", workerSystem("", "", "/data", "/work")},
 		{"retester", chatSystem("retester", "/data", "/work")},
 	} {
-		if strings.Contains(tc.sys, "Response quality contract (Anti Slop v4.1.2)") || strings.Contains(tc.sys, "no em dashes") {
+		if strings.Contains(tc.sys, "Response quality contract (Anti Slop v4.1.6)") || strings.Contains(tc.sys, "no em dashes") {
 			t.Errorf("%s prompt retained Anti Slop directive/note while disabled", tc.name)
 		}
 	}

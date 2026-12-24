@@ -618,7 +618,7 @@ export default function SystemSettingsPage() {
                   Agent writing style
                 </CardTitle>
                 <CardDescription id="antislop-responses-description">
-                  When on, agents use Anti Slop v4.1.2 prose rules to remove AI filler and formulaic phrasing from chat
+                  When on, agents use Anti Slop v4.1.6 prose rules to remove AI filler and formulaic phrasing from chat
                   replies, reports, findings, and answers to side questions. They leave commands, payloads, code, and
                   verbatim evidence unchanged.
                   <br />

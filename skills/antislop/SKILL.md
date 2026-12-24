@@ -1,10 +1,10 @@
 ---
 name: antislop
-description: "Apply Anti Slop v4.1.2 writing, reporting, copy, UI, and code-comment quality rules to keep outputs concrete, honest, and free of AI filler, buzzwords, em dashes, and template bloat. Invoke before finalizing reports, executive summaries, operator copy, UI text, or code reviews."
+description: "Apply Anti Slop v4.1.6 writing, reporting, copy, UI, and code-comment quality rules to keep outputs concrete, honest, and free of AI filler, buzzwords, em dashes, and template bloat. Invoke before finalizing reports, executive summaries, operator copy, UI text, or code reviews."
 license: MIT
 ---
 
-# Anti Slop (v4.1.2)
+# Anti Slop (v4.1.6)
 
 Write and review prose, vulnerability reports, operator summaries, UI copy, and code comments so every sentence carries real information and reads like a careful human engineer wrote it.
 
@@ -42,7 +42,7 @@ Full repository rules and references live alongside this project; this skill dis
 ## Code comments (when reviewing or writing code)
 
 - Comments explain **why**, invariants, edge cases, or non-obvious trade-offs, never narrating what the next line obviously does.
-- Remove section-divider banners (`// === ... ===`), apologetic/LLM narration ("Here we carefully handle..."), and commented-out dead code.
+- Remove section-divider banners (`// === ... ===`), excuse/apologetic narration ("Here we carefully handle...", "for now we swallow..."), and commented-out dead code.
 
 ## Draft -> Audit -> Final loop (for reports and long copy)
 
@@ -57,4 +57,4 @@ See `references/prose-checklist.md` for the compact pre-send gate.
 
 ---
 
-Adapted from Anti Slop v4.1.2 (MIT, https://antislop.ai.id/) and Humanizer (MIT) for runtime agent output discipline.
+Adapted from Anti Slop v4.1.6 (MIT, https://antislop.ai.id/) and Humanizer (MIT) for runtime agent output discipline.

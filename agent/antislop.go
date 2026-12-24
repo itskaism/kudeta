@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Runtime Anti Slop v4.1.2 prose contract for user-facing AI responses.
+// Runtime Anti Slop v4.1.6 prose contract for user-facing AI responses.
 
 package agent
 
@@ -16,7 +16,7 @@ func antiSlopEnabled() bool {
 	return AntiSlopEnabled()
 }
 
-// antiSlopDirective returns the code-owned Anti Slop v4.1.2 response contract
+// antiSlopDirective returns the code-owned Anti Slop v4.1.6 response contract
 // appended before langDirective in every user-facing agent prompt. It sits
 // inside the static cached system prefix, so it adds no per-turn uncached token
 // cost after turn 1.
@@ -24,7 +24,7 @@ func antiSlopDirective() string {
 	if !antiSlopEnabled() {
 		return ""
 	}
-	return "\n\n**Response quality contract (Anti Slop v4.1.2)**: write direct, plain, evidence-first prose that reads like a careful engineer, not a chatbot." +
+	return "\n\n**Response quality contract (Anti Slop v4.1.6)**: write direct, plain, evidence-first prose that reads like a careful engineer, not a chatbot." +
 		" Lead with the answer, finding, or action taken." +
 		" Skip chatbot openers (\"Great question!\", \"Certainly!\", \"I'd be happy to help\"), meta-announcements (\"Let's dive in\", \"Here's what you need to know\"), fake-candid pauses (\"Honestly?\", \"Here's the thing\"), and chatbot closers (\"I hope this helps\", \"Let me know if you need anything else\")." +
 		" Avoid empty AI buzzwords (delve, leverage, seamless, cutting-edge, robust, pivotal, showcase, tapestry, landscape, game-changer, empower, elevate, testament), significance inflation, weasel attributions (\"experts say\"), vague quantifiers (\"a myriad of\", \"countless\") when a real count or list exists, and participial praise tack-ons (\"ensuring peace of mind\", \"highlighting its impact\")." +
