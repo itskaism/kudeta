@@ -218,6 +218,16 @@ detections/tests/run-all.sh             # Run all eight suites in CI order
 
 These suites run in [`.github/workflows/detections.yml`](.github/workflows/detections.yml) whenever `detections/` or the pinned source paths (`enrich/`, `selfupdate/`, `guard/`, `db/`, `cmd/kudeta/main.go`) change. See [`detections/README.md`](detections/README.md) and [`detections/tests/README.md`](detections/tests/README.md) for the rule index and assertion details.
 
+## AI-assisted contributions and anti-slop policy
+
+Contributors may use AI coding assistants, but every pull request, issue, and security report remains the human author's full responsibility.
+
+- **Disclose AI assistance** in the pull request template when AI generated or substantially edited code, tests, or documentation.
+- **Understand and verify every line.** Do not submit unreviewed bulk changes, speculative refactors, or boilerplate wrappers. Every PR must include the exact commands you ran locally and their observed pass output.
+- **Keep tests behavioral.** Tests must verify real invariants or bug reproductions, not mirror implementation internals or weaken assertions to pass.
+- **Respect repository boundaries and voice.** Follow [`AGENTS.md`](AGENTS.md) and [`DESIGN.md`](DESIGN.md) for UI/copy craft, avoid AI filler in docs and comments, and keep diffs tightly scoped to the stated issue.
+- **Zero tolerance for automated slop submissions.** Unverified, hallucinated, or mass-generated pull requests and security advisories will be closed without review.
+
 ## License
 
 Kudeta is distributed under the **GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)**. By submitting a contribution, you agree that your contribution is released under the same license. If you modify Kudeta and provide it to users over a network, you must make the complete corresponding source code available to those users. Full terms are in [`LICENSE`](LICENSE).

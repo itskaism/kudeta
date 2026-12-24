@@ -248,6 +248,21 @@ func TestEmergencyStopPauseCauseAdmissionGateAndMetrics(t *testing.T) {
 	if recCreate.Code != http.StatusLocked {
 		t.Fatalf("createTask during emergency stop = %d, want 423", recCreate.Code)
 	}
+	recReplay := httptest.NewRecorder()
+	s.replayTraffic(recReplay, httptest.NewRequest(http.MethodPost, "/api/traffic/replay", strings.NewReader(`{"task_id":"1","method":"GET","url":"https://example.test"}`)))
+	if recReplay.Code != http.StatusLocked {
+		t.Fatalf("replayTraffic during emergency stop = %d, want 423", recReplay.Code)
+	}
+	recRetest := httptest.NewRecorder()
+	s.startFindingRetest(recRetest, httptest.NewRequest(http.MethodPost, "/api/exploration/findings/1/retest", strings.NewReader(`{}`)))
+	if recRetest.Code != http.StatusLocked {
+		t.Fatalf("startFindingRetest during emergency stop = %d, want 423", recRetest.Code)
+	}
+	recTool := httptest.NewRecorder()
+	s.pgTestCustomTool(recTool, httptest.NewRequest(http.MethodPost, "/api/tools/custom/test", strings.NewReader(`{"kind":"command","task_id":"1"}`)))
+	if recTool.Code != http.StatusLocked {
+		t.Fatalf("pgTestCustomTool during emergency stop = %d, want 423", recTool.Code)
+	}
 
 	// Metrics endpoint must report emergency stop active = 1 in Prometheus format.
 	recMetrics := httptest.NewRecorder()

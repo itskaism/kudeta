@@ -8,9 +8,10 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
-func TestGatewayLoopPreemptorStopsStagnantWorkerLoop(t *testing.T) {
+func TestGatewayLoopPreemptorStopsStagnantLoopAndRecoversAfterCooldown(t *testing.T) {
 	var upstreamHits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
@@ -21,6 +22,7 @@ func TestGatewayLoopPreemptorStopsStagnantWorkerLoop(t *testing.T) {
 
 	gw, client := gatewayClient(t, Options{Policy: testPolicy(t, "allow "+upstream.URL)})
 	gw.SetLoopPreemptThreshold(3)
+	gw.SetLoopPreemptCooldown(40 * time.Millisecond)
 
 	beforeTotal := TotalLoopPreemptions()
 	for i := 1; i <= 3; i++ {
@@ -53,5 +55,40 @@ func TestGatewayLoopPreemptorStopsStagnantWorkerLoop(t *testing.T) {
 	}
 	if TotalLoopPreemptions() <= beforeTotal {
 		t.Fatalf("TotalLoopPreemptions did not increment: before=%d after=%d", beforeTotal, TotalLoopPreemptions())
+	}
+
+	// After cooldown elapses, fresh requests pass through again.
+	time.Sleep(55 * time.Millisecond)
+	status, _ := response(t, client, http.MethodGet, upstream.URL+"/items/5")
+	if status != http.StatusNotFound {
+		t.Fatalf("post-cooldown status = %d, want 404", status)
+	}
+	if upstreamHits.Load() != 4 {
+		t.Fatalf("post-cooldown upstreamHits = %d, want 4", upstreamHits.Load())
+	}
+}
+
+func TestGatewayLoopPreemptorAllowsVarying200Responses(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"id":%d,"path":%q}`, n, r.URL.Path)
+	}))
+	defer upstream.Close()
+
+	gw, client := gatewayClient(t, Options{Policy: testPolicy(t, "allow "+upstream.URL)})
+	gw.SetLoopPreemptThreshold(3)
+
+	// 6 consecutive 200 OK responses with distinct payloads must NEVER be preempted.
+	for i := 1; i <= 6; i++ {
+		status, _ := response(t, client, http.MethodGet, fmt.Sprintf("%s/items/%d", upstream.URL, i))
+		if status != http.StatusOK {
+			t.Fatalf("req %d false-positive preempted: status=%d want 200", i, status)
+		}
+	}
+	if upstreamHits.Load() != 6 {
+		t.Fatalf("upstreamHits = %d, want 6", upstreamHits.Load())
 	}
 }

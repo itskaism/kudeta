@@ -158,6 +158,9 @@ type testToolReq struct {
 // the editor can debug before saving. Per-kind timeouts apply; the outer
 // ten-minute context is only a backstop.
 func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfEmergencyStopped(w) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return

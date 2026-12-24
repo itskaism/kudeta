@@ -198,6 +198,13 @@ func (g *Gateway) SetLoopPreemptThreshold(n int) {
 	}
 }
 
+// SetLoopPreemptCooldown overrides the preemption cooldown window for this gateway.
+func (g *Gateway) SetLoopPreemptCooldown(d time.Duration) {
+	if g != nil && g.loop != nil {
+		g.loop.setCooldown(d)
+	}
+}
+
 func (g *Gateway) RootPEM() []byte { return append([]byte(nil), g.root...) }
 
 func (g *Gateway) Close() error {
@@ -627,13 +634,13 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 		return
 	}
 	defer resp.Body.Close()
-	g.loop.observe(out.Method, &u, resp.StatusCode)
 	stripHopHeaders(resp.Header)
 	for k, vs := range resp.Header {
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
+	respLocation := resp.Header.Get("Location")
 	observeExchange := func(respBody []byte, respTruncated bool) {
 		if g.opts.Observe == nil {
 			return
@@ -654,6 +661,9 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 
 	bodyless := resp.ContentLength == 0 || out.Method == http.MethodHead ||
 		resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
+	if bodyless {
+		g.loop.observe(out.Method, &u, resp.StatusCode, 0, respLocation, nil)
+	}
 	if g.opts.Observe != nil && bodyless {
 		// Observe before writing headers so empty responses do not reach EOF on
 		// the client before the exchange is recorded.
@@ -669,11 +679,14 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 	}
 
 	// Stream response bytes straight to the client while teeing at most
-	// captureLimit bytes into memory so streaming responses never stall.
+	// captureLimit bytes (or 512 bytes when only loop fingerprinting runs).
 	var capBuf *cappedBuffer
 	var bodySrc io.Reader = resp.Body
 	if g.opts.Observe != nil {
 		capBuf = &cappedBuffer{limit: captureLimit}
+		bodySrc = io.TeeReader(resp.Body, capBuf)
+	} else if !bodyless {
+		capBuf = &cappedBuffer{limit: loopBodyFingerprintBytes}
 		bodySrc = io.TeeReader(resp.Body, capBuf)
 	}
 	dst := io.Writer(w)
@@ -687,8 +700,15 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, tunnel string)
 		holdback = &holdbackWriter{dst: dst, holdAfter: resp.ContentLength - 1}
 		dst = holdback
 	}
-	_, copyErr := io.Copy(dst, bodySrc)
+	copied, copyErr := io.Copy(dst, bodySrc)
 
+	if !bodyless {
+		var prefix []byte
+		if capBuf != nil {
+			prefix = capBuf.bytes()
+		}
+		g.loop.observe(out.Method, &u, resp.StatusCode, copied, respLocation, prefix)
+	}
 	if g.opts.Observe != nil {
 		observeExchange(capBuf.bytes(), capBuf.truncated || copyErr != nil)
 	}

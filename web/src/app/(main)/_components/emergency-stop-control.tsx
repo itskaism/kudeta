@@ -84,6 +84,23 @@ export function useEmergencyStop() {
   return { state, busy, activate, resume, refresh };
 }
 
+export type EmergencyStopController = ReturnType<typeof useEmergencyStop>;
+
+export const EmergencyStopContext = React.createContext<EmergencyStopController | null>(null);
+
+export function EmergencyStopContextButton() {
+  const emergency = React.useContext(EmergencyStopContext);
+  if (!emergency) return null;
+  return (
+    <EmergencyStopHeaderButton
+      state={emergency.state}
+      busy={emergency.busy}
+      onActivate={emergency.activate}
+      onResume={emergency.resume}
+    />
+  );
+}
+
 export function EmergencyStopBanner({
   state,
   busy,

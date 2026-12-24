@@ -11,7 +11,12 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { normalizePathname } from "@/navigation/sidebar/sidebar-items";
 
-import { EmergencyStopBanner, EmergencyStopHeaderButton, useEmergencyStop } from "./emergency-stop-control";
+import {
+  EmergencyStopBanner,
+  EmergencyStopContext,
+  EmergencyStopHeaderButton,
+  useEmergencyStop,
+} from "./emergency-stop-control";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog, SearchTrigger } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
@@ -26,16 +31,22 @@ export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const emergency = useEmergencyStop();
   return (
-    <SearchDialog>
-      {isTaskDetail(pathname) ? (
-        <>
-          <EmergencyStopBanner state={emergency.state} busy={emergency.busy} onResume={() => void emergency.resume()} />
-          {children}
-        </>
-      ) : (
-        <MainChrome emergency={emergency}>{children}</MainChrome>
-      )}
-    </SearchDialog>
+    <EmergencyStopContext.Provider value={emergency}>
+      <SearchDialog>
+        {isTaskDetail(pathname) ? (
+          <>
+            <EmergencyStopBanner
+              state={emergency.state}
+              busy={emergency.busy}
+              onResume={() => void emergency.resume()}
+            />
+            {children}
+          </>
+        ) : (
+          <MainChrome emergency={emergency}>{children}</MainChrome>
+        )}
+      </SearchDialog>
+    </EmergencyStopContext.Provider>
   );
 }
 

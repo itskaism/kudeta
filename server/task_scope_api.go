@@ -179,6 +179,14 @@ func (s *Server) putTaskScope(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.notifyTaskEvents(t.ID)
+	actor := "admin"
+	if op := operatorFrom(r); op != nil && strings.TrimSpace(op.Operator.Username) != "" {
+		actor = op.Operator.Username
+	}
+	s.recordAudit(r.Context(), actor, "task_scope.updated", "task", t.ID, map[string]any{
+		"open":    policy.Open(),
+		"resumed": resumed,
+	})
 	writeJSON(w, 200, taskScopePutDTO{
 		taskScopeDTO: taskScopeDTO{Source: policy.Source(), Digest: policy.Digest(), Open: policy.Open()},
 		Resumed:      resumed,

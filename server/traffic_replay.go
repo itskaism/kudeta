@@ -255,6 +255,9 @@ func sameReplayHost(headerHost, targetHost string, defaultPort int) bool {
 // isolation, rate limiting, and optional traffic capture are enforced identically
 // to agent execution.
 func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfEmergencyStopped(w) {
+		return
+	}
 	if s == nil || s.m == nil {
 		writeErr(w, http.StatusServiceUnavailable, "task manager unavailable")
 		return

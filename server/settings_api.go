@@ -473,6 +473,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	invalidateAssemblyCache()
+	actor := "admin"
+	if op := operatorFrom(r); op != nil && strings.TrimSpace(op.Operator.Username) != "" {
+		actor = op.Operator.Username
+	}
+	s.recordAudit(r.Context(), actor, "settings.updated", "system", "settings", map[string]any{"reloaded_llm": changed})
 	writeJSON(w, 200, s.settingsPayload())
 }
 

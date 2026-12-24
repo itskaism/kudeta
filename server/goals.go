@@ -13,6 +13,7 @@ import (
 
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/guard"
 )
 
 type goalSpec struct {
@@ -304,6 +305,10 @@ func (s *Server) reconcileConcurrency() {
 		}
 		return queued[i].task.ID < queued[j].task.ID
 	})
+	// Do not promote queued tasks while a global emergency stop is active.
+	if guard.GlobalToolFreeze().Active {
+		return
+	}
 	slots := len(queued)
 	if enabled {
 		slots = limit - s.runningTaskCount("")
@@ -345,7 +350,7 @@ func (s *Server) reconcileConcurrency() {
 // reviveTask pulls a terminal/paused task back to running. Plain notifies are
 // swallowed by the terminal gate, so revival must go through admission.
 func (s *Server) reviveTask(t *Task) {
-	if t == nil {
+	if t == nil || guard.GlobalToolFreeze().Active {
 		return
 	}
 	if _, err := s.admitTask(t, "resume"); err != nil {

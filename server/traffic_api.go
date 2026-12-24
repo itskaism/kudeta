@@ -205,6 +205,14 @@ func (s *Server) deleteAllTraffic(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	actor := "admin"
+	if op := operatorFrom(r); op != nil && strings.TrimSpace(op.Operator.Username) != "" {
+		actor = op.Operator.Username
+	}
+	s.recordAudit(r.Context(), actor, "traffic.deleted_all", "traffic", "all", map[string]any{
+		"deleted":   n,
+		"reclaimed": reclaimed,
+	})
 	writeJSON(w, 200, map[string]any{"deleted": n, "reclaimed": reclaimed})
 }
 

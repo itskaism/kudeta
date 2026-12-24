@@ -19,8 +19,11 @@ For example:
 Including the following in your report speeds up triage:
 
 - The affected component and version (release tag or commit hash)
-- Reproduction steps and impact (what it lets an attacker do)
+- Exact file paths and code references in this repository
+- Concrete reproduction steps and observed impact (what it lets an attacker do)
 - If possible, a proof of concept (PoC) and a suggested mitigation
+
+**No unverified AI-generated reports:** automated scanner dumps or LLM-generated vulnerability claims that have not been manually reproduced against real code in this repository will be closed as invalid.
 
 ## Handling process
 

@@ -38,6 +38,11 @@
 - [ ] User-facing text is English, and new UI strings are keys in `web/messages/en.json`.
 - [ ] Commands, payloads, code, URLs and logs remain verbatim.
 
+## AI assistance and human review
+
+- [ ] AI tools were used: <!-- yes / no (if yes, name the scope briefly) -->
+- [ ] I personally read, understood, and tested every line changed in this PR.
+
 ## Authorized use
 
 - [ ] The change does not encourage use outside the [authorized scope](../README.md#authorized-use-and-legal-notice)

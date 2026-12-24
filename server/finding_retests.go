@@ -21,6 +21,7 @@ import (
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
 	"github.com/itskaism/kudeta/evidence"
+	"github.com/itskaism/kudeta/guard"
 	"github.com/itskaism/kudeta/intercept"
 	"github.com/itskaism/kudeta/traffic"
 )
@@ -118,6 +119,9 @@ func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
 // startFindingRetest starts (or rejoins) the single active retest of a finding.
 // A duplicate request while one is pending/running returns it with 200.
 func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
+	if s.rejectIfEmergencyStopped(w) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -278,7 +282,7 @@ func (s *Server) autoQueueFindingRetest(recorded *db.RecordedFinding) {
 // counts as running) and launches them, re-checking the operator/role config so
 // a disabled role leaves work queued instead of burning a failed run.
 func (s *Server) pumpAutoRetests() {
-	if s.m == nil || s.m.pg == nil || s.ctx.Err() != nil {
+	if guard.GlobalToolFreeze().Active || s.m == nil || s.m.pg == nil || s.ctx.Err() != nil {
 		return
 	}
 	retestPumpMu.Lock()
@@ -311,7 +315,7 @@ func (s *Server) pumpAutoRetests() {
 // claim is atomic, so a manual click and the pump cannot double-run one retest.
 // The caller checks the cap for automatic runs.
 func (s *Server) launchRetest(retest *db.FindingRetest, conversation *db.Conversation) bool {
-	if retest == nil || conversation == nil {
+	if guard.GlobalToolFreeze().Active || retest == nil || conversation == nil {
 		return false
 	}
 	busyKey := s.convBusyKey(conversation.ID)

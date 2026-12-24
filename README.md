@@ -60,7 +60,7 @@ flowchart LR
 
 ### 01 · Scope-locked isolated execution
 
-Every HTTP(S) destination, resolved IP, and redirect passes through the scope guard before dialing; the outbound connection uses the admitted numeric IP. Missing or stale policy fails closed. Agent `Bash` and file operations run inside private mount, PID, and network namespaces (`bubblewrap`, `opsec-bash`, `kudeta-files`) with no Docker socket and no host device mounts.
+Every HTTP(S) destination, resolved IP, and redirect passes through the scope guard before dialing; the outbound connection uses the admitted numeric IP. Missing or stale policy fails closed. Agent `Bash` and file operations run inside private mount, PID, and network namespaces (`bubblewrap`, `opsec-bash`, `kudeta-files`) with no Docker socket, `PYTHONSAFEPATH=1`, and no host device mounts. Task credentials can be referenced in HTTP headers via `{{KUDETA_CRED:domain/username}}` placeholders expanded strictly at the egress boundary for matching hosts without entering transcripts or traffic logs. Both the recording proxy and per-session egress gateway preempt stagnant HTTP loops with synthetic `429` responses, and admins can trigger a persistent global **Emergency stop** (`POST /api/system/emergency-stop`) that freezes all tools, pauses active tasks, cancels live chats, and blocks new admissions across restarts.
 
 For rendered pages, enabling the `browser` stdio MCP and `web-browser` skill launches Chromium inside a dedicated namespace with its renderer sandbox and upstream TLS checks intact. Unscoped chat can run configured web searches (`ddgs` needs no API key), while target navigation and `WebFetch` always require an authorized task scope and egress route.
 
@@ -76,7 +76,7 @@ Kudeta ships a searchable catalog of 99 LLM providers in `llmauth/`:
 | Local keyless | 4 | Ollama, vLLM, LM Studio, llama.cpp |
 | Gateway bridges | 8 | Bedrock, Vertex AI, Google AI Ultra, Antigravity CLI, Cursor, Devin, Kiro, Cloudflare Workers AI |
 
-Tokens are encrypted at rest with AES-256-GCM (`llm_oauth_accounts`, `llm_oauth_pool_accounts`) and refreshed in single-flight with per-provider wire headers. Loopback redirect URIs support automatic local callback capture with manual paste-code fallback. Multiple accounts on one profile rotate with session-sticky affinity and per-account 429 cooldowns. Per-task USD and token ceilings (`GET/PUT /api/tasks/{id}/budget`) pause runs automatically on `budget_exceeded` and report prompt-cache hit rates.
+Tokens are encrypted at rest with row-bound AES-256-GCM AAD (`enc:v2:` in `llm_oauth_accounts`, `llm_oauth_pool_accounts`, `llm_profiles`, and `task_credentials`) and refreshed in single-flight with per-provider wire headers. Saved API keys and OAuth credentials are origin- and proxy-pinned so `/api/llm/models` and `/api/llm/test` reject caller-supplied destination overrides or cross-origin redirects. Loopback redirect URIs support automatic local callback capture with manual paste-code fallback, and `/api/llm/discover-local` detects reachable Ollama, LM Studio, and vLLM gateways. Each profile supports RPS, RPM, and in-flight `max_concurrency` caps. Multiple accounts on one profile rotate with session-sticky affinity and per-account 429 cooldowns. Per-task USD and token ceilings (`GET/PUT /api/tasks/{id}/budget`) pause runs automatically on `budget_exceeded` and report prompt-cache hit rates.
 
 ### 03 · Durable coordination and run continuity
 
@@ -90,7 +90,7 @@ A planner owns task goals, PostgreSQL-backed planning todos (`planner_todos`), a
 
 `inspect_image` sends workspace screenshots or captured PNG, JPEG, WebP, and GIF images to the active multimodal model across Anthropic, OpenAI, Ollama, and OpenAI Responses wire formats, enforcing magic-byte validation, a 5 MiB input cap, `os.Root` containment, and untrusted output fencing.
 
-Findings attach request and response snapshots with SHA-256 hashes, carry an evidence version, and require an independent retester to confirm from fresh traffic. A recording MITM proxy, a browser extension for authenticated sessions, and ScopeSentry asset sync feed the same store.
+Findings attach request and response snapshots with SHA-256 hashes, carry an evidence version, distinguish `proof_bound` evidence from `baseline_only` observations, and require an independent retester to confirm from fresh traffic (with `Proof basis` and `Counterevidence` badges in the console). A recording MITM proxy, HAR 1.2 import/export (`POST /api/traffic/import/har`, `GET /api/traffic/export/har?redact=1`), deterministic cross-identity response diffing (`POST /api/traffic/diff-identity`), a standalone read-only stdio MCP server (`cmd/kudeta-mcp-server`), a browser extension for authenticated sessions, and ScopeSentry asset sync feed the same store.
 
 ### 05 · Detection export
 
@@ -107,7 +107,7 @@ Findings and tool behaviors map to Sigma rules, Suricata signatures, a MITRE ATT
 | Node.js | 22.12+ / 24 LTS | Static Next.js console build (CI runs Node 24) |
 | Docker / Linux `bubblewrap` | Current | Container deployment or native isolated executor |
 
-This repository is currently private with no published release tag or public GHCR image yet. Options 1 and 2 below work directly from source today.
+Build from source (Option 1) or build the container image locally (Option 2) directly from `main`. Prebuilt release archives and GHCR container images publish automatically via `.github/workflows/release.yml` when version tags (`v*`) are pushed.
 
 ### Option 1: build and run from source
 
@@ -239,7 +239,7 @@ scripts/backup.sh --with-data          # database dump plus data archive, keep 1
 scripts/backup.sh --keep 7             # database only, keep 7
 ```
 
-Stored secrets (`llm_profiles.api_key`, `llm_oauth_accounts`, `llm_oauth_pool_accounts`, task credentials, notification settings) are sealed with AES-256-GCM using `KUDETA_SECRET_KEY` or `<data-dir>/secret.key` (mode `0600`). Keep the key off-host; a restored database without its matching key cannot decrypt `enc:v1:` rows. Restore steps are in [`deploy/RESTORE.md`](deploy/RESTORE.md).
+Stored secrets (`llm_profiles.api_key`, `llm_oauth_accounts`, `llm_oauth_pool_accounts`, task credentials, notification settings) are sealed with AES-256-GCM using `KUDETA_SECRET_KEY` or `<data-dir>/secret.key` (mode `0600`). Row-bound `enc:v2:` AAD protects against cross-row ciphertext transplants, and startup automatically upgrades legacy `enc:v1:` rows on existing databases. Keep the key off-host; a restored database without its matching key cannot decrypt stored secret rows. Restore steps are in [`deploy/RESTORE.md`](deploy/RESTORE.md). Administrative security events are recorded in PostgreSQL (`GET /api/system/audit-events`), non-secret configuration snapshots export and restore via `/api/system/config-snapshot`, and operational Prometheus metrics are served at `GET /api/system/metrics`.
 
 Upgrade with `./update.sh` or replace the container image and restart (`docker compose up -d kudeta`). Startup skips redundant DDL via `schema_digest` when the embedded `schema.sql` has not changed, and migrates automatically when it has. Keep `jwt.key` if active sessions must survive container replacement.
 

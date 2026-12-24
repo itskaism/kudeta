@@ -81,6 +81,15 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// Hot-apply even when the edited profile is not the active one: with failover
 	// on, any key/model/priority/pool_exclude edit reshapes the chain.
 	s.reapplyActiveProfile()
+	actor := "admin"
+	if op := operatorFrom(r); op != nil && strings.TrimSpace(op.Operator.Username) != "" {
+		actor = op.Operator.Username
+	}
+	s.recordAudit(r.Context(), actor, "llm_profile.saved", "llm_profile", strconv.FormatInt(id, 10), map[string]any{
+		"name":   p.Name,
+		"format": p.Format,
+		"model":  p.Model,
+	})
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 

@@ -44,7 +44,18 @@ func (d *DB) RecordAuditEvent(ctx context.Context, actor, action, resourceType, 
 INSERT INTO audit_events(actor, action, resource_type, resource_id, detail)
 VALUES ($1, $2, $3, $4, $5::jsonb)`,
 		strings.TrimSpace(actor), action, strings.TrimSpace(resourceType), strings.TrimSpace(resourceID), string(raw))
-	return err
+	if err != nil {
+		return err
+	}
+	// Keep audit storage bounded to the newest 10,000 events.
+	_, _ = d.ExecContext(ctx, `
+DELETE FROM audit_events
+WHERE id IN (
+	SELECT id FROM audit_events
+	ORDER BY created_at DESC, id DESC
+	OFFSET 10000
+)`)
+	return nil
 }
 
 // ListAuditEvents returns newest-first administrative audit records, optionally

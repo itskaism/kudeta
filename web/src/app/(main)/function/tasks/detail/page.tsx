@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { EmergencyStopContextButton } from "@/app/(main)/_components/emergency-stop-control";
 import {
   defaultSubTabForSection,
   type InspectorSection,
@@ -600,6 +601,7 @@ function TaskView({ id }: { id: string }) {
             </Button>
             <Separator orientation="vertical" className="mx-0.5 hidden h-4 lg:block" />
             <div className="hidden items-center gap-1 lg:flex">
+              <EmergencyStopContextButton />
               <LayoutControls />
               <ThemeSwitcher />
             </div>

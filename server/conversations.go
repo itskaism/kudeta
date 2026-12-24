@@ -17,6 +17,7 @@ import (
 
 	"github.com/itskaism/kudeta/agent"
 	"github.com/itskaism/kudeta/db"
+	"github.com/itskaism/kudeta/guard"
 	"github.com/itskaism/kudeta/intercept"
 	"github.com/itskaism/kudeta/llmrec"
 	"github.com/itskaism/kudeta/sidequestion"
@@ -634,7 +635,7 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 }
 
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.resolveChatAgent(&db.Conversation{AgentKey: agentKey}) == nil {
+	if guard.GlobalToolFreeze().Active || s.m.pg == nil || s.resolveChatAgent(&db.Conversation{AgentKey: agentKey}) == nil {
 		return
 	}
 	behavior := s.readTriggerBehavior(agentKey)
@@ -794,6 +795,9 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 }
 
 func (s *Server) runTriggeredRun(item triggeredRun) {
+	if guard.GlobalToolFreeze().Active {
+		return
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, recovered)
