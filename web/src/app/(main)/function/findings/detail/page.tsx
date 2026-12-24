@@ -156,7 +156,7 @@ function FindingDetailInner() {
         <ReadStatus resource={result} label={`Finding ${id}`} />
         <TabsContent value="overview" className="mt-0">
           <div className="grid gap-4 lg:grid-cols-3">
-            <div className="flex flex-col gap-4 lg:col-span-2">
+            <div className="flex min-w-0 flex-col gap-4 lg:col-span-2">
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">Digest</CardTitle>
@@ -209,7 +209,7 @@ function FindingDetailInner() {
               </Card>
             </div>
 
-            <div className="flex h-fit flex-col gap-4 lg:sticky lg:top-24">
+            <div className="flex h-fit min-w-0 flex-col gap-4 lg:sticky lg:top-24">
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">Status</CardTitle>

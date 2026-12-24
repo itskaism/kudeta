@@ -250,18 +250,18 @@ export function Cvss4Calculator({
   }
 
   return (
-    <Card className="gap-0 py-0">
+    <Card className="min-w-0 gap-0 overflow-hidden py-0">
       <Collapsible open={open} onOpenChange={setOpen}>
-        <CardHeader className="px-4 py-3">
+        <CardHeader className="min-w-0 px-4 py-3">
           <CollapsibleTrigger asChild>
             <button
               type="button"
-              className="flex min-h-11 w-full cursor-pointer flex-col justify-center gap-2 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-9"
+              className="flex min-h-11 w-full min-w-0 cursor-pointer flex-col justify-center gap-2 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-9"
               aria-expanded={open}
             >
-              <div className="flex items-center justify-between gap-2">
-                <CardTitle className="font-semibold text-sm">CVSS 4.0 Base Score</CardTitle>
-                <div className="flex items-center gap-2">
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <CardTitle className="truncate font-semibold text-sm">CVSS 4.0 Base Score</CardTitle>
+                <div className="flex shrink-0 items-center gap-2">
                   <span className="font-mono font-semibold text-sm tabular-nums">{result.score.toFixed(1)}</span>
                   <span
                     className={cn(
@@ -282,7 +282,7 @@ export function Cvss4Calculator({
                 </div>
               </div>
               <code
-                className="block truncate rounded bg-muted px-2 py-1 font-mono text-muted-foreground text-xs"
+                className="block w-full min-w-0 truncate rounded bg-muted px-2 py-1 font-mono text-muted-foreground text-xs"
                 title={result.vector}
               >
                 {result.vector}

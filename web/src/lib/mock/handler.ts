@@ -57,8 +57,58 @@ const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
-const mockRetests: FindingRetest[] = [];
+const mockRetests: FindingRetest[] = [
+  {
+    id: 1,
+    finding_id: 12,
+    conversation_id: 101,
+    status: "completed",
+    verdict: "reproduced",
+    notes: "Independent retester verified unauthenticated /api/import deserialization on fresh session.",
+    summary:
+      "Reproduced unauthenticated Fastjson @type deserialization on shop.acme.example/api/import with fresh SHA-256 bound traffic snapshot.",
+    evidence: "POST /api/import triggered out-of-band callback and confirmed command execution under www-data.",
+    error: "",
+    created_at: D.T("2026-07-26T02:10:00Z"),
+    started_at: D.T("2026-07-26T02:10:04Z"),
+    finished_at: D.T("2026-07-26T02:11:32Z"),
+  },
+  {
+    id: 2,
+    finding_id: 1,
+    conversation_id: 102,
+    status: "completed",
+    verdict: "reproduced",
+    notes: "Verify error-based SQLi on www.acme.example/search without prior cookies.",
+    summary: "Confirmed MSSQL conversion error echo on unauthenticated GET /search?q= payload; fresh traffic attached.",
+    evidence: "Response echoed Microsoft SQL Server version string via CONVERT(int,@@version).",
+    error: "",
+    created_at: D.T("2026-07-26T02:25:00Z"),
+    started_at: D.T("2026-07-26T02:25:03Z"),
+    finished_at: D.T("2026-07-26T02:26:11Z"),
+  },
+  {
+    id: 3,
+    finding_id: 4,
+    conversation_id: 103,
+    status: "completed",
+    verdict: "fixed",
+    notes: "Retest reflected XSS after output encoding patch.",
+    summary: "Output encoding now escapes < and > in search result title; script payload no longer executes.",
+    evidence: "GET /search?q=<script>alert(1)</script> rendered &lt;script&gt; verbatim in HTML body.",
+    error: "",
+    created_at: D.T("2026-07-26T03:05:00Z"),
+    started_at: D.T("2026-07-26T03:05:02Z"),
+    finished_at: D.T("2026-07-26T03:05:44Z"),
+  },
+];
 const mockRetestMessages: Record<number, Activity[]> = {};
+let mockEmergencyStop: { active: boolean; reason: string; updated_by: string; updated_at: string } = {
+  active: false,
+  reason: "",
+  updated_by: "",
+  updated_at: "",
+};
 
 const mockExchangeById = new Map((D.traffic.exchanges ?? []).map((exchange) => [exchange.id, exchange]));
 
@@ -95,7 +145,7 @@ const mockEvidenceBodies: Record<string, { req: string; resp: string }> = {
   "x-8": { req: "", resp: '{"order_id":1001,"user_id":42,"amount":199.00}' },
   "x-9": {
     req: "",
-    resp: '{"order_id":1002,"user_id":77,"amount":1299.00,"address":"Chaoyang, Beijing ****","phone":"138****6021"}',
+    resp: '{"order_id":1002,"user_id":77,"amount":1299.00,"address":"100 Example Way, Suite 400","phone":"+1-555-0199"}',
   },
   "x-15": {
     req: '{"@type":"com.sun.rowset.JdbcRowSetImpl","dataSourceName":"ldap://attacker/Exploit","autoCommit":true}',
@@ -269,7 +319,7 @@ const mockRuntimeAgents: RuntimeAgent[] = [
     state: "paused",
     generation: 1,
     depth: 2,
-    brief: "Map object authorization boundaries on api.acme.com.",
+    brief: "Map object authorization boundaries on api.acme.example.",
     context: "",
     context_node_ids: [],
     tool_names: ["http_request"],
@@ -293,9 +343,9 @@ const mockRuntimeMessages: RuntimeMessage[] = [
     state: "acknowledged",
     sender_name: "Operator",
     recipient_name: "Injection prober",
-    created_at: "2026-07-24T09:10:00Z",
-    delivered_at: "2026-07-24T09:10:02Z",
-    acknowledged_at: "2026-07-24T09:11:00Z",
+    created_at: D.T("2026-07-26T03:38:00Z"),
+    delivered_at: D.T("2026-07-26T03:38:02Z"),
+    acknowledged_at: D.T("2026-07-26T03:39:00Z"),
   },
   {
     id: 2,
@@ -306,13 +356,30 @@ const mockRuntimeMessages: RuntimeMessage[] = [
     sender_generation: 2,
     delivery_generation: 1,
     client_id: "seed-2",
-    body: "Parameter is injectable; moving to a UNION proof next.",
+    body: "Parameter q is injectable on www.acme.example/search; attached raw MSSQL error proof snapshot.",
     kind: "message",
-    state: "delivered",
+    state: "acknowledged",
     sender_name: "Injection prober",
     recipient_name: "Coordinator",
-    created_at: "2026-07-24T09:14:00Z",
-    delivered_at: "2026-07-24T09:14:01Z",
+    created_at: D.T("2026-07-26T03:44:00Z"),
+    delivered_at: D.T("2026-07-26T03:44:01Z"),
+    acknowledged_at: D.T("2026-07-26T03:44:20Z"),
+  },
+  {
+    id: 3,
+    exploration_id: 1,
+    sender_id: 902,
+    recipient_id: 900,
+    sender_generation: 1,
+    delivery_generation: 1,
+    client_id: "seed-3",
+    body: "Confirmed Critical Fastjson RCE on shop.acme.example/api/import (CVSS 10.0, CWE-502). Handing off to retester.",
+    kind: "result",
+    state: "delivered",
+    sender_name: "API auth mapper",
+    recipient_name: "Coordinator",
+    created_at: D.T("2026-07-26T03:52:00Z"),
+    delivered_at: D.T("2026-07-26T03:52:01Z"),
   },
 ];
 const mockSpawnReplays = new Map<string, { signature: string; agentID: number }>();
@@ -572,7 +639,18 @@ type MockTaskArchive = TaskArchive & { snapshot: MockTaskArchiveSnapshot };
 const mockTaskArchives: MockTaskArchive[] = [];
 let nextMockTaskArchiveId = 1;
 const mockTaskAssetIds = new Map(D.tasks.map((task, index) => [task.id, index + 1]));
-const mockTaskScopes = new Map<string, TaskScopeRow[]>();
+const mockTaskScopes = new Map<string, TaskScopeRow[]>([
+  [
+    "t-acme-web",
+    [
+      { id: 101, task_id: 1, kind: "root_domain", domain: "acme.example", source: "manual" },
+      { id: 102, task_id: 1, kind: "cidr", net: "10.10.10.0/24", source: "manual" },
+    ],
+  ],
+  ["t-acme-api", [{ id: 103, task_id: 2, kind: "subdomain", domain: "api.acme.example", source: "manual" }]],
+  ["t-shop-pay", [{ id: 104, task_id: 3, kind: "subdomain", domain: "shop.acme.example", source: "manual" }]],
+  ["t-vpn-edge", [{ id: 105, task_id: 4, kind: "root_domain", domain: "acme.example", source: "manual" }]],
+]);
 type MockTaskAssetSource = Pick<Asset, "task_source" | "task_source_summary" | "task_source_node_id">;
 const mockTaskAssetSources = new Map<string, MockTaskAssetSource>();
 let nextMockTaskAssetId = D.tasks.length + 1;
@@ -1148,14 +1226,15 @@ function mockProfileResolution(profileId: number | undefined, source: TaskLLMRes
   if (!profile) {
     return { name: "", format: "", model: "", source, available: false, reason: "LLM configuration not found" };
   }
+  const available = Boolean(profile.api_key_hint || profile.oauth_provider || profile.format === "ollama");
   return {
     profile_id: Number(profile.id),
     name: profile.name,
     format: profile.format,
     model: profile.model,
     source,
-    available: Boolean(profile.api_key_hint),
-    reason: profile.api_key_hint ? undefined : "LLM configuration has no API key set",
+    available,
+    reason: available ? undefined : "LLM configuration has no API key set",
   };
 }
 
@@ -1334,7 +1413,7 @@ function route(
       created_at: new Date().toISOString(),
     };
     mockTokens.push(record);
-    return { token: `ftx_mock_${record.id}`, record };
+    return { token: `kdt_mock_${record.id}`, record };
   }
   if (segments[0] === "auth" && segments[1] === "tokens" && method === "DELETE") return { ok: true };
 
@@ -1858,6 +1937,20 @@ function route(
   if (segments[0] === "tasks" && segments[2] === "asset-refs")
     return D.assetRefsFor(Number(query.get("asset_id") ?? 0));
 
+  if (segments[0] === "tasks" && segments[2] === "authorized-scope" && segments.length === 3) {
+    const scopeRows = mockTaskScopes.get(segments[1]) ?? [];
+    const defaultSource = scopeRows
+      .map((row) => `allow ${row.domain ?? row.net ?? row.value ?? "acme.example"}`)
+      .join("\n");
+    const source = method === "PUT" ? String(body.source ?? defaultSource) : defaultSource;
+    return {
+      source,
+      digest: "sha256:8f4e2a1c9d0b7e6f5a4c3b2a19080706",
+      open: !source.trim(),
+      rule_count: source.trim() ? source.trim().split("\n").length : 0,
+      updated_at: D.T("2026-07-26T03:45:00Z"),
+    };
+  }
   if (segments[0] === "tasks" && segments[2] === "scope" && segments.length === 3 && method === "GET") {
     return { scope: mockTaskScopes.get(segments[1]) ?? [] };
   }
@@ -1890,38 +1983,44 @@ function route(
     return {
       by_profile: [
         {
-          profile_name: "default",
-          calls: 60,
-          tasks: 4,
-          input_tokens: 1570000,
-          output_tokens: 110000,
-          cache_read_tokens: 1120000,
-          cache_write_tokens: 140000,
+          profile_name: "Anthropic Claude",
+          calls: 48,
+          tasks: 3,
+          input_tokens: 1926800,
+          output_tokens: 147520,
+          cache_read_tokens: 1291400,
+          cache_write_tokens: 192000,
+        },
+        {
+          profile_name: "OpenAI Codex",
+          calls: 16,
+          tasks: 1,
+          input_tokens: 233000,
+          output_tokens: 18700,
+          cache_read_tokens: 120000,
+          cache_write_tokens: 22000,
         },
       ],
-      daily: [
+      daily: D.dailyTokens.flatMap((bucket, idx) => [
         {
-          profile_name: "default",
-          date: "2026-08-18",
-          input_tokens: 520000,
-          output_tokens: 38000,
-          cache_read_tokens: 370000,
+          profile_name: "Anthropic Claude",
+          date: bucket.date,
+          input_tokens: bucket.input_tokens,
+          output_tokens: bucket.output_tokens,
+          cache_read_tokens: bucket.cache_read_tokens,
         },
-        {
-          profile_name: "default",
-          date: "2026-08-19",
-          input_tokens: 640000,
-          output_tokens: 45000,
-          cache_read_tokens: 460000,
-        },
-        {
-          profile_name: "default",
-          date: "2026-08-20",
-          input_tokens: 410000,
-          output_tokens: 27000,
-          cache_read_tokens: 290000,
-        },
-      ],
+        ...(idx % 2 === 0
+          ? [
+              {
+                profile_name: "OpenAI Codex",
+                date: bucket.date,
+                input_tokens: Math.round(bucket.input_tokens * 0.28),
+                output_tokens: Math.round(bucket.output_tokens * 0.25),
+                cache_read_tokens: Math.round(bucket.cache_read_tokens * 0.22),
+              },
+            ]
+          : []),
+      ]),
     };
 
   if (path === "/llm/records/by-model")
@@ -2530,8 +2629,149 @@ function route(
   if (path === "/traffic" && method === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && method === "DELETE") return { deleted: (body.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
+  if (path === "/traffic/passive" && method === "GET") {
+    return {
+      enabled: true,
+      count: 4,
+      findings: [
+        {
+          rule_id: "exposed-git-head",
+          severity: "high",
+          title: "Exposed .git/HEAD repository metadata",
+          host: "www.acme.example",
+          path_template: "/.git/HEAD",
+          exchange_id: "x-3",
+          sample_url: "https://www.acme.example/.git/HEAD",
+          evidence: "HTTP 200 text/plain returning ref: refs/heads/main",
+          count: 1,
+        },
+        {
+          rule_id: "missing-csp-header",
+          severity: "medium",
+          title: "Missing Content-Security-Policy header on authenticated admin console",
+          host: "admin.acme.example",
+          path_template: "/dashboard",
+          exchange_id: "x-6",
+          sample_url: "https://admin.acme.example/dashboard",
+          evidence: "HTML document served without Content-Security-Policy or X-Frame-Options",
+          count: 3,
+        },
+        {
+          rule_id: "weak-session-cookie",
+          severity: "medium",
+          title: "Session cookie missing SameSite and HttpOnly attributes",
+          host: "admin.acme.example",
+          path_template: "/login",
+          exchange_id: "x-5",
+          sample_url: "https://admin.acme.example/login",
+          evidence: "Set-Cookie: sid=... lacks HttpOnly and SameSite=Lax/Strict",
+          count: 1,
+        },
+        {
+          rule_id: "server-error-disclosure",
+          severity: "low",
+          title: "Internal server error response exposes stack trace details",
+          host: "shop.acme.example",
+          path_template: "/api/import",
+          exchange_id: "x-15",
+          sample_url: "https://shop.acme.example/api/import",
+          evidence: "HTTP 500 JSON payload includes Fastjson class loader exception frame",
+          count: 2,
+        },
+      ],
+    };
+  }
+  if (path === "/traffic/replay" && method === "POST") {
+    return {
+      status: 200,
+      status_text: "200 OK",
+      headers: { "Content-Type": ["application/json"], "X-Replay-Scope": ["admitted"] },
+      body: '{"order_id":1002,"user_id":77,"amount":1299.00,"address":"100 Example Way, Suite 400"}',
+      body_truncated: false,
+      duration_ms: 42,
+      bytes: 85,
+      exchange_id: "x-9",
+    };
+  }
+  if (path === "/traffic/diff-identity" && method === "POST") {
+    return {
+      exchange_id_a: String(body.exchange_id_a ?? "x-8"),
+      exchange_id_b: String(body.exchange_id_b ?? "x-9"),
+      status_a: 200,
+      status_b: 200,
+      length_a: 640,
+      length_b: 655,
+      similarity: 0.91,
+      likely_idor: true,
+      summary: "Both identities received HTTP 200 with high structural similarity (0.91) and cross-user PII fields.",
+      added_keys: ["address", "phone"],
+      changed_keys: ["order_id", "user_id", "amount"],
+      removed_keys: [],
+    };
+  }
   if (path === "/traffic") return D.traffic;
   if (path === "/traffic/exchange") return D.trafficDetail;
+  if (path === "/system/emergency-stop" && method === "GET") return { ...mockEmergencyStop };
+  if (path === "/system/emergency-stop" && method === "POST") {
+    mockEmergencyStop = {
+      active: true,
+      reason: String(body.reason ?? "Operator triggered emergency stop"),
+      updated_by: "KUDETA",
+      updated_at: new Date().toISOString(),
+    };
+    return { ...mockEmergencyStop, paused_tasks: 2, cancelled_chats: 1 };
+  }
+  if (path === "/system/emergency-resume" && method === "POST") {
+    mockEmergencyStop = { active: false, reason: "", updated_by: "KUDETA", updated_at: new Date().toISOString() };
+    return { ...mockEmergencyStop };
+  }
+  if (path === "/system/audit-events" && method === "GET") {
+    return {
+      events: [
+        {
+          id: 104,
+          actor: "KUDETA",
+          action: "task.scope_saved",
+          target: "t-acme-web",
+          detail: "Authorized scope locked to *.acme.example and 10.10.10.0/24",
+          created_at: D.T("2026-07-26T03:45:00Z"),
+        },
+        {
+          id: 103,
+          actor: "KUDETA",
+          action: "finding.retest_completed",
+          target: "f-12",
+          detail: "Verdict reproduced (proof_bound); fresh SHA-256 traffic snapshot bound",
+          created_at: D.T("2026-07-26T02:11:32Z"),
+        },
+        {
+          id: 102,
+          actor: "KUDETA",
+          action: "llm.profile_saved",
+          target: "Anthropic Claude",
+          detail: "Updated max_concurrency=6 and OAuth PKCE pool affinity",
+          created_at: D.T("2026-07-26T01:30:00Z"),
+        },
+      ],
+    };
+  }
+  if (path === "/system/config-snapshot" && method === "GET") {
+    return { exported_at: new Date().toISOString(), settings: D.settings, agents: D.agents.length };
+  }
+  if (path === "/llm/discover-local" && method === "GET") {
+    return {
+      providers: [
+        {
+          id: "ollama",
+          name: "Ollama",
+          format: "ollama",
+          base_url: "http://127.0.0.1:11434/v1",
+          reachable: true,
+          models: ["qwen3:32b", "deepseek-r1:32b"],
+        },
+      ],
+    };
+  }
   if (path === "/settings" && method === "GET") return D.settings;
   if (path === "/settings" && method === "PUT") return { ...D.settings, ...body };
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
@@ -2830,7 +3070,52 @@ function route(
     };
   }
   if (segments[0] === "llm" && segments[1] === "oauth" && segments[3] === "accounts" && method === "GET") {
-    return { profile_id: segments[2], accounts: [] };
+    const profileId = segments[2];
+    if (profileId === "1") {
+      return {
+        profile_id: profileId,
+        accounts: [
+          {
+            id: "oa-1",
+            provider_id: "anthropic",
+            auth_mode: "oauth_pkce",
+            email: "operator@acme.example",
+            is_primary: true,
+            active: true,
+            on_cooldown: false,
+            refreshable: true,
+          },
+          {
+            id: "oa-2",
+            provider_id: "anthropic",
+            auth_mode: "oauth_pkce",
+            email: "secondary@acme.example",
+            is_primary: false,
+            active: true,
+            on_cooldown: false,
+            refreshable: true,
+          },
+        ],
+      };
+    }
+    if (profileId === "2") {
+      return {
+        profile_id: profileId,
+        accounts: [
+          {
+            id: "oa-3",
+            provider_id: "openai-codex",
+            auth_mode: "oauth_pkce",
+            email: "backup@acme.example",
+            is_primary: true,
+            active: true,
+            on_cooldown: false,
+            refreshable: true,
+          },
+        ],
+      };
+    }
+    return { profile_id: profileId, accounts: [] };
   }
 
   if (segments.at(-1) === "side-questions") {

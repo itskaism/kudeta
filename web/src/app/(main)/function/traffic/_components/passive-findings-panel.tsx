@@ -150,11 +150,11 @@ export function PassiveFindingsPanel({ host, hostQuery, onHostChange, onInspectE
                             {meta.label}
                           </span>
                         </TableCell>
-                        <TableCell className="max-w-xs">
+                        <TableCell className="max-w-xs whitespace-normal break-words">
                           <div className="font-medium text-foreground">{finding.title}</div>
                           <code className="font-mono text-muted-foreground text-xs">{finding.rule_id}</code>
                         </TableCell>
-                        <TableCell className="max-w-xs font-mono text-xs">
+                        <TableCell className="max-w-[200px] font-mono text-xs">
                           <div className="truncate font-medium" title={finding.host}>
                             {finding.host}
                           </div>
@@ -163,7 +163,7 @@ export function PassiveFindingsPanel({ host, hostQuery, onHostChange, onInspectE
                           </div>
                         </TableCell>
                         <TableCell className="text-right font-mono text-xs tabular-nums">{finding.count}</TableCell>
-                        <TableCell className="max-w-sm">
+                        <TableCell className="max-w-[260px]">
                           {finding.evidence ? (
                             <code
                               className="block truncate rounded bg-muted px-2 py-1 font-mono text-foreground text-xs"

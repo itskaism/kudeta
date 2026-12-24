@@ -36,13 +36,17 @@ Run Kudeta only against systems you own or have written permission to test. The 
 
 ## Console preview
 
-| Login | Sessions workspace |
+| Overview dashboard | Findings triage |
 | :---: | :---: |
-| ![Login](screenshots/login.png) | ![Sessions workspace](screenshots/dashboard.png) |
+| ![Overview dashboard](screenshots/dashboard.png) | ![Findings triage](screenshots/findings.png) |
 
-| Agent Hub and inter-agent IRC | AI providers and OAuth pool |
+| Finding detail, CVSS 4.0 and Proof basis | Agent Hub and inter-agent IRC |
 | :---: | :---: |
-| ![Agent Hub and inter-agent IRC](screenshots/tasks.png) | ![AI providers and OAuth pool](screenshots/settings.png) |
+| ![Finding detail, CVSS 4.0 and Proof basis](screenshots/finding-detail.png) | ![Agent Hub and inter-agent IRC](screenshots/tasks.png) |
+
+| Traffic workbench, HAR 1.2 and Repeater | AI providers, OAuth pool and role routing |
+| :---: | :---: |
+| ![Traffic workbench, HAR 1.2 and Repeater](screenshots/traffic.png) | ![AI providers, OAuth pool and role routing](screenshots/settings.png) |
 
 ## Architecture
 
