@@ -62,7 +62,7 @@ flowchart LR
 
 Every HTTP(S) destination, resolved IP, and redirect passes through the scope guard before dialing; the outbound connection uses the admitted numeric IP. Missing or stale policy fails closed. Agent `Bash` and file operations run inside private mount, PID, and network namespaces (`bubblewrap`, `opsec-bash`, `kudeta-files`) with no Docker socket, `PYTHONSAFEPATH=1`, and no host device mounts. Task credentials can be referenced in HTTP headers via `{{KUDETA_CRED:domain/username}}` placeholders expanded strictly at the egress boundary for matching hosts without entering transcripts or traffic logs. Both the recording proxy and per-session egress gateway preempt stagnant HTTP loops with synthetic `429` responses, and admins can trigger a persistent global **Emergency stop** (`POST /api/system/emergency-stop`) that freezes all tools, pauses active tasks, cancels live chats, and blocks new admissions across restarts.
 
-For rendered pages, enabling the `browser` stdio MCP and `web-browser` skill launches Chromium inside a dedicated namespace with its renderer sandbox and upstream TLS checks intact. Unscoped chat can run configured web searches (`ddgs` needs no API key), while target navigation and `WebFetch` always require an authorized task scope and egress route.
+For rendered pages, enabling the `browser` stdio MCP and `web-browser` skill launches Chromium inside a dedicated namespace with its renderer sandbox and upstream TLS checks intact, with separate `worker` and `reserved` slot pools so background runs cannot starve interactive sessions. Unscoped chat can run configured web searches (`ddgs` needs no API key), while target navigation and `WebFetch` always require an authorized task scope and egress route.
 
 ### 02 · Multi-provider LLM auth, OAuth pool, and budgets
 
@@ -83,18 +83,25 @@ Tokens are encrypted at rest with row-bound AES-256-GCM AAD (`enc:v2:` in `llm_o
 A planner owns task goals, PostgreSQL-backed planning todos (`planner_todos`), and intents. Named workers write facts and findings back to the graph, exchange durable mailbox messages, support per-worker `effort` overrides (`low`/`medium`/`high`/`max`), and synchronize through batch `await_agents` (`all`/`any`). Oversized untrusted outputs spill automatically to SHA-256 workspace artifacts with head, signal, and tail previews under Norma's 30 KB limit. Delegation cannot widen the saved scope.
 
 - `ask_operator` pauses for structured choices and optional notes in the transcript. Decline, expiry, cancellation, and interrupted runs never count as consent, and replies never widen scope.
-- `Bash` and `Monitor` retain process receipts and output artifacts with hard `timeout_ms` deadlines. `TaskStop` cancels current-run processes; restarts mark surviving receipts interrupted rather than resuming them.
-- `checkpoint_context` stores run-fenced summaries, evidence references, decisions, and remaining work so fresh requests retain active scope and decisions across history compaction.
+- `Bash` and `Monitor` stream live stdout/stderr progress into the console transcript and retain process receipts and output artifacts with hard `timeout_ms` deadlines. `TaskStop` cancels current-run processes; restarts mark surviving receipts interrupted rather than resuming them.
+- `checkpoint_context`, the built-in `compactor` role, and deterministic 0-token auto-checkpoints (triggered when an intent exhausts its step budget) retain run-fenced summaries, evidence references, active scope, and key decisions across history compaction.
+- Runtime prose output uses the Anti Slop v4.1.6 response contract (`antislop_responses`, enabled by default under System Settings and paired with `skills/antislop`) to keep operator reports direct and evidence-grounded.
 
 ### 04 · Multimodal vision and evidence-bound findings
 
 `inspect_image` sends workspace screenshots or captured PNG, JPEG, WebP, and GIF images to the active multimodal model across Anthropic, OpenAI, Ollama, and OpenAI Responses wire formats, enforcing magic-byte validation, a 5 MiB input cap, `os.Root` containment, and untrusted output fencing.
 
-Findings attach request and response snapshots with SHA-256 hashes, carry an evidence version, distinguish `proof_bound` evidence from `baseline_only` observations, and require an independent retester to confirm from fresh traffic (with `Proof basis` and `Counterevidence` badges in the console). A recording MITM proxy, HAR 1.2 import/export (`POST /api/traffic/import/har`, `GET /api/traffic/export/har?redact=1`), deterministic cross-identity response diffing (`POST /api/traffic/diff-identity`), a standalone read-only stdio MCP server (`cmd/kudeta-mcp-server`), a browser extension for authenticated sessions, and ScopeSentry asset sync feed the same store.
+Findings attach request and response snapshots with SHA-256 hashes, carry an evidence version, distinguish `proof_bound` evidence from `baseline_only` observations, persist structured FIRST CVSS 4.0 vectors/scores and CWE IDs (`PATCH /api/exploration/findings/{id}`), and require an independent retester to confirm from fresh traffic (with `Proof basis` and `Counterevidence` badges in the console). Reports export to **SARIF 2.1.0**, print-ready self-contained **HTML**, **Markdown**, **CSV**, and **JSON**.
+
+A recording MITM proxy, **Passive findings** scanner (`GET /api/traffic/passive`), **HTTP Repeater** (`POST /api/traffic/replay`), side-by-side **Comparer** with deterministic cross-identity response diffing (`POST /api/traffic/diff-identity`), HAR 1.2 import/export (`POST /api/traffic/import/har`, `GET /api/traffic/export/har?redact=1`), a standalone read-only stdio MCP server (`cmd/kudeta-mcp-server`), a browser extension for authenticated sessions, and ScopeSentry asset sync feed the same store.
 
 ### 05 · Detection export
 
 Findings and tool behaviors map to Sigma rules, Suricata signatures, a MITRE ATT&CK navigator layer, and MISP indicator exports under [`detections/`](detections/). The full control inventory, tool matrix, and deliberate limits (wireless, Windows provisioning, Neo4j, GPU) are documented in [`docs/KUDETA.md`](docs/KUDETA.md).
+
+### 06 · Headless CI scanning
+
+`kudeta scan` runs non-interactive authorized engagements against a live Kudeta instance (`--url`, `--token`, `--target`, `--scope`, `--goal`, `--timeout-minutes`), exits non-zero when confirmed findings meet `--fail-on` (`critical|high|medium|low|none`), and writes `--sarif`, `--html`, and `--json` reports directly for CI artifacts.
 
 ## Install
 
@@ -117,17 +124,25 @@ cd kudeta
 cd web && npm ci && npm run build:static && cd ..
 rsync -a --delete web/out/ server/webui/dist/
 CGO_ENABLED=0 go build -tags embedui -o kudeta ./cmd/kudeta
+
+# On Linux, isolated execution also needs the two namespace helpers on PATH / /usr/local/bin:
+CGO_ENABLED=0 go build -o /usr/local/bin/kudeta-egress-relay ./cmd/kudeta-egress-relay
+CGO_ENABLED=0 go build -o /usr/local/bin/kudeta-files ./cmd/kudeta-files
+
+# Optional standalone read-only stdio MCP server for external clients:
+CGO_ENABLED=0 go build -o kudeta-mcp-server ./cmd/kudeta-mcp-server
+
 cp config.example.json config.json   # fill in database settings
 ./start.sh                           # http://localhost:8787
 ```
 
-Open `http://localhost:8787`. First startup routes to `/setup`, which requires the one-time setup token printed on the `[auth]` console line (or pinned via `KUDETA_SETUP_TOKEN`) before setting the admin password. `start.sh` restarts crashed processes with backoff; for background runs use `nohup ./start.sh >kudeta.log 2>&1 &`.
+Open `http://localhost:8787`. First startup routes to `/setup`, which requires the one-time setup token printed on the `[auth]` console line (or pinned via `KUDETA_SETUP_TOKEN`) before setting the admin password. `start.sh` restarts crashed processes with backoff; for background runs use `nohup ./start.sh >kudeta.log 2>&1 &`. On native Linux builds, `kudeta-egress-relay` is resolved from `PATH` and `kudeta-files` defaults to `/usr/local/bin/kudeta-files` (override with `KUDETA_FILES_HELPER`).
 
-Only `-tags embedui` embeds the frontend into the Go binary. `./build.sh --release` builds cross-platform archives (`KUDETA_TARGETS` narrows targets; `--upx` is opt-in because UPX breaks under some security policies).
+Only `-tags embedui` embeds the frontend into the Go binary. `./build.sh --release` builds cross-platform archives including the companion helpers (`KUDETA_TARGETS` narrows targets; `--upx` is opt-in because UPX breaks under some security policies).
 
 ### Option 2: build the container locally
 
-The Dockerfiles ship a pre-built Go binary so no Go or Node compilation runs inside the image. Build the embedded binary first:
+The Dockerfiles copy a pre-built main `kudeta` binary (with the static UI embedded) from `dist/<arch>/kudeta` and compile only the three small helper binaries (`kudeta-egress-relay`, `kudeta-files`, `kudeta-mcp-server`) in a lightweight Go builder stage. Build the main embedded binary first:
 
 ```bash
 cd web && npm ci && npm run build:static && cd ..
@@ -251,10 +266,13 @@ Contributors do **not** need the full runtime Docker image to work on Go package
 
 | Path | Responsibility | Local verification |
 |---|---|---|
-| `agent/` | Planner, workers, tool catalog, browser isolation, vision, output shaping | `go test -race ./agent` |
+| `cmd/` | Entrypoints: `kudeta` (server + `scan` CLI), `kudeta-egress-relay`, `kudeta-files`, `kudeta-mcp-server` | `go build ./cmd/...` |
+| `agent/` | Planner, workers, `compactor`, tool catalog, browser isolation, vision, output shaping | `go test -race ./agent` |
 | `llmauth/`, `llmpool/` | 99-provider catalog, OAuth PKCE, Device-Code, callback listener, credential pool | `go test -race ./llmauth ./llmpool` |
-| `server/`, `db/` | REST/SSE API, HTTP gzip/ETag, task budgets, PostgreSQL persistence | `KUDETA_PG_DSN=... go test ./db ./server` |
+| `server/`, `db/` | REST/SSE API, HTTP gzip/ETag, task budgets, audit events, PostgreSQL persistence | `KUDETA_PG_DSN=... go test ./db ./server` |
 | `scope/`, `egress/`, `guard/` | Scope guard, IP-pinned egress relay, execution boundaries | `go test -race ./scope ./egress ./guard` |
+| `traffic/`, `intercept/`, `enrich/` | Recording MITM proxy, HAR 1.2, passive scanner, identity diffing, HTTP enrichment | `go test -race ./traffic ./intercept ./enrich` |
+| `report/`, `notify/` | SARIF 2.1.0, self-contained HTML, Markdown/CSV/JSON exports, alert notifications | `go test -race ./report ./notify` |
 | `web/` | Next.js 16 calm console UI (TypeScript, Tailwind, shadcn/ui, Vitest) | `cd web && npm run check && npx tsc --noEmit && npx vitest run` |
 | `detections/` | Sigma, Suricata, ATT&CK layer, MISP indicators and tests | `detections/tests/run-all.sh` |
 | `deploy/arsenal/`, `scripts/benchmark/` | Arsenal wrappers and model-free benchmark fixtures | `python3 -m unittest discover -s deploy/arsenal -q` |
@@ -285,4 +303,4 @@ Full rules, commit format, isolated PostgreSQL recipes, and detection-test contr
 
 Kudeta is licensed under **AGPL-3.0-or-later**. The codebase began from [ARTEX](https://github.com/Autumn-27/ARTEX), an autonomous pentesting project by Autumn-27. You may run, modify, and host it; if you expose a modified version over a network, publish its source. The CLA lets a contributor grant relicensing rights for their own contribution without replacing inherited or third-party license terms.
 
-The approval-detail layout follows [AegisHook](https://github.com/RuoJi6/AegisHook/blob/main/web/src/components/CallDetail.vue). ScopeSentry sync targets [Autumn-27/ScopeSentry](https://github.com/Autumn-27/ScopeSentry); agent tooling uses the [norma SDK](https://github.com/Autumn-27/norma). Third-party tool licenses stay with their packages.
+The approval-detail layout follows [AegisHook](https://github.com/RuoJi6/AegisHook/blob/main/web/src/components/CallDetail.vue). ScopeSentry sync targets [Autumn-27/ScopeSentry](https://github.com/Autumn-27/ScopeSentry); agent tooling builds on the [norma SDK](https://github.com/Autumn-27/norma) via the maintained [BaaRai/Norma](https://github.com/BaaRai/Norma) `v0.4.14` fork in `go.mod`. Third-party tool licenses stay with their packages.
