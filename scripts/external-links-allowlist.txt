@@ -12,8 +12,3 @@
 # and its release pages are no longer publicly reachable (404, checked
 # 2026-11-06). docs/defense.md keeps the link because the attribution must stay.
 https://github.com/Autumn-27/ARTEX
-
-# The product repository is private, so an unauthenticated probe gets 404 for
-# pages that exist once it is public. Drop these entries at publication.
-https://github.com/itskaism/kudeta/issues/new/choose
-https://github.com/itskaism/kudeta/releases
