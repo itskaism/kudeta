@@ -352,6 +352,20 @@ export function ProviderLoginDialog({
 
   const missingEnv = Boolean(selected?.env_required && selected.env_required.length > 0 && !selected.env_configured);
 
+  const alternativeProvider = React.useMemo(() => {
+    const altId = session?.recommended_alternative || selected?.recommended_alternative;
+    if (!altId) return null;
+    return providers.find((item) => item.id === altId) ?? null;
+  }, [providers, selected, session]);
+
+  function switchToAlternative() {
+    if (!alternativeProvider) return;
+    restart();
+    setSelected(alternativeProvider);
+    setModel(targetProfile?.model ?? alternativeProvider.default_model);
+    setDomain("");
+  }
+
   async function startFlow(event: React.FormEvent) {
     event.preventDefault();
     if (!selected || starting || missingEnv) return;
@@ -488,7 +502,7 @@ export function ProviderLoginDialog({
                   id="provider-search"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Search Anthropic, Codex, Copilot, Kimi, DeepSeek, Ollama…"
+                  placeholder="Search Anthropic, Codex, Antigravity, Copilot, Kimi, Ollama…"
                   className="pl-9"
                 />
               </div>
@@ -590,6 +604,18 @@ export function ProviderLoginDialog({
                 {selected.description?.trim() && (
                   <p className="text-muted-foreground text-sm leading-relaxed">{selected.description.trim()}</p>
                 )}
+                {selected.loopback_blocked && alternativeProvider && (
+                  <div className="bg-muted/40 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-xs leading-relaxed">
+                    <span className="text-muted-foreground">
+                      Docker cannot receive the local browser callback automatically. Switch to{" "}
+                      <span className="text-foreground font-medium">{alternativeProvider.name}</span> to sign in without
+                      copying a redirect URL.
+                    </span>
+                    <Button type="button" size="sm" variant="outline" onClick={switchToAlternative}>
+                      Use Device Code
+                    </Button>
+                  </div>
+                )}
                 {missingEnv && selected.env_required && (
                   <div
                     role="alert"
@@ -656,10 +682,17 @@ export function ProviderLoginDialog({
                 const manualPasteForm = (
                   <form onSubmit={completePKCE} className="grid grid-cols-1 gap-3">
                     {session.auto_callback === false && (
-                      <p className="bg-muted/40 text-muted-foreground rounded-md border px-3 py-2 text-xs leading-relaxed">
-                        Docker or remote hosts cannot catch the local redirect automatically, so paste the redirect URL
-                        or authorization code below to complete sign-in.
-                      </p>
+                      <div className="bg-muted/40 text-muted-foreground flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs leading-relaxed">
+                        <span>
+                          Docker or remote hosts cannot catch the local redirect automatically, so paste the redirect
+                          URL or authorization code below to complete sign-in.
+                        </span>
+                        {alternativeProvider && (
+                          <Button type="button" size="sm" variant="outline" onClick={switchToAlternative}>
+                            Use Device Code instead
+                          </Button>
+                        )}
+                      </div>
                     )}
                     <p className="text-muted-foreground text-sm">
                       {session.instructions || "Paste the code or the full address from the redirected tab."}

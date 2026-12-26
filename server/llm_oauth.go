@@ -266,8 +266,30 @@ func (s *Server) oauthPoolForProfile(ctx context.Context, pg *db.DB, profileID i
 }
 
 func (s *Server) pgListLLMProviders(w http.ResponseWriter, r *http.Request) {
+	inDocker := oauthInDocker()
+	providers := llmauth.PublicCatalog()
+	if inDocker {
+		for i := range providers {
+			if spec, ok := llmauth.Lookup(providers[i].ID); ok && spec.PKCE != nil {
+				redir := spec.PKCE.RedirectURI
+				for _, envName := range spec.PKCE.RedirectURIEnv {
+					if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+						redir = v
+						break
+					}
+				}
+				if listenAddr, _, isLoopback := llmauth.ParseLoopbackRedirectURI(redir); isLoopback && oauthDockerLoopbackBlocked(r, listenAddr) {
+					providers[i].LoopbackBlocked = true
+				}
+			}
+			if providers[i].AuthMode == llmauth.AuthGatewayBridge && strings.HasPrefix(providers[i].BaseURL, "http://127.0.0.1:") {
+				providers[i].BaseURL = strings.Replace(providers[i].BaseURL, "http://127.0.0.1:", "http://host.docker.internal:", 1)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"providers": llmauth.PublicCatalog(),
+		"providers": providers,
+		"in_docker": inDocker,
 	})
 }
 
@@ -384,6 +406,9 @@ func (s *Server) pgStartLLMOAuth(w http.ResponseWriter, r *http.Request) {
 		}
 		if autoCallbackReason != "" {
 			resp["auto_callback_reason"] = autoCallbackReason
+			if autoCallbackReason == "docker_loopback_unreachable" && spec.RecommendedAlternative != "" {
+				resp["recommended_alternative"] = spec.RecommendedAlternative
+			}
 		}
 		if callbackURL != "" {
 			resp["callback_url"] = callbackURL

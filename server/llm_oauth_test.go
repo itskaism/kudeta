@@ -637,10 +637,11 @@ func TestLLMOAuthDockerLoopbackUnreachableRoute(t *testing.T) {
 		t.Fatalf("start status=%d body=%s", rec.Code, rec.Body)
 	}
 	var started struct {
-		SessionID          string `json:"session_id"`
-		AutoCallback       bool   `json:"auto_callback"`
-		AutoCallbackReason string `json:"auto_callback_reason"`
-		CallbackURL        string `json:"callback_url"`
+		SessionID              string `json:"session_id"`
+		AutoCallback           bool   `json:"auto_callback"`
+		AutoCallbackReason     string `json:"auto_callback_reason"`
+		RecommendedAlternative string `json:"recommended_alternative"`
+		CallbackURL            string `json:"callback_url"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil {
 		t.Fatal(err)
@@ -651,8 +652,47 @@ func TestLLMOAuthDockerLoopbackUnreachableRoute(t *testing.T) {
 	if started.AutoCallbackReason != "docker_loopback_unreachable" {
 		t.Fatalf("expected auto_callback_reason=docker_loopback_unreachable, got %q", started.AutoCallbackReason)
 	}
+	if started.RecommendedAlternative != "openai-codex-device" {
+		t.Fatalf("expected recommended_alternative=openai-codex-device, got %q", started.RecommendedAlternative)
+	}
 	if started.CallbackURL != "" {
 		t.Fatalf("expected empty callback_url when loopback skipped, got %q", started.CallbackURL)
+	}
+
+	// Verify /api/llm/providers marks loopback_blocked and rewrites local bridge URLs for Docker.
+	listReq := httptest.NewRequest(http.MethodGet, "http://localhost:8787/api/llm/providers", nil)
+	listRec := httptest.NewRecorder()
+	s.pgListLLMProviders(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list providers status=%d body=%s", listRec.Code, listRec.Body)
+	}
+	var catalogResp struct {
+		InDocker  bool                         `json:"in_docker"`
+		Providers []llmauth.PublicProviderInfo `json:"providers"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &catalogResp); err != nil {
+		t.Fatal(err)
+	}
+	if !catalogResp.InDocker {
+		t.Fatal("expected in_docker=true in Docker mode")
+	}
+	foundCodex, foundGateway := false, false
+	for _, p := range catalogResp.Providers {
+		if p.ID == "openai-codex" {
+			foundCodex = true
+			if !p.LoopbackBlocked || p.RecommendedAlternative != "openai-codex-device" {
+				t.Fatalf("unexpected Docker codex metadata: %+v", p)
+			}
+		}
+		if p.ID == "omp-auth-gateway" {
+			foundGateway = true
+			if p.BaseURL != "http://host.docker.internal:4000/v1" {
+				t.Fatalf("expected Docker omp-auth-gateway base_url rewritten to host.docker.internal, got %q", p.BaseURL)
+			}
+		}
+	}
+	if !foundCodex || !foundGateway {
+		t.Fatalf("missing expected providers in catalog: codex=%v gateway=%v", foundCodex, foundGateway)
 	}
 	// Confirm the loopback port was NOT bound by the container.
 	ln, err := net.Listen("tcp", freeAddr)
