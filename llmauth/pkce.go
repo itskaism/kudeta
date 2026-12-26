@@ -161,6 +161,26 @@ func ExtractOpenAICodexIdentity(accessToken, idToken string) (accountID, email s
 	return accountID, email
 }
 
+// ExtractOpenAICodexResidency reads the workspace residency claim from a Codex
+// JWT access token. Region-pinned enterprise ChatGPT workspaces reject Codex
+// requests with HTTP 401 unless x-openai-internal-codex-residency echoes it.
+func ExtractOpenAICodexResidency(accessToken string) string {
+	claims := DecodeJWTClaims(accessToken)
+	if claims == nil {
+		return ""
+	}
+	authObj, ok := claims["https://api.openai.com/auth"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	for _, key := range []string{"chatgpt_data_residency", "chatgpt_compute_residency"} {
+		if v, ok := authObj[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 // lookupJSONPath reads a dotted field path like "data.zai.access_token".
 func lookupJSONPath(root map[string]any, path string) string {
 	if root == nil || path == "" {

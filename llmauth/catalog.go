@@ -26,12 +26,15 @@ const (
 type HeaderStyle string
 
 const (
-	HeaderStandard          HeaderStyle = ""                  // use SDK default (x-api-key for anthropic, Bearer for openai)
-	HeaderAnthropicOAuth    HeaderStyle = "anthropic_oauth"   // Bearer + anthropic-beta: oauth-2025-04-20, strip x-api-key
-	HeaderBearerStripAPIKey HeaderStyle = "bearer_strip_key"  // Bearer, strip x-api-key (Anthropic proxy gateways)
-	HeaderOpenAICodex       HeaderStyle = "openai_codex"      // Bearer + chatgpt-account-id + originator
-	HeaderGitHubCopilot     HeaderStyle = "github_copilot"    // Bearer (exchanged Copilot token) + Copilot headers
-	HeaderKimiCLI           HeaderStyle = "kimi_cli"          // Bearer + X-Msh-Platform / device headers
+	HeaderStandard          HeaderStyle = ""                   // use SDK default (x-api-key for anthropic, Bearer for openai)
+	HeaderAnthropicOAuth    HeaderStyle = "anthropic_oauth"    // Bearer + Claude Code OAuth headers and system prefix
+	HeaderBearerStripAPIKey HeaderStyle = "bearer_strip_key"   // Bearer, strip x-api-key (Anthropic proxy gateways)
+	HeaderOpenAICodex       HeaderStyle = "openai_codex"       // Bearer + Codex headers + Responses body/models shaper
+	HeaderGitHubCopilot     HeaderStyle = "github_copilot"     // Bearer (exchanged Copilot token) + Copilot headers
+	HeaderKimiCLI           HeaderStyle = "kimi_cli"           // Bearer + X-Msh-Platform / device headers
+	HeaderXAIOAuth          HeaderStyle = "xai_oauth"          // Bearer + x-grok-conv-id + non-effort SKU body shaper
+	HeaderGoogleAntigravity HeaderStyle = "google_antigravity" // OAuth + Cloud Code Assist wire translation (Antigravity)
+	HeaderGoogleGeminiCLI   HeaderStyle = "google_gemini_cli"  // OAuth + Cloud Code Assist wire translation (Gemini CLI)
 )
 
 // PKCESpec configures an OAuth 2.0 authorization-code (+ optional PKCE) login.
@@ -41,7 +44,8 @@ type PKCESpec struct {
 	UserInfoURL        string
 	ClientID           string
 	ClientIDEnv        []string
-	ClientSecretEnv    []string // optional BYO client secret env (never hardcoded in source)
+	ClientSecret       string   // public desktop installed-app client secret when required by the IdP
+	ClientSecretEnv    []string // optional env override for client secret
 	RedirectURI        string
 	RedirectURIEnv     []string
 	Scopes             []string
@@ -54,11 +58,14 @@ type PKCESpec struct {
 	// "" = standard OAuth2 authorization_code, "openrouter" = OpenRouter /auth/keys,
 	// "zai" = Z.AI json code exchange.
 	CustomTokenStyle string
-	AccessTokenPath  string // dot-path; default "access_token"
-	RefreshTokenPath string // dot-path; default "refresh_token"
-	NoExpiry         bool
-	Refreshable      bool
-	Instructions     string
+	// PostExchangeStyle runs provider-specific post-exchange provisioning:
+	// "zai_mint_key", "google_antigravity", "google_gemini_cli".
+	PostExchangeStyle string
+	AccessTokenPath   string // dot-path; default "access_token"
+	RefreshTokenPath  string // dot-path; default "refresh_token"
+	NoExpiry          bool
+	Refreshable       bool
+	Instructions      string
 }
 
 // DeviceSpec configures an OAuth 2.0 device-code authorization flow.
@@ -75,7 +82,8 @@ type DeviceSpec struct {
 	ExtraHeaders    map[string]string
 	// CustomStyle handles provider-specific device flows:
 	// "" = RFC 8628 standard, "github_copilot" = GitHub device + Copilot bearer exchange,
-	// "openai_codex" = ChatGPT deviceauth/usercode + deviceauth/token -> oauth/token.
+	// "openai_codex" = ChatGPT deviceauth/usercode + deviceauth/token -> oauth/token,
+	// "muse_code" = Meta OIDC device + POST api.meta.ai/muse-code/key API-key minting.
 	CustomStyle  string
 	Refreshable  bool
 	NoExpiry     bool
@@ -93,32 +101,35 @@ type ProviderSpec struct {
 	DefaultModel  string      `json:"default_model"`
 	SampleModels  []string    `json:"sample_models,omitempty"`
 	HeaderStyle   HeaderStyle `json:"-"`
-	SupportsDomain bool       `json:"supports_domain,omitempty"` // e.g. GitHub Enterprise / GitLab self-hosted
-	EnvRequired   []string    `json:"env_required,omitempty"`    // e.g. BYO OAuth client envs
-	KeyURL        string      `json:"key_url,omitempty"`
-	KeyHint       string      `json:"key_hint,omitempty"`
-	Description   string      `json:"description,omitempty"`
-	PKCE          *PKCESpec   `json:"-"`
-	Device        *DeviceSpec `json:"-"`
+	SupportsDomain         bool        `json:"supports_domain,omitempty"`         // e.g. GitHub Enterprise / GitLab self-hosted
+	EnvRequired            []string    `json:"env_required,omitempty"`            // e.g. BYO OAuth client envs
+	RecommendedAlternative string      `json:"recommended_alternative,omitempty"` // headless/device fallback when loopback is unreachable
+	KeyURL                 string      `json:"key_url,omitempty"`
+	KeyHint                string      `json:"key_hint,omitempty"`
+	Description            string      `json:"description,omitempty"`
+	PKCE                   *PKCESpec   `json:"-"`
+	Device                 *DeviceSpec `json:"-"`
 }
 
 // PublicProviderInfo is the JSON-safe projection served by GET /api/llm/providers.
 type PublicProviderInfo struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Category       string   `json:"category"`
-	AuthMode       AuthMode `json:"auth_mode"`
-	Format         string   `json:"format"`
-	BaseURL        string   `json:"base_url"`
-	DefaultModel   string   `json:"default_model"`
-	SampleModels   []string `json:"sample_models,omitempty"`
-	SupportsDomain bool     `json:"supports_domain,omitempty"`
-	EnvRequired    []string `json:"env_required,omitempty"`
-	EnvConfigured  bool     `json:"env_configured"`
-	KeyURL         string   `json:"key_url,omitempty"`
-	KeyHint        string   `json:"key_hint,omitempty"`
-	Description    string   `json:"description,omitempty"`
-	Refreshable    bool     `json:"refreshable"`
+	ID                     string   `json:"id"`
+	Name                   string   `json:"name"`
+	Category               string   `json:"category"`
+	AuthMode               AuthMode `json:"auth_mode"`
+	Format                 string   `json:"format"`
+	BaseURL                string   `json:"base_url"`
+	DefaultModel           string   `json:"default_model"`
+	SampleModels           []string `json:"sample_models,omitempty"`
+	SupportsDomain         bool     `json:"supports_domain,omitempty"`
+	EnvRequired            []string `json:"env_required,omitempty"`
+	EnvConfigured          bool     `json:"env_configured"`
+	RecommendedAlternative string   `json:"recommended_alternative,omitempty"`
+	LoopbackBlocked        bool     `json:"loopback_blocked,omitempty"`
+	KeyURL                 string   `json:"key_url,omitempty"`
+	KeyHint                string   `json:"key_hint,omitempty"`
+	Description            string   `json:"description,omitempty"`
+	Refreshable            bool     `json:"refreshable"`
 }
 
 // PublicInfo projects a ProviderSpec for the UI, checking whether any required
@@ -133,21 +144,22 @@ func (p ProviderSpec) PublicInfo() PublicProviderInfo {
 	}
 	refreshable := (p.PKCE != nil && p.PKCE.Refreshable) || (p.Device != nil && p.Device.Refreshable)
 	return PublicProviderInfo{
-		ID:             p.ID,
-		Name:           p.Name,
-		Category:       p.Category,
-		AuthMode:       p.AuthMode,
-		Format:         p.Format,
-		BaseURL:        p.BaseURL,
-		DefaultModel:   p.DefaultModel,
-		SampleModels:   append([]string(nil), p.SampleModels...),
-		SupportsDomain: p.SupportsDomain,
-		EnvRequired:    append([]string(nil), p.EnvRequired...),
-		EnvConfigured:  configured,
-		KeyURL:         p.KeyURL,
-		KeyHint:        p.KeyHint,
-		Description:    p.Description,
-		Refreshable:    refreshable,
+		ID:                     p.ID,
+		Name:                   p.Name,
+		Category:               p.Category,
+		AuthMode:               p.AuthMode,
+		Format:                 p.Format,
+		BaseURL:                p.BaseURL,
+		DefaultModel:           p.DefaultModel,
+		SampleModels:           append([]string(nil), p.SampleModels...),
+		SupportsDomain:         p.SupportsDomain,
+		EnvRequired:            append([]string(nil), p.EnvRequired...),
+		EnvConfigured:          configured,
+		RecommendedAlternative: p.RecommendedAlternative,
+		KeyURL:                 p.KeyURL,
+		KeyHint:                p.KeyHint,
+		Description:            p.Description,
+		Refreshable:            refreshable,
 	}
 }
 
@@ -245,6 +257,13 @@ func bridgePreset(id, name, format, defaultURL, defaultModel, desc string) Provi
 	}
 }
 
+func resolveCodexOriginator() string {
+	if v := strings.TrimSpace(os.Getenv("KUDETA_CODEX_ORIGINATOR")); v != "" {
+		return v
+	}
+	return "omp"
+}
+
 func buildCatalog() []ProviderSpec {
 	const anthropicClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 	const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -259,16 +278,17 @@ func buildCatalog() []ProviderSpec {
 			AuthMode:     AuthOAuthPKCE,
 			Format:       "anthropic",
 			BaseURL:      "https://api.anthropic.com",
-			DefaultModel: "claude-sonnet-4-5",
-			SampleModels: []string{"claude-opus-4-6", "claude-sonnet-4-5", "claude-haiku-4-5"},
+			DefaultModel: "claude-sonnet-4-6",
+			SampleModels: []string{"claude-opus-4-6", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-haiku-4-5"},
 			HeaderStyle:  HeaderAnthropicOAuth,
-			Description:  "Sign in with your Claude Pro/Max subscription using OAuth 2.0 PKCE.",
+			Description:  "Sign in with your Claude Pro/Max subscription using OAuth 2.0 PKCE and Claude Code wire compatibility.",
 			PKCE: &PKCESpec{
 				AuthorizeURL:       "https://claude.ai/oauth/authorize",
 				TokenURL:           "https://api.anthropic.com/v1/oauth/token",
 				ClientID:           anthropicClientID,
 				RedirectURI:        "https://console.anthropic.com/oauth/code/callback",
-				Scopes:             []string{"org:create_api_key", "user:profile", "user:inference"},
+				RedirectURIEnv:     []string{"ANTHROPIC_OAUTH_REDIRECT_URI"},
+				Scopes:             []string{"org:create_api_key", "user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload"},
 				UsePKCE:            true,
 				UseState:           true,
 				TokenBodyJSON:      true,
@@ -285,8 +305,8 @@ func buildCatalog() []ProviderSpec {
 			AuthMode:     AuthOAuthPKCE,
 			Format:       "anthropic",
 			BaseURL:      "https://api.anthropic.com",
-			DefaultModel: "claude-sonnet-4-5",
-			SampleModels: []string{"claude-opus-4-6", "claude-sonnet-4-5", "claude-haiku-4-5"},
+			DefaultModel: "claude-sonnet-4-6",
+			SampleModels: []string{"claude-opus-4-6", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-haiku-4-5"},
 			HeaderStyle:  HeaderAnthropicOAuth,
 			Description:  "Long-lived OAuth 2.0 PKCE token for Claude Pro/Max accounts.",
 			PKCE: &PKCESpec{
@@ -294,6 +314,7 @@ func buildCatalog() []ProviderSpec {
 				TokenURL:           "https://api.anthropic.com/v1/oauth/token",
 				ClientID:           anthropicClientID,
 				RedirectURI:        "https://console.anthropic.com/oauth/code/callback",
+				RedirectURIEnv:     []string{"ANTHROPIC_OAUTH_REDIRECT_URI"},
 				Scopes:             []string{"user:inference"},
 				UsePKCE:            true,
 				UseState:           true,
@@ -305,32 +326,93 @@ func buildCatalog() []ProviderSpec {
 			},
 		},
 		{
-			ID:           "openai-codex",
-			Name:         "ChatGPT Plus/Pro (Codex Subscription)",
-			Category:     "oauth",
-			AuthMode:     AuthOAuthPKCE,
-			Format:       "openai-responses",
-			BaseURL:      "https://chatgpt.com/backend-api/codex",
-			DefaultModel: "gpt-5.3-codex",
-			SampleModels: []string{"gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"},
-			HeaderStyle:  HeaderOpenAICodex,
-			Description:  "Sign in with ChatGPT Plus/Pro via OAuth 2.0 PKCE and auto-refresh.",
+			ID:                     "openai-codex",
+			Name:                   "ChatGPT Plus/Pro (Codex Subscription)",
+			Category:               "oauth",
+			AuthMode:               AuthOAuthPKCE,
+			Format:                 "openai-responses",
+			BaseURL:                "https://chatgpt.com/backend-api/codex",
+			DefaultModel:           "gpt-5.4",
+			SampleModels:           []string{"gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"},
+			HeaderStyle:            HeaderOpenAICodex,
+			RecommendedAlternative: "openai-codex-device",
+			Description:            "Sign in with ChatGPT Plus/Pro via OAuth 2.0 PKCE and auto-refresh. In Docker, use Device Code if localhost:1455 cannot be reached automatically.",
 			PKCE: &PKCESpec{
 				AuthorizeURL:       "https://auth.openai.com/oauth/authorize",
 				TokenURL:           "https://auth.openai.com/oauth/token",
 				ClientID:           codexClientID,
 				RedirectURI:        "http://localhost:1455/auth/callback",
-				Scopes:             []string{"openid", "profile", "email", "offline_access"},
+				Scopes:             []string{"openid", "profile", "email", "offline_access", "api.connectors.read", "api.connectors.invoke"},
 				UsePKCE:            true,
 				UseState:           true,
 				StandardAuthParams: true,
 				ExtraAuthParams: map[string]string{
 					"id_token_add_organizations": "true",
 					"codex_cli_simplified_flow":  "true",
-					"originator":                 "kudeta",
+					"originator":                 resolveCodexOriginator(),
 				},
 				Refreshable:  true,
-				Instructions: "Complete OpenAI login in your browser, then paste the final http://localhost:1455/auth/callback?... URL from your browser address bar.",
+				Instructions: "Complete OpenAI login in your browser. If the browser shows connection refused on localhost:1455, copy the full http://localhost:1455/auth/callback?... URL from your address bar and paste it below.",
+			},
+		},
+		{
+			ID:           "google-antigravity",
+			Name:         "Antigravity (Gemini 3, Claude, GPT-OSS)",
+			Category:     "oauth",
+			AuthMode:     AuthOAuthPKCE,
+			Format:       "openai",
+			BaseURL:      "https://daily-cloudcode-pa.googleapis.com",
+			DefaultModel: "gemini-3.1-pro",
+			SampleModels: []string{"gemini-3.1-pro", "gemini-3-flash-agent", "claude-sonnet-4-6", "claude-opus-4-6-thinking"},
+			HeaderStyle:  HeaderGoogleAntigravity,
+			EnvRequired:  []string{"KUDETA_ANTIGRAVITY_CLIENT_ID", "KUDETA_ANTIGRAVITY_CLIENT_SECRET"},
+			Description:  "Native Google OAuth 2.0 PKCE + Cloud Code Assist project onboarding and wire translation for Antigravity (configure KUDETA_ANTIGRAVITY_CLIENT_ID and KUDETA_ANTIGRAVITY_CLIENT_SECRET in server env, or use OMP Auth Gateway).",
+			PKCE: &PKCESpec{
+				AuthorizeURL:       "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL:           "https://oauth2.googleapis.com/token",
+				UserInfoURL:        "https://www.googleapis.com/oauth2/v1/userinfo?alt=json",
+				ClientIDEnv:        []string{"KUDETA_ANTIGRAVITY_CLIENT_ID"},
+				ClientSecretEnv:    []string{"KUDETA_ANTIGRAVITY_CLIENT_SECRET"},
+				RedirectURI:        "http://127.0.0.1:51121/oauth-callback",
+				RedirectURIEnv:     []string{"KUDETA_ANTIGRAVITY_REDIRECT_URI"},
+				Scopes:             []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile", "https://www.googleapis.com/auth/cclog", "https://www.googleapis.com/auth/experimentsandconfigs"},
+				UsePKCE:            true,
+				UseState:           true,
+				StandardAuthParams: true,
+				ExtraAuthParams:    map[string]string{"access_type": "offline", "prompt": "consent"},
+				PostExchangeStyle:  "google_antigravity",
+				Refreshable:        true,
+				Instructions:       "Sign in with your Google account. If running in Docker or remotely, copy the full http://127.0.0.1:51121/oauth-callback?... URL from your browser address bar and paste it below.",
+			},
+		},
+		{
+			ID:           "google-gemini-cli",
+			Name:         "Google Cloud Code Assist (Gemini CLI)",
+			Category:     "oauth",
+			AuthMode:     AuthOAuthPKCE,
+			Format:       "openai",
+			BaseURL:      "https://cloudcode-pa.googleapis.com",
+			DefaultModel: "gemini-3.1-pro-preview",
+			SampleModels: []string{"gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash"},
+			HeaderStyle:  HeaderGoogleGeminiCLI,
+			EnvRequired:  []string{"KUDETA_GEMINI_CLI_CLIENT_ID", "KUDETA_GEMINI_CLI_CLIENT_SECRET"},
+			Description:  "Native Google OAuth 2.0 PKCE + Cloud Code Assist project onboarding and wire translation for Gemini CLI (configure KUDETA_GEMINI_CLI_CLIENT_ID and KUDETA_GEMINI_CLI_CLIENT_SECRET in server env, or use OMP Auth Gateway).",
+			PKCE: &PKCESpec{
+				AuthorizeURL:       "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL:           "https://oauth2.googleapis.com/token",
+				UserInfoURL:        "https://www.googleapis.com/oauth2/v1/userinfo?alt=json",
+				ClientIDEnv:        []string{"KUDETA_GEMINI_CLI_CLIENT_ID"},
+				ClientSecretEnv:    []string{"KUDETA_GEMINI_CLI_CLIENT_SECRET"},
+				RedirectURI:        "http://127.0.0.1:8085/oauth2callback",
+				RedirectURIEnv:     []string{"KUDETA_GEMINI_CLI_REDIRECT_URI"},
+				Scopes:             []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"},
+				UsePKCE:            true,
+				UseState:           true,
+				StandardAuthParams: true,
+				ExtraAuthParams:    map[string]string{"access_type": "offline", "prompt": "consent"},
+				PostExchangeStyle:  "google_gemini_cli",
+				Refreshable:        true,
+				Instructions:       "Sign in with your Google account. If running in Docker or remotely, copy the full http://127.0.0.1:8085/oauth2callback?... URL from your browser address bar and paste it below.",
 			},
 		},
 		{
@@ -365,10 +447,10 @@ func buildCatalog() []ProviderSpec {
 			AuthMode:     AuthOAuthPKCE,
 			Format:       "anthropic",
 			BaseURL:      "https://api.z.ai/api/anthropic",
-			DefaultModel: "glm-4.5",
-			SampleModels: []string{"glm-4.5", "glm-4.5-air"},
+			DefaultModel: "glm-5.3",
+			SampleModels: []string{"glm-5.3", "glm-5.2", "glm-4.5"},
 			HeaderStyle:  HeaderBearerStripAPIKey,
-			Description:  "Sign in to your Z.AI GLM Coding Plan account.",
+			Description:  "Sign in to your Z.AI GLM Coding Plan account and mint a durable coding API key automatically.",
 			PKCE: &PKCESpec{
 				AuthorizeURL:       "https://chat.z.ai/api/oauth/authorize",
 				TokenURL:           "https://zcode.z.ai/api/v1/oauth/token",
@@ -381,10 +463,11 @@ func buildCatalog() []ProviderSpec {
 				TokenBodyJSON:      true,
 				StandardAuthParams: true,
 				CustomTokenStyle:   "zai",
+				PostExchangeStyle:  "zai_mint_key",
 				AccessTokenPath:    "data.zai.access_token",
 				NoExpiry:           true,
 				Refreshable:        false,
-				Instructions:       "Complete Z.AI login in your browser, then paste the redirect URL or authorization code below.",
+				Instructions:       "Complete Z.AI login in your browser, then paste the zcode://zai-auth/callback?... redirect URL or authorization code below.",
 			},
 		},
 		{
@@ -398,7 +481,7 @@ func buildCatalog() []ProviderSpec {
 			SampleModels:   []string{"claude-sonnet-4-5", "claude-haiku-4-5-20251001"},
 			HeaderStyle:    HeaderBearerStripAPIKey,
 			SupportsDomain: true,
-			Description:    "Sign in to GitLab Duo via OAuth 2.0 PKCE (supports self-hosted GitLab domain and GITLAB_CLIENT_ID).",
+			Description:    "Sign in to GitLab Duo via OAuth 2.0 PKCE (supports self-hosted GitLab domain and GITLAB_CLIENT_ID / GITLAB_REDIRECT_URI).",
 			PKCE: &PKCESpec{
 				AuthorizeURL:       "https://gitlab.com/oauth/authorize",
 				TokenURL:           "https://gitlab.com/oauth/token",
@@ -412,32 +495,6 @@ func buildCatalog() []ProviderSpec {
 				StandardAuthParams: true,
 				Refreshable:        true,
 				Instructions:       "Complete GitLab OAuth sign-in in your browser, then paste the callback URL or code below.",
-			},
-		},
-		{
-			ID:           "stencil",
-			Name:         "Stencil",
-			Category:     "oauth",
-			AuthMode:     AuthOAuthPKCE,
-			Format:       "anthropic",
-			BaseURL:      "https://cloud.stencil.so",
-			DefaultModel: "anthropic/claude-sonnet-4-5",
-			HeaderStyle:  HeaderBearerStripAPIKey,
-			Description:  "Sign in to Stencil via OAuth 2.0 PKCE.",
-			PKCE: &PKCESpec{
-				AuthorizeURL:       "https://auth.stencil.so/oauth/authorize",
-				TokenURL:           "https://auth.stencil.so/oauth/token",
-				UserInfoURL:        "https://auth.stencil.so/oauth/userinfo",
-				ClientID:           "kudeta",
-				ClientIDEnv:        []string{"STENCIL_CLIENT_ID"},
-				RedirectURI:        "http://127.0.0.1:54547/callback",
-				RedirectURIEnv:     []string{"STENCIL_REDIRECT_URI"},
-				Scopes:             []string{"openid", "profile", "email", "offline_access"},
-				UsePKCE:            true,
-				UseState:           true,
-				StandardAuthParams: true,
-				Refreshable:        true,
-				Instructions:       "Sign in to Stencil in your browser, then paste the callback URL below.",
 			},
 		},
 		{
@@ -477,10 +534,10 @@ func buildCatalog() []ProviderSpec {
 			AuthMode:     AuthDeviceCode,
 			Format:       "openai-responses",
 			BaseURL:      "https://chatgpt.com/backend-api/codex",
-			DefaultModel: "gpt-5.3-codex",
-			SampleModels: []string{"gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"},
+			DefaultModel: "gpt-5.4",
+			SampleModels: []string{"gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"},
 			HeaderStyle:  HeaderOpenAICodex,
-			Description:  "Headless Device-Code login for ChatGPT Plus/Pro Codex subscriptions.",
+			Description:  "Headless Device-Code login for ChatGPT Plus/Pro Codex subscriptions. Works cleanly inside Docker without localhost:1455 callbacks.",
 			Device: &DeviceSpec{
 				DeviceCodeURL:   "https://auth.openai.com/api/accounts/deviceauth/usercode",
 				TokenURL:        "https://auth.openai.com/oauth/token",
@@ -521,14 +578,14 @@ func buildCatalog() []ProviderSpec {
 			Category:     "device",
 			AuthMode:     AuthDeviceCode,
 			Format:       "openai",
-			BaseURL:      "https://api.kimi.ai/coding/v1",
-			DefaultModel: "k3",
-			SampleModels: []string{"k3", "kimi-for-coding"},
+			BaseURL:      "https://api.kimi.com/coding/v1",
+			DefaultModel: "kimi-for-coding",
+			SampleModels: []string{"kimi-for-coding", "k3", "kimi-k2.5"},
 			HeaderStyle:  HeaderKimiCLI,
-			Description:  "Device-Code login for Kimi Code Global subscription.",
+			Description:  "Device-Code login for Kimi Code subscription with KimiCLI device headers.",
 			Device: &DeviceSpec{
-				DeviceCodeURL: "https://auth.kimi.ai/api/oauth/device_authorization",
-				TokenURL:      "https://auth.kimi.ai/api/oauth/token",
+				DeviceCodeURL: "https://auth.kimi.com/api/oauth/device_authorization",
+				TokenURL:      "https://auth.kimi.com/api/oauth/token",
 				ClientID:      kimiClientID,
 				Refreshable:   true,
 				Instructions:  "Open the Kimi verification link and enter the code shown below.",
@@ -536,15 +593,15 @@ func buildCatalog() []ProviderSpec {
 		},
 		{
 			ID:           "kimi-code",
-			Name:         "Kimi Code (China)",
+			Name:         "Kimi Code (China / Custom Host)",
 			Category:     "device",
 			AuthMode:     AuthDeviceCode,
 			Format:       "openai",
 			BaseURL:      "https://api.kimi.com/coding/v1",
-			DefaultModel: "k3",
-			SampleModels: []string{"k3", "kimi-for-coding"},
+			DefaultModel: "kimi-for-coding",
+			SampleModels: []string{"kimi-for-coding", "k3", "kimi-k2.5"},
 			HeaderStyle:  HeaderKimiCLI,
-			Description:  "Device-Code login for Kimi Code China subscription.",
+			Description:  "Device-Code login for Kimi Code subscription (respects KIMI_CODE_OAUTH_HOST).",
 			Device: &DeviceSpec{
 				DeviceCodeURL: "https://auth.kimi.com/api/oauth/device_authorization",
 				TokenURL:      "https://auth.kimi.com/api/oauth/token",
@@ -560,8 +617,9 @@ func buildCatalog() []ProviderSpec {
 			AuthMode:     AuthDeviceCode,
 			Format:       "openai-responses",
 			BaseURL:      "https://api.x.ai/v1",
-			DefaultModel: "grok-4-fast",
-			SampleModels: []string{"grok-4", "grok-4-fast", "grok-3"},
+			DefaultModel: "grok-4.6",
+			SampleModels: []string{"grok-4.6", "grok-4.7", "grok-build", "grok-4.20-multi-agent-0309"},
+			HeaderStyle:  HeaderXAIOAuth,
 			Description:  "Device-Code login for xAI Grok subscriptions with OIDC endpoint pinning.",
 			Device: &DeviceSpec{
 				DeviceCodeURL:   "https://auth.x.ai/oauth2/device/code",
@@ -600,12 +658,13 @@ func buildCatalog() []ProviderSpec {
 			Format:       "openai-responses",
 			BaseURL:      "https://api.meta.ai/v1",
 			DefaultModel: "muse-ember-1.0",
-			Description:  "Meta OIDC Device-Code login for Muse Code.",
+			Description:  "Meta OIDC Device-Code login with automatic Muse Code API-key minting.",
 			Device: &DeviceSpec{
 				DeviceCodeURL: "https://auth.meta.com/oidc/device/authorization/",
 				TokenURL:      "https://auth.meta.com/oidc/device/token/",
 				ClientID:      "1031625952748946",
 				ExtraHeaders:  map[string]string{"x-api-version": "1.0.0"},
+				CustomStyle:   "muse_code",
 				NoExpiry:      true,
 				Refreshable:   false,
 				Instructions:  "Open the Meta device verification page and enter the code shown below.",
@@ -693,13 +752,13 @@ func buildCatalog() []ProviderSpec {
 		localPreset("vllm", "vLLM (Local)", "ollama", "http://127.0.0.1:8000/v1", "local-model", "Keyless local vLLM OpenAI-compatible inference server."),
 
 		// ---- Proprietary Wire / External Gateway Bridges ----
-		bridgePreset("google-ai-ultra", "Google AI Ultra (via Local Gateway)", "openai", "http://127.0.0.1:4000/v1", "gemini-2.5-pro", "Uses Google DPoP Interactions protocol bound to a Desktop OAuth allowlist. Connect via a local OpenAI-compatible gateway or configure your own Google OAuth client with google-oauth."),
-		bridgePreset("antigravity-cli", "Antigravity CLI (via Local Gateway)", "openai", "http://127.0.0.1:4000/v1", "claude-opus-4-6", "Uses the local agy ACP subprocess protocol. Expose it via a local OpenAI-compatible gateway (e.g. LiteLLM / QRouter) and point Base URL here."),
-		bridgePreset("cursor", "Cursor (via Local Gateway)", "openai", "http://127.0.0.1:4000/v1", "claude-4-sonnet", "Uses proprietary ConnectRPC protobuf transport. Connect through an OpenAI-compatible local gateway."),
-		bridgePreset("devin", "Devin / Windsurf (via Local Gateway)", "openai", "http://127.0.0.1:4000/v1", "swe-1-6", "Uses proprietary Devin agent RPC transport. Connect through an OpenAI-compatible local gateway."),
-		bridgePreset("kiro", "Kiro AWS (via Local Gateway)", "openai", "http://127.0.0.1:4000/v1", "claude-sonnet-4-5", "Uses AWS SSO-OIDC + EventStream transport. Connect through an OpenAI-compatible local gateway."),
-		bridgePreset("amazon-bedrock", "Amazon Bedrock (via Gateway or Mantle)", "openai", "http://127.0.0.1:4000/v1", "anthropic.claude-sonnet-4-5", "Native Bedrock Converse uses AWS SigV4; use Bedrock Mantle (OpenAI-compat) or a LiteLLM/Bedrock gateway."),
-		bridgePreset("google-vertex", "Google Vertex AI (via Local Gateway)", "openai", "http://127.0.0.1:4000/v1", "gemini-2.5-pro", "Uses GCP ADC/IAM tokens. Point to a local Vertex OpenAI-compatible gateway or LiteLLM."),
-		bridgePreset("perplexity", "Perplexity Pro/Max (via Local Gateway)", "openai", "https://api.perplexity.ai", "sonar-pro", "Perplexity API keys work directly with OpenAI format at https://api.perplexity.ai; web-cookie Pro/Max requires a local gateway."),
+		bridgePreset("omp-auth-gateway", "OMP Auth Gateway (Local)", "openai", "http://127.0.0.1:4000/v1", "claude-sonnet-4-6", "Routes through a local `omp auth-gateway` instance on port 4000, exposing all accounts signed in via OMP (Codex, Antigravity, Cursor, Devin, Bedrock, etc.). From Docker, use http://host.docker.internal:4000/v1."),
+		bridgePreset("google-ai-ultra", "Google AI Ultra (External Gateway)", "openai", "http://127.0.0.1:4000/v1", "gemini-2.5-pro", "Requires a running local OpenAI-compatible gateway (such as omp auth-gateway or LiteLLM); for direct login use Antigravity or Google Cloud Code Assist under Browser sign-in."),
+		bridgePreset("cursor", "Cursor (External Gateway)", "openai", "http://127.0.0.1:4000/v1", "claude-4-sonnet", "Uses proprietary ConnectRPC protobuf transport. Requires a running local gateway such as omp auth-gateway (use http://host.docker.internal:4000/v1 from Docker)."),
+		bridgePreset("devin", "Devin / Windsurf (External Gateway)", "openai", "http://127.0.0.1:4000/v1", "swe-1-6", "Uses proprietary Devin agent RPC transport. Requires a running local gateway such as omp auth-gateway (use http://host.docker.internal:4000/v1 from Docker)."),
+		bridgePreset("kiro", "Kiro AWS (External Gateway)", "openai", "http://127.0.0.1:4000/v1", "claude-sonnet-4-5", "Uses AWS SSO-OIDC + EventStream transport. Requires a running local gateway such as omp auth-gateway (use http://host.docker.internal:4000/v1 from Docker)."),
+		bridgePreset("amazon-bedrock", "Amazon Bedrock (External Gateway or Mantle)", "openai", "http://127.0.0.1:4000/v1", "anthropic.claude-sonnet-4-5", "Native Bedrock Converse uses AWS SigV4. Use the Bedrock Mantle API-key preset directly or connect via omp auth-gateway / LiteLLM."),
+		bridgePreset("google-vertex", "Google Vertex AI (External Gateway)", "openai", "http://127.0.0.1:4000/v1", "gemini-2.5-pro", "Uses GCP ADC/IAM tokens. Requires a running local Vertex OpenAI-compatible gateway such as omp auth-gateway or LiteLLM."),
+		bridgePreset("perplexity", "Perplexity Pro/Max (External Gateway or API)", "openai", "https://api.perplexity.ai", "sonar-pro", "Perplexity API keys work directly at https://api.perplexity.ai; web-cookie Pro/Max accounts require a local gateway such as omp auth-gateway."),
 	}
 }

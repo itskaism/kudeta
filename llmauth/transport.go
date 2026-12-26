@@ -81,25 +81,13 @@ func ApplyRequestHeaders(req *http.Request, style HeaderStyle, creds Credentials
 	applyAPIEndpoint(req, creds.APIEndpoint)
 	switch style {
 	case HeaderAnthropicOAuth:
-		req.Header.Del("x-api-key")
-		req.Header.Del("X-Api-Key")
-		req.Header.Set("Authorization", "Bearer "+token)
-		existing := strings.TrimSpace(req.Header.Get("anthropic-beta"))
-		if existing == "" {
-			req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-		} else if !strings.Contains(existing, "oauth-2025-04-20") {
-			req.Header.Set("anthropic-beta", existing+",oauth-2025-04-20")
-		}
+		applyAnthropicOAuthHeaders(req, creds)
 	case HeaderBearerStripAPIKey:
 		req.Header.Del("x-api-key")
 		req.Header.Del("X-Api-Key")
 		req.Header.Set("Authorization", "Bearer "+token)
 	case HeaderOpenAICodex:
-		req.Header.Set("Authorization", "Bearer "+token)
-		if creds.AccountID != "" {
-			req.Header.Set("chatgpt-account-id", creds.AccountID)
-		}
-		req.Header.Set("originator", "kudeta")
+		applyCodexBaseHeaders(req, creds, "")
 	case HeaderGitHubCopilot:
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Copilot-Integration-Id", "vscode-chat")
@@ -110,12 +98,45 @@ func ApplyRequestHeaders(req *http.Request, style HeaderStyle, creds Credentials
 		for k, v := range kimiDeviceHeaders() {
 			req.Header.Set(k, v)
 		}
+	case HeaderXAIOAuth:
+		applyXAIOAuthHeaders(req, creds)
+	case HeaderGoogleAntigravity:
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("User-Agent", AntigravityUserAgent())
+	case HeaderGoogleGeminiCLI:
+		req.Header.Set("Authorization", "Bearer "+token)
+		for k, v := range GeminiCLIHeaders("") {
+			req.Header.Set(k, v)
+		}
 	default:
 		if req.Header.Get("x-api-key") != "" {
 			req.Header.Set("x-api-key", token)
 		} else {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
+	}
+}
+
+// dispatchWithWireAdapter executes req through base using the provider's
+// full wire-protocol adapter (request/response shaping + header injection).
+func dispatchWithWireAdapter(req *http.Request, style HeaderStyle, creds Credentials, base http.RoundTripper) (*http.Response, error) {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	switch style {
+	case HeaderOpenAICodex:
+		return codexRoundTrip(req, creds, base)
+	case HeaderAnthropicOAuth:
+		return anthropicOAuthRoundTrip(req, creds, base)
+	case HeaderXAIOAuth:
+		return xaiOAuthRoundTrip(req, creds, base)
+	case HeaderGoogleAntigravity:
+		return cloudCodeAssistRoundTrip(req, creds, base, true)
+	case HeaderGoogleGeminiCLI:
+		return cloudCodeAssistRoundTrip(req, creds, base, false)
+	default:
+		ApplyRequestHeaders(req, style, creds)
+		return base.RoundTrip(req)
 	}
 }
 

@@ -1149,6 +1149,8 @@ export interface LLMProviderCatalogEntry {
   supports_domain?: boolean;
   env_required?: string[];
   env_configured: boolean;
+  recommended_alternative?: string;
+  loopback_blocked?: boolean;
   key_url?: string;
   key_hint?: string;
   description?: string;
@@ -1177,6 +1179,7 @@ export interface LLMOAuthStartResponse {
   redirect_uri?: string;
   auto_callback?: boolean;
   auto_callback_reason?: string;
+  recommended_alternative?: string;
   callback_url?: string;
 
   user_code?: string;

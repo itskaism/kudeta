@@ -520,17 +520,16 @@ func (p *CredentialPool) AuthInjector() func(*http.Request) error {
 	}
 }
 
-func (p *CredentialPool) injectRequest(req *http.Request) (string, error) {
-	ctx := req.Context()
+func (p *CredentialPool) selectAndRefresh(ctx context.Context) (string, ProviderSpec, Credentials, error) {
 	sessionKey := transcript.SessionIDFrom(ctx)
 	acc, err := p.Select(ctx, sessionKey)
 	if err != nil {
-		return "", err
+		return "", ProviderSpec{}, Credentials{}, err
 	}
 
 	creds, err := p.ensureFreshCredentials(ctx, acc)
 	if err != nil {
-		return acc.ID, err
+		return acc.ID, ProviderSpec{}, Credentials{}, err
 	}
 
 	spec := p.spec
@@ -539,8 +538,16 @@ func (p *CredentialPool) injectRequest(req *http.Request) (string, error) {
 			spec = looked
 		}
 	}
+	return acc.ID, spec, creds, nil
+}
+
+func (p *CredentialPool) injectRequest(req *http.Request) (string, error) {
+	accountID, spec, creds, err := p.selectAndRefresh(req.Context())
+	if err != nil {
+		return accountID, err
+	}
 	ApplyRequestHeaders(req, spec.HeaderStyle, creds)
-	return acc.ID, nil
+	return accountID, nil
 }
 
 func (p *CredentialPool) ensureFreshCredentials(ctx context.Context, acc PoolAccount) (Credentials, error) {
@@ -640,7 +647,7 @@ func (rt poolRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 			}
 			cloned.Body = freshBody
 		}
-		accountID, err := rt.pool.injectRequest(cloned)
+		accountID, spec, creds, err := rt.pool.selectAndRefresh(cloned.Context())
 		if err != nil {
 			if bodyConsumed && cloned.Body != nil && cloned.Body != req.Body {
 				_ = cloned.Body.Close()
@@ -657,7 +664,7 @@ func (rt poolRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 			return nil, err
 		}
 		bodyConsumed = true
-		resp, err := rt.base.RoundTrip(cloned)
+		resp, err := dispatchWithWireAdapter(cloned, spec.HeaderStyle, creds, rt.base)
 		if err != nil || resp == nil {
 			return resp, err
 		}

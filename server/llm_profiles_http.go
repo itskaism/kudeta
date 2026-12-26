@@ -327,6 +327,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	bearerHdr := func() http.Header {
 		h := http.Header{}
+		h.Set("Accept", "application/json")
 		if apiKey != "" {
 			h.Set("Authorization", "Bearer "+apiKey)
 		}
@@ -422,20 +423,36 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			lastErr = fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 			continue
 		}
-		// OpenAI and Anthropic both answer {"data": [{"id": "..."},...]}.
+		// OpenAI and Anthropic answer {"data": [{"id": "..."},...]};
+		// Codex endpoints may also return {"models": [{"slug": "..."},...]}.
 		var parsed struct {
 			Data []struct {
 				ID string `json:"id"`
 			} `json:"data"`
+			Models []struct {
+				Slug string `json:"slug"`
+				ID   string `json:"id"`
+			} `json:"models"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			lastErr = "failed to parse response: " + err.Error()
 			continue
 		}
-		models := make([]string, 0, len(parsed.Data))
+		models := make([]string, 0, len(parsed.Data)+len(parsed.Models))
 		for _, m := range parsed.Data {
 			if m.ID != "" {
 				models = append(models, m.ID)
+			}
+		}
+		if len(models) == 0 {
+			for _, m := range parsed.Models {
+				id := strings.TrimSpace(m.Slug)
+				if id == "" {
+					id = strings.TrimSpace(m.ID)
+				}
+				if id != "" {
+					models = append(models, id)
+				}
 			}
 		}
 		if len(models) > 0 {
