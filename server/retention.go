@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/itskaism/kudeta/guard"
@@ -306,14 +305,4 @@ func pruneEvidenceStaging(dir string, cutoff time.Time) int64 {
 		reclaimed += info.Size()
 	}
 	return reclaimed
-}
-
-// diskFreeBytes reports the space available to unprivileged users on the
-// filesystem holding dir.
-func diskFreeBytes(dir string) (int64, error) {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(dir, &stat); err != nil {
-		return 0, err
-	}
-	return int64(stat.Bavail) * int64(stat.Bsize), nil
 }

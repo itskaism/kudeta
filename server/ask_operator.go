@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Autumn-27/norma/permission"
@@ -174,7 +173,7 @@ func readOperatorImage(workdir, src string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	defer root.Close()
-	file, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	file, err := root.OpenFile(rel, safeReadOpenFlags, 0)
 	if err != nil {
 		return nil, "", err
 	}

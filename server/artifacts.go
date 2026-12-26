@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"unicode/utf8"
 )
 
@@ -295,12 +294,12 @@ func openArtifactInRoot(root *os.Root, subDir, name string) (*os.File, error) {
 	}
 
 	relFile := filepath.Join(artDir, name)
-	f, err := root.OpenFile(relFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := root.OpenFile(relFile, safeReadOpenFlags, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, os.ErrNotExist
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if isSymlinkLoopErr(err) {
 			return nil, errArtifactUnsafe
 		}
 		return nil, errArtifactUnsafe

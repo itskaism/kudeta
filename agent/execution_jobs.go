@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -721,7 +720,7 @@ func (g *executionJobs) readOutput(record db.ExecutionJob, offset, maxBytes int6
 		return result, err
 	}
 	maxBytes = min(maxBytes, int64(budget))
-	file, err := g.root.OpenFile(record.OutputPath, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	file, err := g.root.OpenFile(record.OutputPath, executionArtifactReadFlags, 0)
 	if err != nil {
 		return result, err
 	}
@@ -828,7 +827,7 @@ func (g *executionJobs) readInitialOutput(record db.ExecutionJob, maxBytes int64
 		return result, err
 	}
 	maxBytes = min(maxBytes, int64(budget))
-	file, err := g.root.OpenFile(record.OutputPath, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	file, err := g.root.OpenFile(record.OutputPath, executionArtifactReadFlags, 0)
 	if err != nil {
 		return result, err
 	}

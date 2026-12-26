@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 const maxChatAttachmentServeBytes = 10 << 20
@@ -145,12 +144,12 @@ func openChatAttachmentFile(dataDir, area, id, base string) (*os.File, error) {
 	}
 	defer root.Close()
 
-	file, err := root.OpenFile(base, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := root.OpenFile(base, safeReadOpenFlags, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, os.ErrNotExist
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if isSymlinkLoopErr(err) {
 			return nil, errArtifactUnsafe
 		}
 		return nil, errArtifactUnsafe

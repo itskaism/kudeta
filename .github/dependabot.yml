@@ -4,9 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0
     groups:
-      go-dependencies:
+      go-security-updates:
+        applies-to: security-updates
         patterns:
           - "*"
 
@@ -14,9 +15,10 @@ updates:
     directory: "/web"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0
     groups:
-      web-dependencies:
+      web-security-updates:
+        applies-to: security-updates
         patterns:
           - "*"
 
@@ -24,9 +26,10 @@ updates:
     directory: "/skills/api-recon/scripts"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 0
     groups:
-      api-recon-dependencies:
+      api-recon-security-updates:
+        applies-to: security-updates
         patterns:
           - "*"
 
@@ -34,8 +37,9 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 0
     groups:
-      actions:
+      actions-security-updates:
+        applies-to: security-updates
         patterns:
           - "*"
