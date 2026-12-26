@@ -15,7 +15,7 @@
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.26.12-00ADD8?style=flat&colorA=18181b&logo=go&logoColor=white" alt="Go 1.26.12"></a>
   <a href="web/package.json"><img src="https://img.shields.io/badge/Next.js-16-fafafa?style=flat&colorA=18181b&logo=nextdotjs&logoColor=white" alt="Next.js 16"></a>
   <a href="db/schema.sql"><img src="https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat&colorA=18181b&logo=postgresql&logoColor=white" alt="PostgreSQL 16"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-unreleased-d97706?style=flat&colorA=18181b" alt="Changelog"></a>
+  <a href="https://github.com/itskaism/kudeta/releases"><img src="https://img.shields.io/github/v/release/itskaism/kudeta?style=flat&colorA=18181b&colorB=d97706&label=release" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2563eb?style=flat&colorA=18181b" alt="AGPL-3.0-or-later"></a>
 </p>
 

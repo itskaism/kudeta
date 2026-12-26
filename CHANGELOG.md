@@ -5,6 +5,8 @@ history at 1.0.0.
 
 ## Unreleased
 
+## [1.1.0] - 2026-12-26
+
 ### Security
 
 - **Credential & secret hardening**: pin origin and proxy for stored LLM API keys and OAuth credentials on `/api/llm/models` and `/api/llm/test`, refuse cross-origin redirects, and scrub startup secret environment variables (`server/llm_key_pin.go`). Upgrade secret encryption to row-bound AES-256-GCM AAD (`enc:v2:` across `llm_profiles`, `llm_oauth_accounts`, `llm_oauth_pool_accounts`, and `task_credentials`) with atomic transactional `SaveProfile` and one-shot startup migration (`secrets_aad_upgrade_v2`) from `enc:v1:`.
