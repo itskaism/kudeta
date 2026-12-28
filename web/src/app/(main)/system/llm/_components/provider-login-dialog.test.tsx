@@ -549,4 +549,42 @@ describe("ProviderLoginDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start over" }));
     expect(screen.getByRole("button", { name: "Generate device code" })).toBeEnabled();
   });
+
+  it("offers a one-click switch from Codex browser sign-in to Device Code in Docker mode", async () => {
+    const dockerProviders: LLMProviderCatalogEntry[] = [
+      ...sampleProviders,
+      {
+        id: "openai-codex",
+        name: "ChatGPT Plus/Pro (Codex Subscription)",
+        category: "oauth",
+        auth_mode: "oauth_pkce",
+        format: "openai-responses",
+        base_url: "https://chatgpt.com/backend-api/codex",
+        default_model: "gpt-5.4",
+        recommended_alternative: "openai-codex-device",
+        loopback_blocked: true,
+        env_configured: true,
+        refreshable: true,
+      },
+      {
+        id: "openai-codex-device",
+        name: "ChatGPT Plus/Pro (Codex · Device Code)",
+        category: "device",
+        auth_mode: "device_code",
+        format: "openai-responses",
+        base_url: "https://chatgpt.com/backend-api/codex",
+        default_model: "gpt-5.4",
+        env_configured: true,
+        refreshable: true,
+      },
+    ];
+    request.mockResolvedValueOnce(Response.json({ providers: dockerProviders }));
+    render(<ProviderLoginDialog open onOpenChange={vi.fn()} onConnected={vi.fn()} onSelectPreset={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /ChatGPT Plus\/Pro \(Codex Subscription\)/i }));
+    const switchBtn = await screen.findByRole("button", { name: "Use Device Code" });
+    fireEvent.click(switchBtn);
+
+    expect(await screen.findByRole("button", { name: "Generate device code" })).toBeVisible();
+  });
 });

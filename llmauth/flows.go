@@ -10,7 +10,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -159,7 +162,7 @@ func StartPKCE(spec ProviderSpec, opts StartOptions) (*PendingPKCE, error) {
 	if clientID == "" {
 		clientID = resolveEnvOrDefault(pk.ClientID, pk.ClientIDEnv)
 	}
-	clientSecret := resolveEnvOrDefault("", pk.ClientSecretEnv)
+	clientSecret := resolveEnvOrDefault(pk.ClientSecret, pk.ClientSecretEnv)
 	if len(spec.EnvRequired) > 0 && clientID == "" {
 		return nil, fmt.Errorf("provider %q requires environment variable %s", spec.ID, strings.Join(spec.EnvRequired, ", "))
 	}
@@ -326,6 +329,20 @@ func ExchangePKCE(ctx context.Context, httpClient *http.Client, spec ProviderSpe
 	if pk.UserInfoURL != "" && (creds.Email == "" || creds.AccountID == "") {
 		enrichUserInfo(ctx, defaultClient(httpClient), pk.UserInfoURL, creds, allowTestHTTP)
 	}
+	switch pk.PostExchangeStyle {
+	case "zai_mint_key":
+		if err := mintZaiAPIKey(ctx, defaultClient(httpClient), creds, allowTestHTTP); err != nil {
+			return nil, err
+		}
+	case "google_antigravity":
+		if err := provisionGoogleAntigravityProject(ctx, defaultClient(httpClient), creds); err != nil {
+			return nil, err
+		}
+	case "google_gemini_cli":
+		if err := provisionGoogleGeminiCLIProject(ctx, defaultClient(httpClient), creds); err != nil {
+			return nil, err
+		}
+	}
 	return creds, nil
 }
 
@@ -358,6 +375,16 @@ func StartDeviceCode(ctx context.Context, httpClient *http.Client, spec Provider
 		deviceURL = "https://" + domain + "/login/device/code"
 		tokenURL = "https://" + domain + "/login/oauth/access_token"
 		verifyFallback = "https://" + domain + "/login/device"
+	}
+	if spec.HeaderStyle == HeaderKimiCLI {
+		if kimiHost := resolveEnvOrDefault("", []string{"KIMI_CODE_OAUTH_HOST", "KIMI_OAUTH_HOST"}); kimiHost != "" {
+			base := strings.TrimRight(kimiHost, "/")
+			if !strings.Contains(base, "://") {
+				base = "https://" + base
+			}
+			deviceURL = base + "/api/oauth/device_authorization"
+			tokenURL = base + "/api/oauth/token"
+		}
 	}
 	if dev.OIDCDiscovery != "" {
 		if discovered, derr := discoverOIDCTokenURL(ctx, client, dev.OIDCDiscovery, dev.AllowedHostHint, allowTestHTTP); derr == nil && discovered != "" {
@@ -516,6 +543,10 @@ func PollDeviceCode(ctx context.Context, httpClient *http.Client, spec ProviderS
 		if err := exchangeGitHubCopilotToken(ctx, client, creds, allowTestHTTP); err != nil {
 			return DevicePollResult{}, err
 		}
+	} else if dev.CustomStyle == "muse_code" {
+		if err := mintMuseCodeAPIKey(ctx, client, creds, allowTestHTTP); err != nil {
+			return DevicePollResult{}, err
+		}
 	}
 	if dev.UserInfoURL != "" && (creds.Email == "" || creds.AccountID == "") {
 		enrichUserInfo(ctx, client, dev.UserInfoURL, creds, allowTestHTTP)
@@ -600,8 +631,14 @@ func RefreshToken(ctx context.Context, httpClient *http.Client, spec ProviderSpe
 			tokenURL = "https://" + current.EnterpriseURL + "/oauth/token"
 		}
 		clientID = resolveEnvOrDefault(spec.PKCE.ClientID, spec.PKCE.ClientIDEnv)
-		clientSecret = resolveEnvOrDefault("", spec.PKCE.ClientSecretEnv)
+		clientSecret = resolveEnvOrDefault(spec.PKCE.ClientSecret, spec.PKCE.ClientSecretEnv)
 		useJSON = spec.PKCE.TokenBodyJSON
+		if spec.HeaderStyle == HeaderAnthropicOAuth {
+			extraHeaders = map[string]string{
+				"anthropic-beta": "oauth-2025-04-20",
+				"User-Agent":     "anthropic-sdk-typescript/0.112.1 userOAuthProvider",
+			}
+		}
 	case spec.Device != nil && spec.Device.Refreshable:
 		tokenURL = spec.Device.TokenURL
 		if spec.Device.OIDCDiscovery != "" {
@@ -821,6 +858,14 @@ func extractCredentials(spec ProviderSpec, mode AuthMode, data map[string]any, d
 			for k, v := range prev.Extra {
 				creds.Extra[k] = v
 			}
+		}
+	}
+	if spec.HeaderStyle == HeaderOpenAICodex {
+		if residency := ExtractOpenAICodexResidency(access); residency != "" {
+			if creds.Extra == nil {
+				creds.Extra = map[string]string{}
+			}
+			creds.Extra["residency"] = residency
 		}
 	}
 	return creds, nil
@@ -1056,11 +1101,323 @@ func clipErrText(s string) string {
 	return s
 }
 
-func kimiDeviceHeaders() map[string]string {
-	return map[string]string{
-		"User-Agent":      "KudetaCLI/1.0",
-		"X-Msh-Platform":  "kimi_cli",
-		"X-Msh-Version":   "1.0.0",
-		"X-Msh-Device-Id": "kudeta-client",
+var (
+	kimiDeviceIDOnce sync.Once
+	kimiDeviceIDVal  string
+)
+
+func kimiProcessDeviceID() string {
+	kimiDeviceIDOnce.Do(func() {
+		id, err := RandomHex(16)
+		if err != nil || id == "" {
+			kimiDeviceIDVal = "kudeta-device-id"
+			return
+		}
+		kimiDeviceIDVal = id
+	})
+	return kimiDeviceIDVal
+}
+
+func sanitizeASCIIHeader(raw, fallback string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r >= 0x20 && r <= 0x7E {
+			b.WriteRune(r)
+		}
 	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return fallback
+	}
+	return out
+}
+
+func kimiDeviceHeaders() map[string]string {
+	hostname, _ := os.Hostname()
+	osLabel := runtime.GOOS
+	switch osLabel {
+	case "darwin":
+		osLabel = "macOS"
+	case "windows":
+		osLabel = "Windows"
+	case "linux":
+		osLabel = "Linux"
+	}
+	archLabel := runtime.GOARCH
+	if archLabel == "amd64" {
+		archLabel = "x64"
+	}
+	return map[string]string{
+		"User-Agent":         "KimiCLI/1.0.0",
+		"X-Msh-Platform":     "kimi_cli",
+		"X-Msh-Version":      "1.0.0",
+		"X-Msh-Device-Name":  sanitizeASCIIHeader(hostname, "unknown"),
+		"X-Msh-Device-Model": sanitizeASCIIHeader(osLabel+" "+archLabel, "unknown"),
+		"X-Msh-Os-Version":   sanitizeASCIIHeader(osLabel, "unknown"),
+		"X-Msh-Device-Id":    kimiProcessDeviceID(),
+	}
+}
+
+// mintZaiAPIKey performs Z.AI's post-exchange business login and durable key
+// provisioning sequence so the stored credential works on Z.AI inference routes.
+func mintZaiAPIKey(ctx context.Context, client *http.Client, creds *Credentials, allowTestHTTP bool) error {
+	bizBase := strings.TrimRight(resolveEnvOrDefault("https://api.z.ai", []string{"ZAI_BIZ_BASE"}), "/")
+	bizLoginURL := resolveEnvOrDefault(bizBase+"/api/auth/z/login", []string{"ZAI_BUSINESS_LOGIN_URL"})
+	if err := validateHTTPSURL(bizBase, allowTestHTTP); err != nil {
+		return err
+	}
+	if err := validateHTTPSURL(bizLoginURL, allowTestHTTP); err != nil {
+		return err
+	}
+
+	unwrap := func(raw []byte, op string) (any, error) {
+		var top any
+		if err := json.Unmarshal(raw, &top); err != nil {
+			return nil, fmt.Errorf("Z.AI %s returned invalid JSON", op)
+		}
+		obj, ok := top.(map[string]any)
+		if !ok {
+			return top, nil
+		}
+		_, hasCode := obj["code"]
+		_, hasSuccess := obj["success"]
+		if !hasCode && !hasSuccess {
+			return obj, nil
+		}
+		if s, ok := obj["success"].(bool); ok && !s {
+			msg := firstString(obj, "msg", "message")
+			if msg == "" {
+				msg = fmt.Sprintf("code %v", obj["code"])
+			}
+			return nil, fmt.Errorf("Z.AI %s failed: %s", op, clipErrText(msg))
+		}
+		if hasCode && obj["code"] != nil {
+			codeStr := strings.TrimSpace(fmt.Sprintf("%v", obj["code"]))
+			if codeStr != "0" && codeStr != "200" {
+				msg := firstString(obj, "msg", "message")
+				if msg == "" {
+					msg = "code " + codeStr
+				}
+				return nil, fmt.Errorf("Z.AI %s failed: %s", op, clipErrText(msg))
+			}
+		}
+		if d, exists := obj["data"]; exists {
+			return d, nil
+		}
+		return obj, nil
+	}
+
+	loginStatus, loginRaw, err := postJSONRaw(ctx, client, bizLoginURL, map[string]any{"token": creds.AccessToken}, nil)
+	if err != nil {
+		return fmt.Errorf("Z.AI business login failed: %w", err)
+	}
+	if loginStatus < 200 || loginStatus >= 300 {
+		return fmt.Errorf("Z.AI business login failed (HTTP %d)", loginStatus)
+	}
+	loginData, err := unwrap(loginRaw, "business login")
+	if err != nil {
+		return err
+	}
+	loginMap, _ := loginData.(map[string]any)
+	bizToken := firstString(loginMap, "access_token", "accessToken")
+	if bizToken == "" {
+		return errors.New("Z.AI business login returned no access token")
+	}
+
+	authHdr := map[string]string{"Authorization": "Bearer " + bizToken}
+	getBiz := func(endpoint, op string) (any, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		for k, v := range authHdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("Z.AI %s failed: %w", op, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("Z.AI %s failed (HTTP %d)", op, resp.StatusCode)
+		}
+		return unwrap(raw, op)
+	}
+
+	customerAny, err := getBiz(bizBase+"/api/biz/customer/getCustomerInfo", "customer lookup")
+	if err != nil {
+		return err
+	}
+	customerMap, _ := customerAny.(map[string]any)
+	orgs, _ := customerMap["organizations"].([]any)
+	var chosenOrg map[string]any
+	for _, rawOrg := range orgs {
+		org, ok := rawOrg.(map[string]any)
+		if !ok {
+			continue
+		}
+		if chosenOrg == nil {
+			chosenOrg = org
+		}
+		if isDef, _ := org["isDefault"].(bool); isDef {
+			chosenOrg = org
+			break
+		}
+	}
+	var chosenProj map[string]any
+	if chosenOrg != nil {
+		projs, _ := chosenOrg["projects"].([]any)
+		for _, rawProj := range projs {
+			proj, ok := rawProj.(map[string]any)
+			if !ok {
+				continue
+			}
+			if chosenProj == nil {
+				chosenProj = proj
+			}
+			if isDef, _ := proj["isDefault"].(bool); isDef {
+				chosenProj = proj
+				break
+			}
+		}
+	}
+	orgID := firstString(chosenOrg, "organizationId")
+	projID := firstString(chosenProj, "projectId")
+	if orgID == "" || projID == "" {
+		return errors.New("Z.AI key provisioning failed: no default organization or project found on account")
+	}
+
+	const keyName = "kudeta"
+	keysURL := fmt.Sprintf("%s/api/biz/v1/organization/%s/projects/%s/api_keys", bizBase, url.PathEscape(orgID), url.PathEscape(projID))
+	listAny, err := getBiz(keysURL, "api key list")
+	if err != nil {
+		return err
+	}
+	var entries []map[string]any
+	switch v := listAny.(type) {
+	case []any:
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				entries = append(entries, m)
+			}
+		}
+	case map[string]any:
+		for _, field := range []string{"list", "keys", "apiKeys", "records"} {
+			if arr, ok := v[field].([]any); ok {
+				for _, item := range arr {
+					if m, ok := item.(map[string]any); ok {
+						entries = append(entries, m)
+					}
+				}
+				break
+			}
+		}
+	}
+
+	var keyRecord map[string]any
+	for _, item := range entries {
+		if firstString(item, "name") == keyName {
+			keyRecord = item
+			break
+		}
+	}
+	if keyRecord == nil {
+		createStatus, createRaw, err := postJSONRaw(ctx, client, keysURL, map[string]any{"name": keyName}, authHdr)
+		if err != nil {
+			return fmt.Errorf("Z.AI api key create failed: %w", err)
+		}
+		if createStatus < 200 || createStatus >= 300 {
+			return fmt.Errorf("Z.AI api key create failed (HTTP %d)", createStatus)
+		}
+		createdAny, err := unwrap(createRaw, "api key create")
+		if err != nil {
+			return err
+		}
+		keyRecord, _ = createdAny.(map[string]any)
+	}
+	apiKey := firstString(keyRecord, "apiKey")
+	if apiKey == "" {
+		return errors.New("Z.AI key provisioning returned no apiKey")
+	}
+
+	copyAny, err := getBiz(keysURL+"/copy/"+url.PathEscape(apiKey), "api key copy")
+	if err != nil {
+		return err
+	}
+	copyMap, _ := copyAny.(map[string]any)
+	secretKey := firstString(copyMap, "secretKey")
+	if secretKey == "" {
+		return errors.New("Z.AI key provisioning returned no secretKey")
+	}
+
+	if creds.Extra == nil {
+		creds.Extra = map[string]string{}
+	}
+	creds.Extra["oauth_access_token"] = creds.AccessToken
+	creds.AccessToken = apiKey + "." + secretKey
+	return nil
+}
+
+// mintMuseCodeAPIKey exchanges Meta's OIDC device access token for the
+// subscription Model API key required by api.meta.ai.
+func mintMuseCodeAPIKey(ctx context.Context, client *http.Client, creds *Credentials, allowTestHTTP bool) error {
+	endpoint := resolveEnvOrDefault("https://api.meta.ai/muse-code/key", []string{"KUDETA_MUSE_CODE_KEY_URL"})
+	if err := validateHTTPSURL(endpoint, allowTestHTTP); err != nil {
+		return err
+	}
+	status, raw, err := postJSONRaw(ctx, client, endpoint, map[string]any{"onboard": true}, map[string]string{
+		"Authorization": "Bearer " + creds.AccessToken,
+		"x-api-version": "1.0.0",
+	})
+	if err != nil {
+		return fmt.Errorf("Muse Code key exchange failed: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("Muse Code key exchange failed (HTTP %d): %s", status, clipErrText(string(raw)))
+	}
+	var payload struct {
+		APIKey                  string `json:"api_key"`
+		RequirePayment          bool   `json:"require_payment"`
+		ActionURL               string `json:"action_url"`
+		RequirePaymentActionURL string `json:"require_payment_action_url"`
+		UserEmail               string `json:"user_email"`
+		UserID                  string `json:"user_id"`
+		IsSubsActive            *bool  `json:"is_subs_active"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return errors.New("Muse Code key exchange returned invalid JSON")
+	}
+	if payload.IsSubsActive != nil && !*payload.IsSubsActive {
+		return errors.New("Muse Code subscription is inactive")
+	}
+	apiKey := strings.TrimSpace(payload.APIKey)
+	if apiKey == "" {
+		actionURL := strings.TrimSpace(payload.ActionURL)
+		if actionURL == "" {
+			actionURL = strings.TrimSpace(payload.RequirePaymentActionURL)
+		}
+		if payload.RequirePayment || actionURL != "" {
+			if actionURL != "" {
+				return fmt.Errorf("Muse Code subscription is required: %s", actionURL)
+			}
+			return errors.New("Muse Code subscription is required")
+		}
+		return errors.New("Muse Code key response did not contain api_key")
+	}
+	if creds.Extra == nil {
+		creds.Extra = map[string]string{}
+	}
+	creds.Extra["oauth_access_token"] = creds.AccessToken
+	creds.AccessToken = apiKey
+	if email := strings.ToLower(strings.TrimSpace(payload.UserEmail)); email != "" {
+		creds.Email = email
+	}
+	if uid := strings.TrimSpace(payload.UserID); uid != "" {
+		creds.AccountID = uid
+	} else if creds.AccountID == "" && creds.Email != "" {
+		creds.AccountID = creds.Email
+	}
+	return nil
 }

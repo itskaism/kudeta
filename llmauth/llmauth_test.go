@@ -62,9 +62,10 @@ func TestCatalogIntegrityAndCoverage(t *testing.T) {
 		t.Fatalf("unexpected interactive provider counts: oauth=%d device=%d", oauthCount, deviceCount)
 	}
 	for _, mustExist := range []string{
-		"anthropic", "openai-codex", "openai-codex-device", "github-copilot",
-		"openrouter", "kimi-code-global", "xai-oauth", "zai-coding-plan",
-		"gitlab-duo", "factory-droid", "muse-code", "google-oauth", "deepseek", "refuseless", "ollama",
+		"anthropic", "openai-codex", "openai-codex-device", "google-antigravity",
+		"google-gemini-cli", "github-copilot", "openrouter", "kimi-code-global",
+		"xai-oauth", "zai-coding-plan", "gitlab-duo", "factory-droid", "muse-code",
+		"google-oauth", "omp-auth-gateway", "deepseek", "refuseless", "ollama",
 	} {
 		if _, ok := Lookup(mustExist); !ok {
 			t.Fatalf("missing expected provider %q", mustExist)

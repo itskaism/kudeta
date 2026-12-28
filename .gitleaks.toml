@@ -28,6 +28,8 @@ regexes = [
   # Public RFC 8252 / RFC 8628 OAuth client IDs (no client secret).
   '''^9d1c250a-e61b-44d9-88ed-5944d1962f5e$''',
   '''^17e5f671-d194-4dfb-9706-5516cb48c098$''',
+  # Public Anthropic beta header token adjacent to "oauth-2025-04-20".
+  '''^interleaved-thinking-2025-05-14$''',
   # Synthetic secret-scrubber unit-test fixtures in agent/*_test.go.
   '''^AKIA1234567890ABCDEF$''',
   '''^tok_fixture$''',
